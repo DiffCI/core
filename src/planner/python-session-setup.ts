@@ -62,14 +62,25 @@ function setupInputsAreKnown(kind: typeof INSTALLERS[number][1], packages: reado
     if (uv.length > 64 * 1024) return false;
     if (!uv.replace(/\r\n/g, "\n").split("\n").every((line) => COMMENT_OR_EMPTY.test(line))) return false;
   }
-  // With no literal uv token or escapes, the document cannot name the uv table.
-  return project === undefined || (project.length <= 64 * 1024 && !/\buv\b|\\|[^\t\n\x20-\x7e]/.test(project.replace(/\r\n/g, "\n")));
+  return project === undefined || (project.length <= 64 * 1024 && !/\\|[^\t\n\x20-\x7e]/.test(project)
+    && !project.replace(/\r\n/g, "\n").split("\n").some(mayNameUvKey));
 }
 
-/** Every line must be an ordinary installer. None becomes a local check. */
+/** Without escapes or non-ASCII text, a `uv` key appears literally: in a table header, at
+ * the start of a key or dotted key, or after `{`, `,` or `.` in an inline table. Prose such
+ * as `description = "Built with uv"` names no key. Lines inside multiline strings are also
+ * checked, which can only keep more sessions with CI. */
+function mayNameUvKey(line: string): boolean {
+  const text = line.trim();
+  if (text.startsWith("[")) return /\buv\b/.test(text);
+  return /(?:^|[{,.])[ \t]*(?:"uv"|'uv'|uv)[ \t]*[=.]/.test(text);
+}
+
+/** Every line must be an ordinary installer or a whole-line comment, which both Bash and
+ * PowerShell ignore. None becomes a local check. */
 export function sessionInstallBlock(block: string, read: ReadSetupInput | undefined): boolean {
   if (!read || /[^\t\n\x20-\x7e]/.test(block)) return false;
-  const lines = block.split("\n").map((line) => line.trim().replace(/[ \t]+/g, " ")).filter(Boolean);
+  const lines = block.split("\n").map((line) => line.trim().replace(/[ \t]+/g, " ")).filter((line) => line && !line.startsWith("#"));
   return lines.length > 0 && lines.every((line) => {
     const installer = INSTALLERS.find(([prefix]) => line.startsWith(prefix));
     if (!installer) return false;

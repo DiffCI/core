@@ -143,7 +143,7 @@ and checks the versions it installed.
 | `actions/checkout` | No inputs, or literal `fetch-depth` and `persist-credentials`. An empty `ref` selects the default revision. A different ref, repository, path or sparse checkout leaves the session to CI. |
 | `actions/setup-python` | A single string `python-version` such as `'3.12'` or `'3.12.1'`, optionally with `cache: pip`. Quote a two-part version so YAML preserves its digits. |
 | `astral-sh/setup-uv` | An explicit three-part version such as `'0.12.22'`, optionally with a Boolean `enable-cache`. |
-| Install tools | `pip install`, `python -m pip install` and `uv pip install --system` with bare names from `tox`, `tox-uv`, `nox`, `black`, `ruff`, `mypy`, `pyright`, `basedpyright` and `pyrefly`. `uv tool install` takes one name. Both pip forms also accept `--upgrade pip`. Every line in a multiline installer step must qualify. |
+| Install tools | `pip install`, `python -m pip install` and `uv pip install --system` with bare names from `tox`, `tox-uv`, `nox`, `black`, `ruff`, `mypy`, `pyright`, `basedpyright` and `pyrefly`. `uv tool install` takes one name. Both pip forms also accept `--upgrade pip`. Every line in a multiline installer step must qualify or be a whole-line `#` comment. |
 
 Setup actions accept major or three-part release tags and the recorded commit pins for checkout v4.4.0,
 setup-python v5.6.0 and setup-uv v5.4.2. The earlier checkout-only form still accepts an input-free
@@ -151,7 +151,9 @@ major tag or full SHA. An unknown step keeps subsequent sessions in that job wit
 
 Installers must run unconditionally at the repository root in the default shell. Requirements files,
 extras, local packages or pip modules, custom actions, expressions and other options leave the
-session to CI. For `uv pip`, DiffCI also needs to rule out project-specific uv settings.
+session to CI. For `uv pip`, DiffCI also needs to rule out project-specific uv settings: `uv.toml`
+may contain only comments, and `pyproject.toml` may mention uv in values such as a description or
+dependency but not as a key or table name.
 An installer package name does not add a supported tool to a session body.
 
 With a static session body, the synthetic fixtures for both workflows now contribute their named check.

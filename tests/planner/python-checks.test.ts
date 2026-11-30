@@ -241,7 +241,10 @@ describe("tox and nox workflow checks", () => {
       [checkout, "- uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86", "  with:", "    version: '0.12.22'", "    enable-cache: false", "- run: uv tool install nox"],
       [checkout, "- run: uv pip install --system mypy ruff"],
       [checkout, "- run: pip install --upgrade pip", "- run: pip install nox"],
+      [checkout, "- run: |", "    # Tools for the lint session", "    pip install nox", "    #pip install ruff"],
     ]) assert.deepEqual(afterSetup(steps), ["nox -s lint"], steps.join("\n"));
+    assert.deepEqual(afterSetup([checkout, "- run: |", "    # only a comment"]), []);
+    assert.deepEqual(afterSetup([checkout, "- run: |", "    pip install nox # tools"]), []);
   });
 
   it("keeps changed sources, unknown setup and mixed run blocks with CI", () => {
@@ -275,6 +278,16 @@ describe("tox and nox workflow checks", () => {
     assert.deepEqual(afterSetup(uv, "nox -s lint", files, { "uv.toml": "# local comment\n" }), ["nox -s lint"]);
     assert.deepEqual(afterSetup(uv, "nox -s lint", files, { "uv.toml": "offline = true" }), []);
     assert.deepEqual(afterSetup(uv, "nox -s lint", files, { "pyproject.toml": null }), []);
+    for (const project of [
+      '[project]\nname = "sample"\ndescription = "Linted with uv, ruff and nox"\ndependencies = ["uv>=0.5"]\n',
+      '[project]\nname = "uv-plugin"\nkeywords = ["uv", "tox"]\n\n[tool.ruff]\nline-length = 100\n',
+    ]) assert.deepEqual(afterSetup(uv, "nox -s lint", files, { "pyproject.toml": project }), ["nox -s lint"], project);
+    for (const project of [
+      "[tool.uv]\nindex-url = 'x'\n", "[ tool . uv . pip ]\nonly-binary = [':all:']\n", "[[tool.uv.index]]\nurl = 'x'\n",
+      "[tool]\nuv = { index-url = 'x' }\n", "[tool]\nuv.index-url = 'x'\n", "tool.uv.index-url = 'x'\n",
+      "tool . 'uv' . index-url = 'x'\n", "tool = { uv = { index-url = 'x' } }\n", 'tool = { ruff = {}, "uv" = {} }\n',
+      "[tool]\nu\\u0076 = {}\n",
+    ]) assert.deepEqual(afterSetup(uv, "nox -s lint", files, { "pyproject.toml": project }), [], project);
     const steps = "jobs:\n  checks:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: pip install nox\n      - run: nox -s lint";
     assert.deepEqual(discoverPythonChecks(workflow(steps), reader(files)), []);
   });
