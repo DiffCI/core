@@ -2,11 +2,11 @@
   "$schema": "https://fundingjson.org/schema/v1.1.0.json",
   "version": "v1.1.0",
   "entity": {
-    "type": "organisation",
-    "role": "owner",
-    "name": "DiffCI",
+    "type": "individual",
+    "role": "maintainer",
+    "name": "Aditya Kale",
     "email": "aditya@diffci.com",
-    "description": "DiffCI develops open-source verification for AI coding agents: infrastructure for understanding what a software change affects and reducing unnecessary CI work. DiffCI Core is an MIT-licensed engine that analyzes repository changes, dependency impact and CI structure to produce conservative CI execution plans with full-run fallbacks when evidence is insufficient.",
+    "description": "Aditya Kale is the founder and lead maintainer of DiffCI Core, based in India. The project started in August 2026, and Aditya works on it about 30 hours a week alongside a full-time job, building mostly by directing AI coding agents and reviewing their changes. Outside contributors now maintain parts of the ecosystem support. DiffCI has no legal entity yet; grant funds would go to the maintainer as an individual.",
     "webpageUrl": {
       "url": "https://github.com/DiffCI"
     }
@@ -15,7 +15,7 @@
     {
       "guid": "diffci-core",
       "name": "DiffCI Core",
-      "description": "DiffCI Core is an open-source engine that verifies AI coding agents' changes: it works out what a change affects and plans less CI work conservatively. It analyzes Git changes, repository dependencies and GitHub Actions structure to determine affected code and tests while falling back to full CI when evidence is insufficient. The project aims to make CI more efficient, transparent and measurable while reducing unnecessary compute. Environmental impact estimates are kept separate from measured compute results.",
+      "description": "DiffCI Core is an MIT-licensed engine that works out which tests and CI jobs a code change affects, runs only those, and falls back to the full CI run whenever the evidence is incomplete. It analyzes Git changes, repository dependencies and GitHub Actions structure, and publishes replay studies on real open-source repositories, including cases where selective runs give no saving. It is built for teams whose CI is flooded by changes from AI coding agents and from humans alike.",
       "webpageUrl": {
         "url": "https://github.com/DiffCI/core"
       },
@@ -31,8 +31,7 @@
         "devops",
         "testing",
         "static-analysis",
-        "developer-infrastructure",
-        "sustainability"
+        "developer-infrastructure"
       ]
     }
   ],
@@ -52,9 +51,9 @@
       },
       {
         "guid": "grant",
-        "type": "other",
+        "type": "bank",
         "address": "",
-        "description": "Grant funding. Payment and disbursement details can be coordinated with the grant provider."
+        "description": "Grant funding by bank transfer to the maintainer's Indian bank account. Account details are shared directly with the grant provider."
       }
     ],
     "plans": [
@@ -91,8 +90,8 @@
       {
         "guid": "compute-measurement",
         "status": "active",
-        "name": "Milestone 4 — Compute and environmental impact measurement",
-        "description": "Develop an open and reproducible methodology for measuring CI work, runtime and compute effects and for estimating associated energy and carbon impact. Clearly distinguish directly measured values from modeled estimates and publish assumptions used for environmental calculations. Validate the methodology against real CI workloads where practical.",
+        "name": "Milestone 4 — Measured CI time and compute savings",
+        "description": "Build an open, reproducible method for measuring the CI jobs, test runtime and runner minutes that DiffCI Core skips or keeps on real repositories, compared with their full CI runs. Report only directly measured values, publish the scripts and raw data, and include repositories and changes where DiffCI saves nothing.",
         "amount": 100000,
         "currency": "INR",
         "frequency": "one-time",
@@ -102,7 +101,7 @@
         "guid": "community-release",
         "status": "active",
         "name": "Milestone 5 — Documentation, packaging and community adoption",
-        "description": "Improve installation, documentation, examples, security guidance, contribution workflows and release packaging so independent developers and open-source projects can evaluate DiffCI Core without using a proprietary service. Publish evaluation reports and project updates and engage with the FOSS community through public technical writing, demonstrations or talks.",
+        "description": "Improve installation, documentation, examples, security guidance, contribution workflows and release packaging so independent developers and open-source projects can evaluate DiffCI Core without using any hosted service. Publish evaluation reports and project updates and engage with the FOSS community through public technical writing, demonstrations or talks.",
         "amount": 100000,
         "currency": "INR",
         "frequency": "one-time",
