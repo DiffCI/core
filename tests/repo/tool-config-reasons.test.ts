@@ -55,7 +55,28 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: ".nvmrc", before: "22\n", after: "24\n", reason: "Tool configuration changed: Node version" },
   { file: ".node-version", before: "22.5.0\n", after: "24.1.0\n", reason: "Tool configuration changed: Node version" },
   { file: ".npmrc", before: "save-exact=true\n", after: "save-exact=false\n", reason: "Tool configuration changed: package manager settings" },
+  // Tool versions (issue #321): the Node, Python and Bun versions the suite runs on.
+  { file: ".tool-versions", before: "nodejs 22.5.0\n", after: "nodejs 24.1.0\n", reason: "Tool configuration changed: tool versions" },
+  { file: "mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
+  { file: ".mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
+  // mise.local.toml is mise's machine-local override, so it picks the toolchain just as mise.toml does.
+  { file: "mise.local.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
+  { file: ".mise.local.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
+  { file: ".bun-version", before: "1.1.0\n", after: "1.2.0\n", reason: "Tool configuration changed: Bun version" },
+  // Yarn Berry's binary and plugins (2026-11-23): `.yarnrc.yml` loads them by path, and nothing imports
+  // them, so a change to only one of them used to select no tests and be marked safe.
+  { file: ".yarn/releases/yarn-4.5.0.cjs", before: "// yarn 4.5.0\n", after: "// rewritten\n", reason: "Tool configuration changed: package manager" },
+  { file: ".yarn/plugins/@yarnpkg/plugin-workspace-tools.cjs", before: "// v1\n", after: "// v2\n", reason: "Tool configuration changed: package manager" },
 ];
+
+test("a change to only a Yarn editor SDK file selects no tests", async () => {
+  // .yarn/sdks/ is for editors (TypeScript server, ESLint in VS Code); no install or test run loads it.
+  const file = ".yarn/sdks/typescript/lib/tsserver.js";
+  const plan = await planForChange(jestProject(file, "// v1\n"), file, "// v2\n");
+  assert.equal(plan.mode, "SELECTIVE");
+  assert.deepEqual(plan.selectedTests, []);
+  assert.deepEqual(plan.fallbackReasons, []);
+});
 
 for (const { file, before, after, reason } of CASES) {
   test(`a change to only ${file} runs every test and names what the file controls`, async () => {

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { appendOutcome, outcomeLogPath, readOutcomes, reusablePass, summarizeOutcomes, type OutcomeRecord, type ReuseQuery } from "../../src/client/outcome-log.js";
+import { appendOutcome, outcomeLogPath, outcomeRecord, readOutcomes, reusablePass, summarizeOutcomes, verifyStreak, type OutcomeRecord, type ReuseQuery } from "../../src/client/outcome-log.js";
 import type { VerificationReport } from "../../src/client/verify.js";
 
 function report(fields: Partial<VerificationReport> & { tree: string; failing?: string[]; wallMs?: number }): VerificationReport {
@@ -86,6 +86,20 @@ test("reuses only a covering pass of the same tree under the same versions", () 
   assert.equal(reusablePass([run({ checks: [{ id: "lint", decision: "NARROWED", status: "passed", command: "eslint src/b.js" }] })], withChecks), undefined, "narrowed to other files");
   assert.ok(reusablePass([run({ checks: [{ id: "lint", decision: "NARROWED", status: "passed", command: "eslint src/a.js" }] })], withChecks));
   assert.equal(reusablePass([run({}), run({ produced_at: "2026-11-06T01:00:00.000Z" })], query)?.produced_at, "2026-11-06T01:00:00.000Z", "the newest pass");
+
+  // 2026-11-26: a selection with an affected test outside the full suite was never reused, so the pre-push
+  // hook reran a whole selection the agent had passed on the same tree a few minutes earlier.
+  const withOutside = { ...query, outside_tests: ["tools/x.test.ts"] };
+  assert.ok(reusablePass([run({ ...selected(["a.test.js"]), outside_suite_tests: ["tools/x.test.ts"] })], withOutside), "a selected pass that also ran the outside-suite test");
+  assert.equal(reusablePass([selected(["a.test.js"])], withOutside), undefined, "a pass that did not run it");
+  assert.equal(reusablePass([run({})], withOutside), undefined, "a full run never runs tests outside the full suite");
+
+  // 2026-11-27: a full run records its first pass before the suite; the next run asks about the suite alone.
+  const firstPass = run({ command: "node --test a.test.js && npm test" });
+  assert.ok(reusablePass([firstPass], { ...query, selection: "full", command: "npm test" }), "a full pass that ran a first pass first");
+  assert.ok(reusablePass([firstPass], query), "covers a selection through the full command it ran");
+  assert.equal(reusablePass([run({ command: "npm test:all" })], { ...query, selection: "full", command: "npm test" }), undefined, "a longer command is not the same command");
+  assert.equal(reusablePass([run({ command: "npm test && npm run e2e" })], { ...query, selection: "full", command: "npm run e2e && npm test" }), undefined, "parts in another order");
 });
 
 test("outside a Git repository there is no log and nothing is written", () => {
@@ -96,4 +110,35 @@ test("outside a Git repository there is no log and nothing is written", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("verifyStreak counts failed runs on the same base since its last pass, within a day", () => {
+  const run = (base: string, verification: OutcomeRecord["verification"], at: string) =>
+    ({ base_sha: base, verification, produced_at: at }) as OutcomeRecord;
+  const now = { base_sha: "b", produced_at: "2026-11-23T12:00:00.000Z" };
+  assert.deepEqual(verifyStreak([], now), { failedBefore: 0 });
+  // An older pass ends the streak; blocked runs and other bases are passed over.
+  assert.deepEqual(verifyStreak([
+    run("b", "failed", "2026-11-23T09:00:00.000Z"),
+    run("b", "passed", "2026-11-23T10:00:00.000Z"),
+    run("b", "failed", "2026-11-23T11:00:00.000Z"),
+    run("other", "failed", "2026-11-23T11:10:00.000Z"),
+    run("b", "blocked", "2026-11-23T11:20:00.000Z"),
+    run("b", "failed", "2026-11-23T11:50:00.000Z"),
+  ], now), { failedBefore: 2, sinceFirstFailureSeconds: 3600 });
+  // Failures older than a day are not this change.
+  assert.deepEqual(verifyStreak([run("b", "failed", "2026-11-22T11:59:59.000Z")], now), { failedBefore: 0 });
+  // A pass straight after a pass is no recovery.
+  assert.deepEqual(verifyStreak([run("b", "passed", "2026-11-23T11:00:00.000Z")], now), { failedBefore: 0 });
+});
+
+test("a blocked run records why, and other runs do not", () => {
+  const report = (verification: VerificationReport["verification"]) => ({
+    produced_at: "2026-11-23T12:00:00.000Z", scope: "commit-range", verification, reason: "HEAD moved while verification was running",
+    selection: "none", tests_selected: 0, tests_available: 0, snapshot: { base_sha: "b", before_tree_sha: "t" },
+    analysis: { status: "not_needed", fallback_reasons: [] },
+  }) as unknown as VerificationReport;
+  assert.equal(outcomeRecord(report("blocked")).reason, "HEAD moved while verification was running");
+  assert.equal(outcomeRecord(report("passed")).reason, undefined);
+  assert.equal(outcomeRecord(report("failed")).reason, undefined);
 });

@@ -11,13 +11,15 @@ import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
 import { checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
 import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
-import { plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
+import { canRunPythonSession, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
 import { makeGitRunner, observe, separateProjectReason } from "./observe.js";
 import { redactPath, type ObservationCommitRange, type ObservationReport, type SelectionReason } from "./report.js";
 import { createIsolatedWorktree } from "./isolated-worktree.js";
 import { selectedNodeTests, traceNodeTestFiles, unmatchedNodeTests, unstartedNodeTests } from "./selected-coverage.js";
 import { outcomeLogPath, readOutcomes, reusablePass } from "./outcome-log.js";
 import { likelyFailures, rankTests, testHistory } from "./test-ranking.js";
+import { estimateRunCost, formatRunCost, type RunCost } from "./run-cost.js";
+import type { VerifyQueueOutcome } from "./verify-queue.js";
 import { assignShards, type ShardSpec, type TimingsFile } from "./test-shards.js";
 import { mergeTestFileResults } from "./test-results.js";
 import type { CommandMeasurement } from "./verify-savings.js";
@@ -120,6 +122,12 @@ export interface VerificationReport {
   first_pass?: { tests: number; commands: string[]; stopped_full_suite: boolean };
   /** Tests the coverage map added to the selection (coverage-map.ts), when it added any. */
   coverage_added?: string[];
+  /** Affected tests outside the full suite that this run ran after the selection (executableSelection). */
+  outside_suite_tests?: string[];
+  /** A selected run's cost next to the full suite's, from the outcome log (run-cost.ts). */
+  cost?: RunCost;
+  /** Present when this run waited for another verify in the same repository (verify-queue.ts). */
+  queue?: VerifyQueueOutcome;
   /** Present for `--staged` and `--paths`: the verified files and the excluded dirty ones. */
   scoped?: ScopedVerification;
 }
@@ -149,6 +157,11 @@ interface VerifyOptions {
   coverage?: boolean;
   /** Receives the dependency graph the analysis built (verifyScoped reads its edges). */
   onGraph?: (result: DependencyGraphResult) => void;
+  /** Called after selection, before any check or test runs; a returned reason blocks without running. */
+  beforeRun?: () => string | undefined;
+  /** Waits for this repository's verify queue (verify-queue.ts). Called once there is something to verify,
+   * so a run that finds nothing changed never queues; idempotent, as nested runs call it again. */
+  waitForTurn?: () => Promise<void>;
 }
 
 export interface VerifyChangedOptions extends VerifyOptions {}
@@ -162,6 +175,8 @@ export interface VerifyRangeOptions extends VerifyOptions {
   headOverride?: string;
   /** Opt-in enforce mode (docs/enforce-mode-01-plan.md). Absent means today's behaviour, unchanged. */
   policy?: "enforce";
+  /** Internal: this run is already inside the temporary worktree of a dirty checkout. */
+  isolated?: boolean;
 }
 
 function receiptRange(range: ObservationCommitRange | undefined): VerificationReport["commit_range"] {
@@ -329,7 +344,7 @@ async function executeWithPolicy(
   const executable = enforcedFull || !result
     ? fullSelection(options.repoPath, `enforce fallback (${enforcement?.fired_fallback}): ${enforcement?.detail}`)
     : executableSelection(options.repoPath, result, rankedOrdering(options, result), shard && shardTests ? { tests: new Set(shardTests), first: shard.index === 1 } : undefined);
-  const { selection, command, commands, outsideSuite } = executable;
+  const { selection, command, commands, outsideSuite, outsideTests } = executable;
   // A full run first runs the tests the graph did find, and stops if one fails (2026-11-06 LobeHub catch
   // study: both test-only failures were lost when the full suite reached the time limit first).
   const firstPass = selection === "full" && !enforcedFull && !shard && !options.redactPaths && result ? firstPassParts(options.repoPath, result) : undefined;
@@ -380,10 +395,11 @@ async function executeWithPolicy(
   const checkHead = scope === "commit-range" ? range?.headSha : before.commitSha;
   const planned = options.skipChecks ? [] : plannedChecks(options.repoPath, checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined);
   // An earlier pass of this exact tree that covers these tests and checks ends the run here (2026-11-06).
-  // Never under enforce, whose receipt must show the decision it applied, nor for tests outside the full
-  // suite, which a full run does not cover.
-  const reusable = options.reuse !== false && !enforcement && !outsideSuite
-    ? findReusablePass(options, before.treeSha, selection, result?.selectedTests ?? [], commands.join(" && "), planned)
+  // Never under enforce, whose receipt must show the decision it applied. Tests outside the full suite are
+  // covered only by a pass that ran them too (2026-11-26: refusing reuse for any of them made the pre-push
+  // hook rerun a whole selection the agent had just passed on the same tree).
+  const reusable = options.reuse !== false && !enforcement
+    ? findReusablePass(options, before.treeSha, selection, result?.selectedTests ?? [], commands.join(" && "), planned, outsideTests)
     : undefined;
   if (reusable) {
     const reused_from = { produced_at: reusable.produced_at, selection: reusable.selection as "selected" | "full", ...(reusable.command ? { command: reusable.command } : {}) };
@@ -403,6 +419,7 @@ async function executeWithPolicy(
       snapshot: { ...baseReport(before, scope, boundRange).snapshot, after_base_sha: before.baseSha, after_tree_sha: before.treeSha, unchanged: true },
       analysis,
       required_actions: [],
+      ...(outsideTests.length ? { outside_suite_tests: outsideTests } : {}),
       reused_from,
       ...shardField,
       ...coverageField,
@@ -412,7 +429,8 @@ async function executeWithPolicy(
     // With no time left the base rerun would get a 0ms limit, which means none: report it as unknown instead.
     ? (check: { command: string }, remainingMs: number): CheckBaseline => remainingMs <= 0
       ? { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" }
-      : checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command, timeoutMs: remainingMs })
+      : checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
+        timeoutMs: remainingMs, canRunSession: canRunPythonSession })
     : undefined;
   const checkRun = options.skipChecks ? undefined : runChecks(planned, { cwd: options.repoPath, timeoutMs: options.timeoutMs, tailBytes: options.tailBytes, baseline: checkBaseline });
   const checks = checkRun?.results.length ? checkRun.results : undefined;
@@ -491,7 +509,15 @@ async function executeWithPolicy(
   const unstarted = succeeded ? unstartedNodeTests(expectedNodeTests, startedNodeTests) : [];
   const undercounted = succeeded && execution.runnerTestCount !== undefined && execution.runnerTestCount < selectedCount;
   const unexecuted = unstarted.length > 0 || undercounted;
-  const verification: VerificationStatus = !unchanged || unexecuted ? "blocked" : succeeded ? "passed" : "failed";
+  // Running out of time is no verdict (2026-11-30): a full Core run passed in 1503/1503 tests yet stopped at
+  // the 30-minute limit on a loaded machine and blocked the push as "FAILED". With no failure seen (no
+  // failing test, no failed check), a timeout, or checks that left the tests no time, is "blocked": could
+  // not verify. The pre-push hook lets that push through (DIFFCI_HOOK_STRICT=1 blocks it) and required CI
+  // still runs. A failure seen before the time ran out stays "failed".
+  const timedOutCheck = failedCheck?.status === "timed_out";
+  const failureSeen = (failedCheck !== undefined && !timedOutCheck) || preexistingChecks.length > 0 || (execution.failingTests?.length ?? 0) > 0;
+  const outOfTime = !failureSeen && (execution.timedOut || testsOutOfTime || timedOutCheck);
+  const verification: VerificationStatus = !unchanged || unexecuted || outOfTime ? "blocked" : succeeded ? "passed" : "failed";
   const finalReason = !unchanged
     ? before.baseSha !== after.baseSha
       ? "HEAD moved while verification was running; rerun DiffCI for the new snapshot"
@@ -514,6 +540,9 @@ async function executeWithPolicy(
           ? `${preexistingChecks.length} gate check(s) failed that also fail at the base commit; nothing this change introduced failed (${preexistingChecks.map((check) => check.id).join(", ")})`
           : `verification command failed with exit code ${String(execution.exitCode)}${preexistingNote}`;
   const baselineSha = scope === "commit-range" ? range?.baseSha : before.baseSha;
+  // A selection can cost more than the full suite (DiffCI/core#355); the count alone reads as a saving.
+  const cost = selection === "selected" && result && !checkRun?.failure && !testsOutOfTime
+    ? selectionCost(options.repoPath, result.selectedTests, outsideTests, execution.wallMs, counts.testsAvailable) : undefined;
   const failureBaseline = verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha
     // The base reruns only the parts that ran here: a first-pass failure is compared without the full suite.
     ? compareWithBaseline({ repoPath: options.repoPath, baseSha: baselineSha, headSha: scope === "commit-range" ? before.baseSha : before.commitSha, commands: stoppedInFirstPass ? firstPass.parts : commands, headFailures: execution.failingTests ?? [], timeoutMs: options.timeoutMs })
@@ -531,6 +560,7 @@ async function executeWithPolicy(
     tests_available: counts.testsAvailable,
     tests_selected: selection === "full" ? counts.testsAvailable : counts.testsSelected,
     ...(outsideSuite ? { tests_outside_full_suite: outsideSuite } : {}),
+    ...(outsideTests.length ? { outside_suite_tests: outsideTests } : {}),
     selection,
     ...(selection === "selected" && result ? { selected_tests: result.selectedTests } : {}),
     ...(selection === "selected" && result?.selectionReasons ? { selection_reasons: result.selectionReasons } : {}),
@@ -550,9 +580,15 @@ async function executeWithPolicy(
     analysis,
     required_actions: verification === "passed" ? [] : [finalReason + baselineNote],
     ...(failureBaseline ? { failure_baseline: failureBaseline } : {}),
+    ...(cost ? { cost } : {}),
     ...shardField,
     ...coverageField,
   };
+}
+
+function selectionCost(repoPath: string, selected: readonly string[], outside: readonly string[], wallMs: number, suiteSize: number | undefined): RunCost | undefined {
+  const path = outcomeLogPath(repoPath);
+  return path ? estimateRunCost(readOutcomes(path), selected, outside, wallMs, suiteSize) : undefined;
 }
 
 function stamped(report: VerificationReport, version: string, redactPaths: boolean | undefined): VerificationReport {
@@ -596,6 +632,7 @@ async function verifyChangedSnapshot(options: VerifyChangedOptions): Promise<Ver
     };
   }
 
+  await options.waitForTurn?.();
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "diffci-verify-"));
   try {
     const observation = await observe({
@@ -610,6 +647,12 @@ async function verifyChangedSnapshot(options: VerifyChangedOptions): Promise<Ver
       selectTestPhases: true,
       ...(options.onGraph ? { onGraph: options.onGraph } : {}),
     });
+    const stop = options.beforeRun?.();
+    if (stop) {
+      return blocked(before, "working-tree", stop, { status: "not_needed", fallback_reasons: [] }, {
+        changedFiles: observation.result?.changedFileCount ?? 0,
+      });
+    }
     return await executeObservation({ ...options, repoPath }, "working-tree", before, observation);
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
@@ -634,6 +677,11 @@ export function scopedChanges(repoPath: string, scope: VerificationTreeScope): {
     verified: snapshotChanges(repoPath, `${scoped.baseSha}^{tree}`, scoped.treeSha),
     excluded: snapshotChanges(repoPath, scoped.treeSha, checkout.treeSha),
   };
+}
+
+export function resurrectedDeletionReason(paths: readonly string[]): string {
+  const listed = paths.slice(0, 5).join(", ") + (paths.length > 5 ? ` and ${paths.length - 5} more` : "");
+  return `${paths.length} file(s) deleted in this checkout are not in --paths and import a verified file, so they would run at their HEAD version (${listed}); add the deleted paths to --paths, or restore them if the commit keeps them`;
 }
 
 export async function verifyScoped(options: VerifyScopedOptions): Promise<VerificationReport> {
@@ -678,6 +726,7 @@ async function verifyScopedTree(options: VerifyScopedOptions): Promise<Verificat
     };
   }
 
+  await options.waitForTurn?.();
   const worktree = createIsolatedWorktree(repoPath, scoped.baseSha, scoped.treeSha);
   if ("error" in worktree) {
     return { ...blocked(scoped, kind, worktree.error, { status: "not_needed", fallback_reasons: [] }, { changedFiles: verified.length }), scoped: scopedField };
@@ -685,8 +734,23 @@ async function verifyScopedTree(options: VerifyScopedOptions): Promise<Verificat
   let forward: Record<string, string[]> | undefined;
   let inner: VerificationReport;
   let cleaned: boolean;
+  // `--paths` leaves out a file this checkout deleted: the worktree holds it at its HEAD version. When it
+  // imports a verified file it would be checked and tested against the change, a tree no commit of the
+  // change has (2026-11-29: a run failed only on such resurrected tests). Stop before anything runs.
+  const verifiedPaths = new Set(verified.map((change) => change.path));
+  const omittedDeletions = kind === "paths" ? excluded.filter((change) => change.status === "deleted").map((change) => change.path) : [];
+  const beforeRun = omittedDeletions.length === 0 ? undefined : () => {
+    if (!forward) return undefined;
+    const resurrected = omittedDeletions.filter((path) => (forward![path] ?? []).some((target) => verifiedPaths.has(target)));
+    return resurrected.length === 0 ? undefined : resurrectedDeletionReason(resurrected.map(shown));
+  };
   try {
-    inner = await verifyChangedSnapshot({ ...options, repoPath: worktree.path, onGraph: (graph) => { forward = graph.graph.forward; } });
+    inner = await verifyChangedSnapshot({
+      ...options,
+      repoPath: worktree.path,
+      onGraph: (graph) => { forward = graph.graph.forward; },
+      ...(beforeRun ? { beforeRun } : {}),
+    });
   } finally {
     cleaned = worktree.dispose();
   }
@@ -736,6 +800,8 @@ async function verifyCommitRange(options: VerifyRangeOptions): Promise<Verificat
     return blocked(unknownSnapshot(), "commit-range", message, { status: "ERROR", stage: "context", fallback_reasons: [], error: message });
   }
   // A checkout that differs from HEAD only by CRLF line endings is clean: the snapshot leaves those files out.
+  await options.waitForTurn?.();
+  if (before.changed && !options.isolated) return verifyRangeIsolated(options, repoPath, before);
   if (before.changed) {
     return blocked(
       before,
@@ -762,6 +828,44 @@ async function verifyCommitRange(options: VerifyRangeOptions): Promise<Verificat
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
+}
+
+/**
+ * Commit-range verification in a dirty checkout (2026-11-23).
+ *
+ * WHY. A range verifies commits, so uncommitted files cannot be part of it, yet they blocked it outright:
+ * agent sessions sharing one DentalPresence checkout leave untracked and edited files behind, and the
+ * pre-push hook's own clean check races them (a file written between its `git status` and DiffCI's
+ * snapshot), so pushes went out unverified.
+ *
+ * WHAT. The head commit is checked out in a temporary worktree (isolated-worktree.ts, as --staged and
+ * --paths do) and the range is verified there, where the checkout is clean by construction. Installed
+ * dependencies are linked in only when the head's lockfiles match this checkout's; otherwise the run says
+ * it cannot verify, as before. The uncommitted files are neither verified nor touched.
+ */
+async function verifyRangeIsolated(options: VerifyRangeOptions, repoPath: string, before: WorkingTreeSnapshot): Promise<VerificationReport> {
+  const git = makeGitRunner(repoPath);
+  const resolved = git(["rev-parse", "--verify", `${options.headOverride ?? before.baseSha}^{commit}`]);
+  const treeResult = resolved.ok ? git(["rev-parse", "--verify", `${resolved.stdout.trim()}^{tree}`]) : resolved;
+  if (!resolved.ok || !treeResult.ok) {
+    const message = !treeResult.ok ? treeResult.error : "could not resolve the head commit";
+    return blocked(before, "commit-range", `could not resolve the head commit to verify it apart from this checkout's uncommitted changes: ${message}`, { status: "ERROR", stage: "context", fallback_reasons: [], error: message });
+  }
+  const head = resolved.stdout.trim();
+  const tree = treeResult.stdout.trim();
+  const worktree = createIsolatedWorktree(repoPath, head, tree);
+  if ("error" in worktree) {
+    return blocked(before, "commit-range", `this checkout has uncommitted changes, and verifying ${head.slice(0, 12)} apart from them failed: ${worktree.error}`, { status: "not_needed", fallback_reasons: [] });
+  }
+  let inner: VerificationReport;
+  try {
+    // The worktree's HEAD is the head commit, so the range resolves there exactly as it would have here.
+    inner = await verifyCommitRange({ ...options, repoPath: worktree.path, isolated: true });
+  } finally {
+    worktree.dispose();
+  }
+  const note = `verified in a clean temporary worktree of ${head.slice(0, 12)}; this checkout's uncommitted changes were not part of it`;
+  return { ...inner, reason: inner.reason ? `${inner.reason}; ${note}` : note };
 }
 
 /**
@@ -796,6 +900,7 @@ function redactReceipt(report: VerificationReport, result: ObservationReport["re
     reason: scrub(report.reason),
     required_actions: report.required_actions.map(scrub),
     ...(report.selected_tests ? { selected_tests: report.selected_tests.map(digest) } : {}),
+    ...(report.outside_suite_tests ? { outside_suite_tests: report.outside_suite_tests.map(digest) } : {}),
     ...(report.selection_reasons ? {
       selection_reasons: Object.fromEntries(Object.entries(report.selection_reasons).map(([test, why]) => [digest(test), { ...why, changed_file: digest(why.changed_file) }])),
     } : {}),
@@ -885,6 +990,12 @@ export function formatVerificationSummary(report: VerificationReport): string {
   const written = report.snapshot.written_during_verification;
   if (written?.length) lines.push(`  written by the run (not in .gitignore): ${written.slice(0, 5).join(", ")}${written.length > 5 ? ", ..." : ""}`);
   if (report.checks) lines.push(`  checks: ${report.checks.map((check) => `${check.id} ${check.status}${check.baseline?.status === "preexisting" ? " (also fails at base)" : ""}`).join(", ")}`);
+  const cost = report.cost ? formatRunCost(report.cost, report.outside_suite_tests?.length ?? 0) : undefined;
+  if (cost) lines.push(cost);
+  if (report.queue) {
+    const holder = report.queue.waited_for;
+    lines.push(`  queued: ${(report.queue.queued_ms / 1000).toFixed(1)}s behind ${holder ? `pid ${holder.pid} (${holder.scope})` : "another verify"}${report.queue.timed_out ? ", then ran in parallel after the queue timeout" : ""}`);
+  }
   if (report.command) lines.push(`  command: ${report.command}`);
   // A blocked push has to say what broke, not only that something did (2026-10-30 demo rehearsal: the
   // summary said "exit code 1" and nothing else).
@@ -908,7 +1019,7 @@ export function formatVerificationSummary(report: VerificationReport): string {
 
 function fullSelection(repoPath: string, reason: string) {
   const command = inferFullCommand(repoPath).command;
-  return { selection: "full" as const, command, commands: command ? [command] : [], reason, outsideSuite: 0 };
+  return { selection: "full" as const, command, commands: command ? [command] : [], reason, outsideSuite: 0, outsideTests: [] as string[] };
 }
 
 /**
@@ -948,7 +1059,7 @@ function rankedOrdering(options: VerifyOptions, result: NonNullable<ObservationR
 }
 
 /** The earlier pass in this repository's outcome log that covers this run, if any (reusablePass). */
-function findReusablePass(options: VerifyOptions, treeSha: string, selection: "selected" | "full", selectedTests: readonly string[], command: string, planned: readonly PlannedCheck[]) {
+function findReusablePass(options: VerifyOptions, treeSha: string, selection: "selected" | "full", selectedTests: readonly string[], command: string, planned: readonly PlannedCheck[], outsideTests: readonly string[]) {
   const path = outcomeLogPath(options.repoPath);
   if (!path) return undefined;
   return reusablePass(readOutcomes(path), {
@@ -960,6 +1071,7 @@ function findReusablePass(options: VerifyOptions, treeSha: string, selection: "s
     command,
     full_command: selection === "full" ? command : fullSelection(options.repoPath, "").command,
     checks: planned.filter((check) => check.decision !== "SKIP").map(({ id, command: checkCommand }) => ({ id, command: checkCommand })),
+    outside_tests: outsideTests,
   });
 }
 
@@ -1058,7 +1170,9 @@ export function executableSelection(repoPath: string, result: NonNullable<Observ
     ...(primaryParts ?? shardParts?.flatMap((part) => batchCommand(part, result.selectedTests)) ?? selectedParts ?? batchCommand(primary ?? command, selection === "selected" ? result.selectedTests : [])),
     ...extras,
   ] : [];
-  return { selection, command: commands.length ? commands.join(" && ") : shard ? undefined : command, commands, reason, outsideSuite, unshardable };
+  // The outside-suite tests this run executes: in shard 1 only, like the rest of the extras.
+  const outsideTests = auxiliaryCommand && extras.length ? outside : [];
+  return { selection, command: commands.length ? commands.join(" && ") : shard ? undefined : command, commands, reason, outsideSuite, outsideTests, unshardable };
 }
 
 /** A test-script phase as a standalone command. `npm test` puts `node_modules/.bin` on PATH; outside

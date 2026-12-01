@@ -1,9 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { narrowGateChecks, type ChangedPath } from "@diffci.com/core/planner/check-narrowing";
 import { discoverGateChecks, workflowGateScripts, type GateCheckKind } from "@diffci.com/core/planner/pipeline-steps";
+import { discoverPythonChecks, narrowPythonChecks, type WorkflowFile } from "@diffci.com/core/planner/python-checks";
 import type { CheckBaseline } from "./failure-baseline.js";
+import { isPythonSession, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
 import { measureCommand } from "./verify-savings.js";
 
 /** One leaf of the repository's gate (`npm run check`), as an agent or verify runs it. */
@@ -30,12 +32,30 @@ export interface CheckChange {
   headSha: string;
 }
 
-function workflowTexts(repoPath: string): string[] {
+function workflowFiles(repoPath: string): WorkflowFile[] {
   const dir = join(repoPath, ".github", "workflows");
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((name) => /\.ya?ml$/.test(name)).sort().flatMap((name) => {
-    try { return [readFileSync(join(dir, name), "utf8")]; } catch { return []; }
+    try { return [{ path: `.github/workflows/${name}`, text: readFileSync(join(dir, name), "utf8") }]; } catch { return []; }
   });
+}
+
+function workflowTexts(repoPath: string): string[] {
+  return workflowFiles(repoPath).map((file) => file.text);
+}
+
+/** True when `command` names a program on PATH (with PATHEXT on Windows). */
+export function onPath(command: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  if (/[\\/]/.test(command)) return false;
+  const windows = platform === "win32";
+  const extensions = windows ? (env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean) : [""];
+  const pathValue = env.PATH ?? env.Path ?? "";
+  for (const dir of pathValue.split(windows ? ";" : ":").filter(Boolean)) {
+    for (const extension of windows && !/\.\w+$/.test(command) ? ["", ...extensions] : [""]) {
+      try { if (statSync(join(dir, command + extension)).isFile()) return true; } catch { /* not here */ }
+    }
+  }
+  return false;
 }
 
 function packageManager(repoPath: string, declared: unknown): string {
@@ -66,15 +86,37 @@ function readRepositoryFile(repoPath: string, path: string): string | undefined 
   try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; }
 }
 
+function regularWorkflow(repoPath: string, path: string): boolean {
+  try {
+    return lstatSync(join(repoPath, ".github")).isDirectory()
+      && lstatSync(join(repoPath, ".github/workflows")).isDirectory()
+      && lstatSync(join(repoPath, path)).isFile();
+  } catch { return false; }
+}
+
+function treesHaveNoLinks(repoPath: string, change: CheckChange): boolean {
+  // Symlinks can redirect an input and gitlinks hide the submodule's files.
+  try {
+    return [change.baseSha, change.headSha].every((ref) => !/(?:^|\0)(?:120000|160000) /.test(git(repoPath, ["ls-tree", "-r", "-z", ref])));
+  } catch { return false; }
+}
+
 /**
  * The checks the repository's gate runs besides its tests (2026-10-29, docs/design/pipeline-impact.md).
  * Agents ran the tests DiffCI selected and then failed `npm run check` after push; these are the rest of
  * the gate. With a change, per-file lint and format checks are narrowed to its files or skipped
  * (check-narrowing.ts); if the change cannot be read, every check runs. No package.json, or one that
- * cannot be read, has none. `extraRoots` replaces the scripts CI workflows add to the gate, for a caller
- * that knows exactly which scripts its build runs (`diffci gate --script`).
+ * cannot be read, has no package checks. Python checks that CI workflows run follow them (pythonChecks).
+ * `extraRoots` replaces the scripts CI workflows add to the gate, for a caller
+ * that knows exactly which scripts its build runs (`diffci gate --script`); it also leaves Python checks out.
  */
 export function plannedChecks(repoPath: string, change?: CheckChange, options: { extraRoots?: readonly string[] } = {}): PlannedCheck[] {
+  const checks = packageChecks(repoPath, change, options);
+  // `extraRoots` names exactly the scripts the caller's build runs; workflow-read Python checks would add others.
+  return options.extraRoots ? checks : [...checks, ...pythonChecks(repoPath, change)];
+}
+
+function packageChecks(repoPath: string, change: CheckChange | undefined, options: { extraRoots?: readonly string[] }): PlannedCheck[] {
   const path = join(repoPath, "package.json");
   if (!existsSync(path)) return [];
   let pkg: { scripts?: unknown; packageManager?: unknown };
@@ -104,6 +146,48 @@ export function plannedChecks(repoPath: string, change?: CheckChange, options: {
   }));
 }
 
+/**
+ * Python checks CI workflows run (`make type-check-core`, `uv run mypy src`; Core python-checks.ts). With a
+ * change, Python-only checks are skipped when no Python file or configuration changed. A check whose
+ * program is not installed here is skipped with that reason rather than failed: CI still runs it.
+ */
+function pythonChecks(repoPath: string, change: CheckChange | undefined): PlannedCheck[] {
+  const read = (file: string) => readRepositoryFile(repoPath, file);
+  // The released Core pin ignores the extra setup reader and retains its own session rules.
+  const discover: (files: WorkflowFile[], readFile: typeof read, readSession: typeof read,
+    readSetup: (file: string) => string | null | undefined) => ReturnType<typeof discoverPythonChecks> = discoverPythonChecks;
+  // Exclude linked session declarations before Core keeps the first occurrence of each command.
+  const files = workflowFiles(repoPath).map((file) => ({ ...file, canDeclareSessions: regularWorkflow(repoPath, file.path) }));
+  let checks = discover(files, read, (file) => readPythonSessionFile(repoPath, file), pythonSetupInputReader(repoPath));
+  if (checks.length === 0) return [];
+  if (change) {
+    // Older Core releases accept only the first two arguments and discover no sessions.
+    const narrow: (found: typeof checks, changes: ChangedPath[], regular: () => boolean) => typeof checks = narrowPythonChecks;
+    let regular: boolean | undefined;
+    try { checks = narrow(checks, changedPaths(repoPath, change), () => regular ??= treesHaveNoLinks(repoPath, change)); }
+    catch { /* The change could not be read: every check runs as discovered. */ }
+  }
+  return checks.map((check) => {
+    const program = check.command.split(" ")[0]!;
+    const missing = check.decision !== "SKIP" && !onPath(program);
+    return {
+      id: check.id,
+      kind: check.kind,
+      decision: missing ? "SKIP" : check.decision,
+      command: check.command,
+      reason: missing ? `${check.reason}; \`${program}\` is not installed here, so CI runs it` : check.reason,
+    };
+  });
+}
+
+/** An earlier gate check, or a different commit in a baseline export, can
+ * change what a session name runs. Read its actual workflow and config again. */
+export function canRunPythonSession(repoPath: string, command: string): boolean {
+  if (!isPythonSession(command)) return true;
+  try { return pythonChecks(repoPath, undefined).some((check) => check.command === command && check.decision === "RUN"); }
+  catch { return false; }
+}
+
 /** Runs checks in order and stops at the first failure, as the gate's `&&` chain would. SKIP checks
  * are recorded as skipped and not run. `baseline` reruns a failed check at the base commit; one that
  * fails there too is recorded in `preexisting` and the run goes on, so a check that was already red
@@ -126,7 +210,15 @@ export function runChecks(
       results.push({ ...check, status: "not_run" });
       continue;
     }
-    const measurement = measureCommand(check.command, { ...options, timeoutMs: remaining });
+    if (!canRunPythonSession(options.cwd, check.command)) {
+      results.push({ ...check, decision: "SKIP", status: "skipped", reason: "the workflow session could not be confirmed before execution; CI runs it" });
+      continue;
+    }
+    const measurement = withSessionEnvironment(check.command, (env) => measureCommand(check.command, { ...options, env, timeoutMs: remaining }));
+    if (!measurement) {
+      results.push({ ...check, decision: "SKIP", status: "skipped", reason: "a private Python bytecode cache could not be prepared; CI runs this session" });
+      continue;
+    }
     const status = measurement.timedOut ? "timed_out" : measurement.exitCode === 0 && measurement.signal === null ? "passed" : "failed";
     const result: CheckResult = { ...check, status, exit_code: measurement.exitCode, wall_ms: measurement.wallMs };
     results.push(result);

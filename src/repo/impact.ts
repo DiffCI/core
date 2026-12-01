@@ -8,12 +8,13 @@ import { refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
+import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
 import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
 import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./route-visits.js";
 import { exportLevelReach } from "./export-reach.js";
+import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
 import { runnerSetupFiles } from "./runner-setup-files.js";
 
@@ -65,8 +66,11 @@ function toolConfigurationSubject(filePath: string): string | undefined {
   const base = posix.basename(filePath);
   if (base === ".nvmrc" || base === ".node-version") return "Node version";
   if (base === ".npmrc") return "package manager settings";
+  if (/^\.yarn\/(?:releases|plugins)\//.test(filePath)) return "package manager";
   if (/^tsconfig\.[^/]+\.json$/.test(base) || /^jsconfig\.[^/]+\.json$/.test(base)) return "TypeScript configuration";
   if (base === ".mocharc" || base.startsWith(".mocharc.")) return "Mocha settings";
+  if (base === ".tool-versions" || /^\.?mise(?:\.local)?\.toml$/.test(base)) return "tool versions";
+  if (base === ".bun-version") return "Bun version";
   return undefined;
 }
 
@@ -151,6 +155,10 @@ function shortestDependentPathToTest(graph: DependencyGraph, changedFilePath: st
   return { changedFile: changedFilePath, path, pathKind: "dependents" };
 }
 function collectScriptsAmong(candidates: Iterable<string>, isTestFile: IsTestFile, layout: RepositoryLayout): string[] { const result: string[] = []; for (const path of candidates) { if (isScriptFile(path, layout) && !isTestFile(path)) result.push(path); } return result.sort(); }
+/** The repository's declaration that `path` affects no tests (diffci.json selectsNoTests), if it makes one. */
+function declaredNoTests(path: string, profile: RepositoryProfile): { files: string[]; because: string } | undefined {
+  return (profile.diffciConfig?.selectsNoTests ?? []).find((entry) => entry.files.some((glob) => matchesTestGlob(path, glob)));
+}
 function makeEvidence(reason: ImpactReason, changedFile: string, message: string, affectedFile?: string, path?: ImpactEvidencePath): ImpactEvidence { return { reason, changedFile, affectedFile, message, path }; }
 
 function classifyChangedFile(file: ChangedFile, isTestFile: IsTestFile, layout: RepositoryLayout, repositoryFiles?: ReadonlySet<string>, referenceResolved: ReadonlySet<string> = new Set(), pythonSources: ReadonlySet<string> = new Set()): ChangedImpact["category"] {
@@ -320,6 +328,10 @@ export class ImpactAnalyzer {
   private bindings: DependencyGraphResult["bindings"];
   private runtimeForward = new Map<string, string[]>();
   private exportReach = new Map<string, Set<string>>();
+  /** Declared dispatch registries (dispatch-registry.ts), read once per analysis, and the walks they need. */
+  private dispatchRegistries: DispatchRegistry[] | undefined;
+  private allForward: Map<string, string[]> | undefined;
+  private outsideRegistryClosures = new Map<string, { files: Set<string>; touches: boolean }>();
   private unresolved: readonly UnresolvedDependency[] = [];
   /** Why each changed file the reference resolver could not narrow is unresolvable, for fallbackDetails. */
   private referenceBlockers = new Map<string, string[]>();
@@ -329,6 +341,7 @@ export class ImpactAnalyzer {
   /** Changed files whose readers were not searched because the full suite was already required. */
   private readersNotSearched = new Set<string>();
   private walkerTests: string[] | undefined;
+  private textReaderTests: string[] | undefined;
   private knownTests: string[] | undefined;
   private declaredCovered = new Set<string>();
   /** Go test files grouped by their package's directory value (`profile.goTestPackages` keys are test
@@ -354,6 +367,10 @@ export class ImpactAnalyzer {
    * package with tests and no other package's test file names it by reference; every other
    * discovery-excluded path keeps full validation. */
   private goPackageTestDataOwner = new Map<string, string>();
+  /** Directory-level verdicts keyed by testdata directory, scoped to one analysis run. Every
+   * changed file under the same tree asks the same question of the same readers; the file-specific
+   * token check stays per file (review of #90). */
+  private goTestDataDirDisqualified = new Map<string, boolean>();
 
   /** Test files known to the graph: nodes matching the profile's test globs or the test-file matcher. */
   private knownTestPaths(profile: RepositoryProfile, graph: DependencyGraph): string[] {
@@ -403,6 +420,7 @@ export class ImpactAnalyzer {
    */
   private mapGoPackageTestData(delta: GitDelta, profile: RepositoryProfile): Map<string, string> {
     this.goPackageTestDataOwner = new Map();
+    this.goTestDataDirDisqualified = new Map();
     const byOwner = new Map<string, string[]>();
     for (const [test, owner] of Object.entries(profile.goTestPackages ?? {})) {
       if (!test.endsWith("_test.go")) continue;
@@ -478,27 +496,84 @@ export class ImpactAnalyzer {
     const tests = byOwner.get(owner);
     if (!tests?.length) return undefined;
     const dataDir = [...segments.slice(0, at), "testdata"].join("/");
-    const filePattern = referencePattern(referenceTokens(path));
-    const dirPattern = referencePattern(referenceTokens(dataDir));
-    const disqualifies = (reader: string): boolean => {
-      const content = readRepositoryFile(reader);
-      // A listed test file that cannot be read could still name the testdata; without its
-      // contents the conservative answer is no selective route at all.
-      if (content === undefined) return true;
-      const references = isGoReaderFile(reader) ? goReaderReferences(content) : content;
-      return contentNamesPath(references, reader, path, filePattern, true)
-          || contentNamesPath(references, reader, dataDir, dirPattern, true);
+    const bareTestdata = (token: { value: string; bare: boolean }) => !(token.bare && token.value === "testdata");
+    const fileTokens = referenceTokens(path);
+    const dirTokens = referenceTokens(dataDir);
+    // A go-reported package's readers run with that package as their working directory, so a bare
+    // `testdata` there names their own tree, not this one. Drop that token for them (but keep the
+    // slash-bearing path and the bare ancestor package name, so `filepath.Join("..", "p",
+    // "testdata")` is still caught). Readers outside package discovery have an unknown working
+    // directory and keep the conservative, unfiltered pattern (review of #90).
+    const filePattern = referencePattern(fileTokens.filter(bareTestdata));
+    const dirPattern = referencePattern(dirTokens.filter(bareTestdata));
+    const outsideFilePattern = referencePattern(fileTokens);
+    const outsideDirPattern = referencePattern(dirTokens);
+    // A package below the owner also runs with its own directory as the working
+    // directory, so a bare `testdata` there can reach the owner's tree via `..`
+    // (for p/sub reading p/testdata, `../testdata`). Those readers need the
+    // unfiltered patterns too, or the prefilter never reaches the path resolver.
+    const below = (pkg: string) => owner === "." || pkg.startsWith(`${owner}/`);
+    const patternsFor = (pkg: string) => below(pkg)
+      ? { file: outsideFilePattern, dir: outsideDirPattern }
+      : { file: filePattern, dir: dirPattern };
+    const referencesOf = (reader: string, content: string) => isGoReaderFile(reader) ? goReaderReferences(content) : content;
+
+    // Directory-level verdict: same readers and same directory tokens for every changed file under
+    // this tree. Cache it for the rest of the analysis run and short-circuit the whole tree when a
+    // reader names it (review of #90). One read per reader even across both checks below.
+    const contents = new Map<string, string | undefined>();
+    const read = (reader: string) => {
+      if (!contents.has(reader)) contents.set(reader, readRepositoryFile(reader));
+      return contents.get(reader);
     };
+    let dirDisqualified = this.goTestDataDirDisqualified.get(dataDir);
+    if (dirDisqualified === undefined) {
+      dirDisqualified = false;
+      for (const [pkg, readers] of this.goReadersByPackage) {
+        if (pkg === owner) continue;
+        const { dir } = patternsFor(pkg);
+        for (const reader of readers) {
+          const content = read(reader);
+          // An unreadable reader could still name the testdata, so answer conservatively.
+          if (content === undefined || contentNamesPath(referencesOf(reader, content), reader, dataDir, dir, true)) {
+            dirDisqualified = true;
+            break;
+          }
+        }
+        if (dirDisqualified) break;
+      }
+      // Readers outside the go-reported packages (tests of nested modules or other languages,
+      // ordinary `.go` files outside package discovery, non-test source modules in a mixed
+      // repository) never take the package-owned convention: their tests run with a different
+      // working directory, so a reference there disqualifies like a cross-package one (review #85).
+      if (!dirDisqualified) {
+        for (const reader of this.goOutsideReaders) {
+          const content = read(reader);
+          if (content === undefined || contentNamesPath(referencesOf(reader, content), reader, dataDir, outsideDirPattern, true)) {
+            dirDisqualified = true;
+            break;
+          }
+        }
+      }
+      this.goTestDataDirDisqualified.set(dataDir, dirDisqualified);
+    }
+    if (dirDisqualified) return undefined;
+
+    // File-specific tokens (basename and full path) still need checking per changed file.
     for (const [pkg, readers] of this.goReadersByPackage) {
       if (pkg === owner) continue;
-      if (readers.some(disqualifies)) return undefined;
+      const { file } = patternsFor(pkg);
+      for (const reader of readers) {
+        const content = read(reader);
+        if (content === undefined) return undefined;
+        if (contentNamesPath(referencesOf(reader, content), reader, path, file, true)) return undefined;
+      }
     }
-    // Readers outside the go-reported packages (tests of nested modules or other languages, ordinary
-    // `.go` files outside package discovery, non-test source modules in a mixed repository) never
-    // take the package-owned convention, since their tests run with a different working directory;
-    // a reference there disqualifies the selective route exactly like a cross-package one
-    // (2026-11-09, review of #85).
-    if ([...this.goOutsideReaders].some(disqualifies)) return undefined;
+    for (const reader of this.goOutsideReaders) {
+      const content = read(reader);
+      if (content === undefined) return undefined;
+      if (contentNamesPath(referencesOf(reader, content), reader, path, outsideFilePattern, true)) return undefined;
+    }
     return owner;
   }
 
@@ -550,6 +625,127 @@ export class ImpactAnalyzer {
     return kept;
   }
 
+  /** Runtime edges of the whole graph: every kind but assets, and type imports only where tests may be type-checked. */
+  private forwardEdges(graph: DependencyGraph): Map<string, string[]> {
+    if (!this.allForward) {
+      const forward = new Map<string, string[]>();
+      for (const edge of graph.edges) {
+        if (edge.kind === "asset" || (edge.kind === "type-import" && this.runtimeTestSelection)) continue;
+        const targets = forward.get(edge.from);
+        if (targets) { if (!targets.includes(edge.to)) targets.push(edge.to); } else forward.set(edge.from, [edge.to]);
+      }
+      this.allForward = forward;
+    }
+    return this.allForward;
+  }
+
+  /** Files `start` loads without going through `registry`, and whether it loads `registry` at all. */
+  private closureOutside(graph: DependencyGraph, start: string, registry: string): { files: Set<string>; touches: boolean } {
+    const key = `${registry}\0${start}`;
+    let closure = this.outsideRegistryClosures.get(key);
+    if (!closure) {
+      const forward = this.forwardEdges(graph);
+      const files = new Set<string>();
+      let touches = false;
+      const stack = [start];
+      while (stack.length) {
+        const file = stack.pop()!;
+        if (file === registry) { touches = true; continue; }
+        if (files.has(file)) continue;
+        files.add(file);
+        for (const target of forward.get(file) ?? []) stack.push(target);
+      }
+      closure = { files, touches };
+      this.outsideRegistryClosures.set(key, closure);
+    }
+    return closure;
+  }
+
+  private declaredRegistries(graph: DependencyGraph, profile: RepositoryProfile): DispatchRegistry[] {
+    if (!this.dispatchRegistries) {
+      const declared = profile.diffciConfig?.dispatchRegistries ?? [];
+      const read = this.readRepositoryFile;
+      const forward = this.forwardEdges(graph);
+      this.dispatchRegistries = declared.map(({ module, export: exportName }) => {
+        if (!read) return { module, exportName, error: "repository contents are unavailable" };
+        return readDispatchRegistry(module, exportName, read, (from, specifier) => {
+          const targets = new Set(forward.get(from) ?? []);
+          return specifierCandidates(from, specifier).find((candidate) => targets.has(candidate));
+        });
+      });
+    }
+    return this.dispatchRegistries;
+  }
+
+  /**
+   * Drops tests that reach a changed handler only through a declared dispatch registry and never name one
+   * of its operations (dispatch-registry.ts, 2026-11-29).
+   *
+   * A test stays selected when it reaches `path` without passing through the registry, when its own code
+   * (everything it loads outside the registry) names one of the changed entry's operations as a string,
+   * or when that code enumerates, spreads, iterates or computes an index into the registry. Nothing is
+   * narrowed when the registry itself changed, when its shape or the entry's names cannot be read, or when
+   * the registry reaches `path` through a module it does not spread. As in exportLevelTests, one dropped
+   * test is kept when none remains, so an error thrown while `path` loads still fails a selected test.
+   */
+  private registryLevelTests(path: string, tests: ReadonlySet<string>, graph: DependencyGraph, profile: RepositoryProfile, evidence: ImpactEvidence[]): ReadonlySet<string> {
+    const read = this.readRepositoryFile;
+    if (!read || !profile.diffciConfig?.dispatchRegistries?.length) return tests;
+    let current = tests;
+    for (const registry of this.declaredRegistries(graph, profile)) {
+      if (path === registry.module) continue;
+      if (!registry.entries) {
+        // Evidence, not a fallback: the declaration only narrows, so without it the import-level selection stands.
+        const note = `Dispatch registry ${registry.module} was not narrowed: ${registry.error ?? "its shape is not understood"}`;
+        if (!evidence.some((item) => item.message === note)) evidence.push(makeEvidence("DEPENDENCY", registry.module, note));
+        continue;
+      }
+      const owning = registry.entries.filter((entry) => this.closureOutside(graph, entry.module, registry.module).files.has(path));
+      if (!owning.length) continue;
+      const unread = owning.find((entry) => entry.keys === undefined);
+      if (unread) {
+        evidence.push(makeEvidence("DEPENDENCY", path, `${path} is in ${unread.module}, whose operation names in ${registry.module} could not be read statically; every test that loads the registry stays selected`));
+        continue;
+      }
+      const entryModules = new Set(registry.entries.map((entry) => entry.module));
+      const viaOther = (this.forwardEdges(graph).get(registry.module) ?? []).some((target) => !entryModules.has(target)
+        && this.closureOutside(graph, target, registry.module).files.has(path));
+      if (viaOther) continue;
+      const keys = [...new Set(owning.flatMap((entry) => entry.keys ?? []))];
+      if (!keys.length) continue;
+      const kept = new Set<string>();
+      const dropped: string[] = [];
+      // Tests share most of their code, so each file is searched once per changed path.
+      const usesFile = new Map<string, boolean>();
+      const fileUses = (file: string): boolean => {
+        let uses = usesFile.get(file);
+        if (uses === undefined) {
+          const content = read(file);
+          // Unreadable code could name anything.
+          uses = content === undefined || namesAnyKey(content, keys)
+            || ((this.forwardEdges(graph).get(file) ?? []).includes(registry.module) && usesWholeRegistry(content, registry.exportName));
+          usesFile.set(file, uses);
+        }
+        return uses;
+      };
+      for (const test of current) {
+        if (!this.isTestFile(test) || this.isTypeTest(test)) { kept.add(test); continue; }
+        const closure = this.closureOutside(graph, test, registry.module);
+        if (!closure.touches || closure.files.has(path)) { kept.add(test); continue; }
+        let uses = false;
+        for (const file of closure.files) if (fileUses(file)) { uses = true; break; }
+        if (uses) kept.add(test); else dropped.push(test);
+      }
+      if (!dropped.length) continue;
+      const reaching = [...kept].some((test) => this.isTestFile(test) && !this.isTypeTest(test));
+      if (!reaching) kept.add(dropped.sort()[0]!);
+      const skipped = dropped.length - (reaching ? 0 : 1);
+      if (skipped) evidence.push(makeEvidence("DEPENDENCY", path, `${skipped} test(s) load ${path} only through the dispatch registry ${registry.module} and never name its operations (${keys.slice(0, 3).join(", ")}${keys.length > 3 ? ", ..." : ""}; diffci.json dispatchRegistries)${reaching ? "" : `; ${dropped[0]} is kept to load it`}`));
+      current = kept;
+    }
+    return current;
+  }
+
   /** True when nothing in the repository runs a Worker (file-references.ts, suiteMayRunWorkers); false,
    * which keeps wrangler configs global, whenever repository contents are unavailable. */
   private workerConfigsOutsideSuite(): boolean {
@@ -571,12 +767,16 @@ export class ImpactAnalyzer {
     this.testPhases = new Set();
     this.workersOutsideSuite = undefined;
     this.walkerTests = undefined;
+    this.textReaderTests = undefined;
     this.knownTests = undefined;
     this.declaredCovered = new Set();
     this.runtimeTestSelection = graphResult.runtimeTestSelection === true;
     this.typeTestGlobs = graphResult.typeTestGlobs ?? [];
     this.bindings = graphResult.bindings;
     this.exportReach = new Map();
+    this.dispatchRegistries = undefined;
+    this.allForward = undefined;
+    this.outsideRegistryClosures = new Map();
     this.runtimeForward = new Map();
     // Where tests may be type-checked as they run (no runtime test selection: Jest, ts-jest, tstyche, tsd,
     // --typecheck), a type import can fail a test too, so the walk follows it as a whole-module edge.
@@ -676,6 +876,14 @@ export class ImpactAnalyzer {
     // fallback. A declaration whose tests match nothing is stale and falls back.
     for (const path of new Set(delta.files.flatMap(allChangePaths))) {
       const tests = this.declaredTests(path, profile, graph);
+      // A declared non-input (selectsNoTests) covers the reader gap with no tests; an `inputs` entry
+      // for the same path wins, since it names tests to run.
+      const noTests = tests === undefined ? declaredNoTests(path, profile) : undefined;
+      if (noTests) {
+        this.declaredCovered.add(path);
+        evidence.push(makeEvidence("DECLARED_INPUT", path, `${path} selects no tests: ${noTests.because} (diffci.json selectsNoTests)`));
+        continue;
+      }
       if (tests === undefined) continue;
       if (tests.length > 0) { this.declaredCovered.add(path); continue; }
       const message = `Declared input ${path} selects no tests; full validation required`;
@@ -944,21 +1152,43 @@ export class ImpactAnalyzer {
     if (delta.analysis.dependencyLockfile === "pnpm-lock.yaml") {
       // pnpm is strict by default, but `public-hoist-pattern` and a hoisted node-linker expose
       // transitive packages at the root. An undeclared import of one is not attributed to a root.
-      const declared = new Set([...profile.packageJson.dependencies, ...profile.packageJson.devDependencies]);
-      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package")
-        .map((ref) => packageRoot(ref.specifier)).filter((name) => !declared.has(name)))].sort();
+      // In a workspace (2026-11-27) a file resolves the packages its own workspace package or an enclosing
+      // one declares, the root included, so each import is checked against those importers.
+      const rootDeclared = new Set([...profile.packageJson.dependencies, ...profile.packageJson.devDependencies]);
+      const importers = delta.analysis.dependencyImporters;
+      const declaredFor = (file: string) => importers
+        ? new Set(Object.entries(importers).filter(([dir]) => dir === "." || file.startsWith(`${dir}/`)).flatMap(([, names]) => names))
+        : rootDeclared;
+      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && !declaredFor(ref.importer).has(packageRoot(ref.specifier)))
+        .map((ref) => packageRoot(ref.specifier)))].sort();
       if (undeclared.length) fail(`pnpm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
     if (!delta.analysis.dependencyLockfile && delta.files.some((file) => file.path === "package-lock.json")) {
       // npm hoists transitive packages to the root node_modules, where repository code can import them
       // without declaring them. Attribution reaches only declared roots, so such an import is not covered.
       const declared = new Set([...profile.packageJson.dependencies, ...profile.packageJson.devDependencies, ...packages]);
+      // Only an undeclared package whose installed tree this change moved can behave differently
+      // (npmChangedTrees, 2026-11-24); one the lockfile left alone, or never installed, loads the same files.
+      const moved = delta.analysis.npmChangedTrees ? new Set(delta.analysis.npmChangedTrees) : undefined;
       const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package")
-        .map((ref) => packageRoot(ref.specifier)).filter((name) => !declared.has(name)))].sort();
+        .map((ref) => packageRoot(ref.specifier)).filter((name) => !declared.has(name) && (!moved || moved.has(name))))].sort();
       if (undeclared.length) fail(`npm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
     const scripts = profile.packageJson.scripts;
     const closureBodies = [...testScriptClosure(scripts)].map((name) => scripts[name] ?? "");
+    // The root's test command can run a workspace package's scripts by any name (`turbo test`,
+    // `pnpm -r test`), so every script of every workspace importer counts (2026-11-27).
+    const workspaceScripts: string[] = [];
+    for (const dir of Object.keys(delta.analysis.dependencyImporters ?? {}).filter((dir) => dir !== ".")) {
+      let manifest: unknown;
+      try { manifest = JSON.parse(this.readRepositoryFile(`${dir}/package.json`) ?? ""); } catch { manifest = undefined; }
+      const workspaceScriptRecord = manifest && typeof manifest === "object" ? (manifest as { scripts?: unknown }).scripts : undefined;
+      if (!manifest || typeof manifest !== "object" || (workspaceScriptRecord !== undefined && (!workspaceScriptRecord || typeof workspaceScriptRecord !== "object"))) {
+        fail(`Dependency change (${packages.join(", ")}) and ${dir}/package.json cannot be read; full validation required`);
+        return;
+      }
+      for (const body of Object.values(workspaceScriptRecord ?? {})) if (typeof body === "string") workspaceScripts.push(body);
+    }
     for (const name of packages) {
       const importers = [...new Set(graphResult.references
         .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name)
@@ -975,6 +1205,10 @@ export class ImpactAnalyzer {
       const bare = new RegExp(`(?:^|[\\s"'=])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|[\\s"'/@])`);
       if (closureBodies.some((body) => bare.test(body))) {
         fail(`${dependencyChange(name)} and the test script runs it; full validation required`);
+        continue;
+      }
+      if (workspaceScripts.some((body) => bare.test(body))) {
+        fail(`${dependencyChange(name)} and a workspace package script runs it; full validation required`);
         continue;
       }
       const toolingReader = this.sortedRepositoryFiles.find((path) => isImplicitlyLoadedFile(path) && !isLockfile(path) && compilerConfigNames(path, this.readRepositoryFile!(path) ?? "", quoted));
@@ -1045,6 +1279,14 @@ export class ImpactAnalyzer {
       // and diffci-verify.yml kept the 0.3.34 bump at all 624 tests). A local action may do anything, so
       // it is still checked below.
       if (bins.includes("diffci") && (path === "diffci.config.json" || path.startsWith(".github/workflows/"))) continue;
+      // A file the repository declares affects no tests (selectsNoTests) cannot carry the package into
+      // them either: DentalPresence's scripts/bump-cli-pins.mjs names @diffci.com/diffci and only its
+      // bump workflow runs it, which kept every CLI bump at the full suite (2026-11-30).
+      const noTests = declaredNoTests(path, profile);
+      if (noTests) {
+        evidence.push(makeEvidence("DECLARED_INPUT", changedFile, `${path} names ${name} but selects no tests: ${noTests.because} (diffci.json selectsNoTests)`, path));
+        continue;
+      }
       if (isImplicitlyLoadedFile(path) || loadsWithoutNaming(path) || posix.basename(path) === "package.json") return `${path} names it and tooling loads that file`;
       if (path.startsWith(".github/")) {
         if (path.startsWith(".github/actions/") || (/^\.github\/workflows\//.test(path) && workflowFeedsTests(content, named, scripts))) return `${path} runs it before tests`;
@@ -1133,6 +1375,13 @@ export class ImpactAnalyzer {
       for (const test of directoryWalkers(changedPath, this.walkerTests, this.readRepositoryFile)) {
         if (test === changedPath) continue;
         evidence.push(makeEvidence("FILE_REFERENCE", changedPath, `${test} lists a directory containing ${changedPath}`, test));
+        this.addAffectedTest(changedPath, test, graph, affectedTests, "FILE_REFERENCE", evidence);
+      }
+      // A test can also read a code file's source as text without importing it (file-references.ts, sourceTextReaders).
+      this.textReaderTests ??= this.sortedRepositoryFiles.filter((path) => this.isTestFile(path) && readsFiles(read(path)));
+      for (const test of sourceTextReaders(changedPath, this.textReaderTests, this.readRepositoryFile)) {
+        if (test === changedPath) continue;
+        evidence.push(makeEvidence("FILE_REFERENCE", changedPath, `${test} reads ${changedPath} as text`, test));
         this.addAffectedTest(changedPath, test, graph, affectedTests, "FILE_REFERENCE", evidence);
       }
     }
@@ -1560,7 +1809,7 @@ export class ImpactAnalyzer {
     }
 
     const dependents = graph.transitiveDependentsOf(sourcePath);
-    const testDependents = this.exportLevelTests(sourcePath, this.testDependents(graph, sourcePath, dependents), evidence);
+    const testDependents = this.registryLevelTests(sourcePath, this.exportLevelTests(sourcePath, this.testDependents(graph, sourcePath, dependents), evidence), graph, profile, evidence);
     for (const dependent of dependents) {
       if (!this.isTestFile(dependent)) {
         if (!affectedSources.has(dependent)) affectedSources.set(dependent, []);

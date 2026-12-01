@@ -99,3 +99,74 @@ target is 100% recall on those 104 with a median selected-check time well under 
 3. Add the repository-script rule from step 3.
 
 Typecheck narrowing is deliberately last: `tsc --incremental` is usually the better tool.
+
+## Python checks (2026-11-18)
+
+A Python repository has no `package.json` gate, so it had no checks at all. A sweep of public CI history
+found PRs red only on a Python type check: in langgenius/dify, 4 of 28 red PRs failed only in
+`make type-check-core` (pyrefly), each on a file the PR changed. `src/planner/python-checks.ts` now reads
+the Python checks a GitHub Actions workflow runs:
+
+- `make [-C dir] <target>` for a check-named target the Makefile defines, unless its recipe rewrites
+  files (`--fix`, `ruff format` without `--check`);
+- direct `mypy`, `pyright`, `basedpyright`, `pyrefly check`, `ruff check` and `ruff format --check`
+  calls, optionally behind `uv run`, `poetry run`, `pdm run`, `hatch run`, `pipenv run` or `python -m`.
+
+Anything not read with certainty adds nothing. A Python-only check (a direct call, or a target whose
+recipe only calls Python tools, directly or through a repository script) is skipped when no Python file,
+Python configuration, the Makefile or one of its scripts, or a workflow changed. Every other check runs
+as written. The CLI skips a check whose program is not installed and says so: CI still runs it.
+
+### Named tox environments and nox sessions
+
+A single root-level Actions command such as `tox -e lint,type` or `nox -s lint types` can contribute
+one check. Discovery reads the root `tox.ini` or `noxfile.py` as text. Verification runs the original
+command when every selected name resolves and every command in its body is understood.
+
+- Tox environments must skip installing the project and explicitly allow the external check tools.
+  A named section can inherit commands from `[testenv]`.
+- Nox sessions use `@nox.session(python=False)` or `@nox.session(venv_backend="none")`. The complete
+  module must consist of `import nox` and literal session definitions using only `session.run(...)`.
+- Supported commands are `ruff format --check`, `ruff check --no-fix --no-fix-only` and
+  `mypy --config-file= src` with literal paths. The empty mypy config disables config-driven plugins
+  and report writers. Ruff accepts `--isolated`. Without it, Ruff can check extra file extensions, so
+  its session runs on any change. Even isolated checks run on ignore-file changes and when Git cannot
+  rule out symlinked inputs.
+
+A job on a literal GitHub-hosted Ubuntu, macOS or Windows runner can check out the current revision,
+set up Python tools and then run a supported session. DiffCI reads the steps in order. It runs only
+the named session, using tools already installed locally. Hosted CI still performs its own setup
+and checks the versions it installed.
+
+| Preceding step | Supported forms |
+| --- | --- |
+| `actions/checkout` | No inputs, or literal `fetch-depth` and `persist-credentials`. An empty `ref` selects the default revision. A different ref, repository, path or sparse checkout leaves the session to CI. |
+| `actions/setup-python` | A single string `python-version` such as `'3.12'` or `'3.12.1'`, optionally with `cache: pip`. Quote a two-part version so YAML preserves its digits. |
+| `astral-sh/setup-uv` | An explicit three-part version such as `'0.12.22'`, optionally with a Boolean `enable-cache`. |
+| Install tools | `pip install`, `python -m pip install` and `uv pip install --system` with bare names from `tox`, `tox-uv`, `nox`, `black`, `ruff`, `mypy`, `pyright`, `basedpyright` and `pyrefly`. `uv tool install` takes one name. Both pip forms also accept `--upgrade pip`. Every line in a multiline installer step must qualify or be a whole-line `#` comment. |
+
+Setup actions accept major or three-part release tags and the recorded commit pins for checkout v4.4.0,
+setup-python v5.6.0 and setup-uv v5.4.2. The earlier checkout-only form still accepts an input-free
+major tag or full SHA. An unknown step keeps subsequent sessions in that job with CI.
+
+Installers must run unconditionally at the repository root in the default shell. Requirements files,
+extras, local packages or pip modules, custom actions, expressions and other options leave the
+session to CI. For `uv pip`, DiffCI also needs to rule out project-specific uv settings: `uv.toml`
+may contain only comments, and `pyproject.toml` may mention uv in values such as a description or
+dependency but not as a key or table name.
+An installer package name does not add a supported tool to a session body.
+
+With a static session body, the synthetic fixtures for both workflows now contribute their named check.
+The two real projects still have configuration outside that subset.
+
+- mykrok's `misc` job sets up Python and installs `tox tox-uv` before `tox -e lint,type`.
+  Its selected environments also install the project's `.[devel]` dependencies.
+  [Workflow](https://github.com/mykrok/mykrok/blob/dbf46845f0dca094f060a094dccee6eea33ce03f/.github/workflows/ci.yml#L45-L59) · [tox.ini](https://github.com/mykrok/mykrok/blob/dbf46845f0dca094f060a094dccee6eea33ce03f/tox.ini#L17-L25)
+- google-ads-mcp's `lint` job sets up Python, upgrades pip and installs `black nox` before
+  `nox -s lint`. Its session calls a Python helper that builds the Black command at runtime.
+  [Workflow](https://github.com/googleads/google-ads-mcp/blob/44ca7770519362c8f334875477e1ceb499f8d2dd/.github/workflows/ci.yml#L13-L26) · [noxfile.py](https://github.com/googleads/google-ads-mcp/blob/44ca7770519362c8f334875477e1ceb499f8d2dd/noxfile.py#L42-L71)
+
+Conditional steps, changed working directories, environment overrides, dependencies, hooks and
+dynamic declarations leave the session to CI. The CLI also leaves tox to CI on Windows, where it
+cannot establish which user configuration the runner will load. Existing test selection and full-suite
+fallback apply independently of these checks.

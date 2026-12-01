@@ -3,12 +3,14 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { deliverUsageSignal, type UsageCommand, type UsageOutcome, type UsageSurface } from "./usage-signal.js";
+import { deliverUsageSignal, type BlockReason, type UsageCommand, type UsageOutcome, type UsageSelection, type UsageStreak, type UsageSurface } from "./usage-signal.js";
 
 /**
  * Usage counting is on by default. "repo" (the default) also names the repository (host/owner/repo from
  * the Git remote); "count-only" drops the name. Only DO_NOT_TRACK=1, DIFFCI_NO_SEND=1 or
- * DIFFCI_SHARE_USAGE=0 stop the count. No repository content, paths, commits or machine details are sent.
+ * DIFFCI_SHARE_USAGE=0 stop the count. No repository content, paths, commits or machine details are sent;
+ * a run that chose tests also sends how many (selected, total, path-rule comparator), never which; a local verify
+ * also sends how many runs on the same base failed before it and, on a pass, how long the fix took.
  */
 export type TelemetryMode = "repo" | "count-only";
 interface Preference { mode: TelemetryMode; installationId?: string; internal: boolean; noticeShown: boolean }
@@ -55,10 +57,14 @@ export function configureTelemetry(mode: string, internal: boolean, env: NodeJS.
   return value;
 }
 
-/** True when the environment turns usage counting off entirely. Flags cannot: only the environment can. */
+/**
+ * True when the environment turns usage counting off entirely. Flags cannot: only the environment can.
+ * A run under Node's test runner (NODE_TEST_CONTEXT, inherited by the CLIs a test starts) is a test, not usage:
+ * contributors' local test runs otherwise counted as anonymous external runs.
+ */
 export function usageCountingDisabled(env: NodeJS.ProcessEnv): boolean {
   const on = (value: string | undefined) => value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
-  return on(env.DO_NOT_TRACK) || env.DIFFCI_NO_SEND === "1" || env.DIFFCI_SHARE_USAGE === "0";
+  return on(env.DO_NOT_TRACK) || env.DIFFCI_NO_SEND === "1" || env.DIFFCI_SHARE_USAGE === "0" || Boolean(env.NODE_TEST_CONTEXT);
 }
 
 /** host/owner/repo from a Git remote URL, without credentials, scheme or .git; undefined if unrecognised. */
@@ -109,7 +115,7 @@ export function telemetryNotice(mode: TelemetryMode): string {
 }
 
 /** Best effort: never throws and never changes the exit code. `flags` are read for --internal-usage only. */
-export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, version: string, flags: Flags, env: NodeJS.ProcessEnv, repoPath?: string): Promise<void> {
+export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, version: string, flags: Flags, env: NodeJS.ProcessEnv, repoPath?: string, selection?: UsageSelection, streak?: UsageStreak, extra: { client?: string; blockReason?: BlockReason } = {}): Promise<void> {
   try {
     if (usageCountingDisabled(env)) return;
     const preference = readTelemetryPreference(env);
@@ -124,6 +130,10 @@ export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, 
       activity: flags["internal-usage"] === true || env.DIFFCI_USAGE_INTERNAL === "1" || preference.internal ? "internal" : "external",
       ...(preference.installationId ? { installationId: preference.installationId } : {}),
       ...(repository ? { repository } : {}),
+      ...(selection ? { selection } : {}),
+      ...(streak ? { streak } : {}),
+      ...(extra.client ? { client: extra.client } : {}),
+      ...(extra.blockReason ? { blockReason: extra.blockReason } : {}),
     });
   } catch { /* usage counting never affects a run */ }
 }

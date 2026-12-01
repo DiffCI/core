@@ -51,9 +51,17 @@ export interface GitDeltaAnalysis {
    * installed tree and pnpm its snapshot edges; Classic Yarn includes all roots because its lockfile omits peer relationships.
    * ImpactAnalyzer selects their importers or falls back. Absent when no narrowing happened. */
   changedDependencies?: string[];
+  /** npm only (2026-11-24): every package installed at the root node_modules whose installed tree (itself
+   * and what it loads) differs between the two package-lock.json contents. An undeclared import of a
+   * package outside this list resolves to the same files before and after. Absent when not computed. */
+  npmChangedTrees?: string[];
   /** A modeled lockfile whose raw readers must still be resolved, including for semantic no-ops.
    * Its dependency effects are covered by changedDependencies. */
   dependencyLockfile?: "yarn.lock" | "pnpm-lock.yaml";
+  /** pnpm workspaces only (2026-11-27): each lockfile importer directory ("." for the root) and every
+   * name its package.json declares, workspace links included. ImpactAnalyzer accepts an import of a
+   * package only when the importing file's own workspace package or an enclosing one declares it. */
+  dependencyImporters?: Record<string, string[]>;
   /** The root package.json edit only changed dependency requests that a modeled lockfile change
    * accounts for (2026-11-02). Its dependency effect is in changedDependencies, so ImpactAnalyzer
    * accepts no readers of the file itself. */

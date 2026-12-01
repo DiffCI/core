@@ -127,6 +127,43 @@ test("records each node --test file's result and duration", () => {
   }
 });
 
+// DiffCI.com outcome log (2026-11-27): a test that ran the DiffCI CLI as a child process, expecting it to
+// fail, logged node_modules/.../cli.js as a failed test file in a passing run.
+test("records only the test files, not node programs a test file starts", () => {
+  const dir = mkdtempSync(join(tmpdir(), "diffci-node-test-child-test-"));
+  try {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/tool.js"), "process.exit(3);\n");
+    writeFileSync(join(dir, "src/spawns.test.js"), [
+      `const { spawnSync } = require("node:child_process");`,
+      `require("node:test")("tool fails", () => {`,
+      `  if (spawnSync(process.execPath, [require("node:path").join(__dirname, "tool.js")]).status !== 3) throw new Error("tool");`,
+      `});`,
+    ].join("\n"));
+    const trace = traceNodeTestFiles(dir, "--no-warnings");
+    try {
+      const run = measureCommand("node --test src/spawns.test.js", { cwd: dir, timeoutMs: 60_000, tailBytes: 4096, env: trace.env });
+      assert.equal(run.exitCode, 0, run.stderrTail);
+      assert.deepEqual(trace.results().map(({ file, status }) => ({ file, status })), [{ file: "src/spawns.test.js", status: "passed" }]);
+      assert.deepEqual(trace.read(), ["src/spawns.test.js"]);
+      // Inside an outer traced test file (DiffCI verifying its own tests), the outer marker is inherited; a
+      // nested trace still records its own test files (2026-11-27, Core c7ecfce made these tests fail there).
+      const inner = traceNodeTestFiles(dir, "--no-warnings");
+      try {
+        const nested = measureCommand("node --test src/spawns.test.js", { cwd: dir, timeoutMs: 60_000, tailBytes: 4096, env: { ...inner.env, DIFFCI_NODE_TEST_FILE: join(dir, "outer-trace.txt") } });
+        assert.equal(nested.exitCode, 0, nested.stderrTail);
+        assert.deepEqual(inner.results().map(({ file, status }) => ({ file, status })), [{ file: "src/spawns.test.js", status: "passed" }]);
+      } finally {
+        inner.dispose();
+      }
+    } finally {
+      trace.dispose();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("compares started files case-insensitively only on Windows", () => {
   assert.deepEqual(unstartedNodeTests(["src/A.test.ts"], ["src/a.test.ts"], true), []);
   assert.deepEqual(unstartedNodeTests(["src/A.test.ts"], ["src/a.test.ts"], false), ["src/A.test.ts"]);
@@ -163,7 +200,7 @@ test("verify catches a seeded bug covered only by a test under a Next.js [...pat
     git("add", "-A");
     git("commit", "--quiet", "-m", "seed");
 
-    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_")));
+    const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_"))), DO_NOT_TRACK: "1" };
     const run = spawnSync(process.execPath, ["--import", "tsx", join(root, "src", "client", "cli.ts"), "verify", "--repo", dir, "--base", "HEAD~1", "--head", "HEAD", "--no-checks", "--json"], { cwd: root, encoding: "utf8", timeout: 600_000, env });
     const report = JSON.parse(run.stdout);
     assert.equal(report.verification, "failed", JSON.stringify({ reason: report.reason, command: report.command, stdout: report.execution?.stdoutTail }, null, 2));

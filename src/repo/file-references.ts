@@ -33,6 +33,7 @@
  */
 import { readFileSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
+import ts from "typescript";
 import { matchesGlob } from "./test-discovery.js";
 import { LOCKFILE_NAMES } from "./lockfiles.js";
 
@@ -306,6 +307,100 @@ export function scriptNamesPath(body: string, target: string, pattern: RegExp, {
 
 const CONTENT_PATH_WORD = /[A-Za-z0-9._\-/@+~*?{}[\]!,$]+/g;
 
+/** `path.join(`, `posix.join(`, `os.path.join(`, `filepath.Join(`, `path.resolve(`. */
+const PATH_JOIN_CALL = /\b(?:join|Join|resolve)\s*\(/g;
+/** A string literal with no escape or substitution, so its text is exactly the string. */
+const PLAIN_LITERAL = /^(["'`])([^"'`\\\n$]*)\1$/;
+/** Arguments are scanned this far at most; a longer call is left as written. */
+const MAX_JOIN_CALL = 1000;
+
+interface CallArgument { start: number; end: number; literal?: string }
+
+/** The arguments of the call whose `(` ends just before `start`, or undefined if it does not close. */
+function callArguments(content: string, start: number): CallArgument[] | undefined {
+  const args: CallArgument[] = [];
+  const limit = Math.min(content.length, start + MAX_JOIN_CALL);
+  let depth = 0;
+  let argStart = start;
+  const finish = (end: number) => {
+    const text = content.slice(argStart, end);
+    const lead = text.length - text.trimStart().length;
+    const trimmed = text.trim();
+    if (trimmed) args.push({ start: argStart + lead, end: argStart + lead + trimmed.length, literal: PLAIN_LITERAL.exec(trimmed)?.[2] });
+  };
+  for (let i = start; i < limit; i++) {
+    const char = content[i]!;
+    if (char === '"' || char === "'" || char === "`") {
+      // Skip the literal; an unclosed one leaves the call unfolded.
+      let j = i + 1;
+      while (j < limit && content[j] !== char) j += content[j] === "\\" ? 2 : 1;
+      if (j >= limit) return undefined;
+      i = j;
+    } else if (char === "(" || char === "[" || char === "{") depth++;
+    else if (char === ")" || char === "]" || char === "}") {
+      if (depth === 0) { if (char !== ")") return undefined; finish(i); return args; }
+      depth--;
+    } else if (char === "," && depth === 0) { finish(i); argStart = i + 1; }
+  }
+  return undefined;
+}
+
+/**
+ * `content` with each run of adjacent string-literal arguments to a path-joining call written as the one
+ * path they join to (2026-11-20). `path.join("ops", "cloudflare-d1", "gateway", "x.mjs")` names
+ * `ops/cloudflare-d1/gateway/x.mjs`, but read word by word its bare `"cloudflare-d1"` named every file
+ * under that directory: DentalPresence's scripts/test-security.js, which `npm test` runs, made every
+ * change to ops/cloudflare-d1/staging-sync/plans.json - 23 of 29 migration commits - a full run.
+ *
+ * A run after a non-literal argument (`join(root, "ops", ...)`) is relative to a directory the content
+ * does not name, so it is written behind a leading variable (`$base/ops/...`), which contentNamesPath
+ * already reads as a path below an unknown directory. A run that ends at a directory still names
+ * everything under it, and a single literal between variables (`join(root, "ops", name)`) is left bare,
+ * so a dynamic path keeps the conservative answer.
+ */
+export function foldJoinedLiterals(content: string, bases?: ReadonlyMap<string, string>): string {
+  if (!/\b(?:join|Join|resolve)\s*\(/.test(content)) return content;
+  let folded = "";
+  let last = 0;
+  for (const call of content.matchAll(PATH_JOIN_CALL)) {
+    const start = call.index + call[0].length;
+    if (start < last) continue;
+    const args = callArguments(content, start);
+    if (!args) continue;
+    let from = 0;
+    // A known directory first, then literals: one repository path, anchored at the root (`$repo/...`),
+    // which names exactly that path instead of any directory of the same name (knownPathBases).
+    const base = args[0] && args[0].literal === undefined ? bases?.get(content.slice(args[0].start, args[0].end)) : undefined;
+    if (base !== undefined && args[1]?.literal !== undefined) {
+      let j = 1;
+      while (j + 1 < args.length && args[j + 1]!.literal !== undefined) j++;
+      const literals = args.slice(1, j + 1).map((arg) => arg.literal!);
+      // resolve() restarts at an absolute literal; the result is then not below the known directory.
+      if (!(/^resolve/.test(call[0]) && literals.some((literal) => literal.startsWith("/")))) {
+        const joined = posix.normalize(posix.join(base || ".", ...literals));
+        if (!joined.startsWith("..") && !posix.isAbsolute(joined)) {
+          folded += `${content.slice(last, args[0]!.start)}"$repo/${joined}"`;
+          last = args[j]!.end;
+          from = j + 1;
+        }
+      }
+    }
+    for (let i = from; i < args.length;) {
+      if (args[i]!.literal === undefined) { i++; continue; }
+      let j = i;
+      while (j + 1 < args.length && args[j + 1]!.literal !== undefined) j++;
+      if (j > i) {
+        const joined = args.slice(i, j + 1).map((arg) => arg.literal!).filter(Boolean).join("/").replace(/\/{2,}/g, "/");
+        const path = i > 0 && !joined.startsWith("/") ? `$base/${joined}` : joined;
+        folded += `${content.slice(last, args[i]!.start)}"${path}"`;
+        last = args[j]!.end;
+      }
+      i = j + 1;
+    }
+  }
+  return folded + content.slice(last);
+}
+
 /** Keys whose list names files a tool skips: tsconfig and Vitest `exclude`, knip `ignore`, ESLint-style
  * `ignores` and `ignorePatterns`, Jest `testPathIgnorePatterns` and its siblings. */
 const EXCLUSION_LOOKBACK = 4096;
@@ -368,8 +463,146 @@ function namesDirectoryOf(content: string, readerPath: string, target: string): 
  * a different file names that file, and a glob names only what it matches (2026-11-04). Bare names and
  * variables inside a path keep the conservative answer.
  */
+const SCRIPT_FILE = /\.(?:[cm]?[jt]sx?)$/i;
+
+/**
+ * JavaScript and TypeScript with every comment blanked out, length and line breaks kept (2026-11-23).
+ *
+ * WHY. A comment executes nothing, so a path named only in one is not read by the file. DentalPresence's
+ * route-cache-policy.ts and write-freeze.ts say "see ... in ops/cloudflare/src/index.js" in comments, and
+ * since much of the app imports them, every change to index.js selected about 190 tests: 3,030 test
+ * selections over 16 narrowed runs. Dockerfile and workflow comments were already ignored the same way.
+ *
+ * HOW. Comment ranges come from TypeScript's parser, so `//` inside a string, a template literal or a regular
+ * expression is never mistaken for a comment. Only trivia before or after a syntax node is blanked; a comment
+ * the walk does not reach stays, which can only keep a reader. Triple-slash directives (`/// <reference path>`)
+ * are loaded by the compiler and stay.
+ */
+export function withoutCodeComments(content: string, path: string): string {
+  const kind = /\.tsx$/i.test(path) ? ts.ScriptKind.TSX : /\.jsx$/i.test(path) ? ts.ScriptKind.JSX : /\.[cm]?ts$/i.test(path) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, false, kind);
+  const ranges = new Map<number, number>();
+  const collect = (list: ts.CommentRange[] | undefined) => {
+    for (const range of list ?? []) {
+      if (/^\/\/\/\s*<(?:reference|amd-)/.test(content.slice(range.pos, range.end))) continue;
+      ranges.set(range.pos, range.end);
+    }
+  };
+  const visit = (node: ts.Node) => {
+    collect(ts.getLeadingCommentRanges(content, node.getFullStart()));
+    collect(ts.getTrailingCommentRanges(content, node.getEnd()));
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (ranges.size === 0) return content;
+  let out = "";
+  let from = 0;
+  for (const [pos, end] of [...ranges].sort((a, b) => a[0] - b[0])) {
+    if (pos < from) continue;
+    out += content.slice(from, pos) + content.slice(pos, end).replace(/[^\r\n]/g, " ");
+    from = end;
+  }
+  return out + content.slice(from);
+}
+
+/**
+ * Directories a script's path variables name, worked out from the script's own location (2026-11-23).
+ *
+ * WHY. `path.join(root, "src")` was read as a bare `"src"`, which names every directory called src: in
+ * DentalPresence, scripts/test-security.js walks the repository's src/, and because `npm test` runs it, every
+ * change under ops/cloudflare/src/ ran the full suite. Its `root` is `path.resolve(__dirname, "..")`, which
+ * says exactly which directory it is.
+ *
+ * WHAT. The values of `__dirname`, `import.meta.dirname`, and each top-level `const` whose initializer is built
+ * only from those, `fileURLToPath(new URL(literal, import.meta.url))`, `dirname(fileURLToPath(import.meta.url))`
+ * and `join`/`resolve`/`dirname` of a known directory with string literals: repository-relative, `""` for the
+ * root. A name counts only when it is the file's single binding of that name, so no parameter, inner variable
+ * or reassignment can shadow it. `process.cwd()`, environment variables and anything else stay unknown, and a
+ * join on an unknown base keeps the conservative reading.
+ */
+export function knownPathBases(content: string, readerPath: string): Map<string, string> {
+  const readerDir = posix.dirname(readerPath) === "." ? "" : posix.dirname(readerPath);
+  const known = new Map<string, string>([["import.meta.dirname", readerDir]]);
+  if (!/\b(?:__dirname|import\.meta)\b/.test(content)) return known;
+  const source =ts.createSourceFile(readerPath, content, ts.ScriptTarget.Latest, false, /\.[cm]?tsx?$/i.test(readerPath) ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+  const bindings = new Map<string, number>();
+  const bind = (name: ts.BindingName | ts.Identifier | undefined) => {
+    if (!name) return;
+    if (ts.isIdentifier(name)) bindings.set(name.text, (bindings.get(name.text) ?? 0) + 1);
+    else for (const element of name.elements) if (!ts.isOmittedExpression(element)) bind(element.name);
+  };
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node)) bind(node.name);
+    else if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isClassDeclaration(node)) && node.name) bind(node.name);
+    else if (ts.isImportClause(node) || ts.isImportSpecifier(node) || ts.isNamespaceImport(node) || ts.isImportEqualsDeclaration(node)) bind(node.name);
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment && ts.isIdentifier(node.left)) {
+      bindings.set(node.left.text, 2); // reassigned: never trusted
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  // CommonJS's own __dirname, unless the file declares one (the ESM idiom), which is then judged like any const.
+  if (!bindings.has("__dirname")) known.set("__dirname", readerDir);
+
+  const literal =(node: ts.Expression) => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : undefined;
+  const callee = (node: ts.CallExpression) => ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined;
+  const importMetaUrl = (node: ts.Expression) => ts.isPropertyAccessExpression(node) && node.name.text === "url" && ts.isMetaProperty(node.expression);
+  const inside = (path: string) => {
+    const normal = posix.normalize(path || ".");
+    if (normal.startsWith("..") || posix.isAbsolute(normal)) return undefined;
+    const trimmed = normal.replace(TRAILING_SLASHES, "");
+    return trimmed === "." || trimmed === "" ? "" : trimmed;
+  };
+  const evaluate = (node: ts.Expression): string | undefined => {
+    if (ts.isParenthesizedExpression(node)) return evaluate(node.expression);
+    if (ts.isIdentifier(node)) return known.get(node.text);
+    if (ts.isPropertyAccessExpression(node) && node.name.text === "dirname" && ts.isMetaProperty(node.expression)) return readerDir;
+    if (!ts.isCallExpression(node)) return undefined;
+    const name = callee(node);
+    const [first, ...rest] = node.arguments;
+    if (!first) return undefined;
+    // fileURLToPath(new URL("..", import.meta.url)): resolved against this file's URL.
+    if (name === "fileURLToPath" && node.arguments.length === 1 && ts.isNewExpression(first) && ts.isIdentifier(first.expression) && first.expression.text === "URL"
+      && first.arguments?.length === 2 && importMetaUrl(first.arguments[1]!)) {
+      const relative = literal(first.arguments[0]!);
+      return relative === undefined || relative.startsWith("/") || /^[a-z]+:/i.test(relative) ? undefined : inside(posix.join(readerDir || ".", relative));
+    }
+    if (name === "dirname" && node.arguments.length === 1) {
+      // dirname(fileURLToPath(import.meta.url)) is this file's directory.
+      if (ts.isCallExpression(first) && callee(first) === "fileURLToPath" && first.arguments.length === 1 && importMetaUrl(first.arguments[0]!)) return readerDir;
+      const dir = evaluate(first);
+      return dir === undefined || dir === "" ? undefined : inside(posix.dirname(dir));
+    }
+    if (name === "join" || name === "resolve") {
+      const base = evaluate(first);
+      const parts = rest.map(literal);
+      if (base === undefined || parts.some((part) => part === undefined || part.startsWith("/"))) return undefined;
+      return inside(posix.join(base || ".", ...(parts as string[])));
+    }
+    return undefined;
+  };
+
+  for (const statement of source.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || !declaration.initializer || bindings.get(declaration.name.text) !== 1) continue;
+      const value = evaluate(declaration.initializer);
+      if (value !== undefined) known.set(declaration.name.text, value);
+    }
+  }
+  return known;
+}
+
 export function contentNamesPath(content: string, readerPath: string, target: string, pattern: RegExp, ancestors: boolean, readGlobs = true): boolean {
   if (!pattern.test(content)) return false;
+  // A script that names the path only in comments does not read it.
+  const script = SCRIPT_FILE.test(readerPath);
+  if (script) {
+    content = withoutCodeComments(content, readerPath);
+    if (!pattern.test(content)) return false;
+  }
+  // Every path a join folds to was spelled out by its parts, so the raw test above stays a valid filter.
+  content = foldJoinedLiterals(content, script ? knownPathBases(content, readerPath) : undefined);
   const dirs: string[] = [];
   for (let dir = posix.dirname(target); ancestors && dir !== "." && dir !== "/"; dir = posix.dirname(dir)) dirs.push(dir);
   const names = [target, ...dirs];
@@ -380,6 +613,19 @@ export function contentNamesPath(content: string, readerPath: string, target: st
     // in a workflow comment) does not count, as the reference pattern intends (2026-11-04).
     if (!pattern.test(content.slice(Math.max(0, match.index - 1), match.index + word.length + 1))) continue;
     if (inExclusionList(content, match.index)) continue;
+    // A join on a directory the script names exactly (knownPathBases): this repository path and no other.
+    const anchored = /^\$repo\/(.*)$/.exec(word);
+    if (anchored) {
+      const rest = anchored[1]!.replace(TRAILING_SLASHES, "");
+      if (rest === "" || rest === ".") return true;
+      if (/[*?{}[\]!$]/.test(rest)) {
+        if (!readGlobs) continue;
+        if (names.some((name) => matchesGlob(name, widenCharacterClasses(rest)))) return true;
+        continue;
+      }
+      if (names.includes(posix.normalize(rest))) return true;
+      continue;
+    }
     // A leading variable is a directory the content does not name (`$GITHUB_ACTION_PATH/../../scripts/x.sh`
     // names `scripts/x.sh` somewhere, not the repository's `scripts/`), so the rest is a path relative to
     // an unknown directory (2026-11-04: a LobeHub composite action blocked every changed file under scripts/).
@@ -433,6 +679,32 @@ export function directoryWalkers(filePath: string, tests: readonly string[], rea
   return tests.filter((test) => {
     const content = read(test);
     return listsDirectories(content) && contentNamesPath(content!, test, filePath, pattern, true);
+  });
+}
+
+/** Calls that read a file's bytes, in the languages Core analyses. A helper that wraps one
+ * (`const source = (p) => readFile(p, "utf8")`) still puts the call in the test's content. */
+const FILE_READ = /\b(?:readFile(?:Sync)?|createReadStream|read_text|read_bytes|ReadFile|readString|readAllLines|readAllBytes)\s*\(/;
+
+/** Whether `content` calls a file-reading API; callers pre-filter tests with it once per analysis. */
+export function readsFiles(content: string | undefined): boolean {
+  return content !== undefined && FILE_READ.test(content);
+}
+
+/**
+ * Tests that read `filePath`, a code file, as text (2026-11-28). The dogfood record's first miss: a
+ * DentalPresence commit changed `src/lib/index/public-profiles.ts`, and a guard test that does
+ * `readFile("src/lib/index/public-profiles.ts")` and matches the source against a pattern failed. It never
+ * imports the file, so the graph had no edge, and code files are not resolved by reference the way data
+ * files are. A test that calls a file-reading API and names the file's own path now counts as reading it.
+ * Only the path and basename count, not ancestor directories: reading a directory's files means listing it,
+ * which directoryWalkers covers. Additive only: it never narrows a selection.
+ */
+export function sourceTextReaders(filePath: string, tests: readonly string[], read: (path: string) => string | undefined): string[] {
+  const pattern = referencePattern(referenceTokens(filePath, { ancestors: false }));
+  return tests.filter((test) => {
+    const content = read(test);
+    return readsFiles(content) && contentNamesPath(content!, test, filePath, pattern, false);
   });
 }
 

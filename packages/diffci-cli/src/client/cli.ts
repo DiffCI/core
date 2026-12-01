@@ -47,7 +47,7 @@ import { observe, isInsideRepository } from "./observe.js";
 import { resolveObservationAgent } from "./agent-identity.js";
 import { inferFullCommand, inferComparableSelectedCommand, inferWorkspaceComparison } from "./full-command.js";
 import { addDiffciPackageScripts, detectPackageManager, installDiffci, type SupportedPackageManager } from "./install.js";
-import { hookCommand, installPrePushHook, isGitRepository, refreshPrePushHook } from "./hook.js";
+import { clearGitLocationEnvironment, hookCommand, installPrePushHook, isGitRepository, refreshPrePushHook } from "./hook.js";
 import { AGENT_HOOK_TIMEOUT_SECONDS, ignoredWrites, MCP_CONFIG_PATHS, SKILL_PATHS, writeAgentStopHook, writeMcpConfig, writeSkill } from "./agent-setup.js";
 import { worktreeChangeSuspected, type ObservationReport, type WorkflowFinding } from "./report.js";
 import { submitObservation } from "./submit.js";
@@ -56,20 +56,23 @@ import { GraphCache } from "@diffci.com/core/cache/graph-cache";
 import { githubDeliveryWarning } from "./delivery-warning.js";
 import { formatJobSummary } from "./job-summary.js";
 import { configureTelemetry, readTelemetryPreference, recordUsage, telemetryNotice } from "./telemetry.js";
-import { formatFeedbackPrompt, markFeedbackPromptShown, shouldShowFeedbackPrompt } from "./feedback-prompt.js";
+import { blockReason, observationSelection, planSelection, verificationSelection, type UsageStreak } from "./usage-signal.js";
+import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowStarPrompt } from "./feedback-prompt.js";
 import { detectSpecificationConflicts, readSpecificationFile } from "./spec-conflicts.js";
 import { formatVerificationSummary, verificationExitCode, verifyChanged, verifyRange, verifyScoped, type VerificationReport } from "./verify.js";
 import { startWatch } from "./watch.js";
 import { captureWorkingTreeSnapshot } from "./working-tree.js";
 import { decideStop, HOOK_AGENTS, maxAttempts, parseStopPayload, sessionAttempts, stopRepoPath, type HookAgent } from "./agent-stop.js";
 import { formatGateSummary, gateExitCode, planGate, runGate } from "./gate.js";
+import { plannedChecks } from "./gate-checks.js";
+import { formatStepPlan, githubOutput, planSteps, STEP_PLAN_SCHEMA, type StepPlan } from "./plan-steps.js";
 import { formatGrowthPrompt, formatVerifySavingsSummary, measureCommand, runVerifySavings, writeVerifySavingsReport, type VerifySavingsOptions } from "./verify-savings.js";
 import { auditEnforceWorkflows, auditWorkflows, isNonInterfering } from "./workflow-guard.js";
 import { renderPilotPacket } from "./pilot-packet.js";
 import { observerIdentity } from "./package-identity.js";
 import { buildPilotWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
-import { appendOutcome, formatOutcomeSummary, outcomeLogPath, readOutcomes, summarizeOutcomes } from "./outcome-log.js";
+import { appendOutcome, formatOutcomeSummary, outcomeLogPath, outcomeRecord, readOutcomes, summarizeOutcomes, verifyStreak } from "./outcome-log.js";
 import { checkPlan } from "./check-plan.js";
 import { runRedBuildsCommand } from "./red-builds.js";
 import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
@@ -85,70 +88,8 @@ import {
   spawnRunner,
   type CollectOptions,
 } from "./enforce-misses-collect.js";
-
-interface ParsedArgs {
-  command?: string;
-  flags: Record<string, string | boolean>;
-}
-
-// Only on/off options may interpret inline booleans. Values such as a ref named "true"
-// or an invalid policy named "false" must reach the command's normal validation intact.
-const BOOLEAN_FLAGS = new Set([
-  "baseline-on-failure", "changed", "checks", "curve", "enforce", "fail-fast", "fail-on-error",
-  "fixed-order", "force", "force-analysis", "help", "install", "internal-usage", "json",
-  "measure-selected", "no-agent-hooks", "no-checks", "no-coverage", "no-hook", "no-log", "no-mcp",
-  "no-rank", "no-reuse", "no-send", "no-skill", "open-issue", "quiet", "redact-paths",
-  "shared-graph-cache", "staged", "timings", "verification-workflow", "workflow",
-]);
-
-/** A malformed flag: a usage error, so it exits 2 like the commands' own argument errors. */
-class FlagError extends Error {}
-
-function parseArgs(argv: readonly string[]): ParsedArgs {
-  const args = argv.slice(2);
-  const flags: Record<string, string | boolean> = {};
-  let command: string | undefined;
-  for (let i = 0; i < args.length; i++) {
-    const token = args[i]!;
-    if (!token.startsWith("--")) {
-      command ??= token;
-      continue;
-    }
-    // `--name=value` is the same flag as `--name value`. Read as a flag named "name=value" it was
-    // silently ignored: `verify --policy=enforce` verified without enforcement.
-    const equals = token.indexOf("=");
-    const key = equals > 2 ? token.slice(2, equals) : token.slice(2);
-    const inline = equals > 2 ? token.slice(equals + 1) : undefined;
-    if (inline === "") throw new FlagError(`--${key} requires a value`);
-    const next = args[i + 1];
-    if (key === "paths") {
-      // `--paths a b c` takes every value up to the next flag, and repeats add to it; NUL separates
-      // them because no path contains one.
-      const values: string[] = typeof flags.paths === "string" ? flags.paths.split("\0") : [];
-      if (inline) values.push(inline);
-      while (args[i + 1] !== undefined && !args[i + 1]!.startsWith("--")) values.push(args[++i]!);
-      flags.paths = values.length ? values.join("\0") : true;
-      continue;
-    }
-    if (BOOLEAN_FLAGS.has(key) && inline === "true") {
-      // On/off flags are read with `=== true`, so `--json=true` stored as the string "true" was off
-      // with no error. `=true` turns the flag on and `=false` leaves it off, as if it were not given.
-      flags[key] = true;
-    } else if (BOOLEAN_FLAGS.has(key) && inline === "false") {
-      delete flags[key];
-    } else if (BOOLEAN_FLAGS.has(key) && inline !== undefined) {
-      throw new FlagError(`--${key} is an on/off flag; use --${key}, --${key}=true or --${key}=false`);
-    } else if (inline !== undefined) {
-      flags[key] = inline;
-    } else if (next !== undefined && !next.startsWith("--")) {
-      flags[key] = next;
-      i++;
-    } else {
-      flags[key] = true;
-    }
-  }
-  return { command, flags };
-}
+import { FlagError, parseArgs } from "./cli-args.js";
+import { acquireVerifyLock, DEFAULT_QUEUE_TIMEOUT_MS, queueField, type VerifyLock } from "./verify-queue.js";
 
 const CHECK_PLAN_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 
@@ -179,6 +120,7 @@ const PLAN_USAGE = "Usage: diffci plan --base <commit> [--head HEAD] [--repo <cl
 
 /** Same output and exit codes as Core's own `plan` command, so saved plans stay interchangeable. */
 async function runPlanCommand(args: readonly string[]): Promise<number> {
+  if (args.some((arg) => arg === "--steps" || arg.startsWith("--steps="))) return runStepPlanCommand(args);
   let repoPath: string | undefined;
   try {
     if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
@@ -202,13 +144,73 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
     repoPath = values.get("--repo") ?? process.cwd();
     const plan = await analyzeCheckout({ repoPath, base, head: values.get("--head") ?? "HEAD" });
     console.log(JSON.stringify(plan, null, 2));
-    await recordUsage("plan", plan.plan.mode === "SELECTIVE" ? "selective" : "full", observerIdentity().version, {}, process.env, repoPath);
+    await recordUsage("plan", plan.plan.mode === "SELECTIVE" ? "selective" : "full", observerIdentity().version, {}, process.env, repoPath, planSelection(plan.plan));
     return 0;
   } catch (error: unknown) {
     console.error(JSON.stringify({ error: error instanceof Error ? error.message : String(error), recommendation: "RUN_FULL_CI" }));
     if (repoPath !== undefined) await recordUsage("plan", "error", observerIdentity().version, {}, process.env, repoPath);
     return 1;
   }
+}
+
+const STEP_PLAN_USAGE = `Usage: diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
+                   [--base <sha>] [--head <sha>] [--repo <path>] [--out <file>]
+Decides, per GitHub Actions job, whether DiffCI would run, narrow or skip it for this change (DiffCI/core#349).
+A step DiffCI does not recognise, a security job, and a job another running job needs always run; a change it
+cannot analyse runs every job. --mode observe (the default) keeps every <job>_should_run output true, so the
+workflow still runs everything while the plan records what would have been skipped. github-output writes
+<job>=run|narrowed|skip, <job>_should_run and, in enforce mode, <job>_step_<n> narrowed commands to
+$GITHUB_OUTPUT (or --out). --workflow defaults to the running workflow (GITHUB_WORKFLOW_REF). Never fails the build:
+an error prints the reason and plans every job as run.`;
+
+async function runStepPlanCommand(args: readonly string[]): Promise<number> {
+  const { flags } = parseArgs(["node", "diffci", ...args]);
+  if (flags.help === true || flags.h === true) { console.log(STEP_PLAN_USAGE); return 0; }
+  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out"]);
+  const unknown = Object.keys(flags).find((name) => !known.has(name));
+  if (unknown) { console.error(`Unsupported plan --steps argument: --${unknown}\n${STEP_PLAN_USAGE}`); return 2; }
+  const format = stringFlag(flags, "format") ?? "text";
+  const mode = stringFlag(flags, "mode") ?? "observe";
+  if (!["text", "json", "github-output"].includes(format) || !["observe", "enforce"].includes(mode)) {
+    console.error(STEP_PLAN_USAGE);
+    return 2;
+  }
+  const repoPath = resolve(stringFlag(flags, "repo") ?? process.cwd());
+  // GITHUB_WORKFLOW_REF is owner/repo/.github/workflows/ci.yml@refs/heads/main.
+  const workflow = stringFlag(flags, "workflow") ?? /\/(\.github\/workflows\/[^@]+)@/.exec(process.env.GITHUB_WORKFLOW_REF ?? "")?.[1];
+  const identity = observerIdentity();
+  let plan: StepPlan;
+  try {
+    const gatePlan = await planGate({
+      repoPath, env: process.env as Record<string, string | undefined>, version: identity.version, engineSha: identity.sha,
+      baseOverride: stringFlag(flags, "base"),
+      headOverride: stringFlag(flags, "head") ?? (stringFlag(flags, "base") ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf8" }).trim() : undefined),
+    });
+    const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
+    plan = planSteps({
+      repoPath, plan: gatePlan, mode: mode as "observe" | "enforce", ...(workflow ? { workflow } : {}),
+      checksFor: (extraRoots) => plannedChecks(repoPath, range, extraRoots ? { extraRoots } : {}),
+    });
+  } catch (error) {
+    // Never fail the build: with no job outputs, `!= 'false'` conditions run every job.
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`diffci plan --steps: ${reason}; every job runs.`);
+    plan = { schema: STEP_PLAN_SCHEMA, mode: mode as "observe" | "enforce", analysis: { status: "ERROR", reason, fallback_reasons: [] }, jobs: [] };
+  }
+  if (format === "json") {
+    const text = `${JSON.stringify(plan, null, 2)}\n`;
+    const out = stringFlag(flags, "out");
+    if (out) writeFileSync(resolve(out), text, "utf8"); else process.stdout.write(text);
+  } else if (format === "github-output") {
+    const out = stringFlag(flags, "out") ?? process.env.GITHUB_OUTPUT;
+    const text = githubOutput(plan);
+    if (out) writeFileSync(resolve(out), text, { encoding: "utf8", flag: "a" }); else process.stdout.write(text);
+    console.error(formatStepPlan(plan));
+  } else {
+    console.log(formatStepPlan(plan));
+  }
+  await recordUsage("plan", plan.jobs.some((job) => job.decision !== "run") ? "selective" : "full", identity.version, {}, process.env, repoPath);
+  return 0;
 }
 
 function runCheckPlanCommand(args: readonly string[]): number {
@@ -245,6 +247,21 @@ function runCheckPlanCommand(args: readonly string[]): number {
     console.error(JSON.stringify({ schemaVersion: 1, error: error instanceof Error ? error.message : "Invalid check-plan input" }));
     return 2;
   }
+}
+
+/**
+ * Failed verify runs on this run's base since its last pass, from the local outcome log (outcome-log.ts
+ * verifyStreak), read before this run is appended. Best effort: no log, no streak.
+ */
+function usageStreak(repoPath: string, report: VerificationReport): UsageStreak | undefined {
+  try {
+    const path = outcomeLogPath(repoPath);
+    if (!path) return undefined;
+    const current = outcomeRecord(report);
+    const streak = verifyStreak(readOutcomes(path), current);
+    return { failedBefore: streak.failedBefore,
+      ...(streak.sinceFirstFailureSeconds !== undefined ? { fixSeconds: streak.sinceFirstFailureSeconds } : {}) };
+  } catch { return undefined; }
 }
 
 function defaultReportPath(env: NodeJS.ProcessEnv): string {
@@ -526,6 +543,10 @@ async function runAgentStopCommand(flags: Record<string, string | boolean>, env:
   const repoPath = resolve(stopRepoPath(payload, env as Record<string, string | undefined>, process.cwd()));
   const attempts = sessionAttempts(repoPath, payload);
   let report: VerificationReport | undefined;
+  // Waiting for another session's verify comes out of the hook's budget, never on top of it.
+  const budgetMs = (AGENT_HOOK_TIMEOUT_SECONDS - 120) * 1000;
+  const lock = env.DIFFCI_QUEUE === "0" ? undefined
+    : await acquireVerifyLock(repoPath, { scope: "agent-stop --changed", timeoutMs: Math.floor(budgetMs / 2), log: (message) => console.error(message) });
   try {
     const identity = observerIdentity();
     report = await verifyChanged({
@@ -534,13 +555,16 @@ async function runAgentStopCommand(flags: Record<string, string | boolean>, env:
       version: identity.version,
       engineSha: identity.sha,
       // Below the hook's own timeout (agent-setup.ts), so the hook always answers.
-      timeoutMs: (AGENT_HOOK_TIMEOUT_SECONDS - 120) * 1000,
+      timeoutMs: budgetMs - (lock?.queued_ms ?? 0),
       tailBytes: 12_000,
       skipChecks: env.DIFFCI_CHECKS === "0",
     });
+    if (lock) report = { ...report, ...queueField(lock) };
     appendOutcome(repoPath, report, env as Record<string, string | undefined>);
   } catch {
     report = undefined;
+  } finally {
+    lock?.release();
   }
   const decision = decideStop(agent, report, attempts.failures, maxAttempts(env as Record<string, string | undefined>));
   attempts.record(decision.failures);
@@ -594,7 +618,8 @@ function formatWatchRun(report: VerificationReport, wallMs: number): string {
   if (report.selection === "none" && report.verification === "passed") return `${time}  no uncommitted changes`;
   if (report.verification === "passed") {
     const how = report.reused_from ? "reused an earlier pass of this tree" : `${report.selection} ${report.tests_selected} of ${report.tests_available} test files`;
-    return `${time}  passed  ${how}  (${(wallMs / 1000).toFixed(1)}s)`;
+    const costlier = report.cost?.exceeds_full ? "  [cost more than the full suite]" : "";
+    return `${time}  passed  ${how}  (${(wallMs / 1000).toFixed(1)}s)${costlier}`;
   }
   return `${time}  ${report.verification.toUpperCase()}
 ${formatVerificationSummary(report)}`;
@@ -673,43 +698,65 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
     ...(shard ? { shard } : {}),
     ...(timings ? { timings } : {}),
   };
-  const report = changed
-    ? await verifyChanged(common)
-    : staged
-    ? await verifyScoped({ ...common, scope: { kind: "staged" } })
-    : paths
-    ? await verifyScoped({ ...common, scope: { kind: "paths", paths } })
-    : await verifyRange({
-        ...common,
-        baseOverride: stringFlag(flags, "base"),
-        headOverride: stringFlag(flags, "head"),
-        policy,
-      });
-  if (changed) {
-    const outside = filesOutsideIndex(repoPath);
-    if (outside > 0) {
-      console.error(`diffci: ${outside} changed file(s) here are not staged and were verified too. If other sessions share this checkout, stage your own files and run \`diffci verify --staged\` (or \`diffci verify --paths <file...>\`) to verify HEAD plus only those, in a temporary worktree.`);
+  const queueTimeoutMs = numberFlag(flags, "queue-timeout-ms") ?? DEFAULT_QUEUE_TIMEOUT_MS;
+  // Taken only once the run has something to verify (verify.ts calls waitForTurn after its nothing-changed
+  // check): a run of an already-committed file used to wait minutes behind another session's verify, then
+  // report "nothing to verify" (2026-11-29, DentalPresence: 119s queued for a doc edit already in HEAD).
+  let lock: VerifyLock | undefined;
+  let taking: Promise<void> | undefined;
+  const waitForTurn = flags["no-queue"] === true || env.DIFFCI_QUEUE === "0" ? undefined
+    : () => taking ??= acquireVerifyLock(repoPath, { scope: `verify ${modes[0] ?? "--base/--head"}`, timeoutMs: queueTimeoutMs, log: (message) => console.error(message) })
+      .then((taken) => { lock = taken; });
+  try {
+    return await runQueuedVerify();
+  } finally {
+    lock?.release();
+  }
+
+  async function runQueuedVerify(): Promise<number> {
+    const queued = { ...common, ...(waitForTurn ? { waitForTurn } : {}) };
+    const verified = changed
+      ? await verifyChanged(queued)
+      : staged
+      ? await verifyScoped({ ...queued, scope: { kind: "staged" } })
+      : paths
+      ? await verifyScoped({ ...queued, scope: { kind: "paths", paths } })
+      : await verifyRange({
+          ...queued,
+          baseOverride: stringFlag(flags, "base"),
+          headOverride: stringFlag(flags, "head"),
+          policy: policy === "enforce" ? policy : undefined,
+        });
+    const report: VerificationReport = lock ? { ...verified, ...queueField(lock) } : verified;
+    if (changed) {
+      const outside = filesOutsideIndex(repoPath);
+      if (outside > 0) {
+        console.error(`diffci: ${outside} changed file(s) here are not staged and were verified too. If other sessions share this checkout, stage your own files and run \`diffci verify --staged\` (or \`diffci verify --paths <file...>\`) to verify HEAD plus only those, in a temporary worktree.`);
+      }
     }
+    // Never from the hook's own `verify --base/--head`, and never in CI, where no hook is installed.
+    if ((changed || staged || paths) && env.DIFFCI_HOOK_REFRESH !== "0" && !(Boolean(env.CI) && env.CI !== "false")) {
+      try {
+        const refreshed = refreshPrePushHook(repoPath);
+        if (refreshed) console.error(refreshed);
+      } catch { /* keeping an old hook never fails verification */ }
+    }
+    // Before push only: a CI checkout is not where a broken change gets fixed.
+    const logging = flags["no-log"] !== true && env.DIFFCI_OUTCOME_LOG !== "0" && !(Boolean(env.CI) && env.CI !== "false");
+    await recordUsage("verify", report.verification, identity.version, flags, env, repoPath, verificationSelection(report),
+      logging ? usageStreak(repoPath, report) : undefined, { blockReason: blockReason(report) });
+    if (flags["no-log"] !== true) appendOutcome(repoPath, report, env as Record<string, string | undefined>);
+    if (reportPath) {
+      mkdirSync(dirname(reportPath), { recursive: true });
+      writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    }
+    if (flags.json === true) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.log(formatVerificationSummary(report));
+      if (reportPath) console.log(`  receipt: ${reportPath}`);
+    }
+    return verificationExitCode(report);
   }
-  // Never from the hook's own `verify --base/--head`, and never in CI, where no hook is installed.
-  if ((changed || staged || paths) && env.DIFFCI_HOOK_REFRESH !== "0" && !(Boolean(env.CI) && env.CI !== "false")) {
-    try {
-      const refreshed = refreshPrePushHook(repoPath);
-      if (refreshed) console.error(refreshed);
-    } catch { /* keeping an old hook never fails verification */ }
-  }
-  await recordUsage("verify", report.verification, identity.version, flags, env, repoPath);
-  if (flags["no-log"] !== true) appendOutcome(repoPath, report, env as Record<string, string | undefined>);
-  if (reportPath) {
-    mkdirSync(dirname(reportPath), { recursive: true });
-    writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
-  }
-  if (flags.json === true) console.log(JSON.stringify(report, null, 2));
-  else {
-    console.log(formatVerificationSummary(report));
-    if (reportPath) console.log(`  receipt: ${reportPath}`);
-  }
-  return verificationExitCode(report);
 }
 
 /** Unstaged or untracked (non-ignored) files, for the `--changed` hint. Zero when Git cannot say. */
@@ -949,7 +996,7 @@ async function runCheck(flags: Record<string, string | boolean>, env: NodeJS.Pro
   const observationCode = await runObserve({ ...flags, out: reportPath, quiet: true, "no-send": true, "skip-usage": true }, env);
   if (observationCode !== 0) return observationCode;
   const observation = JSON.parse(readFileSync(reportPath, "utf8")) as ObservationReport;
-  await recordUsage("check", observation.status === "OBSERVED" ? "observed" : observation.status === "REFUSED" ? "refused" : "error", observerIdentity().version, flags, env, repoPath);
+  await recordUsage("check", observation.status === "OBSERVED" ? "observed" : observation.status === "REFUSED" ? "refused" : "error", observerIdentity().version, flags, env, repoPath, observationSelection(observation.result));
   const print = (message: string): void => { if (flags.quiet !== true && flags.json !== true) console.log(message); };
   print(summarise(observation, true));
   print(`  observation report: ${reportPath}`);
@@ -1090,7 +1137,7 @@ async function runObserve(flags: Record<string, string | boolean>, env: NodeJS.P
   mkdirSync(dirname(reportPath), { recursive: true });
   writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   // check counts itself; its inner observation is not a second run.
-  if (flags["skip-usage"] !== true) await recordUsage("observe", report.status === "OBSERVED" ? "observed" : report.status === "REFUSED" ? "refused" : "error", identity.version, flags, env, repoPath);
+  if (flags["skip-usage"] !== true) await recordUsage("observe", report.status === "OBSERVED" ? "observed" : report.status === "REFUSED" ? "refused" : "error", identity.version, flags, env, repoPath, observationSelection(report.result));
 
   const summary = summarise(report);
   if (flags.json === true) {
@@ -1523,11 +1570,13 @@ Usage:
                 [--policy enforce] [--repo <path>] [--out <file>] [--json]
                 [--redact-paths] [--timeout-ms <ms>] [--baseline-on-failure] [--no-checks | --checks]
                 [--no-send] [--no-log] [--no-reuse] [--no-rank] [--fail-fast]
-                [--shard <i/N> [--timings <file>]] [--no-coverage]
+                [--shard <i/N> [--timings <file>]] [--no-coverage] [--no-queue] [--queue-timeout-ms <ms>]
   diffci telemetry [--mode repo|count-only] [--internal-usage]
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
                [--redact-paths] [--json] [--quiet] [--fail-on-error] [--timeout-ms <ms>]
   diffci plan --base <sha> [--head <sha>] [--repo <path>]
+  diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
+              [--base <sha> [--head <sha>]] [--repo <path>] [--out <file>]
   diffci check-plan --plan <plan.json> --results <junit.xml>
   diffci red-builds <owner/repo> [--runs <n>] [--workflow <id|file>] [--json <file>] [--check-jobs <regex>] [--ci-only-jobs <regex>]
   diffci pilot --full <command> [--selected <command>] [--repo <path>] [--out-dir <dir>] [--label <name>]
@@ -1580,9 +1629,12 @@ verify --staged verifies HEAD plus the index only, and --paths (or --paths-from,
 stdin) HEAD plus only those working-tree files, in a temporary worktree with node_modules linked in: other
 uncommitted files stay at their HEAD version and are listed in the receipt (scoped.excluded_dirty_paths).
 Use it before a commit when other sessions share the checkout. The pre-push hook reuses a pass of the tree.
-verify without these flags resolves the CI event range (or HEAD^..HEAD locally), requires a clean checkout,
-and exits zero only when the analyzed head is the commit that actually passed verification.
+verify without these flags resolves the CI event range (or HEAD^..HEAD locally) and exits zero only when the
+analyzed head is the commit that actually passed verification. In a checkout with uncommitted changes it
+verifies the head commit in a temporary worktree instead, leaving those changes out and untouched.
 check analyzes the change, runs inferred full and selected commands, and shows measured savings.
+plan --steps decides, per GitHub Actions job, whether DiffCI would run, narrow or skip it for the change; observe
+mode (the default) still runs every job. See diffci plan --steps --help and examples/github-actions-step-plan.yml.
 plan prints Core's advisory JSON plan for a clean checkout at --head; save it before the full suite runs.
 It exits 1 with a RUN_FULL_CI error when it cannot plan. It runs no tests and sends nothing.
 check-plan reads one saved plan and one full-suite JUnit result, and prints a JSON failure comparison.
@@ -1611,7 +1663,9 @@ requests merged since the last recorded run, and exits 1 on a miss. It never edi
 verify appends each run (plan, selection reasons, checks, results, per-file durations, failing tests) to
 .git/diffci/outcomes.jsonl, which is never committed and never sent; --no-log or DIFFCI_OUTCOME_LOG=0 skips it.
 When an earlier run in that log passed on the exact same tree and covered the same tests and checks, verify
-reuses it and runs nothing; --no-reuse or DIFFCI_REUSE=0 runs everything again. Selected tests that have
+reuses it and runs nothing; --no-reuse or DIFFCI_REUSE=0 runs everything again. One verify runs at a time
+per repository: another waits for it (up to --queue-timeout-ms, 15 minutes by default) and says for whom, so
+a second run of the same tree reuses the first; --no-queue or DIFFCI_QUEUE=0 runs in parallel. Selected tests that have
 failed before in that log, or that the change edited, run first (--no-rank keeps the selection's order);
 --fail-fast runs them as a first batch and stops there if one fails. --shard i/N runs job i's share of the
 selection in an N-job CI matrix; every job splits it the same way, balanced by --timings (a file from
@@ -1638,10 +1692,14 @@ client-side. Graphs hold paths and import edges, never file contents; a cache fa
 Usage counting is on: plan, check, observe and verify send command, outcome, version, surface, CI or local,
 activity, a random local installation ID and the repository name (host/owner/repo from GITHUB_REPOSITORY,
 GitLab CI or the origin remote). diffci telemetry --mode count-only drops the name and the ID; --mode repo
-restores them. --internal-usage labels tests/internal activity. No commit, path, test, report, content or
-machine details are sent. Only DO_NOT_TRACK=1, DIFFCI_NO_SEND=1 or DIFFCI_SHARE_USAGE=0 stop counting;
+restores them. --internal-usage labels tests/internal activity. Runs that choose tests also send how many:
+selective or full, tests selected, tests in the suite, and what a path-rule CI would have run. A local verify
+also sends how many earlier runs on the same base failed since its last pass and, on a pass after failures,
+the seconds the fix took (from the outcome log; not in CI). No commit,
+path, test name, report, content or machine details are sent. Only DO_NOT_TRACK=1, DIFFCI_NO_SEND=1 or DIFFCI_SHARE_USAGE=0 stop counting;
 --no-send stops report uploads only.
 Interactive check and observe runs print feedback links to stderr at most weekly; they send nothing.
+The first passing interactive verify on a machine prints one star link, once.
 CI, MCP, --json and --quiet never show them; DIFFCI_NO_FEEDBACK_PROMPT=1 hides them.
 `;
 
@@ -1652,7 +1710,16 @@ function maybeShowFeedbackPrompt(flags: Record<string, string | boolean>, env: N
   markFeedbackPromptShown(env);
 }
 
+function maybeShowStarPrompt(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): void {
+  if (!shouldShowStarPrompt(flags, env, process.stderr.isTTY === true)) return;
+  console.error(formatStarPrompt());
+  markStarPromptShown(env);
+}
+
 async function main(): Promise<void> {
+  // Before anything runs git or a test: a hook's GIT_DIR would point every git command, the tests' own
+  // temporary repositories included, at the pushing worktree's repository (hook.ts, GIT_LOCATION_ENV).
+  clearGitLocationEnvironment(process.env);
   // This stateless command deliberately bypasses shared flag handling, telemetry and feedback.
   if (process.argv[2] === "check-plan") {
     process.exitCode = runCheckPlanCommand(process.argv.slice(3));
@@ -1693,6 +1760,7 @@ async function main(): Promise<void> {
       return;
     case "verify":
       process.exitCode = await runVerifyCommand(flags, env);
+      if (process.exitCode === 0) maybeShowStarPrompt(flags, env);
       return;
     case "watch":
       process.exitCode = await runWatchCommand(flags, env);
@@ -1745,13 +1813,13 @@ async function main(): Promise<void> {
 }
 
 main().catch((error: unknown) => {
-  const command = process.argv[2];
+  const { command, flags } = parseArgs(process.argv, true);
   const message = error instanceof Error ? error.message : String(error);
   if (command === "observe") {
     // Reaching here means a defect outside observe()'s own guard. It still must not take a build down:
     // the failure is printed, and the exit code stays 0 unless the caller asked otherwise.
     console.error(`DiffCI observer failed: ${message}`);
-    process.exitCode = process.argv.includes("--fail-on-error") ? 1 : 0;
+    process.exitCode = flags["fail-on-error"] === true ? 1 : 0;
     return;
   }
   console.error(`DiffCI ${command ?? "command"} failed: ${message}`);

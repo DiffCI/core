@@ -53,6 +53,12 @@ Each `verify` run is appended to `.git/diffci/outcomes.jsonl`: the selection and
 
 When the log already holds a pass of the exact same tree that covers the current run, `verify` reuses it and runs nothing. The receipt then carries `reused_from`. A pass covers the run when it was made with the same DiffCI and Node.js versions and either ran the full test command or selected every test selected now, and when every gate check the run would execute passed in it with the identical command. Failures are never reused. The tree includes the lockfile but not `node_modules`, so after reinstalling dependencies without changing the lockfile, pass `--no-reuse` (or set `DIFFCI_REUSE=0`) to run everything again. Reuse is off under `--policy enforce`.
 
+A run gets `--timeout-ms` (30 minutes by default) for its gate checks and tests together. Running out of time is no verdict: when no test or check has failed by then, `verify` reports `blocked` (exit 2, could not verify) rather than `failed`, so the pre-push hook lets the push through unless `DIFFCI_HOOK_STRICT=1`, and required CI still runs. A failure seen before the time ran out is still `failed` (exit 1).
+
+One `verify` runs at a time per repository. When several agent sessions share a checkout, a second run waits for the first (it prints whose run it is waiting for), then starts; on the same tree it finds the first run's pass and reuses it, so nothing runs twice. A run that finds nothing to verify (no change from HEAD, nothing staged, or `--paths` files that match HEAD) answers at once without queuing. The lock is `.git/diffci/verify.lock`, shared by every worktree; a lock left by a process that is no longer running is removed. After `--queue-timeout-ms` (15 minutes by default) the run goes ahead in parallel. The wait is in the receipt as `queue` and in the log as `queued_ms`, apart from the test time. `--no-queue` or `DIFFCI_QUEUE=0` runs without waiting.
+
+A selected run can cost more than the full suite, for example when it selects slow integration files the test script leaves to another job. When the log has per-file durations, the receipt's `cost` compares the selected files' test time (including affected files outside the full test command, which run in addition to it) with the newest full run's, and this run's wall time with the median full run's. The summary says so plainly when the selection cost more.
+
 The log also orders the selection. Selected test files that failed in earlier runs (recent failures count more) and tests the change itself edited run first, so a failure shows up sooner. Ordering never drops a test, and it applies only when the selected command ends in the selected file paths; `--no-rank` keeps the selection's own order. `--fail-fast` runs those likely failures as a first batch and stops there if one fails, reporting how much of the selection did not run. `diffci outcomes --curve` replays the failing runs in the log, ranking each one only by the runs before it, and shows how much of the test time passes before the first failure, ranked against path order. With fewer than ten failing runs, read it as an early signal.
 
 ## Tests the dependency graph cannot see
@@ -83,6 +89,19 @@ jobs:
 ```
 
 Without `--timings`, files are split by count. With it, they are split by time: `diffci outcomes --timings > .diffci/timings.json` writes each test file's typical duration from your local outcome log, and every job must read the same copy, for example a committed file. The jobs' own outcome logs are never used for the split, because they differ between jobs. When the change needs the full suite, or the selected command cannot be split, shard 1 runs everything and the other shards pass without running anything. Test-script phases and affected tests outside the full suite also run in shard 1.
+
+## Skip or narrow whole CI jobs
+
+`diffci plan --steps` decides, for each GitHub Actions job, whether DiffCI would run it, narrow it, or skip it for the change. It matches each step to a decision DiffCI already makes: a gate check such as `npm run lint` (run, narrowed to the changed files, or skipped) or the test command (the selected test files, or the full suite). A job is `skip` when every step that does work is one DiffCI would skip, and `narrowed` when nothing in it runs in full. Anything else runs:
+
+- a step DiffCI does not recognise, such as `npm run build`, an action it does not know, or a script with line continuations, `${{ }}` expressions or control flow;
+- a security job (CodeQL, Scorecard, dependency review and similar);
+- a job that another running job `needs`, because GitHub skips every job that needs a skipped one;
+- every job, when the change cannot be analysed.
+
+`--format github-output` writes `<job>=run|narrowed|skip` and `<job>_should_run` to `$GITHUB_OUTPUT`. Job ids become output names with every character other than letters, digits and `_` replaced by `_`. `--mode observe`, the default, keeps every `_should_run` output `true`, so the workflow still runs everything while the plan step's log records what would have been skipped. `--mode enforce` sets it to `false` for skipped jobs and also writes `<job>_step_<n>`, the narrowed command for step `n` of that job. `--workflow` limits the plan to one workflow file, and inside Actions it defaults to the running workflow. The command never fails the build: an error prints the reason and plans every job as run.
+
+[`examples/github-actions-step-plan.yml`](../examples/github-actions-step-plan.yml) shows the wiring. Jobs run unless their output is exactly `'false'`, so a failed plan runs everything. A narrowable step keeps its original `run:` line and is followed by one that runs DiffCI's narrowed command. Measure in observe mode before turning on enforce.
 
 ## Recover a missing base in a shallow checkout
 
@@ -449,6 +468,35 @@ in `diffci.json`. Those loads then select nothing beyond the path-string depende
 your code, the same one `vitest --changed` makes for every computed import: a load whose path is built at run
 time from something else (a directory listing, an environment variable, the working directory) would be missed.
 
+## Declare a dispatch registry
+
+A registry module that spreads many handler objects into one object keyed by operation name makes every test that
+loads it depend on every handler:
+
+```js
+// gateway/worker.mjs
+export const operations = Object.freeze({ ...billingOperations, ...listingOperations /* , ... */ });
+```
+
+Callers pick a handler by name (`operations["listing.read"]`, or a request naming the operation), so a change to one
+handler selected every test that boots the registry. Declare the registry in `diffci.json`:
+
+```json
+{ "dispatchRegistries": [{ "module": "gateway/worker.mjs", "export": "operations" }] }
+```
+
+A test that reaches a changed handler only through the registry is then selected when its own code (everything it
+loads outside the registry) names one of that handler's operations as a quoted string, or enumerates, spreads,
+iterates or computes an index into the registry. DiffCI reads operation names from string, numeric and identifier
+keys, and from `[NAME]` keys whose `NAME` is a top-level string `const` in the handler's file or exported by a
+module the handler imports it from by a relative path, such as a contract module its callers share. It narrows nothing
+when the registry itself changes, when a changed handler's names cannot all be read, or when the registry reaches
+the change through a module it does not spread. It keeps one test when none names the handler, so an error while
+the handler loads still fails a selected test. The assumption is yours: code that builds an operation name at run
+time, from a template or by concatenation, would not count as naming it. A test that imports the handler module
+itself (for its constants, say) is always selected, so keep operation names in a small module of their own if many
+tests need them.
+
 ## Declare inputs the graph can't see
 
 Some files reach tests without an import: fixtures loaded by name, `.env.test`, a Prisma schema that generates the client, a migration a test applies. DiffCI looks for tests that name such a file and runs the full suite when it finds none. Declare the edge in `diffci.json` (or the `diffci` key in `package.json`) instead:
@@ -462,9 +510,31 @@ Some files reach tests without an import: fixtures loaded by name, `.env.test`, 
 }
 ```
 
+The same works for pytest. A test that opens `tests/data/prices.csv` by name has no import edge to it, so a change to the CSV runs the full suite until it is declared:
+
+```json
+{
+  "inputs": [
+    { "files": ["tests/data/**"], "tests": ["tests/test_prices.py"] }
+  ]
+}
+```
+
 When a changed file matches `files`, every test matching `tests` is selected, with the reason `DECLARED_INPUT`. Declared tests are always added to what the dependency graph selects. For an unknown file, an unread asset or fixture, code under `ops/` outside the graph, a deleted file, and a database or infrastructure definition, a declaration that selects at least one test also replaces the full-suite fallback.
 
 Some changes still run the full suite whatever `inputs` says, because they change how every test runs: test-runner and tool configuration, `package.json` and workspace manifests, lockfiles and CI workflows. So does a declaration whose `tests` match no test file, and so does any edit to `diffci.json` itself, so a change cannot narrow its own selection.
+
+A file no test reads at all, whose only readers DiffCI cannot map to tests (a workflow that reads a release pin, say), can be declared with the reason it affects no tests:
+
+```json
+{
+  "selectsNoTests": [
+    { "files": [".github/diffci-release.json"], "because": "read only by CI workflows to pick the DiffCI CLI version" }
+  ]
+}
+```
+
+A matching change then selects nothing on its own account, and the plan shows the reason. A declared file also stops counting as a way a changed dependency reaches the tests: a CLI dependency that only a declared bump script names no longer runs the full suite when it changes. It covers the same gaps as `inputs` and nothing more: a source file still selects the tests that import it, the full-suite rules above still apply, and an `inputs` entry for the same path wins. Use it only when the claim is true; a file a workflow uses to decide how tests run (`.nvmrc`, a test matrix) does affect them.
 
 ## More commands
 
@@ -475,6 +545,8 @@ Some changes still run the full suite whatever `inputs` says, because they chang
 ```sh
 npx @diffci.com/diffci@latest verify-workflow --repo .
 ```
+
+_The pytest example and the test behind it were contributed by [@sarankumar1325](https://github.com/sarankumar1325) in [#319](https://github.com/DiffCI/core/pull/319)._
 
 `verify-workflow` reads the YAML files in `.github/workflows` and finds the jobs that run the DiffCI action as an observer. It then looks for the ways those jobs could change what the rest of CI does. Each finding has a stable code and is marked `[BLOCKING]` or `[WARNING]`; only blocking findings fail the command, so a pass means no blocking interference was found, not that the warnings are harmless. For example:
 
@@ -594,7 +666,7 @@ For `Unknown changed file` and `Deleted source/asset`, `observe --json` also ret
 | `Infrastructure definition(s) changed; full validation required` | Edit a `Dockerfile` or `terraform/main.tf` | Yes: declare it in `inputs` |
 | `Database definition(s) changed; full validation required` | Add a file under `migrations/` | Yes: declare it in `inputs` |
 | `Language/framework configuration changed: …` | Edit `go.mod` or `pom.xml` | No |
-| `Tool configuration changed: … (…); full validation required` | Change `.nvmrc`, `.node-version`, `.npmrc`, `.mocharc.*`, `tsconfig.base.json` or `tsconfig.test.json` | No |
+| `Tool configuration changed: … (…); full validation required` | Change `.nvmrc`, `.node-version`, `.npmrc`, `.mocharc.*`, `tsconfig.base.json`, `tsconfig.test.json`, `.tool-versions`, `mise.toml`, `.mise.toml`, `mise.local.toml`, `.mise.local.toml`, `.bun-version` or a Yarn binary or plugin under `.yarn/releases/` or `.yarn/plugins/` | No |
 | `Code that no file imports changed: …; a tool may load it by name, so full validation required` | Edit `karma.conf.js`, `.c8rc.js` or a root-level script that nothing imports | Yes: declare it in `inputs` |
 | `The test script runs …; full validation required` | Edit `scripts/check.mjs` when `package.json` has `"test": "node scripts/check.mjs && node --test"` | Yes: `verify` and the agent tools run that phase instead when it runs the program alone (`node scripts/check.mjs`) |
 | `The test script runs …, which imports …; full validation required` | Edit a module that `scripts/check.mjs` imports, with the same test script | Same as above |
@@ -611,9 +683,11 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `… (…) cannot be traced without repository contents; full validation required` | Bump a dependency when DiffCI is run without access to the checkout's files | No |
 | `Yarn lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `yarn.lock` while `src/a.js` imports a package not listed in `package.json` | No |
 | `npm lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `package-lock.json` while `src/a.js` imports a hoisted package not listed in `package.json` | No |
-| `pnpm lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `pnpm-lock.yaml` while `src/a.js` imports a hoisted package not listed in `package.json` | No |
+| `pnpm lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `pnpm-lock.yaml` while `src/a.js` imports a hoisted package not listed in `package.json`, or, in a workspace, while `packages/web/src/a.js` imports a package only `packages/lib` declares | No |
 | `… and no repository source imports it; full validation required` | Bump a devDependency such as `eslint` that only tools load | No |
 | `… and the test script runs it; full validation required` | Bump `vitest` when the `test` script runs `vitest` | No |
+| `… and a workspace package script runs it; full validation required` | In a pnpm workspace, bump `vitest` when any script in `packages/lib/package.json` runs `vitest` | No |
+| `Dependency change (…) and …/package.json cannot be read; full validation required` | Bump a pnpm workspace dependency while a workspace package's `package.json` is unparseable | No |
 | `… and … loads it; full validation required` | Bump a Babel plugin that `babel.config.js` loads | No |
 | `… and …, which loads it, is outside the dependency graph; full validation required` | Bump a package that a config file outside the graph loads | No |
 | `package.json test script now lists …, which does not exist; full validation required` | Add `tests/missing.test.js` to the `test` script without creating it | No |
@@ -631,7 +705,9 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `Deleted source/asset … not present in HEAD dependency graph; legacy dependents cannot be determined` | Delete `src/legacy.css` while an unchanged `src/app.tsx` still imports it, or while a workflow step names it (renamed or deleted files whose importers all changed are narrowed) | Yes: declare it in `inputs` |
 | `Declared input … selects no tests; full validation required` | `inputs` names the changed file, but its `tests` globs match no test file | Fix: point `tests` at existing tests |
 | `Invalid inputs: each entry needs non-empty files and tests glob lists` | `"inputs": [{ "files": ["fixtures/**"] }]` | Fix: give every entry `files` and `tests` |
+| `Invalid selectsNoTests: each entry needs a non-empty files glob list and a because reason` | `"selectsNoTests": [{ "files": [".github/pins.json"] }]` | Fix: give every entry `files` and a `because` reason |
 | `Invalid computedImports: the only supported value is follow-path-literals` | `"computedImports": "trust"` | Fix: use `"follow-path-literals"` or remove the key |
+| `Invalid dispatchRegistries: each entry needs a repository-relative module path and an export name` | `"dispatchRegistries": [{ "module": "../worker.mjs" }]` | Fix: give every entry a repository-relative `module` and an `export` identifier |
 | `Invalid importer TypeScript configuration: …` | Break the JSON in `tsconfig.json`. A `tsconfig.json` in a nested package that is not a workspace member, and whose stated paths stay inside it, decides only changes that reach that package, such as an E2E app whose config extends a generated `.nuxt/tsconfig.json` | No |
 | `Unsupported … …; root-relative test discovery requires full validation` | Set `root: "./src"` in `vitest.config.ts` or `rootDir` in `jest.config.js`. A root that names the config's own directory is supported: `"."`, `__dirname`, `import.meta.dirname`, `dirname(fileURLToPath(import.meta.url))`, `fileURLToPath(new URL(".", import.meta.url))` or `resolve()` of one of these, directly or through a top-level `const`, with the helpers imported from `node:path` and `node:url` | No |
 | `Multiple runner configurations require completely understood explicit test includes; full validation required` | Keep both `vitest.config.ts` and `jest.config.js` without explicit `include`/`testMatch` | No |
@@ -675,13 +751,13 @@ _Module resource and dependency impact contributed by [@FredApps](https://github
 | `Invalid Maven lifecycle goal or profiles` | `"maven": { "goal": "install" }` | Fix: use `test` or `verify` |
 | `Maven analysis found no pom.xml` | A Java repository built with another tool | No |
 | `Maven reactor contains no Java sources` | A `pom.xml` with only resources | No |
-| `Maven …: custom source roots require full validation` | Set `<sourceDirectory>` in `pom.xml` | No |
-| `Maven …: parent dependency inheritance requires full validation` | Inherit dependencies from an external parent POM | No |
+| `Maven …: custom source roots require full validation` | Set `<sourceDirectory>`, or a `<testSourceDirectory>` that is interpolated (`${…}`), absolute, outside the module, declared more than once, inside a profile, or inherited from a parent POM | Declare a plain relative `<testSourceDirectory>` inside the module, in the module's own `<build>`; DiffCI finds tests there |
+| `Maven …: Java sources outside the standard roots require full validation` | A `.java` or `.kt` file in the module outside `src/main/{java,kotlin}`, `src/test/{java,kotlin}` and the module's `<testSourceDirectory>`, such as a `src/it/java` root added by `build-helper-maven-plugin` or a test root set by a parent POM outside the repository | Move the files under a standard root, or declare the test root as a plain relative `<testSourceDirectory>` in the module's own POM |
 | `Maven …: unresolved dependency coordinates require full validation` | Use a `${property}` version DiffCI cannot resolve | No |
 
 ### Python
 
-These appear only in Python projects (a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
+These appear only in Python projects (a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
@@ -690,7 +766,10 @@ These appear only in Python projects (a root `pyproject.toml`, `setup.py`, `setu
 | `Unresolved relative import in …: ……` | `from .gone import x` after deleting `gone.py` | No |
 | `Unresolved first-party Python import in …: …` | `import shop.generated` where `shop/generated.py` is created by a build step | No |
 | `pytest configuration DiffCI cannot read: …` | `python_files` set to something other than a string or list in `pyproject.toml` | Fix: use a literal string or list |
+| `pytest configuration DiffCI cannot read: …` | A `pytest.toml` or `[tool.pytest]` key that isn't a list of strings, both `[tool.pytest]` and `[tool.pytest.ini_options]` in one `pyproject.toml`, or options above the `[pytest]` table in `pytest.toml`; a quoted or dotted key, or a table header with spaces or quotes inside the brackets; or a `pytest.toml`, `.pytest.toml` or `[tool.pytest]` next to another pytest config that pytest before 9 would read instead | Fix: use a list of strings, keep one table, and put options under `[pytest]` (pytest 9 rejects all three); write bare keys and `[pytest]` / `[tool.pytest]` headers; keep a single pytest config file |
 | `Python analysis found no Python files` | Project files with every `.py` file inside a virtual environment | No |
+
+_Reading pytest configuration the way pytest does was improved by [@sarankumar1325](https://github.com/sarankumar1325): `pytest.ini` wins even when empty, and `.pytest.ini` is read ([#314](https://github.com/DiffCI/core/pull/314)); `pyproject.toml` lists are read as TOML strings ([#315](https://github.com/DiffCI/core/pull/315)); `tox.ini` and `setup.cfg` settings are covered by tests ([#316](https://github.com/DiffCI/core/pull/316))._
 
 ### Vue
 
@@ -753,7 +832,7 @@ For supported languages and setup limits, see [What is included](../README.md#wh
 
 Maintainer: [@FredApps](https://github.com/FredApps).
 
-Rust support is experimental. Cargo workspaces and single crates support conservative crate-level selection. Commands require verified plain `cargo test` evidence; wrappers and unmodeled execution contexts remain advisory. Toolchain and cache actions (`dtolnay/rust-toolchain`, `actions-rust-lang/setup-rust-toolchain`, `Swatinem/rust-cache`, `actions/cache`), `rustup` steps (also chained with `&&`, with toolchain names from a matrix of plain words), `cargo build`/`check`/`clippy`/`fmt`/`doc` steps, `RUSTFLAGS`/`RUSTDOCFLAGS` set only to `-Dwarnings`, and `CARGO_TERM_*` settings count as ordinary CI. `cargo test --workspace` (or `--all`) counts as plain `cargo test` only when plain `cargo test` already tests every member: a single crate, or a virtual workspace without `default-members`. Metadata unions all features and target-platform dependencies, including dev-dependencies. Feature-conditional source stays crate-granular. A target with `required-features` keeps its package whole in a selected command (`-p name`, never `--test name`), so Cargo runs or skips it exactly as the full `cargo test` does. Locked registry and Git dependencies, including their build scripts and procedural macros, do not block selection: a `Cargo.lock` change keeps the full suite. A workspace crate with a build script, code that runs Cargo or rustc, or code that climbs out of its crate directory (`.parent()`, `.ancestors()`, `PathBuf::pop` or a formatted `..` path) is treated as depending on every workspace crate, so it runs for any Rust change while other crates still narrow. A literal path in Rust code that reaches another crate becomes a dependency on that crate. Only the crates plain `cargo test` covers (the root package, `default-members`, or every member of a virtual workspace) are test targets; other members stay sources whose changes reach their tested dependents. In a Cargo-only repository, a Python helper script or a C/C++ source is confined to the crate that contains it (or its top-level directory outside every crate): a change that reaches that crate, or to the file itself, keeps the full suite, and other changes still narrow. JavaScript, Go, Java and other files that another engine could test, Python test files, files in a root package, and any repository whose Rust code starts external programs (other than Cargo, rustc or the package's own binaries) keep the repository-wide fallback. When dependency declarations request features, Cargo resolves features for each tested crate alone and with its dependents (`cargo tree`), and a selected command must give every package the features the full `cargo test` gives it. When the selected crates alone would build a shared dependency with fewer features, the command adds the tested crates of the smallest set Cargo resolved with the full run's features (it runs more tests than selected, and fewer than the full run); without such a set the plan stays advisory.
+Rust support is experimental. Cargo workspaces and single crates support conservative crate-level selection. Commands require verified plain `cargo test` evidence; wrappers and unmodeled execution contexts remain advisory. Toolchain and cache actions (`dtolnay/rust-toolchain`, `actions-rust-lang/setup-rust-toolchain`, `Swatinem/rust-cache`, `actions/cache`), `rustup` steps (also chained with `&&`, with toolchain names from a matrix of plain words), `cargo build`/`check`/`clippy`/`fmt`/`doc` steps, `RUSTFLAGS`/`RUSTDOCFLAGS` set only to `-Dwarnings`, and `CARGO_TERM_*` settings count as ordinary CI. `cargo test --workspace` (or `--all`) counts as plain `cargo test` only when plain `cargo test` already tests every member: a single crate, or a virtual workspace without `default-members`. Metadata unions all features and target-platform dependencies, including dev-dependencies. Feature-conditional source stays crate-granular. A target with `required-features` keeps its package whole in a selected command (`-p name`, never `--test name`), so Cargo runs or skips it exactly as the full `cargo test` does. Locked registry and Git dependencies, including their build scripts and procedural macros, do not block selection: a `Cargo.lock` change keeps the full suite. A workspace crate with a build script, code that runs Cargo or rustc, or code that climbs out of its crate directory (`.parent()`, `.ancestors()`, `PathBuf::pop` or a formatted `..` path) is treated as depending on every workspace crate, so it runs for any Rust change while other crates still narrow. A literal path in Rust code that reaches another crate becomes a dependency on that crate. A local path package inside the repository that is not a workspace member (an excluded or vendored crate) is an unmodelled boundary: a change to it keeps the full suite, dependencies through it are followed, and a member that reaches one whose code could read other crates' files (a build script, path literals, includes, climbing out of its directory, running Cargo) depends on every workspace crate. Whether or not a member reaches it, such a package's build scripts and code that reads documentation make documentation changes keep the full suite, and code that runs other programs counts as Rust code that starts external programs. A local path package outside the repository keeps the repository-wide fallback. Only the crates plain `cargo test` covers (the root package, `default-members`, or every member of a virtual workspace) are test targets; other members stay sources whose changes reach their tested dependents. In a Cargo-only repository, a Python helper script or a C/C++ source is confined to the crate that contains it (or its top-level directory outside every crate): a change that reaches that crate, or to the file itself, keeps the full suite, and other changes still narrow. JavaScript, Go, Java and other files that another engine could test, Python test files, files in a root package, and any repository whose Rust code starts external programs (other than Cargo, rustc or the package's own binaries) keep the repository-wide fallback. When dependency declarations request features, Cargo resolves features for each tested crate alone and with its dependents (`cargo tree`), and a selected command must give every package the features the full `cargo test` gives it. When the selected crates alone would build a shared dependency with fewer features, the command adds the tested crates of the smallest set Cargo resolved with the full run's features (it runs more tests than selected, and fewer than the full run); without such a set the plan stays advisory.
 
 | Reason | Meaning / next step |
 | --- | --- |

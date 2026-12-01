@@ -33,10 +33,14 @@ export interface OutcomeRecord {
   /** The verified tree; runs on the same tree verified the same content. */
   tree_sha: string;
   verification: VerificationReport["verification"];
+  /** Why a blocked run could not vouch for its result (2026-11-23): blocked runs were otherwise undiagnosable. */
+  reason?: string;
   selection: VerificationReport["selection"];
   tests_selected: number;
   tests_available: number;
   selected_tests?: string[];
+  /** Affected tests outside the full suite that the run also ran (2026-11-26), so reuse can tell it covered them. */
+  outside_suite_tests?: string[];
   selection_reasons?: Record<string, SelectionReason>;
   fallback_reasons: string[];
   analysis_ms?: number;
@@ -49,6 +53,10 @@ export interface OutcomeRecord {
   node_version?: string;
   /** Each test file's result and duration, where the runner showed them (test-results.ts, 2026-11-06). */
   test_results?: TestFileResult[];
+  /** A selected run's cost next to the full suite's (run-cost.ts, 2026-11-28). */
+  cost?: VerificationReport["cost"];
+  /** Time spent waiting for another verify in this repository (verify-queue.ts), kept out of tests_ms. */
+  queued_ms?: number;
   /** When this run ran nothing and reused an earlier pass: that run's `produced_at` (reusablePass). */
   reused_from?: string;
 }
@@ -65,10 +73,12 @@ export function outcomeRecord(report: VerificationReport, env: Record<string, st
     ...(report.commit_range ? { head_sha: report.commit_range.head_sha } : {}),
     tree_sha: report.snapshot.before_tree_sha,
     verification: report.verification,
+    ...(report.verification === "blocked" && report.reason ? { reason: report.reason.slice(0, 500) } : {}),
     selection: report.selection,
     tests_selected: report.tests_selected,
     tests_available: report.tests_available,
     ...(report.selected_tests ? { selected_tests: report.selected_tests } : {}),
+    ...(report.outside_suite_tests?.length ? { outside_suite_tests: report.outside_suite_tests } : {}),
     ...(report.selection_reasons ? { selection_reasons: report.selection_reasons } : {}),
     fallback_reasons: report.analysis.fallback_reasons,
     ...(report.analysis.duration_ms !== undefined ? { analysis_ms: report.analysis.duration_ms } : {}),
@@ -79,6 +89,8 @@ export function outcomeRecord(report: VerificationReport, env: Record<string, st
     node_version: process.versions.node,
     ...(report.execution?.testResults?.length ? { test_results: report.execution.testResults } : {}),
     ...(report.reused_from ? { reused_from: report.reused_from.produced_at } : {}),
+    ...(report.cost ? { cost: report.cost } : {}),
+    ...(report.queue ? { queued_ms: report.queue.queued_ms } : {}),
   };
 }
 
@@ -94,6 +106,8 @@ export interface ReuseQuery {
   full_command?: string;
   /** The gate checks this run would execute (decision RUN or NARROWED), with their exact commands. */
   checks: ReadonlyArray<{ id: string; command: string }>;
+  /** Affected tests outside the full suite this run would also run; only a pass that ran each covers it. */
+  outside_tests?: readonly string[];
 }
 
 /**
@@ -106,7 +120,8 @@ export interface ReuseQuery {
  * WHAT. The newest earlier run that passed on the same tree, under the same DiffCI and Node versions, and
  * that covers what this run would execute: a full run of the same full command, or a selected run whose
  * tests include every test selected now. Every gate check this run would execute must have passed in it
- * with the identical command, so a check narrowed to other files does not count. Only passes are reused;
+ * with the identical command, so a check narrowed to other files does not count. Affected tests outside the
+ * full suite must each have run in it too (no full command runs them). Only passes are reused;
  * a reused run is never itself a source. The tree covers the lockfile but not node_modules, so a changed
  * install with an unchanged lockfile is the one thing reuse cannot see; `--no-reuse` runs everything.
  */
@@ -116,14 +131,25 @@ export function reusablePass(records: readonly OutcomeRecord[], query: ReuseQuer
     if (run.reused_from || run.verification !== "passed" || run.tree_sha !== query.tree_sha) continue;
     if (run.diffci_version !== query.diffci_version || run.node_version !== query.node_version) continue;
     const tests = run.selection === "full"
-      ? run.command !== undefined && run.command === (query.selection === "full" ? query.command : query.full_command)
+      ? run.command !== undefined && ranCommand(run.command, query.selection === "full" ? query.command : query.full_command)
       : run.selection === "selected" && query.selection === "selected" && run.selected_tests !== undefined
         && query.selected_tests.every((test) => run.selected_tests!.includes(test));
     if (!tests) continue;
+    if (!(query.outside_tests ?? []).every((test) => run.outside_suite_tests?.includes(test))) continue;
     const passedChecks = new Set((run.checks ?? []).filter((check) => check.status === "passed" && check.command).map((check) => `${check.id}\n${check.command}`));
     if (query.checks.every((check) => passedChecks.has(`${check.id}\n${check.command}`))) return run;
   }
   return undefined;
+}
+
+/**
+ * Whether a passing run whose `&&`-chained command was `recorded` ran `command` in full. A full run records
+ * its first pass too (the tests the graph found, run before the suite: `<first pass> && npm test`) while
+ * the next run asks about `npm test` alone, so an exact match never reused a full pass (2026-11-27). A
+ * passing chain ran every part, so the command as a contiguous run of its parts is enough.
+ */
+function ranCommand(recorded: string, command: string | undefined): boolean {
+  return command !== undefined && command !== "" && ` && ${recorded} && `.includes(` && ${command} && `);
 }
 
 /** `<git common dir>/diffci/outcomes.jsonl`, or undefined outside a Git repository. */
@@ -162,6 +188,42 @@ export function readOutcomes(path: string): OutcomeRecord[] {
       return [];
     }
   });
+}
+
+/**
+ * Failures caught before push (2026-11-23).
+ *
+ * WHY. A verify that fails and a later one that passes on the same base is a broken change fixed before it
+ * left the machine: the red build it would have caused never ran. Daily usage counts cannot show that, since
+ * three retries of one change look like three failures.
+ *
+ * WHAT. The failed runs on the same base since its last pass, newest first, within a day of this run; blocked
+ * runs neither count nor end the streak. Computed from the local log only, so usage counting sends just the
+ * count and the seconds from the first failure, never the base or the change.
+ */
+export interface VerifyStreak {
+  /** Failed runs on this base since its last pass. */
+  failedBefore: number;
+  /** Seconds from the first of those failures to this run. */
+  sinceFirstFailureSeconds?: number;
+}
+
+export const STREAK_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+export function verifyStreak(records: readonly OutcomeRecord[], current: { base_sha: string; produced_at: string }): VerifyStreak {
+  const now = Date.parse(current.produced_at);
+  let failedBefore = 0;
+  let first: number | undefined;
+  for (let index = records.length - 1; index >= 0; index -= 1) {
+    const run = records[index]!;
+    const at = Date.parse(run.produced_at);
+    if (!Number.isFinite(at) || !(now - at <= STREAK_WINDOW_MS)) break;
+    if (run.base_sha !== current.base_sha) continue;
+    if (run.verification === "passed") break;
+    if (run.verification === "failed") { failedBefore += 1; first = at; }
+  }
+  return { failedBefore,
+    ...(first !== undefined && now >= first ? { sinceFirstFailureSeconds: Math.round((now - first) / 1000) } : {}) };
 }
 
 /**

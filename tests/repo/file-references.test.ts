@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { contentNamesPath, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, type ReferenceResolutionInput } from "../../src/repo/file-references.js";
+import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput } from "../../src/repo/file-references.js";
 import { workflowFeedsTests, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
 import { analyzeGitDelta, packageJsonChangeKind } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
@@ -579,5 +579,165 @@ describe("reference search cost", () => {
     assert.equal(contentNamesPath(content, "tool.json", "data/x.json", referencePattern(referenceTokens("data/x.json")), true), true);
     assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
     assert.equal(contentNamesPath(`{"exclude": ["data/x.json"]}`, "tool.json", "data/x.json", referencePattern(referenceTokens("data/x.json")), true), false);
+  });
+});
+
+describe("path.join arguments read as one path (2026-11-20)", () => {
+  const names = (content: string, target: string, reader = "scripts/check.js") =>
+    contentNamesPath(content, reader, target, referencePattern(referenceTokens(target)), true);
+
+  it("folds adjacent literal arguments and marks a run after a variable", () => {
+    assert.equal(foldJoinedLiterals(`path.join("ops", "cloudflare-d1", "gateway", "x.mjs")`), `path.join("ops/cloudflare-d1/gateway/x.mjs")`);
+    assert.equal(foldJoinedLiterals(`path.join(root, "ops", 'cloudflare-d1', \`x.mjs\`)`), `path.join(root, "$base/ops/cloudflare-d1/x.mjs")`);
+    assert.equal(foldJoinedLiterals(`join(root, "ops", name, "x.json")`), `join(root, "ops", name, "x.json")`);
+    assert.equal(foldJoinedLiterals(`join(root, \`ops/\${dir}\`, "x")`), `join(root, \`ops/\${dir}\`, "x")`);
+    assert.equal(foldJoinedLiterals(`["a", "b"].join(", ")`), `["a", "b"].join(", ")`);
+  });
+
+  it("does not let a joined path to a sibling name every file under its directories", () => {
+    const reader = `const s = readFileSync(path.join(root, "ops", "cloudflare-d1", "gateway", "session.mjs"), "utf8");`;
+    assert.equal(names(reader, "ops/cloudflare-d1/staging-sync/plans.json"), false);
+    assert.equal(names(reader, "ops/cloudflare-d1/gateway/session.mjs"), true);
+  });
+
+  it("still counts a join that ends at an ancestor or continues through a variable", () => {
+    const target = "ops/cloudflare-d1/staging-sync/plans.json";
+    assert.equal(names(`readdirSync(path.join(root, "ops", "cloudflare-d1"))`, target), true);
+    assert.equal(names(`readFileSync(path.join(root, "ops", "cloudflare-d1", name))`, target), true);
+    assert.equal(names(`readFileSync(path.join(__dirname, "..", "ops", "cloudflare-d1", "staging-sync", "plans.json"))`, target), true);
+    assert.equal(names(`readFileSync(path.join("ops", "cloudflare-d1", "staging-sync", "plans.json"))`, target), true);
+  });
+
+  it("no longer falls back when npm test runs a script that joins a path to a sibling", () => {
+    const result = resolveFileReferences("ops/cloudflare-d1/staging-sync/plans.json", input({
+      "ops/cloudflare-d1/staging-sync/plans.json": "{}",
+      "scripts/test-security.js": `readProjectFile(path.join("ops", "cloudflare-d1", "gateway", "session.mjs"));`,
+      "scripts/d1-staging-sync.test.mjs": `import plans from "../ops/cloudflare-d1/staging-sync/plans.json" with { type: "json" };`,
+      "package.json": JSON.stringify({ scripts: { test: "node --test && node scripts/test-security.js" } }),
+    }, []));
+    assert.deepEqual(result.unresolvable, []);
+    assert.deepEqual(result.tests, ["scripts/d1-staging-sync.test.mjs"]);
+  });
+});
+
+describe("paths named only in code comments (2026-11-23)", () => {
+  const target = "ops/cloudflare/src/index.js";
+  const names = (content: string, reader = "src/lib/policy.ts") =>
+    contentNamesPath(content, reader, target, referencePattern(referenceTokens(target)), false);
+
+  it("does not count a path a script names only in comments", () => {
+    assert.equal(names(`// see the 301 in ops/cloudflare/src/index.js\nexport const x = 1;`), false);
+    assert.equal(names(`/* the worker (ops/cloudflare/src/index.js) also\n * checks this */\nexport const x = 1;`), false);
+    assert.equal(names(`export const x = 1; // ops/cloudflare/src/index.js`), false);
+    assert.equal(names(`/** @see ops/cloudflare/src/index.js */\nexport function f() {}`, "src/lib/policy.mjs"), false);
+  });
+
+  it("still counts a real read, whatever the comments around it", () => {
+    assert.equal(names(`// reads the worker\nconst src = readFileSync("ops/cloudflare/src/index.js", "utf8");`), true);
+    assert.equal(names("const p = `ops/cloudflare/src/index.js`; // and a comment"), true);
+    // A `//` inside a string, a template literal or a regex starts no comment.
+    assert.equal(names(`const u = "https://example.com"; const p = "ops/cloudflare/src/index.js";`), true);
+    assert.equal(names("const u = `https://x.test/${a}`; read('ops/cloudflare/src/index.js');"), true);
+    assert.equal(names(String.raw`const r = /https?:\/\//; read("ops/cloudflare/src/index.js");`), true);
+    assert.equal(names(`const el = <a href="https://x.test">{read("ops/cloudflare/src/index.js")}</a>;`, "src/page.tsx"), true);
+  });
+
+  it("keeps triple-slash directives, which the compiler loads", () => {
+    const content = `/// <reference path="./types.d.ts" />\n// other\nexport {};`;
+    assert.match(withoutCodeComments(content, "a.ts"), /\/\/\/ <reference path="\.\/types\.d\.ts" \/>/);
+    assert.doesNotMatch(withoutCodeComments(content, "a.ts"), /other/);
+  });
+
+  it("keeps line breaks and length, so positions still line up", () => {
+    const content = `a(); // x\n/* y\n z */ b();`;
+    const blanked = withoutCodeComments(content, "a.js");
+    assert.equal(blanked.length, content.length);
+    assert.equal(blanked.split("\n").length, content.split("\n").length);
+    assert.match(blanked, /a\(\);/);
+    assert.match(blanked, /b\(\);/);
+  });
+
+  it("leaves comments in non-script readers to the existing rules", () => {
+    assert.equal(contentNamesPath(`# ops/cloudflare/src/index.js\nrun: node ops/cloudflare/src/index.js`, ".github/workflows/x.yml", target, referencePattern(referenceTokens(target)), false), true);
+  });
+
+  it("selects only the real reader's tests when the others only mention the file in comments", () => {
+    const result = resolveFileReferences(target, input({
+      [target]: "export default {};",
+      "src/lib/route-cache-policy.ts": `// It does NOT cover an empty serving pool: ops/cloudflare/src/index.js\nexport const policy = 1;`,
+      "src/lib/write-freeze.ts": `/* enforced by the worker (ops/cloudflare/src/index.js) */\nexport const freeze = 1;`,
+      "tests/worker-source.test.ts": `const src = readFileSync("ops/cloudflare/src/index.js", "utf8");`,
+    }));
+    assert.deepEqual(result.unresolvable, []);
+    assert.deepEqual(result.tests, ["tests/worker-source.test.ts"]);
+    assert.deepEqual(result.code, []);
+  });
+});
+
+describe("joins on a directory the script names exactly (2026-11-23)", () => {
+  it("works out repository directories from the script's own location", () => {
+    const cjs = knownPathBases(`const path = require("node:path");\nconst root = path.resolve(__dirname, "..");\nconst api = path.join(root, "src", "app", "api");`, "scripts/test-security.js");
+    assert.equal(cjs.get("root"), "");
+    assert.equal(cjs.get("api"), "src/app/api");
+    assert.equal(cjs.get("__dirname"), "scripts");
+    const esm = knownPathBases(`import { dirname, join } from "node:path";\nimport { fileURLToPath } from "node:url";\nconst __dirname = dirname(fileURLToPath(import.meta.url));\nconst root = join(__dirname, "..", "..");`, "packages/a/build.mjs");
+    assert.equal(esm.get("__dirname"), "packages/a");
+    assert.equal(esm.get("root"), "");
+    const url = knownPathBases(`const ROOT = fileURLToPath(new URL("../", import.meta.url));`, "tests/x.test.ts");
+    assert.equal(url.get("ROOT"), "");
+  });
+
+  it("trusts nothing that could be another directory", () => {
+    const bases = knownPathBases([
+      `const cwd = process.cwd();`,
+      `const outside = path.resolve(__dirname, "../../..");`,
+      `const shadowed = path.resolve(__dirname, "..");`,
+      `function scan(shadowed) { return path.join(shadowed, "src"); }`,
+      `let moved = path.resolve(__dirname, "..");`,
+      `moved = "/tmp";`,
+      `const fromEnv = path.join(process.env.ROOT, "src");`,
+      `const absolute = path.resolve(__dirname, "/etc");`,
+    ].join("\n"), "scripts/x.js");
+    for (const name of ["cwd", "outside", "shadowed", "moved", "fromEnv", "absolute"]) assert.equal(bases.get(name), undefined, name);
+  });
+
+  const target = "ops/cloudflare/src/index.js";
+  const securityScript = [
+    `const path = require("node:path");`,
+    `const root = path.resolve(__dirname, "..");`,
+    `const apiRoot = path.join(root, "src", "app", "api");`,
+    `for (const file of [...projectFiles(path.join(root, "src")), ...projectFiles(path.join(root, "scripts"))]) check(file);`,
+  ].join("\n");
+  const names = (content: string, path: string, reader = "scripts/test-security.js") =>
+    contentNamesPath(content, reader, path, referencePattern(referenceTokens(path, { ancestors: true })), true);
+
+  it("reads path.join(root, \"src\") as the repository's src/, not every directory called src", () => {
+    assert.equal(names(securityScript, target), false);
+    assert.equal(names(securityScript, "src/lib/security/route-cache-policy.ts"), true);
+    assert.equal(names(securityScript, "src/app/api/health/route.ts"), true);
+    assert.equal(names(securityScript, "scripts/check.mjs"), true);
+  });
+
+  it("keeps the conservative reading when the base is unknown", () => {
+    assert.equal(names(`function scan(root) { return readdirSync(path.join(root, "src")); }`, target), true);
+    assert.equal(names(`const root = process.cwd();\nreaddirSync(path.join(root, "src"));`, target), true);
+  });
+
+  it("names a directory that contains the file, and a glob from the root", () => {
+    assert.equal(names(`const root = path.resolve(__dirname, "..");\nwalk(path.join(root, "ops", "cloudflare"));`, target), true);
+    assert.equal(names(`const root = path.resolve(__dirname, "..");\nglobSync(path.join(root, "ops/**/*.js"));`, target), true);
+    assert.equal(names(`const root = path.resolve(__dirname, "..");\nwalk(path.join(root, "ops", "other"));`, target), false);
+  });
+
+  it("no longer makes a script npm test runs block every change under ops/cloudflare/src", () => {
+    const files: Record<string, string> = {
+      [target]: "export default {};",
+      "package.json": JSON.stringify({ scripts: { test: "node scripts/test-security.js && node --test tests" } }),
+      "scripts/test-security.js": securityScript,
+      "tests/worker-source.test.ts": `const src = readFileSync("ops/cloudflare/src/index.js", "utf8");`,
+    };
+    const result = resolveFileReferences(target, input(files, []));
+    assert.deepEqual(result.unresolvable, []);
+    assert.deepEqual(result.tests, ["tests/worker-source.test.ts"]);
   });
 });

@@ -41,12 +41,13 @@
     "agent:muse:sync": "node scripts/check-muse-plugin-integrity.mjs --write",
     "registry:verify": "node scripts/verify-mcp-registry.mjs",
     "release:tag": "node scripts/release-tags.mjs",
+    "release:float": "node scripts/release-float.mjs",
     "release:verify": "node scripts/verify-release.mjs",
     "prepack": "npm run build",
     "prepare": "npm run build"
   },
   "dependencies": {
-    "@vue/compiler-sfc": "3.5.44",
+    "@vue/compiler-sfc": "3.5.45",
     "typescript": "^5.8.3",
     "yaml": "^2.9.0"
   },

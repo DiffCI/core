@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { agentScopedSelection, selectionInstruction } from "../../src/client/agent-selection.js";
 import { installPrePushHook } from "../../src/client/hook.js";
-import { dependencyDirectories } from "../../src/client/isolated-worktree.js";
+import { buildInfoCache, buildInfoFiles, createIsolatedWorktree, dependencyDirectories } from "../../src/client/isolated-worktree.js";
 
 /**
  * Two agent sessions in one checkout (2026-11-17, DentalPresence): session A stages its own files and
@@ -176,6 +176,34 @@ describe("verify --staged and --paths in a checkout shared by two sessions", () 
     }
   });
 
+  it("stops before running when --paths leaves out a deleted file that imports a verified file (2026-11-29)", () => {
+    const { root, dir } = fixture();
+    try {
+      // The change drops beta and deletes its test; alpha's test is deleted too but does not touch beta.
+      write(dir, "src/beta.js", "export const other = () => 2;\n");
+      rmSync(join(dir, "test/beta.test.js"));
+      rmSync(join(dir, "test/alpha.test.js"));
+      git(dir, "add", "-A", "--", "test");
+      const marker = join(root, "ran.txt");
+
+      const omitted = verify(dir, ["--paths", "src/beta.js"], { DIFFCI_TEST_MARKER: marker });
+      assert.equal(omitted.status, 2, omitted.stdout + omitted.stderr);
+      assert.equal(omitted.report.verification, "blocked");
+      assert.equal(omitted.report.safe_to_continue, false);
+      assert.match(omitted.report.reason, /deleted in this checkout are not in --paths .*test\/beta\.test\.js/);
+      assert.doesNotMatch(omitted.report.reason, /alpha\.test/, "a deleted file that imports nothing verified is not named");
+      assert.equal(existsSync(marker), false, "no test ran");
+      assert.equal(worktreeCount(dir), 1);
+
+      // Naming the deletion verifies the tree the commit has; the unrelated omitted deletion does not block.
+      const named = verify(dir, ["--paths", "src/beta.js", "test/beta.test.js"], { DIFFCI_TEST_MARKER: marker });
+      assert.equal(named.status, 0, named.stdout + named.stderr);
+      assert.notEqual(named.report.verification, "blocked");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("verifies against the HEAD version of an excluded file a scoped file imports, and says so", () => {
     const { root, dir } = fixture();
     try {
@@ -225,6 +253,49 @@ describe("verify --staged and --paths in a checkout shared by two sessions", () 
       assert.equal(run.status, 2, run.stdout + run.stderr);
       assert.match(run.report.reason, /package-lock\.json/);
       assert.equal(worktreeCount(dir), 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("hands TypeScript build info from one temporary worktree to the next, never from the checkout (2026-11-24)", () => {
+    const { root, dir } = fixture();
+    try {
+      const checkoutInfo = '{"checkout":true}\n';
+      write(dir, "tsconfig.tsbuildinfo", checkoutInfo);
+      write(dir, "node_modules/dep/tsconfig.tsbuildinfo", "{}\n");
+      write(dir, ".gitignore", "*.tsbuildinfo\nnode_modules/\n");
+      git(dir, "add", ".gitignore");
+      git(dir, "-c", "user.email=t@diffci.local", "-c", "user.name=t", "commit", "--quiet", "-m", "ignore build info");
+      assert.deepEqual(buildInfoFiles(dir), ["tsconfig.tsbuildinfo"], "node_modules is never searched");
+      const cache = buildInfoCache(dir)!;
+      const head = git(dir, "rev-parse", "HEAD");
+      const tree = git(dir, "rev-parse", "HEAD^{tree}");
+      const open = () => {
+        const worktree = createIsolatedWorktree(dir, head, tree);
+        assert.ok(!("error" in worktree), "error" in worktree ? worktree.error : "");
+        return worktree as Exclude<typeof worktree, { error: string }>;
+      };
+
+      // The first worktree starts cold: the checkout's build info resolves dependencies through other paths.
+      const first = open();
+      assert.equal(existsSync(join(first.path, "tsconfig.tsbuildinfo")), false);
+      writeFileSync(join(first.path, "tsconfig.tsbuildinfo"), '{"worktree":1}\n');
+      assert.equal(first.dispose(), true);
+      assert.equal(readFileSync(join(cache, "tsconfig.tsbuildinfo"), "utf8"), '{"worktree":1}\n');
+
+      // The next one starts from it, as a copy: its own type check may rewrite it without touching the cache.
+      const second = open();
+      try {
+        assert.equal(readFileSync(join(second.path, "tsconfig.tsbuildinfo"), "utf8"), '{"worktree":1}\n');
+        writeFileSync(join(second.path, "tsconfig.tsbuildinfo"), '{"worktree":2}\n');
+        assert.equal(readFileSync(join(cache, "tsconfig.tsbuildinfo"), "utf8"), '{"worktree":1}\n');
+      } finally {
+        assert.equal(second.dispose(), true);
+      }
+      assert.equal(readFileSync(join(cache, "tsconfig.tsbuildinfo"), "utf8"), '{"worktree":2}\n');
+      assert.equal(readFileSync(join(dir, "tsconfig.tsbuildinfo"), "utf8"), checkoutInfo, "the checkout's own is never touched");
+      assert.equal(git(dir, "status", "--porcelain"), "", "the cache lives in the git directory, not the checkout");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
