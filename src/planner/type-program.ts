@@ -91,7 +91,11 @@ export function programMembership(config: string, input: NarrowingInput, cache: 
     if (script) return { inProgram: true, reason: `${config} extends a package, so ${script.path} may be compiled` };
   }
   for (const { path } of loadable) {
-    const pattern = new RegExp(`["'\`/]${escape(importName(path))}(?:\\.[\\w.]+)?["'\`]`);
+    // TypeScript loads a JSON module only by its full name, `.json` included, so the bare stem of a JSON
+    // file is not an import of it: `"funding"` in a list of package.json fields is not funding.json (2026-12-02).
+    const pattern = path.endsWith(".json")
+      ? new RegExp(`["'\`/]${escape(posix.basename(path))}["'\`]`)
+      : new RegExp(`["'\`/]${escape(importName(path))}(?:\\.[\\w.]+)?["'\`]`);
     for (const candidate of roots) {
       if (!cache.has(candidate)) cache.set(candidate, input.read(candidate));
       if (pattern.test(cache.get(candidate) ?? "")) return { inProgram: true, reason: `${path} may be imported by ${candidate}` };

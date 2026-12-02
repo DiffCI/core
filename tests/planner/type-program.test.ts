@@ -36,6 +36,14 @@ describe("programMembership", () => {
     assert.equal(programMembership("tsconfig.scripts.json", input(["scripts/build.ts"])).inProgram, true);
   });
 
+  it("does not take a JSON file's bare stem for an import of it", () => {
+    // Core's funding.json push ran tsc because src/git/git-diff.ts names that package.json field; the fixture uses another name so this test does not match Core's own file.
+    const fields = { "src/b.ts": "export const fields = new Set([\"version\", \"sponsors\"]);\nconst cfg = require(\"./settings\");" };
+    assert.deepEqual(programMembership("tsconfig.json", input(["sponsors.json", "src/settings.json"], fields)), { inProgram: false, reason: "no changed file is in the tsconfig.json program" });
+    const imported = { "src/b.ts": "import sponsors from \"../sponsors.json\";" };
+    assert.match(programMembership("tsconfig.json", input(["sponsors.json"], imported)).reason, /sponsors\.json may be imported by src\/b\.ts/);
+  });
+
   it("treats configuration, dependencies and declarations as changing every file", () => {
     for (const path of ["tsconfig.json", "packages/x/tsconfig.base.json", "package.json", "yarn.lock", "types/global.d.ts"]) {
       assert.equal(programMembership("tsconfig.json", input([path])).inProgram, true, path);
