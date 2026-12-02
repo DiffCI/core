@@ -58,21 +58,11 @@
     ],
     "plans": [
       {
-        "guid": "evaluation-hardware",
+        "guid": "replay-machine-and-reports",
         "status": "active",
-        "name": "Milestone 1 — Dedicated evaluation and build hardware",
-        "description": "Buy a dedicated multi-core workstation with enough memory and storage to clone, build and replay CI for large open-source repositories in isolated containers. Replays now run on a temporary donated virtual machine that ends in early 2027, and the maintainer's own computer cannot run them. Dedicated hardware keeps the evaluation work in the later milestones reproducible and independent of borrowed or paid cloud compute.",
-        "amount": 260000,
-        "currency": "INR",
-        "frequency": "one-time",
-        "channels": ["grant"]
-      },
-      {
-        "guid": "free-ci-reports",
-        "status": "active",
-        "name": "Milestone 2 — Free CI reports for open-source maintainers",
-        "description": "Replay the real CI history of at least 15 popular open-source projects and give each maintainer a free public report: which tests each past change actually needed, how much CI time could have been skipped, and every failure DiffCI would have missed. Any maintainer can ask for a report for their project. All scripts and raw data are published so anyone can check the results.",
-        "amount": 70000,
+        "name": "Milestone 1 — A dedicated replay machine and free CI reports for open-source maintainers",
+        "description": "Buy a dedicated multi-core machine for replaying the real CI history of open-source projects in isolated containers, then use it to give at least 15 popular projects a free public report: which tests each past change actually needed, how much CI time could have been skipped, and every failure DiffCI would have missed. Any maintainer can ask for a report for their project, and all scripts and raw data are published so anyone can check the results. Replays now run on a temporary donated virtual machine that ends in early 2027, and the maintainer's own computer cannot run them, so the machine is what keeps these reports, and the testing behind every later milestone, going.",
+        "amount": 330000,
         "currency": "INR",
         "frequency": "one-time",
         "channels": ["grant"]
@@ -80,7 +70,7 @@
       {
         "guid": "faster-monorepo-feedback",
         "status": "active",
-        "name": "Milestone 3 — Faster pull request feedback in large monorepos",
+        "name": "Milestone 2 — Faster pull request feedback in large monorepos",
         "description": "Big open-source monorepos have the slowest CI and gain the most from running only what a change touches. Add support for Nx and Turborepo project graphs, and narrow the changes DiffCI still treats as run-everything today, such as config files, package.json edits and lockfiles. Contributors get relevant results sooner, DiffCI still runs everything when it is not sure, and every case found in a real project becomes a regression test.",
         "amount": 85000,
         "currency": "INR",
@@ -90,7 +80,7 @@
       {
         "guid": "more-languages",
         "status": "active",
-        "name": "Milestone 4 — Django, PHP and Gradle support, and fewer full runs in Go and Rust",
+        "name": "Milestone 3 — Django, PHP and Gradle support, and fewer full runs in Go and Rust",
         "description": "DiffCI already supports JavaScript/TypeScript, Vue, Go, Maven, Python (pytest) and, experimentally, Rust. This milestone adds Django, PHP (Composer with PHPUnit or Pest) and Gradle (Java and Kotlin), and closes the cases where real Go and Rust projects still fall back to the full suite. The work is split into small public issues so community contributors, including the existing Rust and Yarn area maintainers, can take part. Each language ships only after it is tested on real projects.",
         "amount": 70000,
         "currency": "INR",
@@ -100,7 +90,7 @@
       {
         "guid": "catch-breaks-before-push",
         "status": "active",
-        "name": "Milestone 5 — Catch broken changes before they reach CI",
+        "name": "Milestone 4 — Catch broken changes before they reach CI",
         "description": "DiffCI can already run the affected tests on a contributor's machine before a push. This milestone makes that check work for every supported language and in the AI coding agents contributors use, so fewer broken pull requests reach shared CI and maintainers spend less time on red builds. Publish an open study of how many past CI failures in real projects it would have caught.",
         "amount": 57500,
         "currency": "INR",
@@ -110,7 +100,7 @@
       {
         "guid": "one-step-setup",
         "status": "active",
-        "name": "Milestone 6 — One-step setup, guides and community support",
+        "name": "Milestone 5 — One-step setup, guides and community support",
         "description": "Make the free DiffCI GitHub Action easy to adopt with copy-paste setup guides, so any open-source project can try DiffCI in a few minutes, with no account and no hosted service. Include step-by-step examples for common project types, regular public progress updates, and open office hours and talks for maintainers who want help getting started.",
         "amount": 57500,
         "currency": "INR",
