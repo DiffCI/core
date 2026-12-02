@@ -32,7 +32,7 @@ function jestProject(toolFile: string, toolContent: string): Record<string, stri
   };
 }
 
-async function planForChange(files: Record<string, string>, changedPath: string, changedContent: string) {
+async function planForChanges(files: Record<string, string>, changes: Record<string, string>) {
   const root = mkdtempSync(join(tmpdir(), "diffci-tool-config-"));
   try {
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -43,8 +43,8 @@ async function planForChange(files: Record<string, string>, changedPath: string,
       writeFileSync(join(root, path), content);
     }
     git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
-    writeFileSync(join(root, changedPath), changedContent);
-    git("add", "."); git("commit", "-m", `change ${changedPath}`); const head = git("rev-parse", "HEAD");
+    for (const [path, content] of Object.entries(changes)) writeFileSync(join(root, path), content);
+    git("add", "."); git("commit", "-m", "change files"); const head = git("rev-parse", "HEAD");
     return (await analyzeCheckout({ repoPath: root, base, head })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -55,6 +55,10 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: ".nvmrc", before: "22\n", after: "24\n", reason: "Tool configuration changed: Node version" },
   { file: ".node-version", before: "22.5.0\n", after: "24.1.0\n", reason: "Tool configuration changed: Node version" },
   { file: ".npmrc", before: "save-exact=true\n", after: "save-exact=false\n", reason: "Tool configuration changed: package manager settings" },
+  { file: ".yarnrc.yml", before: "nodeLinker: node-modules\n", after: "nodeLinker: pnp\n", reason: "Tool configuration changed: package manager settings" },
+  { file: ".yarnrc", before: 'save-prefix "~"\n', after: 'save-prefix "^"\n', reason: "Tool configuration changed: package manager settings" },
+  { file: "bunfig.toml", before: "[install]\nexact = false\n", after: "[install]\nexact = true\n", reason: "Tool configuration changed: package manager settings" },
+  { file: ".pnpmfile.cjs", before: "module.exports = {};\n", after: "module.exports = { hooks: {} };\n", reason: "Tool configuration changed: package manager settings" },
   // Tool versions (issue #321): the Node, Python and Bun versions the suite runs on.
   { file: ".tool-versions", before: "nodejs 22.5.0\n", after: "nodejs 24.1.0\n", reason: "Tool configuration changed: tool versions" },
   { file: "mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
@@ -75,7 +79,7 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
 test("a change to only a Yarn editor SDK file selects no tests", async () => {
   // .yarn/sdks/ is for editors (TypeScript server, ESLint in VS Code); no install or test run loads it.
   const file = ".yarn/sdks/typescript/lib/tsserver.js";
-  const plan = await planForChange(jestProject(file, "// v1\n"), file, "// v2\n");
+  const plan = await planForChanges(jestProject(file, "// v1\n"), { [file]: "// v2\n" });
   assert.equal(plan.mode, "SELECTIVE");
   assert.deepEqual(plan.selectedTests, []);
   assert.deepEqual(plan.fallbackReasons, []);
@@ -83,7 +87,7 @@ test("a change to only a Yarn editor SDK file selects no tests", async () => {
 
 for (const { file, before, after, reason } of CASES) {
   test(`a change to only ${file} runs every test and names what the file controls`, async () => {
-    const plan = await planForChange(jestProject(file, before), file, after);
+    const plan = await planForChanges(jestProject(file, before), { [file]: after });
     assert.equal(plan.mode, "FULL");
     assert.equal(plan.safety.fallbackRequired, true);
     assert.deepEqual([...plan.selectedTests].sort(), TESTS);
@@ -98,3 +102,37 @@ for (const { file, before, after, reason } of CASES) {
     );
   });
 }
+
+for (const [file, reader, changedContent] of [
+  ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
+  [".pnpmfile.cjs", "import '../.pnpmfile.cjs';", "module.exports = { hooks: {} };\n"],
+]) {
+  test(`a resolved test reader of ${file} keeps the existing selective plan`, async () => {
+    const files = jestProject(file, "");
+    files["src/math.test.js"] = reader + "\n" + files["src/math.test.js"];
+    const plan = await planForChanges(files, { [file]: changedContent });
+    assert.equal(plan.mode, "SELECTIVE");
+    assert.deepEqual(plan.selectedTests, ["src/math.test.js"]);
+    assert.deepEqual(plan.fallbackReasons, []);
+  });
+}
+
+test("a .yarnrc.yml change runs every test even when the npm lockfile change alone narrows", async () => {
+  const files = jestProject(".yarnrc.yml", "nodeLinker: node-modules\n");
+  const manifest = { ...JSON.parse(files["package.json"]), dependencies: { "math-lib": "^1" } };
+  const lock = (version: string) => JSON.stringify({ lockfileVersion: 3, packages: {
+    "": { dependencies: manifest.dependencies, devDependencies: manifest.devDependencies },
+    "node_modules/math-lib": { version },
+    "node_modules/jest": { version: "29.7.0", dev: true },
+  } });
+  files["package.json"] = JSON.stringify(manifest);
+  files["package-lock.json"] = lock("1.0.0");
+  files["src/math.js"] = "export { add } from 'math-lib';\n";
+  const bump = { "package-lock.json": lock("1.0.1") };
+  const lockOnly = await planForChanges(files, bump);
+  assert.equal(lockOnly.mode, "SELECTIVE");
+  assert.deepEqual(lockOnly.selectedTests, ["src/math.test.js"]);
+  const combined = await planForChanges(files, { ...bump, ".yarnrc.yml": "nodeLinker: pnp\n" });
+  assert.equal(combined.mode, "FULL");
+  assert.deepEqual([...combined.selectedTests].sort(), TESTS);
+});

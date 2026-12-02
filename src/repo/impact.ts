@@ -76,6 +76,14 @@ function toolConfigurationSubject(filePath: string): string | undefined {
   return undefined;
 }
 
+// Name these settings only after reader resolution or the orphan-code check requires a full run.
+function toolConfigurationReason(filePath: string, subject?: string): string | undefined {
+  if (!subject && [".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(posix.basename(filePath))) {
+    subject = "package manager settings";
+  }
+  return subject && `Tool configuration changed: ${subject} (${filePath}); full validation required`;
+}
+
 function isConfigFile(filePath: string): boolean {
   const CONFIG_FILE_NAMES = new Set(["package.json","tsconfig.json","tsconfig.base.json","tsconfig.build.json","jsconfig.json"]);
   const base = posix.basename(filePath);
@@ -1422,13 +1430,11 @@ export class ImpactAnalyzer {
       // A tool configuration we recognise by name gets a reason that says what it controls, whether or
       // not some file happens to reference it: a reader of `.mocharc.json` cannot prove which tests
       // notice a change to the runner's settings, so this is still a full run (issue #142).
-      if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, options)
-        && toolConfigurationSubject(changedPath) === undefined) return;
-      if (covered) return;
       const subject = toolConfigurationSubject(changedPath);
-      const message = subject
-        ? `Tool configuration changed: ${subject} (${changedPath}); full validation required`
-        : `Unknown changed file: ${changedPath}`;
+      if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, options)
+        && subject === undefined) return;
+      if (covered) return;
+      const message = toolConfigurationReason(changedPath, subject) ?? `Unknown changed file: ${changedPath}`;
       evidence.push(makeEvidence("UNKNOWN_FILE", changedPath, message));
       riskSignals.push({ level: "critical", reason: "UNKNOWN_FILE", message, paths: [changedPath] });
       if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
@@ -1444,15 +1450,13 @@ export class ImpactAnalyzer {
       // tried, so a fixture no module imports is claimed here (2026-11-05: LobeHub's
       // src/spawn/__fixtures__/copilotAcp/handshake.json beside the spawn tests).
       if (this.claimFixture(changedPath, graph, affectedTests, evidence)) return;
+      const subject = toolConfigurationSubject(changedPath);
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence)
-        && toolConfigurationSubject(changedPath) === undefined) return;
+        && subject === undefined) return;
       if (covered) return;
       // `.mocharc.json` is an asset by extension; it is still a runner configuration, so it keeps the
       // reason that says so (issue #142).
-      const subject = toolConfigurationSubject(changedPath);
-      const message = subject
-        ? `Tool configuration changed: ${subject} (${changedPath}); full validation required`
-        : `Unknown changed file: ${changedPath}`;
+      const message = toolConfigurationReason(changedPath, subject) ?? `Unknown changed file: ${changedPath}`;
       evidence.push(makeEvidence("UNKNOWN_FILE", changedPath, message));
       riskSignals.push({ level: "critical", reason: "UNKNOWN_FILE", message, paths: [changedPath] });
       if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
@@ -1581,7 +1585,8 @@ export class ImpactAnalyzer {
     if ([...affectedTests.values()].some((test) => test.evidence.some((item) => item.changedFile === changedPath))) return;
     // Another rule already explained this path (a runner setup file, issue #139).
     if (fallbackReasons.some((reason) => reason.includes(changedPath))) return;
-    const message = `Code that no file imports changed: ${changedPath}; a tool may load it by name, so full validation required`;
+    const message = toolConfigurationReason(changedPath)
+      ?? `Code that no file imports changed: ${changedPath}; a tool may load it by name, so full validation required`;
     evidence.push(makeEvidence("CONFIG_GLOBAL", changedPath, message));
     riskSignals.push({ level: "critical", reason: "CONFIG_GLOBAL", message, paths: [changedPath] });
     fallbackReasons.push(message);
