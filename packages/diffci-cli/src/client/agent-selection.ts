@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { observe } from "./observe.js";
-import { plannedChecks } from "./gate-checks.js";
+import { globalGateRiskSignals, plannedChecks } from "./gate-checks.js";
 import { canHandOffNox } from "./python-session-files.js";
 import { hookCommand } from "./hook.js";
 import { detectPackageManager } from "./install.js";
@@ -62,7 +62,9 @@ export async function agentSelection(repoInput: string) {
     }
   }
   const ready = unchanged && (!before.changed || Boolean(command));
-  const planned = ready && before.changed ? plannedChecks(repoPath, { baseSha: before.baseSha, headSha: before.commitSha }) : [];
+  const planned = ready && before.changed
+    ? plannedChecks(repoPath, { baseSha: before.baseSha, headSha: before.commitSha }, { globalRiskSignals: globalGateRiskSignals(result?.riskSignals) })
+    : [];
   for (const check of planned) {
     if (check.decision !== "SKIP" && check.command.startsWith("nox -s ") && !canHandOffNox(repoPath)) {
       check.decision = "SKIP";

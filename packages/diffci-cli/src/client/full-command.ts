@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { readRepositoryConfig } from "@diffci.com/core/repo/repo-config";
 import { analyzeRepository } from "@diffci.com/core/repo/analyzer";
 import { commandSpecToString, planSelectiveTestCommands } from "@diffci.com/core/planner/test-command";
+import { matchesGlob } from "@diffci.com/core/repo/test-discovery";
 import { parse } from "yaml";
 import { batchCommand } from "./command-batches.js";
 
@@ -159,6 +160,105 @@ export function inferComparableSelectedCommand(repoPath: string, proposed: strin
   return { command: phases.join(" && "), reason: "Selected Vitest files with all declared test phases preserved" };
 }
 
+/** Flags that can safely precede the file operands of a direct node:test command. A script outside this
+ * small grammar stays out of automatic command reconstruction: its shell semantics may be significant. */
+const NODE_TEST_VALUE_FLAGS = new Set([
+  "--conditions", "--import", "--loader", "--require", "--test-concurrency", "--test-isolation",
+  "--test-name-pattern", "--test-reporter", "--test-reporter-destination", "--test-timeout",
+]);
+const NODE_TEST_BOOLEAN_FLAGS = new Set(["--enable-source-maps", "--experimental-test-coverage", "--test-only"]);
+const SAFE_DECLARED_PREFIX_TOKEN = /^[\w./:@=,+%-]+$/;
+
+interface DeclaredNodeTestRunner {
+  script: string;
+  /** `npx --no-install` plus the runner and every declared flag, before its test path operands. */
+  prefix: string;
+  patterns: string[];
+}
+
+/** Split only simple quoted words. Shell operators, escaping and expansion are refused before this runs. */
+function commandWords(command: string): string[] | undefined {
+  if (/[;&|`$<>()\\]/.test(command)) return undefined;
+  const words: string[] = [];
+  const pattern = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let end = 0;
+  for (const match of command.matchAll(pattern)) {
+    if (!/^\s*$/.test(command.slice(end, match.index))) return undefined;
+    const token = match[1] ?? match[2] ?? match[3];
+    if (token === undefined || (match[3] !== undefined && /["']/.test(match[3]))) return undefined;
+    words.push(token);
+    end = (match.index ?? 0) + match[0].length;
+  }
+  return words.length > 0 && /^\s*$/.test(command.slice(end)) ? words : undefined;
+}
+
+/** The direct runner in one simple package script, or undefined when the script carries shell semantics
+ * or options we cannot safely distinguish from test-path operands. */
+function declaredNodeTestRunner(script: string, command: string): DeclaredNodeTestRunner | undefined {
+  const words = commandWords(command);
+  if (!words) return undefined;
+  let index = 0;
+  if (words[index] === "npx") {
+    if (words[index + 1] !== "--no-install") return undefined;
+    index += 2;
+  }
+  const runner = words[index];
+  if (runner !== "node" && runner !== "tsx") return undefined;
+  const prefix = [runner];
+  index += 1;
+  let test = false;
+  const patterns: string[] = [];
+  for (; index < words.length; index += 1) {
+    const word = words[index]!;
+    if (word.startsWith("-") && patterns.length === 0) {
+      const equals = word.indexOf("=");
+      const flag = equals === -1 ? word : word.slice(0, equals);
+      if (flag === "--test") {
+        if (word !== "--test" || test) return undefined;
+        test = true;
+        prefix.push(word);
+        continue;
+      }
+      if (NODE_TEST_BOOLEAN_FLAGS.has(flag)) {
+        if (equals !== -1 || !SAFE_DECLARED_PREFIX_TOKEN.test(word)) return undefined;
+        prefix.push(word);
+        continue;
+      }
+      if (!NODE_TEST_VALUE_FLAGS.has(flag) || !SAFE_DECLARED_PREFIX_TOKEN.test(word)) return undefined;
+      prefix.push(word);
+      if (equals === -1) {
+        const value = words[++index];
+        if (value === undefined || value.startsWith("-") || !SAFE_DECLARED_PREFIX_TOKEN.test(value)) return undefined;
+        prefix.push(value);
+      }
+      continue;
+    }
+    // Paths may be globs but must come after --test. They are never copied into the rebuilt command.
+    if (!test || /[;&|`$<>()\\]/.test(word)) return undefined;
+    patterns.push(word);
+  }
+  if (!test || patterns.length === 0) return undefined;
+  // `tsx` needs the repository-local bin that npm scripts put on PATH; a declared `node` runner is
+  // already an executable and must not be transformed into `npx node`.
+  const executable = runner === "tsx" ? `npx --no-install ${prefix.join(" ")}` : prefix.join(" ");
+  return { script, prefix: executable, patterns };
+}
+
+/**
+ * A repository can split a specialized native/integration cohort into `test:*`. If that script is one
+ * understood node:test invocation and its globs cover every selected file, it is stronger evidence than
+ * the general `test` script: retain its loader, preload and concurrency settings. Ambiguous declarations
+ * deliberately fall back to the existing general-loader inference.
+ */
+function matchingDeclaredNodeTestRunner(scripts: Readonly<Record<string, unknown>>, selectedTests: readonly string[]): DeclaredNodeTestRunner | undefined {
+  const matches = Object.entries(scripts).flatMap(([name, value]) => {
+    if (typeof value !== "string" || (name !== "test" && !name.startsWith("test:"))) return [];
+    const runner = declaredNodeTestRunner(name, value);
+    return runner && selectedTests.every((path) => runner.patterns.some((pattern) => matchesGlob(path, pattern))) ? [runner] : [];
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /** Preserve the repository's TypeScript test loader for selected node:test files. */
 export function inferSelectedCommand(repoPath: string, proposed: string, selectedTests: readonly string[]): FullCommandDecision {
   if (!/^node --test(?:\s|$)/.test(proposed) || !selectedTests.some(path => /\.(?:ts|tsx|mts|cts)$/.test(path))) {
@@ -166,9 +266,17 @@ export function inferSelectedCommand(repoPath: string, proposed: string, selecte
   }
   const packagePath = join(repoPath, "package.json");
   if (!existsSync(packagePath)) return { reason: "TypeScript tests require a declared test loader" };
-  let script: unknown;
-  try { script = JSON.parse(readFileSync(packagePath, "utf8")).scripts?.test; }
+  let scripts: Record<string, unknown>;
+  try { scripts = JSON.parse(readFileSync(packagePath, "utf8")).scripts ?? {}; }
   catch { return { reason: "package.json could not be read" }; }
+  const matching = matchingDeclaredNodeTestRunner(scripts, selectedTests);
+  if (matching) {
+    return {
+      command: `${matching.prefix} ${selectedTests.join(" ")}`,
+      reason: `TypeScript node:test runner from matching package.json ${matching.script} script`,
+    };
+  }
+  const script = scripts.test;
   if (typeof script !== "string") return { reason: "TypeScript tests require a declared test script" };
   const runners = [...script.matchAll(/\btsx(?:\s+--conditions\s+[\w,-]+)?\s+--test\b/g)];
   if (runners.length !== 1) return { reason: "Cannot identify one TypeScript node:test runner in the test script" };

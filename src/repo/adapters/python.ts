@@ -19,10 +19,12 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * every `conftest.py` from its directory up to the root, which pytest loads before it, and on every
  * plugin module that `addopts` loads with `-p`.
  *
- * Full validation instead, as global blockers: no Python interpreter, a file that does not parse, an
- * `importlib.import_module` / `__import__` / `pytest_plugins` entry whose name is computed, a first-party
- * module that cannot be resolved, and pytest configuration this reader cannot follow. Ruff's or Tach's
- * import maps could replace the `ast` script later; neither is needed for correctness.
+ * A computed `importlib.import_module` / `__import__` / `pytest_plugins` entry has no static edge, so it
+ * is recorded for the shared computed-import selector: every test that reaches it runs on code changes,
+ * while an unreachable benchmark or helper does not block the repository. Full validation remains for no
+ * Python interpreter, a file that does not parse, a first-party module that cannot be resolved, and pytest
+ * configuration this reader cannot follow. Ruff's or Tach's import maps could replace the `ast` script
+ * later; neither is needed for correctness.
  */
 
 const PARSE_SCRIPT = String.raw`
@@ -307,7 +309,7 @@ export function isPytestFile(path: string, settings: PytestSettings): boolean {
 /**
  * Turns the `ast` imports into repository edges. Pure, so it is tested without an interpreter.
  */
-export function resolvePythonGraph(files: readonly string[], parsed: Record<string, PythonFileImports>, settings: PytestSettings, tests: ReadonlySet<string>): { edges: Array<{ from: string; to: string }>; blockers: string[] } {
+export function resolvePythonGraph(files: readonly string[], parsed: Record<string, PythonFileImports>, settings: PytestSettings, tests: ReadonlySet<string>): { edges: Array<{ from: string; to: string }>; blockers: string[]; computedImportPaths: string[] } {
   const known = new Set(files);
   const edges: Array<{ from: string; to: string }> = [];
   const seen = new Set<string>();
@@ -318,6 +320,7 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     edges.push({ from, to });
   };
   const blockers: string[] = [];
+  const computedImportPaths: string[] = [];
   const roots = [...new Set(["", "src", ...settings.pythonpath.map((path) => path.replace(/^\.\//, "").replace(/\/$/, "").replace(/^\.$/, ""))])];
   const firstParty = new Set<string>();
   for (const file of files) {
@@ -355,7 +358,10 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   for (const file of files) {
     const entry = parsed[file];
     if (!entry || entry.error) { blockers.push(`Python file could not be parsed (${entry?.error ?? "no result"}): ${file}`); continue; }
-    if (entry.dynamic) blockers.push(`Python computed import in ${file}; full validation required`);
+    // A computed import can only affect a test that reaches this file. Hand it to the shared
+    // computed-import rule, which selects those runners for every code change. Making it an adapter
+    // blocker instead turned an unused Prefect benchmark into a repository-wide pytest fallback (#382).
+    if (entry.dynamic) computedImportPaths.push(file);
     const dir = posix.dirname(file) === "." ? "" : posix.dirname(file);
     const basedir = basedirOf(dir);
     const fileRoots = basedir === undefined || roots.includes(basedir) ? roots : [...roots, basedir];
@@ -401,7 +407,7 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       }
     }
   }
-  return { edges, blockers };
+  return { edges, blockers, computedImportPaths };
 }
 
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
@@ -418,6 +424,7 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   result.testFiles.push(...tests);
   for (const test of tests) result.testPackages[test] = ".";
   result.edges.push(...graph.edges.map((edge) => ({ ...edge, kind: "import" as const })));
+  result.computedImportPaths = graph.computedImportPaths;
   result.blockers.push(...graph.blockers);
   if (!files.length) result.blockers.push("Python analysis found no Python files");
   return result;

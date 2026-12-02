@@ -34,9 +34,54 @@ function fixture(checkFails: string, head: number, checkSource = `import { a } f
   return { repo, base, head: git(repo, "rev-parse", "HEAD") };
 }
 
+/** A formatter is clean by itself, but an earlier type check leaves an ignored artifact that changes it. */
+function orderSensitiveFixture() {
+  const repo = mkdtempSync(join(tmpdir(), "diffci-verify-check-order-"));
+  git(repo, "init", "-q");
+  git(repo, "config", "user.email", "test@diffci.local");
+  git(repo, "config", "user.name", "DiffCI test");
+  for (const dir of ["src", "test", "scripts"]) mkdirSync(join(repo, dir));
+  writeFileSync(join(repo, ".gitignore"), ".check-artifact\n");
+  writeFileSync(join(repo, "package.json"), JSON.stringify({
+    name: "fixture", private: true, type: "module",
+    scripts: {
+      typecheck: "node scripts/typecheck.js",
+      lint: "node scripts/lint.js",
+      "format:check": "node scripts/format.js",
+      test: "node --test test/a.test.js",
+    },
+  }));
+  writeFileSync(join(repo, "tsconfig.json"), JSON.stringify({ compilerOptions: { allowJs: true, noEmit: true, module: "esnext", target: "es2022" }, include: ["src", "test"] }));
+  writeFileSync(join(repo, "src", "a.js"), "export const a = 1;\n");
+  writeFileSync(join(repo, "scripts", "typecheck.js"), "import { readFileSync, writeFileSync } from 'node:fs';\nreadFileSync('src/a.js');\nwriteFileSync('.check-artifact', 'generated');\n");
+  writeFileSync(join(repo, "scripts", "lint.js"), "import { readFileSync } from 'node:fs';\nreadFileSync('src/a.js');\n");
+  writeFileSync(join(repo, "scripts", "format.js"), "import { existsSync, readFileSync } from 'node:fs';\nreadFileSync('src/a.js');\nif (existsSync('.check-artifact')) process.exit(1);\n");
+  writeFileSync(join(repo, "test", "a.test.js"), "import { test } from 'node:test';\ntest('passes', () => {});\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "base");
+  const base = git(repo, "rev-parse", "HEAD");
+  writeFileSync(join(repo, "src", "a.js"), "export const a = 2;\n");
+  git(repo, "commit", "-q", "-am", "change");
+  return { repo, base, head: git(repo, "rev-parse", "HEAD") };
+}
+
 function verify(repo: string, base: string, head: string, baselineOnFailure: boolean) {
   return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, baseOverride: base, headOverride: head, baselineOnFailure });
 }
+
+test("runs format checks before artifact-producing checks so baseline comparison stays like-for-like (#379)", async () => {
+  const { repo, base, head } = orderSensitiveFixture();
+  try {
+    const report = await verify(repo, base, head, true);
+    assert.equal(report.verification, "passed", report.reason);
+    assert.deepEqual(report.checks?.map((check) => [check.id, check.status]), [
+      ["format:check", "passed"],
+      ["lint", "passed"],
+      ["typecheck", "passed"],
+    ]);
+    assert.equal(report.checks?.some((check) => check.baseline?.status === "introduced"), false);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
 
 test("a base-tree preparation that exhausts the deadline does not launch the rerun command", () => {
   const { repo, base, head } = fixture("false", 4);

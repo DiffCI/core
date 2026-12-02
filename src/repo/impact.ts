@@ -924,8 +924,18 @@ export class ImpactAnalyzer {
     // delta-independent confidence to THIS delta's changed files - see refineConfidenceForDelta()'s doc
     // comment in graph.ts for the full reasoning and what is (and is deliberately NOT) narrowed.
     // A blocker confined to package directories names itself only when this delta reaches one of them.
-    for (const blocker of relevantScopedAdapterBlockers(graphResult, changedPaths)) {
+    const reachedScopedBlockers = relevantScopedAdapterBlockers(graphResult, changedPaths);
+    for (const blocker of reachedScopedBlockers) {
       if (!fallbackReasons.includes(blocker.reason)) fallbackReasons.push(blocker.reason);
+    }
+    if (reachedScopedBlockers.length) {
+      const paths = [...new Set(reachedScopedBlockers.flatMap((blocker) => blocker.directories))].sort();
+      riskSignals.push({
+        level: "critical",
+        reason: "SCOPED_ADAPTER_BLOCKER",
+        message: `Reached confined relationship${reachedScopedBlockers.length === 1 ? "" : "s"}: ${reachedScopedBlockers.map((blocker) => blocker.reason).join("; ")}`,
+        paths,
+      });
     }
     const effectiveGraphConfidence = refineConfidenceForDelta(graphResult, changedPaths);
 
@@ -1765,6 +1775,13 @@ export class ImpactAnalyzer {
     for (const code of resolution.code) {
       if (!affectedSources.has(code)) affectedSources.set(code, []);
       affectedSources.get(code)!.push(makeEvidence("FILE_REFERENCE", changedPath, `${code} reads ${changedPath}`, code));
+      // A Next route can read an asset directly from disk (for example, a public llms.txt served by a
+      // dynamic route). It has no graph dependent to carry the entry-point relationship, so record the
+      // reader itself before following its dependents. Route-visit selection can then retain the specs
+      // that exercise that route.
+      if (isEntryPoint(profile, code) || classifyNextEntryPoint(code, this.layout)) {
+        this.addAffectedEntryPoint(code, profile, affectedEntryPoints, "FILE_REFERENCE", changedPath, evidence);
+      }
       const codeDependents = graph.transitiveDependentsOf(code);
       const testDependents = this.testDependents(graph, code, codeDependents);
       for (const dependent of codeDependents) {

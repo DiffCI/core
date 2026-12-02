@@ -18,7 +18,7 @@ export interface PlannedCheck {
   command: string;
   reason: string;
   /** Whether the package's own check/validate gate reaches this check, or only a CI workflow does. */
-  origin?: "package-gate" | "workflow-only" | "ci-config";
+  origin?: "package-gate" | "workspace-gate" | "workflow-only" | "ci-config";
   /** A non-shell CI reference resolver check (#361). */
   ciUses?: ChangedUsesReference[];
 }
@@ -31,10 +31,58 @@ export interface CheckResult extends PlannedCheck {
   baseline?: CheckBaseline;
 }
 
+/** Options that affect how a known commit range's gate leaves are planned. */
+export interface PlannedChecksOptions {
+  /** Scripts the caller's workflow adds to the repository gate. */
+  extraRoots?: readonly string[];
+  /** Risk reasons the caller has classified as global to the gate. These make every discovered gate
+   * leaf run as written instead of being narrowed or skipped. */
+  globalRiskSignals?: readonly string[];
+}
+
+/** Analyzer reasons whose scope includes every gate check and workflow job. A narrowed dependency update
+ * is selective for tests, but remains global for checks and jobs. */
+const GLOBAL_GATE_RISK_REASONS = new Set([
+  "CONFIG_GLOBAL",
+  "WORKFLOW_GLOBAL",
+  "DEPENDENCY_MANIFEST",
+  "LOCKFILE_GLOBAL",
+  "INFRASTRUCTURE_GLOBAL",
+  "DATABASE_GLOBAL",
+]);
+
+/** Carries global analyzer signals across the CLI boundary. Critical signals already require full
+ * validation, and must not leave a narrowed check or job behind either. */
+export function globalGateRiskSignals(signals: readonly { reason: string; level?: string }[] | undefined): string[] {
+  return [...new Set((signals ?? []).filter((signal) => GLOBAL_GATE_RISK_REASONS.has(signal.reason) || signal.level === "critical").map((signal) => signal.reason))];
+}
+
 /** The commits a change runs between; without one every check runs as written. */
 export interface CheckChange {
   baseSha: string;
   headSha: string;
+}
+
+/** Older bundled Core releases leave delegated conventional scripts as `script`/`unknown`. */
+function executionKind(check: { id: string; script: string; command: string; kind: GateCheckKind }): GateCheckKind {
+  const invokedScript = /^(?:npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?([\w:.-]+)$/.exec(check.command.trim())?.[1] ?? "";
+  const name = `${check.id} ${check.script} ${invokedScript}`;
+  if (/(?:^|\s)(?:format:check|prettier:check|fmt:check)(?:\s|$)/i.test(name)
+    || /(?:^|[\s/])(?:prettier|oxfmt)\b.*--(?:check|list-different)\b/i.test(check.command)) return "format";
+  if (/(?:^|\s)lint(?::[\w.-]+)?(?:\s|$)/i.test(name)) return "lint";
+  if (/(?:^|\s)(?:typecheck|type-check|types|tsc)(?::[\w.-]+)?(?:\s|$)/i.test(name)) return "typecheck";
+  return check.kind;
+}
+
+/**
+ * CI generally gives formatter/linter jobs a clean checkout of their own. Run equivalent read-only
+ * checks first locally, before type/build-style checks that can leave ignored artifacts behind. This
+ * preserves order within a class while preventing an earlier check from turning a later formatter
+ * failure into a false introduced regression (#379).
+ */
+function ciLikeCheckOrder<T extends { kind: GateCheckKind }>(checks: readonly T[]): T[] {
+  const priority: Record<GateCheckKind, number> = { format: 0, lint: 1, typecheck: 2, script: 3, unknown: 3 };
+  return checks.map((check, index) => ({ check, index })).sort((a, b) => priority[a.check.kind] - priority[b.check.kind] || a.index - b.index).map(({ check }) => check);
 }
 
 function workflowFiles(repoPath: string): WorkflowFile[] {
@@ -70,6 +118,45 @@ function packageManager(repoPath: string, declared: unknown): string {
   if (existsSync(join(repoPath, "yarn.lock"))) return "yarn";
   if (existsSync(join(repoPath, "bun.lock")) || existsSync(join(repoPath, "bun.lockb"))) return "bun";
   return "npm";
+}
+
+const SAFE_WORKSPACE_PATH = /^[\w./@+-]+$/;
+
+function workspaceCommand(manager: string, directory: string, script: string): string {
+  if (manager === "pnpm") return `pnpm --dir ${directory} run ${script}`;
+  if (manager === "yarn") return `yarn --cwd ${directory} run ${script}`;
+  if (manager === "bun") return `bun --cwd ${directory} run ${script}`;
+  return `npm --prefix ${directory} run ${script}`;
+}
+
+/** A dependency update in a lockfile-free workspace can be safely selective for tests while still changing
+ * the package-local lint plugin. Root gate discovery only reads root scripts, so carry that package's
+ * non-mutating conventional lint script into the gate when its manifest changed under a global signal. */
+function workspaceLintChecks(
+  repoPath: string,
+  changes: readonly ChangedPath[],
+  manager: string,
+  globalRiskSignals: readonly string[],
+): PlannedCheck[] {
+  const reason = `global risk signal${globalRiskSignals.length === 1 ? "" : "s"} ${globalRiskSignals.join(", ")}: runs the whole workspace lint check`;
+  const directories = [...new Set(changes
+    .filter(({ path, status }) => status !== "deleted" && path.endsWith("/package.json") && !path.split("/").includes("node_modules"))
+    .map(({ path }) => path.slice(0, -"/package.json".length)))]
+    .filter((directory) => SAFE_WORKSPACE_PATH.test(directory));
+  return directories.flatMap((directory) => {
+    let pkg: { scripts?: unknown };
+    try { pkg = JSON.parse(readRepositoryFile(repoPath, `${directory}/package.json`) ?? ""); }
+    catch { return []; }
+    if (!pkg.scripts || typeof pkg.scripts !== "object") return [];
+    const scripts = Object.fromEntries(Object.entries(pkg.scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    // Reuse Core's mutating-script guard. Requiring a whole `lint` leaf avoids reconstructing a compound
+    // workspace command whose relative paths would need a package-specific working directory.
+    const lint = discoverGateChecks(scripts).checks.find((check) => check.id === "lint" && check.runsScript && check.kind === "lint");
+    return lint ? [{
+      id: `${directory}:lint`, kind: "lint" as const, decision: "RUN" as const,
+      command: workspaceCommand(manager, directory, "lint"), reason, origin: "workspace-gate" as const,
+    }] : [];
+  });
 }
 
 function git(repoPath: string, args: string[]): string {
@@ -110,16 +197,17 @@ function treesHaveNoLinks(repoPath: string, change: CheckChange): boolean {
  * The checks the repository's gate runs besides its tests (2026-10-29, docs/design/pipeline-impact.md).
  * Agents ran the tests DiffCI selected and then failed `npm run check` after push; these are the rest of
  * the gate. With a change, per-file lint and format checks are narrowed to its files or skipped
- * (check-narrowing.ts); if the change cannot be read, every check runs. No package.json, or one that
- * cannot be read, has no package checks. Python checks that CI workflows run follow them (pythonChecks).
+ * (check-narrowing.ts); if the change cannot be read, every check runs. No root package.json, or one that
+ * cannot be read, has no package checks; a changed workspace manifest can add its own safe lint check under
+ * a global risk signal. Python checks that CI workflows run follow them (pythonChecks).
  * `extraRoots` replaces the scripts CI workflows add to the gate, for a caller
  * that knows exactly which scripts its build runs (`diffci gate --script`); it also leaves Python checks out.
  */
-export function plannedChecks(repoPath: string, change?: CheckChange, options: { extraRoots?: readonly string[] } = {}): PlannedCheck[] {
+export function plannedChecks(repoPath: string, change?: CheckChange, options: PlannedChecksOptions = {}): PlannedCheck[] {
   const checks = packageChecks(repoPath, change, options);
   const ciChecks = ciConfigChecks(repoPath, change);
   // `extraRoots` names exactly the scripts the caller's build runs; workflow-read Python checks would add others.
-  return options.extraRoots ? [...checks, ...ciChecks] : [...checks, ...ciChecks, ...pythonChecks(repoPath, change)];
+  return options.extraRoots ? [...checks, ...ciChecks] : [...checks, ...ciChecks, ...pythonChecks(repoPath, change, options.globalRiskSignals)];
 }
 
 /** Static CI checks are gated on an actual range and optional local tool availability. */
@@ -135,14 +223,15 @@ function ciConfigChecks(repoPath: string, change: CheckChange | undefined): Plan
   }));
 }
 
-function packageChecks(repoPath: string, change: CheckChange | undefined, options: { extraRoots?: readonly string[] }): PlannedCheck[] {
+function packageChecks(repoPath: string, change: CheckChange | undefined, options: PlannedChecksOptions): PlannedCheck[] {
   const path = join(repoPath, "package.json");
   if (!existsSync(path)) return [];
-  let pkg: { scripts?: unknown; packageManager?: unknown };
+  let pkg: { scripts?: unknown; packageManager?: unknown; workspaces?: unknown };
   try { pkg = JSON.parse(readFileSync(path, "utf8")); }
   catch { return []; }
-  if (!pkg.scripts || typeof pkg.scripts !== "object") return [];
-  const scripts = Object.fromEntries(Object.entries(pkg.scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  const scripts = pkg.scripts && typeof pkg.scripts === "object"
+    ? Object.fromEntries(Object.entries(pkg.scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string"))
+    : {};
   const manager = packageManager(repoPath, pkg.packageManager);
   const lifecycleHooks = manager !== "pnpm";
   const workflowScripts = options.extraRoots ?? workflowGateScripts(workflowTexts(repoPath), scripts);
@@ -151,14 +240,27 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
   const packageGate = discoverGateChecks(scripts, { lifecycleHooks });
   const packageGateIds = new Set(packageGate.checks.map((check) => check.id));
   let { checks } = workflowScripts.length ? discoverGateChecks(scripts, { lifecycleHooks, workflowScripts }) : packageGate;
+  const globalRiskSignals = [...new Set(options.globalRiskSignals ?? [])];
+  let changes: ChangedPath[] | undefined;
   if (change) {
     try {
-      const changes = changedPaths(repoPath, change);
+      changes = changedPaths(repoPath, change);
       const files = git(repoPath, ["ls-files", "-z"]).split("\0").filter(Boolean);
-      checks = narrowGateChecks(checks, { scripts, changes, files, lifecycleHooks, read: (file) => readRepositoryFile(repoPath, file) });
+      // The published CLI can run against an older bundled Core. Let new Core receive the signal, then
+      // enforce it below as well so an older narrowGateChecks implementation cannot drop it.
+      const narrow: (found: typeof checks, input: Parameters<typeof narrowGateChecks>[1] & { globalRiskSignals?: readonly string[] }) => typeof checks = narrowGateChecks;
+      checks = narrow(checks, {
+        scripts, changes, files, lifecycleHooks, read: (file) => readRepositoryFile(repoPath, file),
+        ...(globalRiskSignals.length ? { globalRiskSignals } : {}),
+      });
     } catch { /* The change could not be read: every check runs as discovered. */ }
   }
-  return checks.map((check) => ({
+  if (globalRiskSignals.length) {
+    const reason = `global risk signal${globalRiskSignals.length === 1 ? "" : "s"} ${globalRiskSignals.join(", ")}: runs the whole check`;
+    checks = checks.map((check) => ({ ...check, decision: "RUN", reason }));
+  }
+  checks = checks.map((check) => ({ ...check, kind: executionKind(check) }));
+  const rootChecks: PlannedCheck[] = checks.map((check) => ({
     id: check.id,
     kind: check.kind,
     decision: check.decision,
@@ -168,6 +270,10 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
     reason: check.reason,
     origin: packageGateIds.has(check.id) ? "package-gate" : "workflow-only",
   }));
+  const workspaceChecks = changes && globalRiskSignals.length && (pkg.workspaces !== undefined || existsSync(join(repoPath, "pnpm-workspace.yaml")))
+    ? workspaceLintChecks(repoPath, changes, manager, globalRiskSignals)
+    : [];
+  return ciLikeCheckOrder([...rootChecks, ...workspaceChecks]);
 }
 
 /**
@@ -175,7 +281,7 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
  * change, Python-only checks are skipped when no Python file or configuration changed. A check whose
  * program is not installed here is skipped with that reason rather than failed: CI still runs it.
  */
-function pythonChecks(repoPath: string, change: CheckChange | undefined): PlannedCheck[] {
+function pythonChecks(repoPath: string, change: CheckChange | undefined, globalRiskSignals?: readonly string[]): PlannedCheck[] {
   const read = (file: string) => readRepositoryFile(repoPath, file);
   // The released Core pin ignores the extra setup reader and retains its own session rules.
   const discover: (files: WorkflowFile[], readFile: typeof read, readSession: typeof read,
@@ -184,7 +290,7 @@ function pythonChecks(repoPath: string, change: CheckChange | undefined): Planne
   const files = workflowFiles(repoPath).map((file) => ({ ...file, canDeclareSessions: regularWorkflow(repoPath, file.path) }));
   let checks = discover(files, read, (file) => readPythonSessionFile(repoPath, file), pythonSetupInputReader(repoPath));
   if (checks.length === 0) return [];
-  if (change) {
+  if (change && !globalRiskSignals?.length) {
     // Older Core releases accept only the first two arguments and discover no sessions.
     const narrow: (found: typeof checks, changes: ChangedPath[], regular: () => boolean) => typeof checks = narrowPythonChecks;
     let regular: boolean | undefined;

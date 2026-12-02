@@ -550,6 +550,51 @@ describe("bundler import-query suffixes (2026-08-23, deepseek-harness Phase 5)",
     assert.strictEqual(result.confidence, "UNSAFE");
   });
 
+  it("keeps an absent explicit JSON import as a generated asset instead of an unknown module (#380)", async () => {
+    const result = await buildFixture({
+      "src/icons.ts": "import names from './data/icon-names.json' with { type: 'json' };\nexport const iconNames = names;\n",
+      "src/icons.test.ts": "import { iconNames } from './icons';\nexport const testNames = iconNames;\n",
+    });
+
+    // A clean checkout can lack an output that its build generates. The explicit JSON attribute proves
+    // it is data, so it must not make an otherwise precise source selection unsafe.
+    assert.deepEqual(nodePaths(result, "src/icons.ts").dependencies(), ["src/data/icon-names.json"]);
+    assert.deepEqual(result.unresolved, []);
+    assert.equal(result.confidence, "COMPLETE");
+
+    const impact = new ImpactAnalyzer().analyze({
+      baseSha: "base", headSha: "head", files: [{ path: "src/icons.ts", changeType: "modified" }], directories: [],
+      summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+      analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+    }, result, result.profile);
+    assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("\n"));
+    assert.deepEqual(impact.affectedTests.map((test) => test.path), ["src/icons.test.ts"]);
+  });
+
+  it("names a reached confined relationship in fallback reasons and risk signals (#380)", async () => {
+    const result = await buildFixture({
+      "src/main.ts": "export const value = 1;\n",
+      "src/main.test.ts": "import { value } from './main';\nexport const testValue = value;\n",
+    });
+    const reason = "Workspace package @example/generated is imported by 1 file but DiffCI cannot map the import to its source files";
+    const graph = {
+      ...result,
+      confidence: "UNSAFE" as const,
+      confidenceWithoutScopedBlockers: "COMPLETE" as const,
+      scopedAdapterBlockers: [{ reason, directories: ["src"] }],
+    };
+    const impact = new ImpactAnalyzer().analyze({
+      baseSha: "base", headSha: "head", files: [{ path: "src/main.ts", changeType: "modified" }], directories: [],
+      summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+      analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+    }, graph, graph.profile);
+
+    assert.ok(impact.fallbackReasons.includes(reason), impact.fallbackReasons.join("\n"));
+    assert.deepEqual(impact.riskSignals.find((signal) => signal.reason === "SCOPED_ADAPTER_BLOCKER"), {
+      level: "critical", reason: "SCOPED_ADAPTER_BLOCKER", message: `Reached confined relationship: ${reason}`, paths: ["src"],
+    });
+  });
+
   it("a leading `#` subpath import is never truncated", async () => {
     const result = await buildFixture({
       "src/main.ts": "import { x } from '#internal/x';\nexport const y = x;\n",

@@ -4,9 +4,10 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
-import { createTestFileMatcher, DEFAULT_TEST_PATTERNS, discoverTestRunnerConfigs, extractIncludeGlobs, matchesGlob, testFamilyOfPath } from "../../src/repo/test-discovery.js";
+import { createTestFileMatcher, DEFAULT_TEST_PATTERNS, discoverTestRunnerConfigs, extractIncludeGlobs, matchesGlob, testDiscoveryErrors, testFamilyOfPath } from "../../src/repo/test-discovery.js";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { planSelectiveTestCommands } from "../../src/planner/test-command.js";
 
 function tmpRepo(): string { return mkdtempSync(join(tmpdir(), "diffci-test-discovery-")); }
 function write(root: string, rel: string, content: string): void { mkdirSync(join(root, rel, ".."), { recursive: true }); writeFileSync(join(root, rel), content); }
@@ -119,6 +120,151 @@ describe("discoverTestRunnerConfigs on a real directory", () => {
       assert.deepStrictEqual(d.patterns, [...DEFAULT_TEST_PATTERNS]);
       assert.deepStrictEqual(discoverTestRunnerConfigs(join(root, "missing")).patterns, [...DEFAULT_TEST_PATTERNS]);
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("reads literal local helper projects through test.dir and keeps matching project roots local", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vitest.config.ts", `
+import * as path from "node:path";
+import { mergeConfig, type ViteUserConfig } from "vitest/config";
+const exclude = ["**/node_modules/**", ...(process.env.CI ? ["**/integration/**"] : [])];
+const project = (
+  name: string,
+  directory: string,
+  include: boolean = true,
+  config: ViteUserConfig = {}
+) => {
+  if (!include) {
+    return [];
+  }
+  const merged = mergeConfig({
+    test: {
+      name,
+      dir: path.join(import.meta.dirname, directory),
+    },
+  }, config);
+  merged.test!.include ??= ["test/**/*.test.{ts,tsx}"];
+  merged.test!.exclude ??= [...exclude];
+  return [merged];
+};
+export default {
+  test: {
+    projects: [
+      ...project("alpha", "packages/alpha"),
+      ...project("native", "packages/native", true, { root: "packages/native" }),
+      ...project("disabled", "packages/disabled", false),
+    ],
+  },
+};
+`);
+      const config = discoverTestRunnerConfigs(root).configs[0]!;
+      assert.equal(config.discoveryError, undefined);
+      assert.deepStrictEqual(config.projects?.map(project => [project.name, project.includes]), [
+        ["alpha", ["packages/alpha/test/**/*.test.{ts,tsx}"]],
+        ["native", ["packages/native/test/**/*.test.{ts,tsx}"]],
+      ]);
+      assert.deepStrictEqual(config.includes, ["packages/alpha/test/**/*.test.{ts,tsx}", "packages/native/test/**/*.test.{ts,tsx}"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("constructs a narrowed Vitest project command for a test.dir helper project", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ name: "helpers", scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" } }));
+      write(root, "vitest.config.ts", `
+import { mergeConfig } from "vitest/config";
+const project = (name: string, directory: string, include = true, config: object = {}) => {
+  if (!include) return [];
+  const merged = mergeConfig({ test: { name, dir: directory } }, config);
+  merged.test.include ??= ["test/**/*.test.ts"];
+  return [merged];
+};
+export default { test: { projects: [...project("alpha", "packages/alpha")] } };
+`);
+      write(root, "packages/alpha/test/value.test.ts", "export const value = 1;\n");
+      const profile = analyzeRepository({ repoPath: root });
+      const selected = "packages/alpha/test/value.test.ts";
+      assert.ok(profile.testFilePaths.includes(selected), JSON.stringify(profile.testFilePaths));
+      const plan = planSelectiveTestCommands(profile, [selected]);
+      assert.equal(plan.refusalReason, undefined);
+      assert.equal(plan.commands.length, 1);
+      assert.ok(plan.commands[0]!.args.includes("--project"));
+      assert.ok(plan.commands[0]!.args.includes("alpha"));
+      assert.ok(plan.commands[0]!.args.includes(selected));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("confines an unreadable local helper branch to its literal project directory", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vitest.config.ts", `
+import { mergeConfig } from "vitest/config";
+const project = (name: string, directory: string, include = true, config: object = {}) => {
+  if (!include) return [];
+  const merged = mergeConfig({ test: { name, dir: directory } }, config);
+  merged.test.include ??= ["test/**/*.test.ts"];
+  return [merged];
+};
+export default { test: { projects: [
+  ...project("alpha", "packages/alpha"),
+  ...project("dynamic", "packages/dynamic", process.env.CI === "true"),
+] } };
+`);
+      const config = discoverTestRunnerConfigs(root).configs[0]!;
+      assert.equal(config.discoveryError, undefined);
+      assert.deepStrictEqual(config.projectDiscoveryErrors, [{
+        directory: "packages/dynamic",
+        message: "Vitest project could not be statically read; full validation required",
+      }]);
+      const profile = { testRunnerConfigs: [config] };
+      assert.deepStrictEqual(testDiscoveryErrors(profile, ["packages/alpha/src/value.ts"]), []);
+      assert.deepStrictEqual(testDiscoveryErrors(profile, ["packages/dynamic/src/value.ts"]), [
+        "vitest.config.ts: Vitest project could not be statically read; full validation required",
+      ]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("rejects helpers that do not prove every project argument reaches the returned config", () => {
+    const unsafeHelpers = [
+      ["ignores the project name", `
+const merged = mergeConfig({ test: { name: "always-alpha", dir: directory } }, config);
+merged.test.include ??= ["test/**/*.test.ts"];
+return [merged];`],
+      ["ignores the project config", `
+const merged = mergeConfig({ test: { name, dir: directory } }, {});
+merged.test.include ??= ["test/**/*.test.ts"];
+return [merged];`],
+      ["conditionally changes test.dir", `
+const merged = mergeConfig({ test: { name, dir: process.env.CI ? directory : "other" } }, config);
+merged.test.include ??= ["test/**/*.test.ts"];
+return [merged];`],
+      ["conditionally changes test.include", `
+const merged = mergeConfig({ test: { name, dir: directory } }, config);
+if (process.env.CI) merged.test.include ??= ["test/**/*.test.ts"];
+else merged.test.include ??= ["other/**/*.test.ts"];
+return [merged];`],
+    ] as const;
+    for (const [caseName, helperBody] of unsafeHelpers) {
+      const root = tmpRepo();
+      try {
+        write(root, "vitest.config.ts", `
+import { mergeConfig } from "vitest/config";
+const project = (name: string, directory: string, include = true, config: object = {}) => {
+  if (!include) return [];
+  ${helperBody}
+};
+export default { test: { projects: [...project("alpha", "packages/alpha")] } };
+`);
+        const config = discoverTestRunnerConfigs(root).configs[0]!;
+        assert.equal(config.discoveryError, undefined, caseName);
+        assert.equal(config.projects, null, caseName);
+        assert.deepStrictEqual(config.projectDiscoveryErrors, [{
+          directory: "packages/alpha",
+          message: "Vitest project could not be statically read; full validation required",
+        }], caseName);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
   });
 });
 

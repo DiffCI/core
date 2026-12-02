@@ -75,6 +75,28 @@ test("splits an over-long selection with escaped bracket paths", () => {
   }
 });
 
+test("keeps the declared auxiliary runner options for outside-suite TypeScript tests", () => {
+  const dir = mkdtempSync(join(tmpdir(), "diffci-auxiliary-runner-"));
+  try {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ scripts: {
+      test: "node --test test/",
+      "test:d1": 'tsx --conditions react-server --import ./scripts/d1-test-preload.mjs --test --test-concurrency=1 "scripts/d1-*.test.ts"',
+    } }));
+    const outside = ["scripts/d1-admin.test.ts", "scripts/d1-gateway.test.ts"];
+    const plan = executableSelection(dir, result({
+      selectedTests: ["test/a.test.js"],
+      proposedCommands: ["node --test test/a.test.js"],
+      testsOutsideFullSuite: outside,
+      outsideSuiteCommands: [`node --test ${outside.join(" ")}`],
+    }));
+    assert.deepEqual(plan.commands, [
+      "node --test test/a.test.js",
+      "npx --no-install tsx --conditions react-server --import ./scripts/d1-test-preload.mjs --test --test-concurrency=1 scripts/d1-admin.test.ts scripts/d1-gateway.test.ts",
+    ]);
+    assert.deepEqual(batchCommand(plan.commands[1]!, outside, 10_000), [plan.commands[1]!], "the flags stay before a trailing, batchable file list");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("records which node --test files started, through the shell the CLI uses", () => {
   const dir = mkdtempSync(join(tmpdir(), "diffci-node-test-trace-test-"));
   try {

@@ -35,6 +35,8 @@ interface ImportRef {
   specifier: string;
   kind: DependencyEdgeKind;
   dynamic: boolean;
+  /** A static import whose `with { type: "json" }` attribute declares it is data, not a source module. */
+  jsonAsset?: boolean;
   computed?: boolean;
   /** For a computed load whose target set is still bounded by literal text: `` import(`./x/${a}.json`) ``
    * or `import.meta.glob("./x/*.json")`. `base` is the literal directory prefix (a specifier ending in
@@ -437,7 +439,7 @@ function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
           ? [...(clause.name ? ["default"] : []), ...(clause.namedBindings && ts.isNamedImports(clause.namedBindings)
             ? clause.namedBindings.elements.filter((el) => !el.isTypeOnly).map((el) => (el.propertyName ?? el.name).text) : [])]
           : undefined;
-        refs.push({ specifier: specifier.text, kind, dynamic: false, ...(inlineTypeOnly ? { inlineTypeOnly } : {}), ...(bindings ? { names: bindings } : {}) });
+        refs.push({ specifier: specifier.text, kind, dynamic: false, ...(jsonImportAttribute(node) ? { jsonAsset: true } : {}), ...(inlineTypeOnly ? { inlineTypeOnly } : {}), ...(bindings ? { names: bindings } : {}) });
       }
     } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
       const specifier = node.moduleReference.expression;
@@ -510,6 +512,14 @@ function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
 
   visit(sourceFile);
   return refs;
+}
+
+/** A `with { type: "json" }` import is an asset dependency even if a build task has not generated it yet. */
+function jsonImportAttribute(node: ts.ImportDeclaration): boolean {
+  return node.attributes?.elements.some((attribute) => {
+    const name = ts.isIdentifier(attribute.name) || ts.isStringLiteral(attribute.name) ? attribute.name.text : "";
+    return name === "type" && ts.isStringLiteral(attribute.value) && attribute.value.text === "json";
+  }) === true;
 }
 
 /**
@@ -1077,12 +1087,12 @@ function stripImportQuery(specifier: string): string {
   return cut <= 0 ? specifier : specifier.slice(0, cut);
 }
 
-function findAssetCandidate(
+function assetCandidates(
   importerAbs: string,
   specifier: string,
   aliases: { pattern: string; substitutions: string[] }[],
   repoPath: string,
-): string | undefined {
+): string[] {
   const candidates: string[] = [];
   if (specifier.startsWith(".")) {
     candidates.push(resolve(dirname(importerAbs), specifier));
@@ -1092,10 +1102,16 @@ function findAssetCandidate(
     candidates.push(...expandAliasCandidates(specifier, aliases, repoPath));
   }
 
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
+  return candidates;
+}
+
+function findAssetCandidate(
+  importerAbs: string,
+  specifier: string,
+  aliases: { pattern: string; substitutions: string[] }[],
+  repoPath: string,
+): string | undefined {
+  return assetCandidates(importerAbs, specifier, aliases, repoPath).find((candidate) => existsSync(candidate));
 }
 
 export interface BuildDependencyGraphOptions extends AnalyzeRepositoryOptions {
@@ -1161,6 +1177,12 @@ export async function buildDependencyGraph(
   };
   const packageDirectories = new Map<string, string>();
   const packageScope = (path: string) => nearestPackageDirectory(repoPath, path, packageDirectories);
+  // A root package can host an independent frontend beside a backend (Gitea's `web_src/` is one
+  // package.json beside its Go module). Vue uncertainty originates in an SFC and cannot affect a
+  // backend change unless the dependency graph reaches that frontend directory. Nested package
+  // ownership remains stronger evidence when it exists; root-level and CI files stay global.
+  const vueScope = (path: string) => packageScope(path)
+    || (path.includes("/") && !path.startsWith(".github/") ? path.slice(0, path.indexOf("/")) : "");
   const workspaceRoots = new Set(declaredWorkspaceRoots(repoPath));
   const workspaceSources = new WorkspaceSources(repoPath, workspaceRoots);
   // The package manager links workspace packages only into workspace members (and the root project).
@@ -1173,7 +1195,7 @@ export async function buildDependencyGraph(
       return rel && !rel.startsWith("../") && rel !== ".." && !isAbsolute(rel) ? rel : undefined;
     } catch { return undefined; }
   };
-  for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) addScope(reason, packageScope(path));
+  for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) addScope(reason, item.id === "vue" ? vueScope(path) : packageScope(path));
   for (const item of adapterResults) {
     for (const { directory, reason } of item.directoryBlockers ?? []) {
       if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
@@ -1281,6 +1303,21 @@ export async function buildDependencyGraph(
   const references: ResolutionReference[] = [];
   const assetPaths = new Set<string>(contributions.flatMap((item) => item.assetPaths));
   for (const item of contributions) for (const path of item.sourcePaths) internalSourcePaths.add(path);
+  // Language adapters can identify a computed load but cannot add an edge to its unknown target.
+  // Represent it in the common unresolved shape so ImpactAnalyzer selects only the tests that reach
+  // the importer. Python sources are genuine graph nodes even though TypeScript did not parse them (#382).
+  for (const item of contributions) {
+    for (const importer of item.computedImportPaths ?? []) {
+      unresolved.push({
+        importer,
+        specifier: "<computed Python import>",
+        reason: "computed Python import",
+        dynamic: true,
+        computed: true,
+        typeOnly: false,
+      });
+    }
+  }
   const edgeKeys = new Set<string>(edges.map((edge) => `${edge.from}|${edge.to}|${edge.kind}`));
   const bindings: Record<string, ModuleBindings> = {};
   const bindingsOf = (path: string): ModuleBindings => (bindings[path] ??= { locals: [], imports: {}, reexports: {} });
@@ -1469,7 +1506,7 @@ export async function buildDependencyGraph(
             // Only the files this configuration governs resolve with the wrong options. That is confined
             // to a nested package only when no workspace package links to it by name and nothing the
             // configuration states points outside the package (an alias there would hide its edges).
-            if (configRel) addScope(reason, read.error ? "" : confinedConfigScope(repoPath, configRel, read.config, packageScope(configRel), workspaceRoots));
+            if (configRel) addScope(reason, read.error ? "" : confinedConfigScope(repoPath, configRel, read.config, packageScope(configRel), workspaceRoots, extendsGeneratedFrameworkConfig(read.config)));
             projectOptions.set(config, compilerOptions);
           } else {
             // A target newer than the bundled compiler knows is at least its newest one.
@@ -1692,6 +1729,19 @@ export async function buildDependencyGraph(
               continue;
             }
           }
+          // A generated JSON file is still data, even when a clean checkout has not run its generator.
+          // Keeping it as an asset preserves the importer-to-data edge without making unrelated changes
+          // unsafe merely because the generated output is absent (GitBook #380). Other missing assets
+          // remain unresolved so a typo or an unmodelled loader stays fail-closed.
+          if (ref.jsonAsset && isAssetFileName(resolvableSpecifier)) {
+            const assetAbs = assetCandidates(sf.fileName, resolvableSpecifier, aliases, aliasRoot)[0];
+            const assetRel = assetAbs && toRelativeInternal(repoPath, assetAbs);
+            if (assetRel) {
+              recordAssetEdge(importerRel, assetRel);
+              recordReference("internal-asset", importerRel, ref);
+              continue;
+            }
+          }
           // Build output a fresh checkout does not have, inside a workspace package whose tsconfig maps it back:
           // payloadcms/payload's packages/payload/bin.js does `import('./dist/cli/index.js')`, compiled from
           // src/cli/index.ts. The import depends on that source, so follow it rather than leave it unresolved.
@@ -1798,7 +1848,7 @@ export async function buildDependencyGraph(
   if (unresolvedVue.length) {
     const reason = "Unresolved Vue dependencies require full validation";
     adapterBlockers.push(reason);
-    for (const ref of unresolvedVue) addScope(reason, packageScope(ref.importer));
+    for (const ref of unresolvedVue) addScope(reason, vueScope(ref.importer));
   }
   filesParsed = sourceFiles.length;
   if (scope && unresolved.length) adapterBlockers.push("Unresolved dependencies in the declared Vue suite require full validation");
@@ -2357,10 +2407,22 @@ function nearestPackageDirectory(repoPath: string, path: string, cache: Map<stri
   return found;
 }
 
+/** A Nuxt/SvelteKit app's generated base only exists after its own prepare step. It does not make a
+ * missing resolver configuration global when the app is a declared workspace member. */
+function extendsGeneratedFrameworkConfig(config: unknown): boolean {
+  if (!config || typeof config !== "object") return false;
+  const raw = (config as { extends?: unknown }).extends;
+  const entries = Array.isArray(raw) ? raw : [raw];
+  return entries.some(value => typeof value === "string" && /^\.\/(?:\.nuxt|\.svelte-kit)\//.test(value));
+}
+
 /** The package directory an invalid importer tsconfig is confined to, or "" when it is not: the package
- * is the repository root or a declared workspace member, or a path the configuration states leaves it. */
-function confinedConfigScope(repoPath: string, configRel: string, config: unknown, directory: string, workspaceRoots: ReadonlySet<string>): string {
-  if (!directory || workspaceRoots.has(directory) || [...workspaceRoots].some((root) => root.startsWith(`${directory}/`))) return "";
+ * is the repository root or a declared workspace member, or a path the configuration states leaves it.
+ * A generated Nuxt/SvelteKit base is an exception: it is produced inside that app and is not a package
+ * interface that another workspace member can resolve through. */
+function confinedConfigScope(repoPath: string, configRel: string, config: unknown, directory: string, workspaceRoots: ReadonlySet<string>, generatedFrameworkBase = false): string {
+  const workspacePackage = workspaceRoots.has(directory) || [...workspaceRoots].some((root) => root.startsWith(`${directory}/`));
+  if (!directory || (!generatedFrameworkBase && workspacePackage)) return "";
   const configDirectory = resolve(repoPath, dirname(configRel));
   const packageRoot = resolve(repoPath, directory);
   const strings: string[] = [];

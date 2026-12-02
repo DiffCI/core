@@ -118,6 +118,38 @@ describe("automatic check timing", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it("preserves a matching auxiliary node:test script's preload and concurrency", () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-check-auxiliary-runner-"));
+    try {
+      write(dir, "package.json", JSON.stringify({ scripts: {
+        test: 'tsx --conditions react-server --test "src/**/*.test.ts" "scripts/[!d]*.test.ts"',
+        "test:d1": 'tsx --conditions react-server --import ./scripts/d1-test-preload.mjs --test --test-concurrency=1 "scripts/d1-*.test.ts"',
+      } }));
+      const selected = ["scripts/d1-admin.test.ts", "scripts/d1-gateway.test.ts"];
+      const inferred = inferSelectedCommand(dir, `node --test ${selected.join(" ")}`, selected);
+      assert.deepEqual(inferred, {
+        command: "npx --no-install tsx --conditions react-server --import ./scripts/d1-test-preload.mjs --test --test-concurrency=1 scripts/d1-admin.test.ts scripts/d1-gateway.test.ts",
+        reason: "TypeScript node:test runner from matching package.json test:d1 script",
+      });
+      assert.equal((inferred.command!.match(/--test-concurrency=1/g) ?? []).length, 1, "the declared cap is preserved once");
+
+      write(dir, "package.json", JSON.stringify({ scripts: {
+        test: 'node --import tsx --test --test-concurrency=1 "src/**/*.test.ts"',
+      } }));
+      assert.equal(inferSelectedCommand(dir, "node --test src/a.test.ts", ["src/a.test.ts"]).command,
+        "node --import tsx --test --test-concurrency=1 src/a.test.ts", "a declared node runner is not routed through npx");
+
+      // Two equally broad specialized scripts are not a basis for choosing one runner configuration.
+      write(dir, "package.json", JSON.stringify({ scripts: {
+        "test:d1": 'tsx --import ./scripts/one.mjs --test "scripts/d1-*.test.ts"',
+        "test:integration": 'tsx --import ./scripts/two.mjs --test "scripts/d1-*.test.ts"',
+        test: "tsx --test \"src/**/*.test.ts\"",
+      } }));
+      assert.equal(inferSelectedCommand(dir, "node --test scripts/d1-admin.test.ts", ["scripts/d1-admin.test.ts"]).command,
+        "npx --no-install tsx --test scripts/d1-admin.test.ts", "ambiguous auxiliary scripts retain the established fallback");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("infers a Maven command with the same configured goal and profiles as selection", () => {
     const dir = mkdtempSync(join(tmpdir(), "diffci-full-maven-"));
     try {

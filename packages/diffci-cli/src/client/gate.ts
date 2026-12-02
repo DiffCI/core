@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 import { inferFullCommand } from "./full-command.js";
-import { plannedChecks, type PlannedCheck } from "./gate-checks.js";
+import { globalGateRiskSignals, plannedChecks, type PlannedCheck } from "./gate-checks.js";
 import { observe } from "./observe.js";
 import type { CiConfigFinding, ObservationReport, SelectionReason } from "./report.js";
 import { executableSelection } from "./verify.js";
@@ -75,7 +75,7 @@ export interface GateReport {
    * planning step, not this report. */
   plan?: "supplied" | "unusable";
   range?: { base_sha: string; head_sha: string; source: string };
-  analysis: { status: string; reason?: string; mode?: string; fallback_reasons: string[]; duration_ms?: number; ci_config_findings?: CiConfigFinding[] };
+  analysis: { status: string; reason?: string; mode?: string; fallback_reasons: string[]; duration_ms?: number; ci_config_findings?: CiConfigFinding[]; global_risk_signals?: string[] };
   gate: { status: "passed" | "failed"; wall_ms: number; reason: string };
   checks: GateCheckReport[];
   tests?: GateTestReport;
@@ -167,7 +167,8 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
   const range = observation?.commitRange;
   const result = observation?.status === "OBSERVED" ? observation.result : undefined;
   const unanalysed = analysisError ?? observation?.reason ?? "the change could not be analysed";
-  const checks = range ? plannedChecks(repoPath, { baseSha: range.baseSha, headSha: range.headSha }, { extraRoots: options.scripts ?? [] }) : [];
+  const globalRiskSignals = globalGateRiskSignals(result?.riskSignals);
+  const checks = range ? plannedChecks(repoPath, { baseSha: range.baseSha, headSha: range.headSha }, { extraRoots: options.scripts ?? [], globalRiskSignals }) : [];
   const selected = result ? executableSelection(repoPath, result) : undefined;
   const selection = !selected || !selected.command ? "unavailable" : selected.selection;
   return {
@@ -179,6 +180,7 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       ...(analysisError ?? observation?.reason ? { reason: unanalysed } : {}),
       ...(result?.mode ? { mode: result.mode } : {}),
       fallback_reasons: result?.fallbackReasons ?? [],
+      ...(globalRiskSignals.length ? { global_risk_signals: globalRiskSignals } : {}),
       ...(result?.ciConfigFindings?.length ? { ci_config_findings: result.ciConfigFindings } : {}),
       ...(observation?.timings?.totalMs !== undefined ? { duration_ms: observation.timings.totalMs } : {}),
     },

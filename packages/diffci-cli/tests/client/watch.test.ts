@@ -113,8 +113,13 @@ test("diffci watch verifies each save of a real repository", async () => {
     writeFileSync(join(dir, "src/a.js"), "export const a = () => 2;\n");
     await waitFor(/FAILED[\s\S]*failing tests: a/);
   } finally {
+    // Windows keeps the directory locked until the watcher process has exited, so wait for it.
+    const exited = child.exitCode !== null || child.signalCode !== null
+      ? Promise.resolve()
+      : new Promise<void>((resolve) => child.once("exit", () => resolve()));
     child.kill();
-    rmSync(dir, { recursive: true, force: true });
+    await exited;
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 

@@ -12,8 +12,11 @@
  * package root that states an output directory (`declarationDir` or `outDir`) containing the entry and either
  * a `rootDir`, or one package-contained common source directory for every input file that tsconfig declares.
  * In the latter case TypeScript uses that common directory as its default `rootDir`. `outDir/x.d.ts` becomes `rootDir/x.ts`
- * (or `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`) when that file exists. An entry that is itself a TypeScript source
- * file is used as is. Anything else is unmapped, and the caller must fall back rather than guess.
+ * (or `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`) when that file exists. A package that explicitly emits to its
+ * conventional `dist/` directory may also map an otherwise-unmappable `dist/x` entry when exactly one declared
+ * source root produces that path (Vite and other bundlers do not always expose their source root through an
+ * emitting tsconfig). An entry that is itself a TypeScript source file is used as is. Anything else is unmapped,
+ * and the caller must fall back rather than guess.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -33,6 +36,12 @@ interface OutputDirectories {
   rootDir: string;
 }
 
+/** Source root and input files proven by one package-local tsconfig. */
+interface DeclaredSourceDirectory {
+  root: string;
+  files: readonly string[];
+}
+
 const DECLARATION = /\.d\.([mc]?)ts$/;
 const SOURCE = /\.([mc]?tsx?|[mc]?jsx?)$/;
 const EMITTED = /\.([mc]?)jsx?$/;
@@ -45,6 +54,7 @@ export class WorkspaceSources {
   private readonly packages = new Map<string, WorkspacePackage>();
   private readonly manifests = new Map<string, Record<string, unknown> | undefined>();
   private readonly outputs = new Map<string, OutputDirectories[]>();
+  private readonly sourceDirectories = new Map<string, DeclaredSourceDirectory[]>();
 
   constructor(private readonly repoPath: string, workspaceRoots: Iterable<string>) {
     for (const root of workspaceRoots) {
@@ -147,6 +157,15 @@ export class WorkspaceSources {
         if (existsSync(join(this.repoPath, candidate))) return candidate;
       }
     }
+    // A bundler can emit package sources through dist without the tsconfig that proves the source
+    // root also naming an output directory. Require that the output-relative path has one, and only
+    // one, matching input under a declared source root; never infer a layout directory (#383).
+    const conventionalOutput = `${pkg.root}/dist`;
+    if (outputs.some(({ outDir }) => outDir === conventionalOutput) && (declaration || script)
+      && targetRel.startsWith(`${conventionalOutput}/`)) {
+      const source = this.sourceForConventionalDist(pkg, targetRel, (declaration ?? script)!, outputs);
+      if (source) return source;
+    }
     if (declaration) return undefined;
     // Build output is never source, even when it exists on disk.
     if (outputs.some(({ declarationDir, outDir }) => [declarationDir, outDir].some((dir) => dir && targetRel.startsWith(`${dir}/`)))) return undefined;
@@ -164,11 +183,39 @@ export class WorkspaceSources {
     return undefined;
   }
 
+  /** Map a conventional dist entry only through a uniquely proven source root and configured input. */
+  private sourceForConventionalDist(
+    pkg: WorkspacePackage,
+    targetRel: string,
+    suffix: RegExpExecArray,
+    outputs: readonly OutputDirectories[],
+  ): string | undefined {
+    const outputDirectory = `${pkg.root}/dist`;
+    const stem = targetRel.slice(`${outputDirectory}/`.length).slice(0, -suffix[0].length);
+    const flavor = suffix[1];
+    // Vite commonly produces .cjs/.mjs from ordinary .ts sources, unlike tsc's extension-preserving
+    // emit, so include ordinary TypeScript/JavaScript candidates after the exact flavor.
+    const extensions = flavor
+      ? [`.${flavor}ts`, `.${flavor}js`, ".ts", ".tsx", ".js", ".jsx"]
+      : [".ts", ".tsx", ".js", ".jsx"];
+    const candidates = new Set<string>();
+    const isOutput = (path: string) => outputs.some(({ declarationDir, outDir }) =>
+      [declarationDir, outDir].some((directory) => directory && (path === directory || path.startsWith(`${directory}/`))));
+    for (const { root, files } of this.sourceDirectories.get(pkg.root) ?? []) {
+      for (const extension of extensions) {
+        const candidate = posix.join(root, stem + extension);
+        if (files.includes(candidate) && !isOutput(candidate) && existsSync(join(this.repoPath, candidate))) candidates.add(candidate);
+      }
+    }
+    return candidates.size === 1 ? [...candidates][0] : undefined;
+  }
+
   /** Output directories stated by tsconfig*.json files in the package root, with their rootDir. */
   private outputDirectories(pkg: WorkspacePackage): OutputDirectories[] {
     let found = this.outputs.get(pkg.root);
     if (found) return found;
     found = [];
+    const sourceDirectories: DeclaredSourceDirectory[] = [];
     const directory = join(this.repoPath, pkg.root);
     let names: string[] = [];
     try {
@@ -183,6 +230,10 @@ export class WorkspaceSources {
       const declaresOwnInputs = declaresInputs(read.config);
       const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, toPosix(directory), undefined, file);
       const options = parsed.options;
+      const sourceFiles = parsed.fileNames
+        .map((source) => this.relative(source))
+        .filter((source): source is string => source !== undefined && source.startsWith(`${pkg.root}/`)
+          && !DECLARATION.test(source) && SOURCE.test(source));
       const rootDir = this.relative(options.rootDir)
         ?? (declaresOwnInputs ? this.inferredRootDir(pkg, parsed.fileNames, options.composite === true) : undefined);
       // Every directory must stay inside the package; a rootDir elsewhere would map onto another package's files.
@@ -191,8 +242,12 @@ export class WorkspaceSources {
       const usable = (path: string | undefined) => (within(path) && path !== rootDir ? path : undefined);
       const outDir = usable(this.relative(options.outDir));
       const declarationDir = usable(this.relative(options.declarationDir ?? options.outDir));
+      if (declaresOwnInputs && sourceFiles.some((source) => source.startsWith(`${rootDir}/`))) {
+        sourceDirectories.push({ root: rootDir, files: sourceFiles });
+      }
       if (outDir || declarationDir) found.push({ declarationDir, outDir, rootDir });
     }
+    this.sourceDirectories.set(pkg.root, sourceDirectories);
     this.outputs.set(pkg.root, found);
     return found;
   }
@@ -248,8 +303,11 @@ function entryTarget(manifest: Record<string, unknown>, subpath: string): string
   const exports = manifest.exports;
   if (exports === undefined) {
     if (subpath !== ".") return undefined;
-    const types = manifest.types ?? manifest.typings;
-    return typeof types === "string" ? types : undefined;
+    // Many workspace packages (Medusa providers among them) expose only `main: dist/index.js`.
+    // A build-output main is just as meaningful as a types entry for an import edge, and still goes
+    // through the same verified tsconfig/dist-to-src mapping below (#383).
+    const entry = manifest.types ?? manifest.typings ?? manifest.module ?? manifest.main;
+    return typeof entry === "string" ? entry : undefined;
   }
   const node = exportNode(exports, subpath);
   return node ? pickEntry(node.entry, node.star) : undefined;

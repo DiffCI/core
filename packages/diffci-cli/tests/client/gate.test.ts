@@ -150,6 +150,29 @@ test("a plan made where git history exists drives a gate that runs without it", 
   } finally { rmSync(repo.dir, { recursive: true, force: true }); }
 });
 
+test("a selective dependency risk is persisted and keeps every gate leaf whole", async () => {
+  const repo = fixture();
+  try {
+    const { opts } = options(repo, () => false, {
+      analyse: async () => ({
+        status: "OBSERVED",
+        commitRange: { baseSha: repo.base, headSha: repo.head, source: "explicit" },
+        timings: { totalMs: 500 },
+        result: {
+          mode: "SELECTIVE", selectedTests: ["src/a.test.js"], totalTestCount: 4, fallbackReasons: [],
+          proposedCommands: ["node --test src/a.test.js"],
+          riskSignals: [{ level: "info", reason: "DEPENDENCY_MANIFEST" }],
+        },
+      }) as unknown as ObservationReport,
+    });
+    const plan = await planGate(opts);
+    assert.deepEqual(plan.analysis.global_risk_signals, ["DEPENDENCY_MANIFEST"]);
+    assert.ok(plan.checks.length > 0);
+    assert.ok(plan.checks.every((check) => check.decision === "RUN"));
+    assert.equal(plan.tests.selection, "selected", "the risk makes checks whole without discarding the valid test selection");
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
 /** The subset of JSON Schema the published plan schema uses: type, const, enum, required, properties, items, minimum. */
 function schemaErrors(schema: any, value: unknown, path = "$"): string[] {
   const errors: string[] = [];

@@ -30,6 +30,8 @@ export type TestFamily = "unit" | "snapshot" | "e2e" | "integration" | "benchmar
 export interface TestRunnerConfig {
   /** A known unsupported declaration that makes even a nonempty test universe incomplete. */
   discoveryError?: string;
+  /** An unreadable Vitest project only blocks changes that can reach its declared directory. */
+  projectDiscoveryErrors?: { directory: string; message: string }[];
   /** Inline Vitest projects; undefined means no projects, null means ambiguous. `excludes` holds the
    * root `test.exclude` and the project's own, which `extends: true` concatenates. */
   projects?: { name: string; includes: string[]; excludes?: string[]; runtimeSelectionSafe: boolean }[] | null;
@@ -169,12 +171,15 @@ function configDirectoryMatcher(ast: ts.SourceFile): (node: ts.Expression) => bo
 
 /** Root-relative patterns cannot be interpreted as repository-relative patterns. Keep
  * default roots supported, but require full validation for roots we do not resolve. */
-function unsupportedRoot(source: string, runner: "vitest" | "jest"): string | undefined {
+function unsupportedRoot(source: string, runner: "vitest" | "jest", projectRange?: readonly [number, number]): string | undefined {
   const key = runner === "jest" ? "rootDir" : "root";
   const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
   const isConfigDirectory = configDirectoryMatcher(ast);
   let unsupported = false;
   const visit = (node: ts.Node): void => {
+    // `root` inside a Vitest project governs that project only. The helper-project reader below
+    // either models it or emits a blocker scoped to that project's literal `test.dir`.
+    if (projectRange && node.getStart(ast) >= projectRange[0] && node.end <= projectRange[1]) return;
     if (ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
       && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
       && (ts.isPropertyAccessExpression(node.left) && node.left.name.text === key
@@ -210,7 +215,15 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
   // Planner recursion visits an otherwise-unselected package to retain e.g. a package-wide type phase.
   // With no runtime path for this profile, its runner config does not participate in this command.
   const own = reachedPaths === undefined || reachedPaths.length > 0
-    ? (profile.testRunnerConfigs ?? []).flatMap(config => config.discoveryError ? [`${config.file}: ${config.discoveryError}`] : [])
+    ? (profile.testRunnerConfigs ?? []).flatMap(config => {
+        const global = config.discoveryError ? [`${config.file}: ${config.discoveryError}`] : [];
+        const scoped = (config.projectDiscoveryErrors ?? []).flatMap(error => {
+          const reachesProject = reachedPaths === undefined || error.directory === ""
+            || reachedPaths.some(path => path === error.directory || path.startsWith(`${error.directory}/`));
+          return reachesProject ? [`${config.file}: ${error.message}`] : [];
+        });
+        return [...global, ...scoped];
+      })
     : [];
   return [
     ...own,
@@ -224,10 +237,11 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
   ];
 }
 
-function runtimeIsolationUnsafe(source: string): boolean {
+function runtimeIsolationUnsafe(source: string, projectRange?: readonly [number, number]): boolean {
   const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
   let unsafe = false;
   const visit = (node: ts.Node): void => {
+    if (projectRange && node.getStart(ast) >= projectRange[0] && node.end <= projectRange[1]) return;
     if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) && node.name.text === "isolate" && node.initializer.kind !== ts.SyntaxKind.TrueKeyword) unsafe = true;
     ts.forEachChild(node, visit);
   };
@@ -310,6 +324,275 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     });
   }
   return projects.length ? projects : null;
+}
+
+interface HelperProjectDiscovery {
+  projects: TestRunnerConfig["projects"];
+  errors: { directory: string; message: string }[];
+  range: readonly [number, number];
+}
+
+interface LocalProjectHelper {
+  defaultIncludes?: string[];
+  defaultExcludeKnown: boolean;
+}
+
+function projectPropertyName(property: ts.ObjectLiteralElementLike): string | undefined {
+  if (!property.name || !(ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) return;
+  return property.name.text;
+}
+
+function objectProperties(node: ts.Node | undefined): Map<string, ts.Expression> | undefined {
+  if (!node || !ts.isObjectLiteralExpression(node)) return;
+  const values = new Map<string, ts.Expression>();
+  for (const property of node.properties) {
+    const name = projectPropertyName(property);
+    const value = ts.isPropertyAssignment(property) ? property.initializer : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+    if (!name || !value || values.has(name)) return;
+    values.set(name, value);
+  }
+  return values;
+}
+
+function safeProjectDirectory(value: ts.Expression | undefined): string | undefined {
+  if (!value || !(ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value))) return;
+  const normalized = value.text.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
+  if (/^[A-Za-z]:/.test(normalized) || normalized.startsWith("/") || normalized.split("/").some(part => !part || part === "..") || /[\r\n]/.test(normalized)) return;
+  return normalized === "." ? "" : normalized;
+}
+
+function prefixProjectGlob(directory: string, glob: string): string {
+  return directory ? `${directory}/${glob.replace(/^\.\//, "")}` : glob;
+}
+
+function helperDirectoryExpression(node: ts.Expression, parameter: string): boolean {
+  const unwrap = (value: ts.Expression): ts.Expression => {
+    while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
+    return value;
+  };
+  const value = unwrap(node);
+  if (ts.isIdentifier(value) && value.text === parameter) return true;
+  const configDirectory = (candidate: ts.Expression) => {
+    candidate = unwrap(candidate);
+    return ts.isPropertyAccessExpression(candidate) && candidate.name.text === "dirname"
+      && ts.isMetaProperty(candidate.expression) && candidate.expression.keywordToken === ts.SyntaxKind.ImportKeyword && candidate.expression.name.text === "meta";
+  };
+  if (!ts.isCallExpression(value) || value.arguments.length !== 2) return false;
+  const callee = unwrap(value.expression);
+  if (!(ts.isIdentifier(callee) && callee.text === "join") && !(ts.isPropertyAccessExpression(callee) && callee.name.text === "join")) return false;
+  const parameterArgument = (argument: ts.Expression) => {
+    const candidate = unwrap(argument);
+    return ts.isIdentifier(candidate) && candidate.text === parameter;
+  };
+  return value.arguments.some(parameterArgument)
+    && value.arguments.some(argument => configDirectory(argument));
+}
+
+/**
+ * Reads the deliberately limited `...project("name", "directory", true, { ... })` shape used by
+ * Effect. A helper is accepted only when its returned project is a `mergeConfig` result that proves
+ * the call's name, directory, and config arguments all reach the runner config. Anything more
+ * dynamic remains a fallback, but only for that literal directory.
+ */
+function helperProjects(source: string): HelperProjectDiscovery | undefined {
+  const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
+  const found: ts.Expression[] = [];
+  const findProjects = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node) && projectPropertyName(node) === "projects" && ts.isObjectLiteralExpression(node.parent)
+      && ts.isPropertyAssignment(node.parent.parent) && projectPropertyName(node.parent.parent) === "test") found.push(node.initializer);
+    ts.forEachChild(node, findProjects);
+  };
+  findProjects(ast);
+  if (found.length !== 1 || !ts.isArrayLiteralExpression(found[0]!)) return;
+  const projectList = found[0]!;
+  if (!projectList.elements.some(element => ts.isSpreadElement(element) && ts.isCallExpression(element.expression))) return;
+
+  const constArrays = new Map<string, ts.ArrayLiteralExpression>();
+  for (const statement of ast.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (ts.isIdentifier(declaration.name) && declaration.initializer && ts.isArrayLiteralExpression(declaration.initializer)) constArrays.set(declaration.name.text, declaration.initializer);
+    }
+  }
+  const strings = (node: ts.Expression, depth = 0): string[] | undefined => {
+    if (depth > 4) return;
+    if (ts.isIdentifier(node)) return constArrays.has(node.text) ? strings(constArrays.get(node.text)!, depth + 1) : undefined;
+    if (!ts.isArrayLiteralExpression(node)) return;
+    const values: string[] = [];
+    for (const element of node.elements) {
+      const lifted = ts.isStringLiteral(element) || ts.isNoSubstitutionTemplateLiteral(element)
+        ? [element.text]
+        : ts.isSpreadElement(element) ? strings(element.expression, depth + 1) : undefined;
+      if (!lifted) return;
+      values.push(...lifted);
+    }
+    return values;
+  };
+
+  const unwrap = (value: ts.Expression): ts.Expression => {
+    while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
+    return value;
+  };
+  const identifier = (value: ts.Expression | undefined, name: string): boolean => {
+    const candidate = value && unwrap(value);
+    return Boolean(candidate && ts.isIdentifier(candidate) && candidate.text === name);
+  };
+  const returned = (statement: ts.Statement): ts.ReturnStatement | undefined => {
+    if (ts.isReturnStatement(statement)) return statement;
+    return ts.isBlock(statement) && statement.statements.length === 1 && ts.isReturnStatement(statement.statements[0]) ? statement.statements[0] : undefined;
+  };
+  const emptyArrayReturn = (statement: ts.Statement): boolean => {
+    const value = returned(statement)?.expression;
+    return Boolean(value && ts.isArrayLiteralExpression(value) && value.elements.length === 0);
+  };
+  const disabledGuard = (statement: ts.Statement, include: string): boolean => ts.isIfStatement(statement)
+    && !statement.elseStatement
+    && ts.isPrefixUnaryExpression(statement.expression)
+    && statement.expression.operator === ts.SyntaxKind.ExclamationToken
+    && identifier(statement.expression.operand, include)
+    && emptyArrayReturn(statement.thenStatement);
+  const projectTestProperty = (value: ts.Expression, project: string, property: string): boolean => {
+    value = unwrap(value);
+    if (!ts.isPropertyAccessExpression(value) || value.name.text !== property) return false;
+    const test = unwrap(value.expression);
+    return ts.isPropertyAccessExpression(test) && test.name.text === "test" && identifier(test.expression, project);
+  };
+  const mergeConfigNames = new Set<string>();
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "vitest/config") continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    for (const binding of bindings.elements) {
+      if ((binding.propertyName?.text ?? binding.name.text) === "mergeConfig") mergeConfigNames.add(binding.name.text);
+    }
+  }
+
+  const helpers = new Map<string, LocalProjectHelper>();
+  const registerHelper = (name: string, parameters: readonly ts.ParameterDeclaration[], body: ts.ConciseBody | undefined) => {
+    const projectName = parameters[0]?.name;
+    const directory = parameters[1]?.name;
+    const include = parameters[2]?.name;
+    const config = parameters[3]?.name;
+    const configDefault = parameters[3]?.initializer;
+    const parsedDefaultConfig = configDefault && objectProperties(configDefault);
+    if (!body || !ts.isBlock(body) || !ts.isIdentifier(projectName) || !ts.isIdentifier(directory) || !ts.isIdentifier(include) || !ts.isIdentifier(config)
+      || parameters[2]?.initializer?.kind !== ts.SyntaxKind.TrueKeyword || !parsedDefaultConfig || parsedDefaultConfig.size !== 0) return;
+    let merged: string | undefined;
+    let sawDisabledGuard = false;
+    let sawReturn = false;
+    let defaultIncludes: string[] | undefined;
+    let defaultExcludeKnown = true;
+    let invalid = false;
+
+    for (const statement of body.statements) {
+      if (disabledGuard(statement, include.text)) {
+        if (sawDisabledGuard) invalid = true;
+        sawDisabledGuard = true;
+        continue;
+      }
+      if (ts.isVariableStatement(statement)) {
+        if ((statement.declarationList.flags & ts.NodeFlags.Const) === 0 || statement.declarationList.declarations.length !== 1) { invalid = true; continue; }
+        const declaration = statement.declarationList.declarations[0]!;
+        const value = declaration.initializer && unwrap(declaration.initializer);
+        const callee = value && ts.isCallExpression(value) ? unwrap(value.expression) : undefined;
+        if (!ts.isIdentifier(declaration.name) || !value || !ts.isCallExpression(value) || !callee || !ts.isIdentifier(callee)
+          || !mergeConfigNames.has(callee.text) || value.arguments.length !== 2 || !identifier(value.arguments[1], config.text)) { invalid = true; continue; }
+        const base = objectProperties(value.arguments[0]);
+        const test = base && objectProperties(base.get("test"));
+        const configuredName = test?.get("name");
+        const configuredDirectory = test?.get("dir");
+        if (!base || base.size !== 1 || !test || test.size !== 2 || !identifier(configuredName, projectName.text) || !configuredDirectory || !helperDirectoryExpression(configuredDirectory, directory.text)) { invalid = true; continue; }
+        if (merged) { invalid = true; continue; }
+        merged = declaration.name.text;
+        continue;
+      }
+      if (ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression)) {
+        const assignment = statement.expression;
+        if (assignment.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionEqualsToken || !merged) { invalid = true; continue; }
+        if (projectTestProperty(assignment.left, merged, "include")) {
+          const value = strings(assignment.right);
+          if (!value?.length || defaultIncludes) invalid = true;
+          else defaultIncludes = value;
+          continue;
+        }
+        if (projectTestProperty(assignment.left, merged, "exclude")) {
+          if (!strings(assignment.right)) defaultExcludeKnown = false;
+          continue;
+        }
+      }
+      if (ts.isReturnStatement(statement)) {
+        const value = statement.expression;
+        const returnedProject = value && ts.isArrayLiteralExpression(value) ? value.elements[0] : undefined;
+        if (!merged || !value || !ts.isArrayLiteralExpression(value) || value.elements.length !== 1 || !returnedProject || ts.isSpreadElement(returnedProject) || !identifier(returnedProject, merged) || sawReturn) invalid = true;
+        else sawReturn = true;
+        continue;
+      }
+      invalid = true;
+    }
+    if (invalid || !sawDisabledGuard || !sawReturn || !merged) return;
+    helpers.set(name, {
+      ...(defaultIncludes ? { defaultIncludes } : {}),
+      defaultExcludeKnown,
+    });
+  };
+  for (const statement of ast.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name) registerHelper(statement.name.text, statement.parameters, statement.body);
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name) || !declaration.initializer || !(ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer))) continue;
+      registerHelper(declaration.name.text, declaration.initializer.parameters, declaration.initializer.body);
+    }
+  }
+
+  const inherited = objectProperties(projectList.parent.parent);
+  const inheritedSafe = inherited && [...inherited.keys()].every(key => ["projects", "coverage", "setupFiles", "globalSetup", "isolate", "alias", "deps", "environment", "exclude", "globals", "server"].includes(key));
+  const projects: NonNullable<TestRunnerConfig["projects"]> = [];
+  const errors: { directory: string; message: string }[] = [];
+  const unreadable = (directory: string) => errors.push({ directory, message: "Vitest project could not be statically read; full validation required" });
+
+  for (const element of projectList.elements) {
+    if (!ts.isSpreadElement(element) || !ts.isCallExpression(element.expression)) {
+      unreadable("");
+      continue;
+    }
+    const call = element.expression;
+    if (!ts.isIdentifier(call.expression)) { unreadable(""); continue; }
+    const helperName = call.expression.text;
+    const directory = safeProjectDirectory(call.arguments[1]);
+    if (!directory) { unreadable(""); continue; }
+    const helper = helpers.get(helperName);
+    if (!helper || call.arguments.length > 4) { unreadable(directory); continue; }
+    const enabled = call.arguments[2];
+    if (enabled?.kind === ts.SyntaxKind.FalseKeyword) continue;
+    if (enabled && enabled.kind !== ts.SyntaxKind.TrueKeyword) { unreadable(directory); continue; }
+    const projectName = call.arguments[0];
+    const configuration = call.arguments[3];
+    const top = configuration === undefined ? new Map<string, ts.Expression>() : objectProperties(configuration);
+    const test = top?.has("test") ? objectProperties(top.get("test")) : new Map<string, ts.Expression>();
+    if (!top || !test || !projectName || !ts.isStringLiteral(projectName)) { unreadable(directory); continue; }
+    const configuredDirectory = test.has("dir") ? safeProjectDirectory(test.get("dir")) : directory;
+    const configuredRoot = top.has("root") ? safeProjectDirectory(top.get("root")) : directory;
+    if (configuredDirectory !== directory || configuredRoot !== directory) { unreadable(directory); continue; }
+    const include = test.get("include");
+    const includes = include ? strings(include) : helper.defaultIncludes;
+    if (!includes?.length) { unreadable(directory); continue; }
+    const exclude = test.get("exclude");
+    const excludes = exclude ? strings(exclude) : [];
+    const recognisedTestOptions = [...test.keys()].every(key => ["name", "dir", "include", "exclude", "environment", "isolate"].includes(key));
+    const safeIsolation = !test.has("isolate") || test.get("isolate")!.kind === ts.SyntaxKind.TrueKeyword;
+    if (projects.some(project => project.name === projectName.text)) { unreadable(directory); continue; }
+    projects.push({
+      name: projectName.text,
+      includes: includes.map(glob => prefixProjectGlob(directory, glob)),
+      ...(excludes?.length ? { excludes: excludes.map(glob => prefixProjectGlob(directory, glob)) } : {}),
+      runtimeSelectionSafe: Boolean(inheritedSafe) && helper.defaultExcludeKnown && Boolean(excludes) && recognisedTestOptions && safeIsolation,
+    });
+  }
+  return {
+    projects: projects.length ? projects : null,
+    errors,
+    range: [projectList.getStart(ast), projectList.end],
+  };
 }
 
 /** Vitest's own `test.include` default. */
@@ -475,22 +758,26 @@ export function discoverTestRunnerConfigs(repoPath: string, scripts: Record<stri
     const runner = m[1]!.toLowerCase() as "vitest" | "jest";
     const isDefault = m[2] === undefined;
     const extracted = extractTestPatterns(source);
-    const discoveryError = unsupportedRoot(source, runner);
+    const helperProjectDiscovery = runner === "vitest" ? helperProjects(source) : undefined;
+    const discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range);
+    const projects = runner === "vitest" ? helperProjectDiscovery?.projects ?? inlineProjects(source) : undefined;
+    const includes = helperProjectDiscovery?.projects?.flatMap(project => project.includes) ?? extracted.includes;
     configs.push({
       ...(discoveryError ? { discoveryError } : {}),
-      ...(runner === "vitest" ? { projects: inlineProjects(source) } : {}),
-      ...(runner === "vitest" && runtimeIsolationUnsafe(source) ? { runtimeSelectionUnsafe: true } : {}),
+      ...(helperProjectDiscovery?.errors.length ? { projectDiscoveryErrors: helperProjectDiscovery.errors } : {}),
+      ...(runner === "vitest" ? { projects } : {}),
+      ...(runner === "vitest" && runtimeIsolationUnsafe(source, helperProjectDiscovery?.range) ? { runtimeSelectionUnsafe: true } : {}),
       file: name,
       runner,
-      includes: extracted.includes,
+      includes,
       scripts: scriptsInvoking(scripts, runner, name, isDefault),
       family: familyOfConfigName(name),
       excludeGlobs: extracted.excludeGlobs,
       ignoreRegexSources: extracted.ignoreRegexSources,
       roots: extracted.roots,
-      declaresTests: extracted.declaresTests,
+      declaresTests: helperProjectDiscovery?.projects?.length ? true : extracted.declaresTests,
       isDefault,
-      authoritative: !discoveryError && extracted.declaresTests && extracted.complete && extracted.includes.length > 0,
+      authoritative: !discoveryError && !helperProjectDiscovery?.errors.length && extracted.declaresTests && extracted.complete && includes.length > 0,
     });
   }
 
