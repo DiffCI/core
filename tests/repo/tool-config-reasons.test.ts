@@ -59,6 +59,11 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: ".yarnrc", before: 'save-prefix "~"\n', after: 'save-prefix "^"\n', reason: "Tool configuration changed: package manager settings" },
   { file: "bunfig.toml", before: "[install]\nexact = false\n", after: "[install]\nexact = true\n", reason: "Tool configuration changed: package manager settings" },
   { file: ".pnpmfile.cjs", before: "module.exports = {};\n", after: "module.exports = { hooks: {} };\n", reason: "Tool configuration changed: package manager settings" },
+  { file: "uv.toml", before: "offline = false\n", after: "offline = true\n", reason: "Tool configuration changed: Python packaging settings" },
+  { file: "poetry.toml", before: "[virtualenvs]\nin-project = false\n", after: "[virtualenvs]\nin-project = true\n", reason: "Tool configuration changed: Python packaging settings" },
+  { file: "pdm.toml", before: "[venv]\nin_project = false\n", after: "[venv]\nin_project = true\n", reason: "Tool configuration changed: Python packaging settings" },
+  { file: "hatch.toml", before: '[dirs]\ncache = "cache-a"\n', after: '[dirs]\ncache = "cache-b"\n', reason: "Tool configuration changed: Python packaging settings" },
+  { file: ".coveragerc", before: "[report]\nfail_under = 80\n", after: "[report]\nfail_under = 90\n", reason: "Tool configuration changed: coverage settings" },
   // Tool versions (issue #321): the Node, Python and Bun versions the suite runs on.
   { file: ".tool-versions", before: "nodejs 22.5.0\n", after: "nodejs 24.1.0\n", reason: "Tool configuration changed: tool versions" },
   { file: "mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
