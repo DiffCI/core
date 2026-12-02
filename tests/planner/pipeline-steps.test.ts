@@ -92,6 +92,7 @@ describe("discoverGateChecks", () => {
 
   it("keeps read-only formatter and dry-run checks (#374)", () => {
     assert.deepEqual(ids({ check: "oxfmt --check . && prettier --check . && oxlint --fix-dry-run ." }), ["check[1]", "check[2]", "check[3]"]);
+    assert.equal(discoverGateChecks({ "format:check": "oxfmt --check ." }).checks[0]?.kind, "format");
   });
 
   it("adds check-named scripts that CI workflows run, never deploys", () => {

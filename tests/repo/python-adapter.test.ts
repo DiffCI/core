@@ -41,13 +41,13 @@ describe("Python import resolution (2026-11-06)", () => {
     assert.deepEqual(from("tests/unit/test_tax.py"), ["conftest.py", "src/shop/__init__.py", "src/shop/pricing/__init__.py", "src/shop/pricing/tax.py", "tests/conftest.py"]);
   });
 
-  it("falls back on computed imports, unparsable files and unresolved first-party modules, not on third-party ones", () => {
-    const { blockers } = resolvePythonGraph(files, {
+  it("records computed imports for runner selection, while retaining parse and unresolved-module blockers", () => {
+    const { blockers, computedImportPaths } = resolvePythonGraph(files, {
       ...parsed,
       "src/shop/cart.py": { imports: [["shop.gone", 0, []], ["requests", 0, []]], dynamic: true },
       "tests/helpers.py": { error: "SyntaxError" },
     }, defaults, tests);
-    assert.ok(blockers.some((b) => /computed import in src\/shop\/cart\.py/.test(b)));
+    assert.deepEqual(computedImportPaths, ["src/shop/cart.py"]);
     assert.ok(blockers.some((b) => /could not be parsed \(SyntaxError\): tests\/helpers\.py/.test(b)));
     assert.ok(blockers.some((b) => /Unresolved first-party Python import in src\/shop\/cart\.py: shop\.gone/.test(b)));
     assert.ok(!blockers.some((b) => /requests/.test(b)));
@@ -232,6 +232,37 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
       const read = (path: string) => { try { return readFileSync(join(root, path), "utf8"); } catch { return undefined; } };
       const result = new ImpactAnalyzer().analyze(delta([{ path: "scripts/build.py", changeType: "modified" }]), graph, graph.profile, { repositoryFiles: files, readRepositoryFile: read });
       assert.ok(result.affectedTests.some((t) => t.path === "test/build.test.ts"), JSON.stringify({ tests: result.affectedTests.map((t) => t.path), fallback: result.fallbackReasons }));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not let an unreachable computed import force pytest full, and always selects a test that reaches one", async () => {
+    const root = fixture({
+      "pyproject.toml": "[project]\nname = \"computed\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+      "src/app.py": "def value():\n    return 1\n",
+      "src/loader.py": "import importlib\n\ndef load(name):\n    return importlib.import_module(name)\n",
+      "benches/bench_import.py": "import importlib\npackage = \"app\"\nimportlib.import_module(package)\n",
+      "tests/test_app.py": "from app import value\n\ndef test_value():\n    assert value() == 1\n",
+      "tests/test_loader.py": "from loader import load\n\ndef test_loader():\n    assert load(\"app\").value() == 1\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
+      assert.deepEqual(graph.unresolved.filter((entry) => entry.computed).map((entry) => entry.importer).sort(), ["benches/bench_import.py", "src/loader.py"]);
+      const analyze = (path: string) => new ImpactAnalyzer().analyze(delta([{ path, changeType: "modified" }]), graph, graph.profile, {
+        repositoryFiles: new Set(graph.graph.nodes.map((node) => node.path)),
+      });
+
+      const sourceChange = analyze("src/app.py");
+      assert.equal(sourceChange.fallbackRequired, false, sourceChange.fallbackReasons.join("; "));
+      assert.deepEqual(sourceChange.affectedTests.map((test) => test.path), ["tests/test_app.py", "tests/test_loader.py"]);
+      assert.ok(sourceChange.evidence.some((entry) => entry.reason === "COMPUTED_IMPORT" && entry.changedFile === "src/loader.py"), JSON.stringify(sourceChange.evidence));
+
+      const benchmarkChange = analyze("benches/bench_import.py");
+      assert.equal(benchmarkChange.fallbackRequired, false, benchmarkChange.fallbackReasons.join("; "));
+      assert.ok(benchmarkChange.evidence.some((entry) => entry.reason === "COMPUTED_IMPORT" && entry.changedFile === "benches/bench_import.py" && /0 test/.test(entry.message)), JSON.stringify(benchmarkChange.evidence));
+      assert.ok(!benchmarkChange.affectedTests.some((test) => test.evidence.some((entry) => entry.changedFile === "benches/bench_import.py")), JSON.stringify(benchmarkChange.affectedTests));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

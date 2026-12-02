@@ -34,6 +34,22 @@ test("gate checks run as the repository's package manager would", () => {
   }
 });
 
+test("plans read-only format and lint checks before checks that can leave artifacts (#379)", () => {
+  const dir = repo({ scripts: {
+    check: "npm run typecheck && npm run lint && npm run format:check",
+    typecheck: "node scripts/typecheck.js",
+    lint: "node scripts/lint.js",
+    "format:check": "node scripts/format.js",
+  } });
+  try {
+    assert.deepEqual(plannedChecks(dir).map((check) => [check.id, check.kind]), [
+      ["format:check", "format"],
+      ["lint", "lint"],
+      ["typecheck", "typecheck"],
+    ]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("with a change, per-file lint is narrowed to the changed files and skipped without them", () => {
   const dir = repo({ scripts: { check: "npm run lint && node scripts/arch.js", lint: "eslint \"src/**/*.ts\"" } }, { "eslint.config.mjs": "export default [];" });
   const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();

@@ -21,6 +21,7 @@ import { buildDependencyGraph, installedPackageSpecifier, refineConfidenceForDel
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { DefaultCIPlanner } from "../../src/planner/planner.js";
 import { createTaskRegistry } from "../../src/planner/task-registry.js";
+import { WorkspaceSources } from "../../src/repo/workspace-sources.js";
 import type { GitDelta } from "../../src/git/types.js";
 
 function write(root: string, rel: string, content: string): void {
@@ -106,6 +107,38 @@ describe("framework blockers confined to nested package directories", () => {
       assert.equal(plan.mode, "SELECTIVE");
       assert.ok(plan.selectedTests.includes("packages/utils/test/bedrock.test.ts"));
       assert.ok(!plan.selectedTests.includes("packages/utils/test/other.test.ts"), JSON.stringify(plan.selectedTests));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("also confines a generated Nuxt tsconfig when the app is a declared workspace member", async () => {
+    const root = sdkRepo();
+    try {
+      // tRPC's examples/nuxt is a workspace member, unlike the Sentry E2E app above. Its generated
+      // `.nuxt/tsconfig.json` is still private to the app rather than a package interface.
+      write(root, "pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - 'dev-packages/e2e-tests'\n  - 'dev-packages/e2e-tests/test-applications/*'\n");
+      const { graph, impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+      const reason = `Invalid importer TypeScript configuration: ${APP}/tsconfig.json`;
+      assert.ok(!(graph.adapterBlockers ?? []).includes(reason), JSON.stringify(graph.adapterBlockers));
+      assert.ok(graph.scopedAdapterBlockers?.some((blocker) => blocker.reason === reason && blocker.directories.includes(APP)), JSON.stringify(graph.scopedAdapterBlockers));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("confines a root-package Vue runtime blocker to its frontend directory", async () => {
+    const root = sdkRepo();
+    try {
+      // Gitea has one root package.json for both its Go backend and web_src frontend. The component's
+      // runtime registration is unknown, but a package change that cannot reach web_src must not run it.
+      write(root, "web_src/js/components/RuntimeView.vue", "<template><UnknownRuntimeComponent /></template>\n");
+      const reason = "Vue web_src/js/components/RuntimeView.vue: runtime component/directive resolution requires full validation";
+      const unrelated = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(!(unrelated.graph.adapterBlockers ?? []).includes(reason), JSON.stringify(unrelated.graph.adapterBlockers));
+      assert.ok(unrelated.graph.scopedAdapterBlockers?.some((blocker) => blocker.reason === reason && blocker.directories.includes("web_src")), JSON.stringify(unrelated.graph.scopedAdapterBlockers));
+      assert.equal(unrelated.plan.mode, "SELECTIVE");
+      const reached = await planFor(root, "web_src/js/components/RuntimeView.vue");
+      assert.ok(reached.impact.fallbackReasons.includes(reason), JSON.stringify(reached.impact.fallbackReasons));
+      assert.equal(reached.plan.mode, "FULL");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -328,6 +361,105 @@ describe("framework blockers confined to nested package directories", () => {
       assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/src/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
       assert.deepEqual(impact.fallbackReasons, []);
       assert.equal(plan.mode, "SELECTIVE");
+      assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("maps Formbricks-style Vite dist entries through src when a separate generated config owns dist", async () => {
+    const root = sdkRepo({ consumer: true });
+    try {
+      // @formbricks/database builds its public source with Vite. Its only tsconfig that names dist
+      // owns generated Prisma output with rootDir '.', so dist/index must use the standard dist -> src
+      // convention while dist/src/prisma remains an exact compiler-output mapping.
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0",
+        exports: {
+          ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+          "./prisma": { types: "./dist/src/prisma.d.ts", import: "./dist/src/prisma.js" },
+        },
+        scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" },
+      }));
+      write(root, "packages/utils/tsconfig.json", JSON.stringify({ include: ["src/**/*.ts"] }));
+      write(root, "packages/utils/tsconfig.generated-prisma.json", JSON.stringify({
+        compilerOptions: { declaration: true, emitDeclarationOnly: true, outDir: "dist", rootDir: "." },
+        include: ["generated/prisma/**/*.ts"],
+      }));
+      write(root, "packages/utils/src/index.ts", "export { bedrock } from './bedrock';\n");
+      write(root, "packages/utils/src/prisma.ts", "export const prisma = 1;\n");
+      write(root, "packages/node/src/prisma.ts", "import { prisma } from '@sdk/utils/prisma'; export const value = prisma;\n");
+
+      const { graph, impact } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/src/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/prisma.ts").includes("packages/utils/src/prisma.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/prisma.ts")));
+      assert.deepEqual(impact.fallbackReasons, []);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("maps a conventional dist entry through a uniquely declared source root", async () => {
+    const root = sdkRepo({ consumer: true });
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0",
+        exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
+        scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" },
+      }));
+      // Vite's entry source need not live in a directory named src; this tsconfig proves the actual root.
+      write(root, "packages/utils/tsconfig.json", JSON.stringify({ include: ["implementation/**/*.ts"] }));
+      write(root, "packages/utils/tsconfig.generated.json", JSON.stringify({
+        compilerOptions: { declaration: true, emitDeclarationOnly: true, outDir: "dist", rootDir: "." },
+        include: ["generated/**/*.ts"],
+      }));
+      write(root, "packages/utils/implementation/index.ts", "export { bedrock } from './bedrock';\n");
+      write(root, "packages/utils/implementation/bedrock.ts", "export const bedrock = () => 'implementation';\n");
+
+      const { graph, impact, plan } = await planFor(root, "packages/utils/implementation/bedrock.ts");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/implementation/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not guess a conventional dist source from undeclared or ambiguous roots", () => {
+    const root = sdkRepo();
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0",
+        exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
+      }));
+      write(root, "packages/utils/tsconfig.json", JSON.stringify({ include: ["implementation-a/**/*.ts"] }));
+      write(root, "packages/utils/tsconfig.server.json", JSON.stringify({ include: ["implementation-b/**/*.ts"] }));
+      write(root, "packages/utils/tsconfig.generated.json", JSON.stringify({
+        compilerOptions: { declaration: true, emitDeclarationOnly: true, outDir: "dist", rootDir: "." },
+        include: ["generated/**/*.ts"],
+      }));
+      write(root, "packages/utils/implementation-a/index.ts", "export const source = 'a';\n");
+      write(root, "packages/utils/implementation-b/index.ts", "export const source = 'b';\n");
+      // This physical file is deliberately not an input of either source tsconfig. The former
+      // shortcut chose it solely because it lived in src/, despite no compiler proof.
+      write(root, "packages/utils/src/index.ts", "export const unrelated = true;\n");
+
+      const sources = new WorkspaceSources(root, ["packages/utils"]);
+      const target = sources.packageFor("@sdk/utils");
+      assert.ok(target);
+      assert.equal(sources.sourceForSubpath(target.pkg, "."), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("maps a main-only workspace package through an inherited dist tsconfig", async () => {
+    const root = sdkRepo({ consumer: true });
+    try {
+      // Medusa providers commonly expose only main: dist/index.js and inherit this build layout.
+      write(root, "_tsconfig.base.json", JSON.stringify({ compilerOptions: { rootDir: "${configDir}/src", outDir: "${configDir}/dist" } }));
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0", main: "dist/index.js",
+        scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" },
+      }));
+      write(root, "packages/utils/tsconfig.json", JSON.stringify({ extends: "../../_tsconfig.base.json" }));
+      write(root, "packages/utils/src/index.ts", "export { bedrock } from './bedrock';\n");
+
+      const { graph, impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/src/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.deepEqual(impact.fallbackReasons, []);
       assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });

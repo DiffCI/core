@@ -39,6 +39,9 @@ export interface AdapterContribution {
   executionEnv?: Record<string, string>;
   /** The interpreter the adapter analysed with and its runner should use, such as ["python3"]. */
   interpreter?: string[];
+  /** Source files with a computed runtime module load. The shared impact analyzer selects the tests
+   * that can run one, rather than treating an unreachable load as a repository-wide blocker. */
+  computedImportPaths?: string[];
   /** Global blockers: missing edges cannot be dismissed using graph reachability. */
   blockers: string[];
   fileBlockers?: Array<{ path: string; reason: string }>;

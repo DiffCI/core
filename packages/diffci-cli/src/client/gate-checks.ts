@@ -37,6 +37,28 @@ export interface CheckChange {
   headSha: string;
 }
 
+/** Older bundled Core releases leave delegated conventional scripts as `script`/`unknown`. */
+function executionKind(check: { id: string; script: string; command: string; kind: GateCheckKind }): GateCheckKind {
+  const invokedScript = /^(?:npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?([\w:.-]+)$/.exec(check.command.trim())?.[1] ?? "";
+  const name = `${check.id} ${check.script} ${invokedScript}`;
+  if (/(?:^|\s)(?:format:check|prettier:check|fmt:check)(?:\s|$)/i.test(name)
+    || /(?:^|[\s/])(?:prettier|oxfmt)\b.*--(?:check|list-different)\b/i.test(check.command)) return "format";
+  if (/(?:^|\s)lint(?::[\w.-]+)?(?:\s|$)/i.test(name)) return "lint";
+  if (/(?:^|\s)(?:typecheck|type-check|types|tsc)(?::[\w.-]+)?(?:\s|$)/i.test(name)) return "typecheck";
+  return check.kind;
+}
+
+/**
+ * CI generally gives formatter/linter jobs a clean checkout of their own. Run equivalent read-only
+ * checks first locally, before type/build-style checks that can leave ignored artifacts behind. This
+ * preserves order within a class while preventing an earlier check from turning a later formatter
+ * failure into a false introduced regression (#379).
+ */
+function ciLikeCheckOrder<T extends { kind: GateCheckKind }>(checks: readonly T[]): T[] {
+  const priority: Record<GateCheckKind, number> = { format: 0, lint: 1, typecheck: 2, script: 3, unknown: 3 };
+  return checks.map((check, index) => ({ check, index })).sort((a, b) => priority[a.check.kind] - priority[b.check.kind] || a.index - b.index).map(({ check }) => check);
+}
+
 function workflowFiles(repoPath: string): WorkflowFile[] {
   const dir = join(repoPath, ".github", "workflows");
   if (!existsSync(dir)) return [];
@@ -158,7 +180,8 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
       checks = narrowGateChecks(checks, { scripts, changes, files, lifecycleHooks, read: (file) => readRepositoryFile(repoPath, file) });
     } catch { /* The change could not be read: every check runs as discovered. */ }
   }
-  return checks.map((check) => ({
+  checks = checks.map((check) => ({ ...check, kind: executionKind(check) }));
+  return ciLikeCheckOrder(checks).map((check) => ({
     id: check.id,
     kind: check.kind,
     decision: check.decision,

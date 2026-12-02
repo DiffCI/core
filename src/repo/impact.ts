@@ -917,8 +917,18 @@ export class ImpactAnalyzer {
     // delta-independent confidence to THIS delta's changed files - see refineConfidenceForDelta()'s doc
     // comment in graph.ts for the full reasoning and what is (and is deliberately NOT) narrowed.
     // A blocker confined to package directories names itself only when this delta reaches one of them.
-    for (const blocker of relevantScopedAdapterBlockers(graphResult, changedPaths)) {
+    const reachedScopedBlockers = relevantScopedAdapterBlockers(graphResult, changedPaths);
+    for (const blocker of reachedScopedBlockers) {
       if (!fallbackReasons.includes(blocker.reason)) fallbackReasons.push(blocker.reason);
+    }
+    if (reachedScopedBlockers.length) {
+      const paths = [...new Set(reachedScopedBlockers.flatMap((blocker) => blocker.directories))].sort();
+      riskSignals.push({
+        level: "critical",
+        reason: "SCOPED_ADAPTER_BLOCKER",
+        message: `Reached confined relationship${reachedScopedBlockers.length === 1 ? "" : "s"}: ${reachedScopedBlockers.map((blocker) => blocker.reason).join("; ")}`,
+        paths,
+      });
     }
     const effectiveGraphConfidence = refineConfidenceForDelta(graphResult, changedPaths);
 

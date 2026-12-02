@@ -88,9 +88,14 @@ function mutatingCommand(command: string): boolean {
   return false;
 }
 
-function kindOf(command: string): GateCheckKind {
+function kindOf(command: string, script?: string): GateCheckKind {
+  // A package script can delegate to a repository helper, so its conventional name is still useful
+  // classification evidence when the command itself is opaque.
+  if (/^(?:format:check|prettier:check|fmt:check)$/i.test(script ?? "")) return "format";
+  if (/^lint(?::[\w.-]+)?$/i.test(script ?? "")) return "lint";
+  if (/^(?:typecheck|type-check|types|tsc)(?::[\w.-]+)?$/i.test(script ?? "")) return "typecheck";
   if (/(?:^|[\s/])(?:tsc|vue-tsc|svelte-check|tsgo)(?:\s|$)/.test(command)) return "typecheck";
-  if (/(?:^|[\s/])prettier\b.*--(?:check|list-different)\b|(?:^|[\s/])(?:biome|dprint)\s+(?:format|check)\b/.test(command)) return "format";
+  if (/(?:^|[\s/])(?:prettier|oxfmt)\b.*--(?:check|list-different)\b|(?:^|[\s/])(?:biome|dprint)\s+(?:format|check)\b/.test(command)) return "format";
   if (/(?:^|[\s/])(?:eslint|biome|oxlint|stylelint|xo|standard|markdownlint(?:-cli2)?)(?:\s|$)/.test(command)) return "lint";
   if (/^(?:node|tsx|ts-node|bun|deno\s+run|python3?|bash|sh)\s+\S/.test(command)) return "script";
   return "unknown";
@@ -240,7 +245,7 @@ export function discoverGateChecks(scripts: Readonly<Record<string, string>>, op
     if (seen.has(check.id)) return;
     seen.add(check.id);
     if (onlyRunsTests(check.command)) { coveredByTests.push(check.id); return; }
-    checks.push({ ...check, kind: kindOf(check.command), decision: "RUN", reason: `${check.reason}; always run (not yet narrowed)` });
+    checks.push({ ...check, kind: kindOf(check.command, check.script), decision: "RUN", reason: `${check.reason}; always run (not yet narrowed)` });
   };
 
   const whole = (script: string, reason: string): void => add({ id: script, script, runsScript: true, command: scripts[script]!, reason });
