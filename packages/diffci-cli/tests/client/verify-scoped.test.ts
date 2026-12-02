@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { agentScopedSelection, selectionInstruction } from "../../src/client/agent-selection.js";
 import { installPrePushHook } from "../../src/client/hook.js";
 import { buildInfoCache, buildInfoFiles, createIsolatedWorktree, dependencyDirectories } from "../../src/client/isolated-worktree.js";
+import { verifyScoped } from "../../src/client/verify.js";
 
 /**
  * Two agent sessions in one checkout (2026-11-17, DentalPresence): session A stages its own files and
@@ -253,6 +254,44 @@ describe("verify --staged and --paths in a checkout shared by two sessions", () 
       assert.equal(run.status, 2, run.stdout + run.stderr);
       assert.match(run.report.reason, /package-lock\.json/);
       assert.equal(worktreeCount(dir), 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("does not start a temporary worktree after the shared deadline expires", () => {
+    const { root, dir } = fixture();
+    try {
+      const head = git(dir, "rev-parse", "HEAD");
+      const tree = git(dir, "rev-parse", "HEAD^{tree}");
+      let reads = 0;
+      const worktree = createIsolatedWorktree(dir, head, tree, {
+        // The first check enters preparation; the next boundary must stop before it runs Git.
+        remainingMs: () => ++reads === 1 ? 60_000 : 0,
+      });
+      assert.ok("error" in worktree);
+      if ("error" in worktree) {
+        assert.equal(worktree.timedOut, true);
+        assert.match(worktree.error, /time limit ran out while preparing the temporary worktree/);
+      }
+      assert.equal(worktreeCount(dir), 1, "an expired setup never registers a temporary worktree");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("writes an analysis timeout receipt when scoped setup has no remaining budget", async () => {
+    const { root, dir } = fixture();
+    try {
+      sessionA(dir);
+      git(dir, "add", "--", "src/alpha.js", "test/alpha.test.js");
+      const report = await verifyScoped({
+        repoPath: dir, env: {}, version: "test", timeoutMs: 0, tailBytes: 4_000, scope: { kind: "staged" },
+      });
+      assert.equal(report.verification, "blocked", report.reason);
+      assert.equal(report.timeout?.stage, "analysis");
+      assert.match(report.reason, /timed out after 0ms during analysis/);
+      assert.equal(worktreeCount(dir), 1, "the timeout receipt does not leave a registered worktree");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

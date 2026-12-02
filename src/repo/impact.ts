@@ -19,7 +19,7 @@ import { LOCKFILE } from "./lockfiles.js";
 import { runnerSetupFiles } from "./runner-setup-files.js";
 
 const SOURCE_EXTENSIONS = new Set([".ts",".tsx",".js",".jsx",".mjs",".cjs",".mts",".cts",".vue",".go",".java",".kt"]);
-const ASSET_EXTENSIONS = new Set([".css",".scss",".sass",".less",".json",".jsonc",".svg",".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".woff",".woff2",".ttf",".otf",".eot",".wasm",".md",".txt"]);
+const ASSET_EXTENSIONS = new Set([".css",".scss",".sass",".less",".json",".jsonc",".yml",".yaml",".svg",".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".woff",".woff2",".ttf",".otf",".eot",".wasm",".md",".txt"]);
 const NEXT_ENTRY_NAMES = new Set(["page","layout","route","api","loading","error","template","not-found","middleware","generatemetadata","generatestaticparams"]);
 
 // Lockfiles are reported by the lockfile rule; resolving their readers would only repeat it.
@@ -191,9 +191,11 @@ function classifyChangedFile(file: ChangedFile, isTestFile: IsTestFile, layout: 
     if (classifyNextEntryPoint(path, layout)) return "entry-point";
     return "source";
   }
+  // Translation metadata is YAML, but only a known metadata tag beside an existing Markdown document
+  // is documentation. Keep this ahead of generic asset classification now that YAML is an asset type.
+  if (isTranslatedDocumentationCompanion(path, repositoryFiles)) return "docs";
   if (isAssetFilePath(path)) return "asset";
   if (isDocumentationFile(path, layout)) return "docs";
-  if (isTranslatedDocumentationCompanion(path, repositoryFiles)) return "docs";
   // Recorded test inputs under <scope>/tests/<snapshots|fixtures>/ are owned by the tests beside them
   // (src/repo/test-fixture-ownership.ts). Only claimed when an owner can actually be resolved at HEAD.
   if (resolveTestFixtureOwners(path, isTestFile, repositoryFiles)) return "test-fixture";
@@ -817,7 +819,15 @@ export class ImpactAnalyzer {
     const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({ file, category: classifyChangedFile(file, this.isTestFile, this.layout, options.repositoryFiles, referenceResolved, new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? [])])), reasons: changedFileReasons(file) }));
     const evidence: ImpactEvidence[] = [];
     const riskSignals: ImpactRiskSignal[] = [];
-    const fallbackReasons: string[] = [...(graphResult.adapterBlockers ?? []), ...testDiscoveryErrors(profile)];
+    const changedPaths = delta.files.flatMap((file) => allChangePaths(file));
+    const fallbackReasons: string[] = [
+      ...(graphResult.adapterBlockers ?? []),
+      ...testDiscoveryErrors(profile, changedPaths),
+      ...(delta.analysis.workflowFallbackReasons ?? []),
+    ];
+    for (const message of delta.analysis.workflowFallbackReasons ?? []) {
+      riskSignals.push({ level: "critical", reason: "WORKFLOW_GLOBAL", message });
+    }
     if (profile.vueScope) {
       const scope = profile.vueScope;
       if (delta.files.some(file => allChangePaths(file).some(path => !inVuePackage(path, scope.packageRoot)))) fallbackReasons.push("Changes outside the declared Vue package require full validation");
@@ -906,7 +916,6 @@ export class ImpactAnalyzer {
     // Stage 1B fix (2026-08-21, docs/research/2026-08-21-stage1b-*.md): refine the graph's raw,
     // delta-independent confidence to THIS delta's changed files - see refineConfidenceForDelta()'s doc
     // comment in graph.ts for the full reasoning and what is (and is deliberately NOT) narrowed.
-    const changedPaths = delta.files.flatMap((f) => allChangePaths(f));
     // A blocker confined to package directories names itself only when this delta reaches one of them.
     for (const blocker of relevantScopedAdapterBlockers(graphResult, changedPaths)) {
       if (!fallbackReasons.includes(blocker.reason)) fallbackReasons.push(blocker.reason);
@@ -985,6 +994,14 @@ export class ImpactAnalyzer {
       if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
     }
 
+    // A source outside a workspace can still reach one of its tests. Once traversal has shown that
+    // relationship, the workspace's own incomplete runner declaration is relevant and must fall back.
+    // Conversely, a shared helper in an unrelated package must not veto this package's selection.
+    const discoveryReach = [...new Set([...changedPaths, ...affectedSources.keys(), ...affectedTests.keys()])];
+    for (const reason of testDiscoveryErrors(profile, discoveryReach)) {
+      if (!fallbackReasons.includes(reason)) fallbackReasons.push(reason);
+    }
+
     // 2026-10-21: affected tests that `npm test` never runs are not part of the full suite, so they are
     // reported beside the selection rather than inside it (src/repo/script-universe.ts). They have
     // already satisfied the changed-test invariant above and are still meant to be run.
@@ -1020,6 +1037,7 @@ export class ImpactAnalyzer {
         testsOutsideFullSuite: testsOutsideFullSuite.sort((a, b) => a.path.localeCompare(b.path)),
       } : {}),
       ...(this.testPhases.size ? { testPhases: [...this.testPhases].sort() } : {}),
+      ...(delta.analysis.workflowTestCommands?.length ? { workflowTestCommands: delta.analysis.workflowTestCommands } : {}),
       affectedEntryPoints: Array.from(affectedEntryPoints.values()).sort((a, b) => a.path.localeCompare(b.path)),
       affectedScripts: Array.from(affectedScripts.keys()).sort(),
       riskSignals: dedupedRiskSignals,
@@ -1989,9 +2007,12 @@ export class ImpactAnalyzer {
    * A computed `import(name)` or `require(path)` can load any file, so no graph edge says which changed
    * file it reaches. It can only change what a test observes if that test runs the importer, so every
    * test that does - the importer itself when it is a test, and each test depending on it - is
-   * selected whenever anything other than documentation changed. An importer outside the dependency
-   * graph has no known runners and requires full validation (2026-10-22, narrowing PR #32's global
-   * block: one repository's four computed imports had turned every analysis into a full run).
+   * selected whenever anything other than documentation changed. A loader wholly owned by one declared
+   * workspace package is skipped for a delta wholly outside that package only when all of its known
+   * dependents remain in the package and no changed path can reach it. Root, unowned and cross-package
+   * loads retain the repository-wide behavior. An importer outside the dependency graph has no known
+   * runners and requires full validation (2026-10-22, narrowing PR #32's global block: one repository's
+   * four computed imports had turned every analysis into a full run).
    */
   private collectComputedImportTests(
     graphResult: DependencyGraphResult,
@@ -2002,9 +2023,26 @@ export class ImpactAnalyzer {
     riskSignals: ImpactRiskSignal[],
     fallbackReasons: string[],
   ): void {
-    const importers = [...new Set(graphResult.unresolved.filter((ref) => ref.computed).map((ref) => ref.importer))].sort();
-    if (importers.length === 0 || !changedImpacts.some((impact) => impact.category !== "docs")) return;
-    for (const importer of importers) {
+    if (!changedImpacts.some((impact) => impact.category !== "docs")) return;
+    const astroConfigs = [...new Set(graphResult.unresolved.filter((ref) => ref.astroContentGlob).map((ref) => ref.importer))].sort();
+    for (const importer of astroConfigs) {
+      const message = `Astro content glob in ${importer} could not be resolved statically; full validation required`;
+      evidence.push(makeEvidence("COMPUTED_IMPORT", importer, message));
+      riskSignals.push({ level: "critical", reason: "COMPUTED_IMPORT", message, paths: [importer] });
+      if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
+    }
+    // Keep the unresolved records rather than deduping directly to importers: ownership must be present
+    // and agree on every record before a cached or partially analysed graph may narrow this selection.
+    const computedByImporter = new Map<string, UnresolvedDependency[]>();
+    for (const ref of graphResult.unresolved) {
+      if (!ref.computed || ref.astroContentGlob) continue;
+      const refs = computedByImporter.get(ref.importer);
+      if (refs) refs.push(ref);
+      else computedByImporter.set(ref.importer, [ref]);
+    }
+    if (computedByImporter.size === 0) return;
+    const changedPaths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
+    for (const [importer, refs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
       if (!hasNode(graph, importer)) {
         const message = `Computed module load in ${importer} is outside the dependency graph; full validation required`;
         evidence.push(makeEvidence("COMPUTED_IMPORT", importer, message));
@@ -2019,6 +2057,19 @@ export class ImpactAnalyzer {
       const importerDependents = graph.transitiveDependentsOf(importer);
       const testDependents = this.testDependents(graph, importer, importerDependents);
       const loaders = [importer, ...importerDependents.filter((path) => testDependents.has(path))].filter((path) => this.isTestFile(path));
+      const workspaceRoot = refs[0]?.workspaceRoot;
+      const reliablyOwned = typeof workspaceRoot === "string" && refs.every((ref) => ref.workspaceRoot === workspaceRoot);
+      if (reliablyOwned) {
+        const inWorkspace = (path: string) => path === workspaceRoot || path.startsWith(`${workspaceRoot}/`);
+        const changeInWorkspace = changedPaths.some(inWorkspace);
+        // An upstream file in another package can reach the loader through ordinary graph edges, so its
+        // change still needs the same computed-load selection even though it is outside the package.
+        const changeReachesImporter = changedPaths.some((path) => path === importer || graph.transitiveDependentsOf(path).includes(importer));
+        // An outside consumer can pass its own runtime path to the loader. Its known presence keeps the
+        // loader global rather than assuming the computed target is package-local.
+        const outsideDependent = importerDependents.some((path) => !inWorkspace(path));
+        if (!changeInWorkspace && !changeReachesImporter && !outsideDependent) continue;
+      }
       // A load inside a function runs only when that function's module runs in the test (export-reach.ts):
       // a test that imports other names from the importer's barrel never calls it. A load at module load
       // time runs for every test that loads the module, so those keep every dependent.

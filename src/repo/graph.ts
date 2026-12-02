@@ -39,7 +39,9 @@ interface ImportRef {
   /** For a computed load whose target set is still bounded by literal text: `` import(`./x/${a}.json`) ``
    * or `import.meta.glob("./x/*.json")`. `base` is the literal directory prefix (a specifier ending in
    * "/"); `regex` matches paths relative to it. Unresolvable patterns keep the load computed. */
-  patterns?: { base: string; regex: string; negated: boolean; viteRoot?: boolean }[];
+  patterns?: { base: string; regex: string; negated: boolean; viteRoot?: boolean; astroContentBase?: boolean }[];
+  /** A `glob({ pattern, base })` loader imported from `astro/loaders` in an Astro content config. */
+  astroContentGlob?: boolean;
   /** `import { type A, type B }` or `export { type A } from`: every specifier is inline `type`, so the
    * statement is erased unless the importer's tsconfig preserves imports (see `keepsTypeOnlyImports`). */
   inlineTypeOnly?: boolean;
@@ -238,6 +240,81 @@ function isImportMetaGlob(expression: ts.Expression): boolean {
     && ts.isMetaProperty(expression.expression) && expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
 }
 
+function isAstroContentConfig(fileName: string): boolean {
+  return /(?:^|\/)src\/content(?:\.config|\/config)\.[cm]?[jt]sx?$/.test(toPosix(fileName));
+}
+
+/** Local bindings that are definitely the `glob` loader, rather than an unrelated helper named `glob`. */
+function astroContentGlobBindings(sourceFile: ts.SourceFile): Set<string> {
+  if (!isAstroContentConfig(sourceFile.fileName)) return new Set();
+  const bindings = new Set<string>();
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "astro/loaders") continue;
+    const clause = statement.importClause;
+    if (!clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
+    for (const element of clause.namedBindings.elements) {
+      if (!element.isTypeOnly && (element.propertyName ?? element.name).text === "glob") bindings.add(element.name.text);
+    }
+  }
+  return bindings;
+}
+
+function staticString(expression: ts.Expression, consts: ReadonlyMap<string, ts.Expression>): string | undefined {
+  const parts = specifierParts(expression, consts);
+  return parts.every((part) => typeof part === "string") ? parts.join("") : undefined;
+}
+
+/** Bounded patterns for Astro's root-relative content-collection `glob({ pattern, base })` loader. */
+function astroContentGlobPatterns(
+  argument: ts.Expression,
+  consts: ReadonlyMap<string, ts.Expression>,
+): NonNullable<ImportRef["patterns"]> | undefined {
+  if (!ts.isObjectLiteralExpression(argument)) return undefined;
+  let patternExpression: ts.Expression | undefined;
+  let baseExpression: ts.Expression | undefined;
+  for (const property of argument.properties) {
+    let name: string | undefined;
+    let initializer: ts.Expression | undefined;
+    if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+      name = property.name.text;
+      initializer = property.initializer;
+    } else if (ts.isShorthandPropertyAssignment(property)) {
+      name = property.name.text;
+      initializer = property.name;
+    } else {
+      // An unrelated method/getter is not part of the loader's file set. A spread, computed key, or
+      // a non-data `pattern`/`base` can replace one at runtime and must stay unresolved.
+      if ((ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property))
+        && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+        && property.name.text !== "pattern" && property.name.text !== "base") continue;
+      return undefined;
+    }
+    if (name === "pattern") {
+      if (patternExpression) return undefined;
+      patternExpression = initializer;
+    } else if (name === "base") {
+      if (baseExpression) return undefined;
+      baseExpression = initializer;
+    }
+  }
+  if (!patternExpression || !baseExpression) return undefined;
+  const base = staticString(baseExpression, consts)?.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!base || isAbsolute(base) || ["*", "?", "{", "}", "[", "]"].some((character) => base.includes(character))) return undefined;
+  const patternExpressions = ts.isArrayLiteralExpression(patternExpression) ? [...patternExpression.elements] : [patternExpression];
+  const patterns: NonNullable<ImportRef["patterns"]> = [];
+  for (const patternExpression of patternExpressions) {
+    if (!ts.isExpression(patternExpression)) return undefined;
+    const pattern = staticString(patternExpression, consts)?.replace(/\\/g, "/");
+    const negated = pattern?.startsWith("!") ?? false;
+    const body = negated ? pattern!.slice(1) : pattern;
+    if (!body || isAbsolute(body) || body.startsWith("/")) return undefined;
+    const parsed = globPattern(`${negated ? "!" : ""}${base}/${body.replace(/^\.\//, "")}`);
+    if (!parsed) return undefined;
+    patterns.push({ ...parsed, astroContentBase: true });
+  }
+  return patterns.length ? patterns : undefined;
+}
+
 const SOURCE_EXTENSIONS = new Set([
   ".ts",
   ".tsx",
@@ -257,6 +334,8 @@ const ASSET_EXTENSIONS = new Set([
   ".less",
   ".json",
   ".jsonc",
+  ".yml",
+  ".yaml",
   ".svg",
   ".png",
   ".jpg",
@@ -328,6 +407,7 @@ function scopeShadowsRequire(scope: ts.Node): boolean {
 
 function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
   const refs: ImportRef[] = [];
+  const astroGlobBindings = astroContentGlobBindings(sourceFile);
   let shadowDepth = 0;
   let consts: Map<string, ts.Expression> | undefined;
 
@@ -407,6 +487,17 @@ function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
           dynamic: true,
           computed: true,
           ...(patterns.length && patterns.every(Boolean) ? { patterns: patterns as NonNullable<ImportRef["patterns"]> } : {}),
+          ...(functionDepth === 0 ? { atLoad: true } : {}),
+        });
+      } else if (firstArg && ts.isIdentifier(node.expression) && astroGlobBindings.has(node.expression.text)) {
+        const patterns = astroContentGlobPatterns(firstArg, consts ??= singleConstBindings(sourceFile));
+        refs.push({
+          specifier: `astro/loaders glob(${firstArg.getText(sourceFile).slice(0, 160)})`,
+          kind: "dynamic-import",
+          dynamic: true,
+          computed: true,
+          astroContentGlob: true,
+          ...(patterns ? { patterns } : {}),
           ...(functionDepth === 0 ? { atLoad: true } : {}),
         });
       }
@@ -1228,12 +1319,18 @@ export async function buildDependencyGraph(
     reason: string,
   ): void {
     if (ref.mock) return;
+    // A nested workspace package can safely confine a computed load only when impact analysis can
+    // also prove that every known caller remains in that package. Root and unowned files deliberately
+    // carry no scope, so they retain the repository-wide conservative behavior.
+    const workspaceRoot = ref.computed ? workspaceSources.packageContaining(importerRel)?.root : undefined;
     unresolved.push({
       importer: importerRel,
       specifier: ref.specifier,
       reason,
       dynamic: ref.dynamic,
       ...(ref.computed ? { computed: true } : {}),
+      ...(workspaceRoot ? { workspaceRoot } : {}),
+      ...(ref.astroContentGlob ? { astroContentGlob: true } : {}),
       typeOnly: ref.kind === "type-import",
     });
   }
@@ -1285,7 +1382,8 @@ export async function buildDependencyGraph(
     for (const pattern of patterns) {
       const base = pattern.base.replace(/\/+$/, "") || ".";
       if (base.startsWith("/") && !pattern.viteRoot) return undefined;
-      const directories = pattern.viteRoot ? viteRoots(importerAbs).map((root) => join(root, base))
+      const directories = pattern.astroContentBase ? [resolve(repoPath, base)]
+        : pattern.viteRoot ? viteRoots(importerAbs).map((root) => join(root, base))
         : base.startsWith(".") ? [resolve(dirname(importerAbs), base)]
         : [...expandAliasCandidates(base, compilerAliases, aliasRoot), ...expandAliasCandidates(base, profile.pathAliases, repoPath)];
       const matcher = new RegExp(`^${pattern.regex}$`);
@@ -1470,7 +1568,13 @@ export async function buildDependencyGraph(
         }
       }
       if (ref.computed) {
-        recordUnresolved(importerRel, ref, "computed module specifier requires full validation");
+        recordUnresolved(
+          importerRel,
+          ref,
+          ref.astroContentGlob
+            ? "Astro content glob pattern or base could not be resolved statically"
+            : "computed module specifier requires full validation",
+        );
         recordReference("unresolved", importerRel, ref);
         continue;
       }
@@ -1485,8 +1589,17 @@ export async function buildDependencyGraph(
         continue;
       }
 
+      // TypeScript `paths` aliases are not necessarily shaped like the conventional `@/` or
+      // `~/` aliases. Recognize a mapping declared by this importing file's tsconfig so an
+      // unresolved non-code target can reach the asset fallback below (#370).
+      const compilerAliases = Object.entries(importerOptions.paths ?? {}).map(([pattern, substitutions]) => ({ pattern, substitutions }));
+      const aliases = compilerAliases.length ? compilerAliases : profile.pathAliases;
+      const aliasRoot = compilerAliases.length
+        ? importerOptions.baseUrl ?? (importerOptions as { pathsBasePath?: string }).pathsBasePath ?? dirname(sf.fileName)
+        : profile.tsconfig?.baseUrl ? resolve(repoPath, profile.tsconfig.baseUrl) : repoPath;
+      const pathAlias = expandAliasCandidates(stripImportQuery(ref.specifier), aliases, aliasRoot).length > 0;
       const specifierCategory = classifySpecifier(ref.specifier);
-      const resolvableSpecifier = specifierCategory === "relative" || specifierCategory === "absolute" || specifierCategory === "alias" ? stripImportQuery(ref.specifier) : ref.specifier;
+      const resolvableSpecifier = pathAlias || specifierCategory === "relative" || specifierCategory === "absolute" || specifierCategory === "alias" ? stripImportQuery(ref.specifier) : ref.specifier;
       // A relative path into an installed package (`../../ui/node_modules/vite/dist/node/index.js`) is a
       // dependency import spelled as a path. A clean checkout has no such file, and an installed one resolves
       // it into node_modules, which is outside the source inventory, so it was "unresolved" and every change
@@ -1560,13 +1673,16 @@ export async function buildDependencyGraph(
       }
 
       if (!resolution.resolvedModule || !resolution.resolvedModule.resolvedFileName) {
-        const category = classifySpecifier(ref.specifier);
+        const category = pathAlias ? "alias" : specifierCategory;
         if (category === "relative" || category === "absolute" || category === "alias") {
+          // Assets are not TypeScript modules, so module resolution deliberately leaves them unresolved.
+          // Their aliases still follow the importing file's tsconfig: a workspace package can map
+          // `@assets/*` relative to its own pathsBasePath, independently of the root config (#370).
           const assetAbs = findAssetCandidate(
             sf.fileName,
             resolvableSpecifier,
-            profile.pathAliases,
-            repoPath,
+            aliases,
+            aliasRoot,
           );
           if (assetAbs) {
             const assetRel = toRelativeInternal(repoPath, assetAbs);
@@ -1630,7 +1746,7 @@ export async function buildDependencyGraph(
         continue;
       }
 
-      const category = classifySpecifier(ref.specifier);
+      const category = pathAlias ? "alias" : specifierCategory;
       if (category === "relative" || category === "absolute" || category === "alias") {
         const reason = targetRel
           ? "resolved to non-source internal file"

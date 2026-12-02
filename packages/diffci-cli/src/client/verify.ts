@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { commandSpecToString, nodeTestGlobForPath } from "@diffci.com/core/planner/test-command";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { parse } from "yaml";
 
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 
@@ -30,6 +31,14 @@ export const VERIFICATION_SCHEMA = "diffci.verification.v1" as const;
 export type VerificationStatus = "passed" | "failed" | "blocked";
 /** `staged` and `paths` (2026-11-17) verify HEAD plus only the index, or only the named files, in a temporary worktree. */
 export type VerificationScope = "working-tree" | "commit-range" | "staged" | "paths";
+/** The part of verification that exhausted the one `--timeout-ms` deadline. */
+export type VerificationTimeoutStage = "queue" | "analysis" | "gate-check" | "check-baseline" | "tests" | "test-baseline";
+
+export interface VerificationTimeout {
+  stage: VerificationTimeoutStage;
+  /** The active check or test command when one was running. */
+  command?: string;
+}
 
 /** What a `staged` or `paths` receipt covered, and what in the checkout it left out (verifyScoped). */
 export interface ScopedVerification {
@@ -72,8 +81,11 @@ export interface VerificationReport {
   /** The parts `command` was run as, when one invocation would exceed the shell's command-line limit. */
   commands?: string[];
   execution?: CommandMeasurement;
-  /** The rest of the repository's gate (lint, typecheck, check scripts), run before the tests. When one
-   * fails, the tests do not run and `execution` is that check's run (2026-10-29). */
+  /** Present when the whole verification deadline expired, including during a base rerun. */
+  timeout?: VerificationTimeout;
+  /** A failed gate check's measurement, kept separately while selected tests continue when time allows. */
+  failed_gate_check?: { id: string; origin?: PlannedCheck["origin"]; execution: CommandMeasurement };
+  /** The rest of the repository's gate (lint, typecheck, check scripts), run before the tests. */
   checks?: CheckResult[];
   commit_range?: {
     base_sha: string;
@@ -108,6 +120,8 @@ export interface VerificationReport {
     effective_graph_confidence?: string;
     /** Why graph_confidence is below COMPLETE, in counts only. */
     graph_confidence_reasons?: string[];
+    /** CI jobs whose changed configuration does not run for this pull request (#361). */
+    ci_config_findings?: NonNullable<ObservationReport["result"]>["ciConfigFindings"];
   };
   required_actions: string[];
   /** Present when a failed verification was rerun at the base commit (`--baseline-on-failure`). */
@@ -159,9 +173,10 @@ interface VerifyOptions {
   onGraph?: (result: DependencyGraphResult) => void;
   /** Called after selection, before any check or test runs; a returned reason blocks without running. */
   beforeRun?: () => string | undefined;
-  /** Waits for this repository's verify queue (verify-queue.ts). Called once there is something to verify,
-   * so a run that finds nothing changed never queues; idempotent, as nested runs call it again. */
-  waitForTurn?: () => Promise<void>;
+  /** Waits for this repository's verify queue (verify-queue.ts), bounded by the verification deadline.
+   * Called once there is something to verify, so a run that finds nothing changed never queues; idempotent,
+   * as nested runs call it again. */
+  waitForTurn?: (remainingMs: number) => Promise<void>;
 }
 
 export interface VerifyChangedOptions extends VerifyOptions {}
@@ -231,6 +246,75 @@ function blocked(
   };
 }
 
+/** One wall-clock budget shared by analysis, checks, tests and both optional base reruns. */
+class VerifyDeadline {
+  private current: VerificationTimeout = { stage: "analysis" };
+
+  constructor(readonly timeoutMs: number, private readonly startedAt = Date.now()) {}
+
+  remainingMs(): number {
+    return Math.max(0, this.timeoutMs - (Date.now() - this.startedAt));
+  }
+
+  expired(): boolean {
+    return this.remainingMs() <= 0;
+  }
+
+  mark(stage: VerificationTimeoutStage, command?: string): void {
+    this.current = { stage, ...(command ? { command } : {}) };
+  }
+
+  timeout(): VerificationTimeout {
+    return this.current;
+  }
+}
+
+function timeoutReason(deadline: VerifyDeadline): string {
+  const timeout = deadline.timeout();
+  const label: Record<VerificationTimeoutStage, string> = {
+    queue: "the verify queue",
+    analysis: "analysis",
+    "gate-check": "a gate check",
+    "check-baseline": "the base rerun for a gate check",
+    tests: "tests",
+    "test-baseline": "the base rerun for failing tests",
+  };
+  return `verification timed out after ${deadline.timeoutMs}ms during ${label[timeout.stage]}${timeout.command ? ` (${timeout.command})` : ""}`;
+}
+
+function timedOut(
+  snapshot: WorkingTreeSnapshot,
+  scope: VerificationScope,
+  deadline: VerifyDeadline,
+  analysis: VerificationReport["analysis"],
+  counts: { changedFiles?: number; testsAvailable?: number; testsSelected?: number } = {},
+  range?: ObservationCommitRange,
+): VerificationReport {
+  return { ...blocked(snapshot, scope, timeoutReason(deadline), analysis, counts, range), timeout: deadline.timeout() };
+}
+
+function observationCounts(result: ObservationReport["result"]): { changedFiles: number; testsAvailable: number; testsSelected: number } {
+  return {
+    changedFiles: result?.changedFileCount ?? 0,
+    testsAvailable: result?.totalTestCount ?? 0,
+    testsSelected: result?.selectedTests.length ?? 0,
+  };
+}
+
+function observationAnalysis(observation: ObservationReport): VerificationReport["analysis"] {
+  const result = observation.result;
+  return {
+    status: observation.status,
+    stage: observation.stage,
+    mode: result?.mode,
+    fallback_reasons: result?.fallbackReasons ?? [],
+    error: observation.reason,
+    ...(observation.timings?.totalMs !== undefined ? { duration_ms: observation.timings.totalMs } : {}),
+    ...(result?.graph ? { graph_confidence: result.graph.confidence, effective_graph_confidence: result.graph.effectiveConfidence, ...(result.graph.confidenceReasons?.length ? { graph_confidence_reasons: result.graph.confidenceReasons } : {}) } : {}),
+    ...(result?.ciConfigFindings?.length ? { ci_config_findings: result.ciConfigFindings } : {}),
+  };
+}
+
 function unknownSnapshot(): WorkingTreeSnapshot {
   return { baseSha: "unknown", treeSha: "unknown", commitSha: "unknown", changed: true };
 }
@@ -240,13 +324,18 @@ async function executeObservation(
   scope: VerificationScope,
   before: WorkingTreeSnapshot,
   observation: ObservationReport,
+  deadline: VerifyDeadline,
 ): Promise<VerificationReport> {
+  if (deadline.expired() || observation.timedOut) {
+    const report = timedOut(before, scope, deadline, observationAnalysis(observation), observationCounts(observation.result), scope === "commit-range" ? observation.commitRange : undefined);
+    return options.redactPaths ? redactReceipt(report, observation.result, options.repoPath) : report;
+  }
   // The analysis sees real paths, but under --redact-paths enforce keeps treating the paths as redacted.
   const context = options.policy === "enforce" ? collectEnforcementContext(makeGitRunner(options.repoPath), options.env, observation) : undefined;
   const enforcement = context
     ? evaluateEnforcement(options.redactPaths ? { ...context, pathsRedacted: true } : context, observation)
     : undefined;
-  const executed = await executeWithPolicy(options, scope, before, observation, enforcement);
+  const executed = await executeWithPolicy(options, scope, before, observation, enforcement, deadline);
   const report = options.redactPaths ? redactReceipt(executed, observation.result, options.repoPath) : executed;
   if (!enforcement) return report;
   return { ...report, enforcement: { ...enforcement, applied: enforcement.fired_fallback === null && report.selection === "selected" } };
@@ -258,6 +347,7 @@ async function executeWithPolicy(
   before: WorkingTreeSnapshot,
   observation: ObservationReport,
   enforcement: EnforcementDecision | undefined,
+  deadline: VerifyDeadline,
 ): Promise<VerificationReport> {
   // Under enforce, a fired fallback runs the full suite even where plain verify would block: an
   // unusable analysis is a reason to run everything, never a reason to pass with nothing run.
@@ -266,20 +356,10 @@ async function executeWithPolicy(
   let result = observation.result;
   const range = observation.commitRange;
   const boundRange = scope === "commit-range" ? range : undefined;
-  const counts = {
-    changedFiles: result?.changedFileCount ?? 0,
-    testsAvailable: result?.totalTestCount ?? 0,
-    testsSelected: result?.selectedTests.length ?? 0,
-  };
-  const analysis: VerificationReport["analysis"] = {
-    status: observation.status,
-    stage: observation.stage,
-    mode: result?.mode,
-    fallback_reasons: result?.fallbackReasons ?? [],
-    error: observation.reason,
-    ...(observation.timings?.totalMs !== undefined ? { duration_ms: observation.timings.totalMs } : {}),
-    ...(result?.graph ? { graph_confidence: result.graph.confidence, effective_graph_confidence: result.graph.effectiveConfidence, ...(result.graph.confidenceReasons?.length ? { graph_confidence_reasons: result.graph.confidenceReasons } : {}) } : {}),
-  };
+  const counts = observationCounts(result);
+  const analysis = observationAnalysis(observation);
+
+  if (deadline.expired()) return timedOut(before, scope, deadline, analysis, counts, boundRange);
 
   if ((observation.status !== "OBSERVED" || !result) && !enforcedFull) {
     return blocked(before, scope, observation.reason ?? "DiffCI analysis did not produce a verification plan", analysis, counts, boundRange);
@@ -389,6 +469,8 @@ async function executeWithPolicy(
     return blocked(before, scope, `no executable verification command is available: ${inferred.reason}`, analysis, counts, boundRange);
   }
 
+  if (deadline.expired()) return timedOut(before, scope, deadline, analysis, counts, boundRange);
+
   // The gate's other checks run first and stop at the first failure, as `npm run check && npm test` would:
   // these are the failures agents met only after push (docs/design/pipeline-impact.md).
   const checkBase = scope === "commit-range" ? range?.baseSha : before.baseSha;
@@ -401,6 +483,9 @@ async function executeWithPolicy(
   const reusable = options.reuse !== false && !enforcement
     ? findReusablePass(options, before.treeSha, selection, result?.selectedTests ?? [], commands.join(" && "), planned, outsideTests)
     : undefined;
+  // Planning gate checks and looking up an old receipt are still analysis work. Do not turn an expired
+  // deadline into a passing reuse receipt just because no child process had started yet.
+  if (deadline.expired()) return timedOut(before, scope, deadline, analysis, counts, boundRange);
   if (reusable) {
     const reused_from = { produced_at: reusable.produced_at, selection: reusable.selection as "selected" | "full", ...(reusable.command ? { command: reusable.command } : {}) };
     return {
@@ -427,22 +512,36 @@ async function executeWithPolicy(
   }
   const checkBaseline = options.baselineOnFailure && checkBase && checkHead
     // With no time left the base rerun would get a 0ms limit, which means none: report it as unknown instead.
-    ? (check: { command: string }, remainingMs: number): CheckBaseline => remainingMs <= 0
-      ? { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" }
-      : checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
-        timeoutMs: remainingMs, canRunSession: canRunPythonSession })
+    ? (check: { command: string }, remainingMs: number): CheckBaseline => {
+      const timeoutMs = Math.min(remainingMs, deadline.remainingMs());
+      return timeoutMs <= 0
+        ? { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" }
+        : checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
+          timeoutMs, canRunSession: canRunPythonSession, remainingMs: () => deadline.remainingMs() });
+    }
     : undefined;
-  const checkRun = options.skipChecks ? undefined : runChecks(planned, { cwd: options.repoPath, timeoutMs: options.timeoutMs, tailBytes: options.tailBytes, baseline: checkBaseline });
+  deadline.mark(options.skipChecks ? "tests" : "gate-check", options.skipChecks ? runCommands.join(" && ") : undefined);
+  const checkRun = options.skipChecks ? undefined : runChecks(planned, {
+    cwd: options.repoPath,
+    timeoutMs: deadline.remainingMs(),
+    tailBytes: options.tailBytes,
+    remainingMs: () => deadline.remainingMs(),
+    baseline: checkBaseline,
+    onCheckStart: (check) => deadline.mark("gate-check", check.command),
+    onBaselineStart: (check) => deadline.mark("check-baseline", check.command),
+  });
   const checks = checkRun?.results.length ? checkRun.results : undefined;
-  const failedCheck = checkRun?.failure?.check;
+  const gateFailure = checkRun?.failure;
+  const failedCheck = gateFailure?.check;
+  const timedOutCheck = failedCheck?.status === "timed_out";
   // Checks the time limit left no room for were never run, so the tests must not run (with no limit) either.
   const unrunChecks = checkRun?.outOfTime ? checkRun.results.filter((check) => check.status === "not_run") : [];
-  // Every check can run and still use the whole budget (a slow last check, or a base rerun after a
-  // failure that also fails at the base). The tests would then get a 0ms limit, which means none.
-  const testBudgetMs = options.timeoutMs - (checkRun?.wallMs ?? 0);
-  const budgetUsedByChecks = Boolean(checkRun && !checkRun.failure && !unrunChecks.length && testBudgetMs <= 0
+  // Analysis, gate checks and their base reruns all spend this one deadline. A 0ms test timeout would
+  // mean no limit to the runner, so it must never be started.
+  const testBudgetMs = deadline.remainingMs();
+  const budgetUsedByChecks = Boolean(checkRun && !unrunChecks.length && testBudgetMs <= 0
     && checkRun.results.some((check) => check.status !== "skipped" && check.status !== "not_run"));
-  const testsOutOfTime = unrunChecks.length > 0 || budgetUsedByChecks;
+  const testsOutOfTime = unrunChecks.length > 0 || budgetUsedByChecks || testBudgetMs <= 0;
   // Checks that also fail at the base: still a failed verdict (required CI fails either way), but they
   // no longer stop the run before the change's own failures.
   const preexistingChecks = checkRun?.preexisting ?? [];
@@ -452,15 +551,22 @@ async function executeWithPolicy(
   // Every test run goes under a probe that records which `node --test` files started (selected ones must)
   // and each one's duration and result for the outcome log (2026-11-06). Outside node:test it does nothing.
   const expectedNodeTests = selection === "selected" && result ? selectedNodeTests(command, result.selectedTests) : [];
-  const trace = !checkRun?.failure && !testsOutOfTime ? traceNodeTestFiles(options.repoPath) : undefined;
+  // A check failure must not hide an independent test failure. A timed-out check or exhausted budget still
+  // cannot start tests with a zero timeout, which the runner treats as unlimited.
+  const canRunTests = !timedOutCheck && !testsOutOfTime;
+  const trace = canRunTests ? traceNodeTestFiles(options.repoPath) : undefined;
   let startedNodeTests: string[] | undefined;
   let execution: CommandMeasurement;
   try {
-    execution = checkRun?.failure
-      ? checkRun.failure.measurement
-      : testsOutOfTime
-      ? checksOutOfTime(command, checkRun?.wallMs ?? 0)
-      : measureCommands(runCommands, { cwd: options.repoPath, timeoutMs: testBudgetMs, tailBytes: options.tailBytes, env: trace?.env, stopOnFailure: options.failFast, stopOnFailureWithin: firstPass?.parts.length });
+    if (!canRunTests) {
+      execution = checksOutOfTime(command, checkRun?.wallMs ?? 0);
+    } else {
+      deadline.mark("tests", runCommands.join(" && "));
+      const remaining = deadline.remainingMs();
+      execution = remaining <= 0
+        ? checksOutOfTime(command, checkRun?.wallMs ?? 0)
+        : measureCommands(runCommands, { cwd: options.repoPath, timeoutMs: remaining, tailBytes: options.tailBytes, env: trace?.env, stopOnFailure: options.failFast, stopOnFailureWithin: firstPass?.parts.length });
+    }
     startedNodeTests = trace?.read();
     const nodeResults = trace?.results() ?? [];
     if (nodeResults.length) execution = { ...execution, testResults: mergeTestFileResults(execution.testResults, nodeResults) };
@@ -485,6 +591,7 @@ async function executeWithPolicy(
       command,
       ...(commands.length > 1 ? { commands } : {}),
       execution,
+      ...(gateFailure ? { failed_gate_check: { id: gateFailure.check.id, ...(gateFailure.check.origin ? { origin: gateFailure.check.origin } : {}), execution: gateFailure.measurement } } : {}),
       ...(checks ? { checks } : {}),
     };
   }
@@ -500,8 +607,8 @@ async function executeWithPolicy(
   const written = changes.filter((change) => change.status === "added").map((change) => change.path);
   const altered = changes.filter((change) => change.status !== "added");
   const unchanged = before.baseSha === after.baseSha && altered.length === 0;
-  const testsPassed = !failedCheck && execution.exitCode === 0 && !execution.timedOut;
-  const succeeded = testsPassed && preexistingChecks.length === 0;
+  const testsPassed = execution.exitCode === 0 && !execution.timedOut;
+  const succeeded = !failedCheck && testsPassed && preexistingChecks.length === 0;
   // Every selected file contributes at least one test (node:test) or test file (vitest, jest) to the
   // runner's summary; a smaller count means some selected tests never ran, which is not a pass.
   const selectedCount = selection === "selected" && result ? result.selectedTests.length : 0;
@@ -514,14 +621,50 @@ async function executeWithPolicy(
   // failing test, no failed check), a timeout, or checks that left the tests no time, is "blocked": could
   // not verify. The pre-push hook lets that push through (DIFFCI_HOOK_STRICT=1 blocks it) and required CI
   // still runs. A failure seen before the time ran out stays "failed".
-  const timedOutCheck = failedCheck?.status === "timed_out";
   const failureSeen = (failedCheck !== undefined && !timedOutCheck) || preexistingChecks.length > 0 || (execution.failingTests?.length ?? 0) > 0;
-  const outOfTime = !failureSeen && (execution.timedOut || testsOutOfTime || timedOutCheck);
+  const outOfTime = !failureSeen && (execution.timedOut || testsOutOfTime || timedOutCheck || deadline.expired());
   const verification: VerificationStatus = !unchanged || unexecuted || outOfTime ? "blocked" : succeeded ? "passed" : "failed";
+  const baselineSha = scope === "commit-range" ? range?.baseSha : before.baseSha;
+  // A selection can cost more than the full suite (DiffCI/core#355); the count alone reads as a saving.
+  const cost = selection === "selected" && result && !checkRun?.failure && !testsOutOfTime
+    ? selectionCost(options.repoPath, result.selectedTests, outsideTests, execution.wallMs, counts.testsAvailable) : undefined;
+  let failureBaseline: FailureBaseline | undefined;
+  if (verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha) {
+    const baselineCommands = stoppedInFirstPass ? firstPass.parts : commands;
+    deadline.mark("test-baseline", baselineCommands.join(" && "));
+    const timeoutMs = deadline.remainingMs();
+    failureBaseline = timeoutMs <= 0
+      ? { status: "unknown", base_sha: baselineSha, reason: "the time limit ran out before the base run", failing_at_head: (execution.failingTests ?? []).length, preexisting: [], introduced: [] }
+      // The base reruns only the parts that ran here: a first-pass failure is compared without the full suite.
+      : compareWithBaseline({ repoPath: options.repoPath, baseSha: baselineSha, headSha: scope === "commit-range" ? before.baseSha : before.commitSha, commands: baselineCommands, headFailures: execution.failingTests ?? [], timeoutMs, remainingMs: () => deadline.remainingMs() });
+  }
+  const timeout = deadline.expired() || execution.timedOut || timedOutCheck || testsOutOfTime ? deadline.timeout() : undefined;
+  const timedOutReason = timeout ? timeoutReason(deadline) : undefined;
+  const failedCheckOrigin = failedCheck?.origin === "workflow-only"
+    ? "; it was added from a CI workflow rather than the package check/validate gate"
+    : "";
+  const testResultAfterFailedCheck = !failedCheck ? ""
+    : timedOutCheck
+      ? "; selected tests were not run after the gate check timed out"
+      : testsOutOfTime
+        ? `; selected tests were not run because gate checks used the ${options.timeoutMs}ms time limit`
+        : execution.timedOut
+          ? `; selected tests did not complete within the remaining ${Math.max(0, testBudgetMs)}ms`
+          : testsPassed
+            ? "; selected tests passed"
+            : `; selected tests also failed with exit code ${String(execution.exitCode)}`;
   const finalReason = !unchanged
     ? before.baseSha !== after.baseSha
       ? "HEAD moved while verification was running; rerun DiffCI for the new snapshot"
       : `the working tree changed while verification was running (${altered.slice(0, 5).map((change) => `${change.status} ${change.path}`).join(", ")}${altered.length > 5 ? `, ${altered.length - 5} more` : ""}); rerun DiffCI for the new snapshot`
+    : timedOutReason
+      ? failedCheck
+        ? `gate check ${failedCheck.id} ${failedCheck.status === "timed_out" ? "timed out" : `failed with exit code ${String(failedCheck.exit_code)}`}${failedCheckOrigin}${testResultAfterFailedCheck} (${failedCheck.command}); ${timedOutReason}`
+        // `checksOutOfTime` intentionally has no process result. Reporting its null exit code would
+        // imply a test command failed when no test command was allowed to start.
+        : !testsPassed && !testsOutOfTime && !execution.timedOut
+          ? `verification command failed with exit code ${String(execution.exitCode)}${preexistingNote}; ${timedOutReason}`
+          : `${timedOutReason}${preexistingNote}`
     : unstarted.length
       ? `node --test never started ${unstarted.length} selected test file(s), such as ${unstarted[0]}, so the selection did not run as written; run the full test command instead`
     : unexecuted
@@ -530,23 +673,15 @@ async function executeWithPolicy(
       ? checks ? `${reason}; ${checkSummary(checks)}` : reason
       : unrunChecks.length
         ? `gate check(s) ${unrunChecks.map((check) => check.id).join(", ")} did not run within the ${options.timeoutMs}ms time limit; tests were not run`
+      : failedCheck
+        ? `gate check ${failedCheck.id} ${failedCheck.status === "timed_out" ? "timed out" : `failed with exit code ${String(failedCheck.exit_code)}`}${failedCheckOrigin}${testResultAfterFailedCheck} (${failedCheck.command})`
       : budgetUsedByChecks
         ? `gate checks used the whole ${options.timeoutMs}ms time limit (${String(checkRun?.wallMs ?? 0)}ms); tests were not run`
-      : failedCheck
-        ? `gate check ${failedCheck.id} ${failedCheck.status === "timed_out" ? "timed out" : `failed with exit code ${String(failedCheck.exit_code)}`}; tests were not run (${failedCheck.command})`
       : execution.timedOut
         ? `verification timed out after ${options.timeoutMs}ms${preexistingNote}`
         : testsPassed
           ? `${preexistingChecks.length} gate check(s) failed that also fail at the base commit; nothing this change introduced failed (${preexistingChecks.map((check) => check.id).join(", ")})`
           : `verification command failed with exit code ${String(execution.exitCode)}${preexistingNote}`;
-  const baselineSha = scope === "commit-range" ? range?.baseSha : before.baseSha;
-  // A selection can cost more than the full suite (DiffCI/core#355); the count alone reads as a saving.
-  const cost = selection === "selected" && result && !checkRun?.failure && !testsOutOfTime
-    ? selectionCost(options.repoPath, result.selectedTests, outsideTests, execution.wallMs, counts.testsAvailable) : undefined;
-  const failureBaseline = verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha
-    // The base reruns only the parts that ran here: a first-pass failure is compared without the full suite.
-    ? compareWithBaseline({ repoPath: options.repoPath, baseSha: baselineSha, headSha: scope === "commit-range" ? before.baseSha : before.commitSha, commands: stoppedInFirstPass ? firstPass.parts : commands, headFailures: execution.failingTests ?? [], timeoutMs: options.timeoutMs })
-    : undefined;
   const baselineNote = failureBaseline && failureBaseline.status !== "unknown"
     ? `; ${failureBaseline.reason} (${failureBaseline.base_sha.slice(0, 12)})`
     : "";
@@ -568,6 +703,8 @@ async function executeWithPolicy(
     ...(runCommands.length > 1 ? { commands: runCommands } : {}),
     ...(firstPass ? { first_pass: { tests: firstPass.tests, commands: firstPass.parts, stopped_full_suite: Boolean(stoppedInFirstPass) } } : {}),
     execution,
+    ...(timeout ? { timeout } : {}),
+    ...(gateFailure ? { failed_gate_check: { id: gateFailure.check.id, ...(gateFailure.check.origin ? { origin: gateFailure.check.origin } : {}), execution: gateFailure.measurement } } : {}),
     ...(checks ? { checks } : {}),
     snapshot: {
       ...baseReport(before, scope, boundRange).snapshot,
@@ -598,10 +735,10 @@ function stamped(report: VerificationReport, version: string, redactPaths: boole
 
 /** Verify exactly the staged, unstaged, and non-ignored untracked content currently on disk. */
 export async function verifyChanged(options: VerifyChangedOptions): Promise<VerificationReport> {
-  return stamped(await verifyChangedSnapshot(options), options.version, options.redactPaths);
+  return stamped(await verifyChangedSnapshot(options, new VerifyDeadline(options.timeoutMs)), options.version, options.redactPaths);
 }
 
-async function verifyChangedSnapshot(options: VerifyChangedOptions): Promise<VerificationReport> {
+async function verifyChangedSnapshot(options: VerifyChangedOptions, deadline: VerifyDeadline): Promise<VerificationReport> {
   const repoPath = resolve(options.repoPath);
   let before: WorkingTreeSnapshot;
   try {
@@ -632,9 +769,16 @@ async function verifyChangedSnapshot(options: VerifyChangedOptions): Promise<Ver
     };
   }
 
-  await options.waitForTurn?.();
+  if (options.waitForTurn) {
+    deadline.mark("queue");
+    if (deadline.expired()) return timedOut(before, "working-tree", deadline, { status: "not_needed", fallback_reasons: [] });
+    await options.waitForTurn(deadline.remainingMs());
+    if (deadline.expired()) return timedOut(before, "working-tree", deadline, { status: "not_needed", fallback_reasons: [] });
+  }
+  deadline.mark("analysis");
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "diffci-verify-"));
   try {
+    if (deadline.expired()) return timedOut(before, "working-tree", deadline, { status: "not_needed", fallback_reasons: [] });
     const observation = await observe({
       repoPath,
       env: options.env,
@@ -645,15 +789,19 @@ async function verifyChangedSnapshot(options: VerifyChangedOptions): Promise<Ver
       // Planned with real paths so the selected tests can run; only the receipt is redacted (redactReceipt).
       reportPath: join(temporaryDirectory, "observation.json"),
       selectTestPhases: true,
+      analysisTimeoutMs: Math.max(1, deadline.remainingMs()),
       ...(options.onGraph ? { onGraph: options.onGraph } : {}),
     });
     const stop = options.beforeRun?.();
+    // A caller's pre-run policy hook is still part of verification. It must not turn a just-expired
+    // analysis deadline into an unrelated policy block.
+    if (deadline.expired()) return timedOut(before, "working-tree", deadline, observationAnalysis(observation), observationCounts(observation.result));
     if (stop) {
       return blocked(before, "working-tree", stop, { status: "not_needed", fallback_reasons: [] }, {
         changedFiles: observation.result?.changedFileCount ?? 0,
       });
     }
-    return await executeObservation({ ...options, repoPath }, "working-tree", before, observation);
+    return await executeObservation({ ...options, repoPath }, "working-tree", before, observation, deadline);
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
@@ -685,10 +833,10 @@ export function resurrectedDeletionReason(paths: readonly string[]): string {
 }
 
 export async function verifyScoped(options: VerifyScopedOptions): Promise<VerificationReport> {
-  return stamped(await verifyScopedTree(options), options.version, options.redactPaths);
+  return stamped(await verifyScopedTree(options, new VerifyDeadline(options.timeoutMs)), options.version, options.redactPaths);
 }
 
-async function verifyScopedTree(options: VerifyScopedOptions): Promise<VerificationReport> {
+async function verifyScopedTree(options: VerifyScopedOptions, deadline: VerifyDeadline): Promise<VerificationReport> {
   const repoPath = resolve(options.repoPath);
   const kind = options.scope.kind;
   const shown = (path: string) => options.redactPaths ? redactPath(path, (input) => createHash("sha256").update(input).digest("hex")) : path;
@@ -726,10 +874,24 @@ async function verifyScopedTree(options: VerifyScopedOptions): Promise<Verificat
     };
   }
 
-  await options.waitForTurn?.();
-  const worktree = createIsolatedWorktree(repoPath, scoped.baseSha, scoped.treeSha);
+  if (options.waitForTurn) {
+    deadline.mark("queue");
+    if (deadline.expired()) return { ...timedOut(scoped, kind, deadline, { status: "not_needed", fallback_reasons: [] }, { changedFiles: verified.length }), scoped: scopedField };
+    await options.waitForTurn(deadline.remainingMs());
+    if (deadline.expired()) return { ...timedOut(scoped, kind, deadline, { status: "not_needed", fallback_reasons: [] }, { changedFiles: verified.length }), scoped: scopedField };
+  }
+  deadline.mark("analysis");
+  const worktree = createIsolatedWorktree(repoPath, scoped.baseSha, scoped.treeSha, { remainingMs: () => deadline.remainingMs() });
   if ("error" in worktree) {
+    if (worktree.timedOut || deadline.expired()) {
+      return { ...timedOut(scoped, kind, deadline, { status: "not_needed", fallback_reasons: [] }, { changedFiles: verified.length }), scoped: scopedField };
+    }
     return { ...blocked(scoped, kind, worktree.error, { status: "not_needed", fallback_reasons: [] }, { changedFiles: verified.length }), scoped: scopedField };
+  }
+  if (deadline.expired()) {
+    const report = timedOut(scoped, kind, deadline, { status: "not_needed", fallback_reasons: [] }, { changedFiles: verified.length });
+    worktree.dispose();
+    return { ...report, scoped: scopedField };
   }
   let forward: Record<string, string[]> | undefined;
   let inner: VerificationReport;
@@ -750,7 +912,7 @@ async function verifyScopedTree(options: VerifyScopedOptions): Promise<Verificat
       repoPath: worktree.path,
       onGraph: (graph) => { forward = graph.graph.forward; },
       ...(beforeRun ? { beforeRun } : {}),
-    });
+    }, deadline);
   } finally {
     cleaned = worktree.dispose();
   }
@@ -787,10 +949,10 @@ async function verifyScopedTree(options: VerifyScopedOptions): Promise<Verificat
 
 /** Verify a real commit range and bind the receipt to the clean commit that was actually executed. */
 export async function verifyRange(options: VerifyRangeOptions): Promise<VerificationReport> {
-  return stamped(await verifyCommitRange(options), options.version, options.redactPaths);
+  return stamped(await verifyCommitRange(options, new VerifyDeadline(options.timeoutMs)), options.version, options.redactPaths);
 }
 
-async function verifyCommitRange(options: VerifyRangeOptions): Promise<VerificationReport> {
+async function verifyCommitRange(options: VerifyRangeOptions, deadline: VerifyDeadline): Promise<VerificationReport> {
   const repoPath = resolve(options.repoPath);
   let before: WorkingTreeSnapshot;
   try {
@@ -800,8 +962,14 @@ async function verifyCommitRange(options: VerifyRangeOptions): Promise<Verificat
     return blocked(unknownSnapshot(), "commit-range", message, { status: "ERROR", stage: "context", fallback_reasons: [], error: message });
   }
   // A checkout that differs from HEAD only by CRLF line endings is clean: the snapshot leaves those files out.
-  await options.waitForTurn?.();
-  if (before.changed && !options.isolated) return verifyRangeIsolated(options, repoPath, before);
+  if (options.waitForTurn) {
+    deadline.mark("queue");
+    if (deadline.expired()) return timedOut(before, "commit-range", deadline, { status: "not_needed", fallback_reasons: [] });
+    await options.waitForTurn(deadline.remainingMs());
+    if (deadline.expired()) return timedOut(before, "commit-range", deadline, { status: "not_needed", fallback_reasons: [] });
+  }
+  deadline.mark("analysis");
+  if (before.changed && !options.isolated) return verifyRangeIsolated(options, repoPath, before, deadline);
   if (before.changed) {
     return blocked(
       before,
@@ -813,6 +981,7 @@ async function verifyCommitRange(options: VerifyRangeOptions): Promise<Verificat
 
   const temporaryDirectory = mkdtempSync(join(tmpdir(), "diffci-verify-"));
   try {
+    if (deadline.expired()) return timedOut(before, "commit-range", deadline, { status: "not_needed", fallback_reasons: [] });
     const observation = await observe({
       repoPath,
       env: options.env,
@@ -823,8 +992,9 @@ async function verifyCommitRange(options: VerifyRangeOptions): Promise<Verificat
       // Planned with real paths so the selected tests can run; only the receipt is redacted (redactReceipt).
       reportPath: join(temporaryDirectory, "observation.json"),
       selectTestPhases: true,
+      analysisTimeoutMs: Math.max(1, deadline.remainingMs()),
     });
-    return await executeObservation({ ...options, repoPath }, "commit-range", before, observation);
+    return await executeObservation({ ...options, repoPath }, "commit-range", before, observation, deadline);
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
@@ -843,7 +1013,9 @@ async function verifyCommitRange(options: VerifyRangeOptions): Promise<Verificat
  * dependencies are linked in only when the head's lockfiles match this checkout's; otherwise the run says
  * it cannot verify, as before. The uncommitted files are neither verified nor touched.
  */
-async function verifyRangeIsolated(options: VerifyRangeOptions, repoPath: string, before: WorkingTreeSnapshot): Promise<VerificationReport> {
+async function verifyRangeIsolated(options: VerifyRangeOptions, repoPath: string, before: WorkingTreeSnapshot, deadline: VerifyDeadline): Promise<VerificationReport> {
+  if (deadline.expired()) return timedOut(before, "commit-range", deadline, { status: "not_needed", fallback_reasons: [] });
+  deadline.mark("analysis");
   const git = makeGitRunner(repoPath);
   const resolved = git(["rev-parse", "--verify", `${options.headOverride ?? before.baseSha}^{commit}`]);
   const treeResult = resolved.ok ? git(["rev-parse", "--verify", `${resolved.stdout.trim()}^{tree}`]) : resolved;
@@ -853,14 +1025,19 @@ async function verifyRangeIsolated(options: VerifyRangeOptions, repoPath: string
   }
   const head = resolved.stdout.trim();
   const tree = treeResult.stdout.trim();
-  const worktree = createIsolatedWorktree(repoPath, head, tree);
+  const worktree = createIsolatedWorktree(repoPath, head, tree, { remainingMs: () => deadline.remainingMs() });
   if ("error" in worktree) {
+    if (worktree.timedOut || deadline.expired()) return timedOut(before, "commit-range", deadline, { status: "not_needed", fallback_reasons: [] });
     return blocked(before, "commit-range", `this checkout has uncommitted changes, and verifying ${head.slice(0, 12)} apart from them failed: ${worktree.error}`, { status: "not_needed", fallback_reasons: [] });
+  }
+  if (deadline.expired()) {
+    worktree.dispose();
+    return timedOut(before, "commit-range", deadline, { status: "not_needed", fallback_reasons: [] });
   }
   let inner: VerificationReport;
   try {
     // The worktree's HEAD is the head commit, so the range resolves there exactly as it would have here.
-    inner = await verifyCommitRange({ ...options, repoPath: worktree.path, isolated: true });
+    inner = await verifyCommitRange({ ...options, repoPath: worktree.path, isolated: true }, deadline);
   } finally {
     worktree.dispose();
   }
@@ -879,6 +1056,7 @@ function redactReceipt(report: VerificationReport, result: ObservationReport["re
   const snapshot = report.snapshot;
   const known = [...new Set([
     ...(result?.selectedTests ?? []), ...(result?.testsOutsideFullSuite ?? []), ...(result?.changedFiles ?? []),
+    ...(result?.ciConfigFindings ?? []).map((finding) => finding.workflow),
     ...(snapshot.written_during_verification ?? []), ...(snapshot.changed_during_verification ?? []).map((change) => change.path),
     ...(snapshot.line_ending_only_changes ?? []),
   ])].filter((path) => path.length > 0);
@@ -908,6 +1086,8 @@ function redactReceipt(report: VerificationReport, result: ObservationReport["re
     ...(report.commands ? { commands: report.commands.map(scrub) } : {}),
     ...(report.first_pass ? { first_pass: { ...report.first_pass, commands: report.first_pass.commands.map(scrub) } } : {}),
     ...(report.execution ? { execution: redactMeasurement(report.execution, scrub) } : {}),
+    ...(report.timeout ? { timeout: { ...report.timeout, ...(report.timeout.command ? { command: scrub(report.timeout.command) } : {}) } } : {}),
+    ...(report.failed_gate_check ? { failed_gate_check: { ...report.failed_gate_check, execution: redactMeasurement(report.failed_gate_check.execution, scrub) } } : {}),
     // Gate checks name the changed files in their reasons, and a NARROWED check's command lists them.
     ...(report.checks ? { checks: report.checks.map((check) => ({ ...check, command: scrub(check.command), reason: scrub(check.reason) })) } : {}),
     ...(report.failure_baseline ? {
@@ -916,6 +1096,22 @@ function redactReceipt(report: VerificationReport, result: ObservationReport["re
         reason: scrub(report.failure_baseline.reason),
         preexisting: report.failure_baseline.preexisting.map(scrub),
         introduced: report.failure_baseline.introduced.map(scrub),
+      },
+    } : {}),
+    ...(report.analysis.ci_config_findings ? {
+      analysis: {
+        ...report.analysis,
+        ci_config_findings: report.analysis.ci_config_findings.map((finding) => {
+          const basename = finding.workflow.slice(finding.workflow.lastIndexOf("/") + 1);
+          const hidden = digest(finding.workflow);
+          const redactFinding = (text: string) => scrub(text).split(finding.workflow).join(hidden).split(basename).join(hidden);
+          return {
+            ...finding,
+            workflow: hidden,
+            message: redactFinding(finding.message),
+            ...(finding.dispatch_command ? { dispatch_command: redactFinding(finding.dispatch_command) } : {}),
+          };
+        }),
       },
     } : {}),
   };
@@ -990,6 +1186,11 @@ export function formatVerificationSummary(report: VerificationReport): string {
   const written = report.snapshot.written_during_verification;
   if (written?.length) lines.push(`  written by the run (not in .gitignore): ${written.slice(0, 5).join(", ")}${written.length > 5 ? ", ..." : ""}`);
   if (report.checks) lines.push(`  checks: ${report.checks.map((check) => `${check.id} ${check.status}${check.baseline?.status === "preexisting" ? " (also fails at base)" : ""}`).join(", ")}`);
+  if (report.timeout) lines.push(`  timeout: ${report.timeout.stage}${report.timeout.command ? ` (${report.timeout.command})` : ""}`);
+  for (const finding of report.analysis.ci_config_findings ?? []) {
+    lines.push(`  ${finding.message}`);
+    if (finding.dispatch_command) lines.push(`  proof run: ${finding.dispatch_command}`);
+  }
   const cost = report.cost ? formatRunCost(report.cost, report.outside_suite_tests?.length ?? 0) : undefined;
   if (cost) lines.push(cost);
   if (report.queue) {
@@ -1000,12 +1201,13 @@ export function formatVerificationSummary(report: VerificationReport): string {
   // A blocked push has to say what broke, not only that something did (2026-10-30 demo rehearsal: the
   // summary said "exit code 1" and nothing else).
   if (report.verification === "failed" && report.execution) {
+    if (report.failed_gate_check) {
+      const gateOutput = outputLines(report.failed_gate_check.execution.stdoutTail, report.failed_gate_check.execution.stderrTail);
+      if (gateOutput.length) lines.push(`  gate check ${report.failed_gate_check.id} output (last lines):`, ...gateOutput.slice(-6).map((line) => `    ${line.slice(0, 200)}`));
+    }
     const failing = report.execution.failingTests ?? [];
     if (failing.length) lines.push(`  failing tests: ${failing.slice(0, 5).join(", ")}${failing.length > 5 ? `, ${failing.length - 5} more` : ""}`);
-    const output = (report.execution.stderrTail.trim() ? report.execution.stderrTail : report.execution.stdoutTail)
-      .split(/\r?\n/)
-      .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd())
-      .filter((line) => line.trim() && !/^\s+at /.test(line) && !/^Node\.js v/.test(line) && !/^ℹ /.test(line));
+    const output = outputLines(report.execution.stdoutTail, report.execution.stderrTail);
     if (output.length) lines.push("  output (last lines):", ...output.slice(-6).map((line) => `    ${line.slice(0, 200)}`));
   }
   if (report.enforcement) {
@@ -1015,11 +1217,79 @@ export function formatVerificationSummary(report: VerificationReport): string {
   return lines.join("\n");
 }
 
+function outputLines(stdout: string | undefined, stderr: string | undefined): string[] {
+  return ((stderr?.trim() ? stderr : stdout) ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd())
+    .filter((line) => line.trim() && !/^\s+at /.test(line) && !/^Node\.js v/.test(line) && !/^ℹ /.test(line));
+}
+
 
 
 function fullSelection(repoPath: string, reason: string) {
   const command = inferFullCommand(repoPath).command;
   return { selection: "full" as const, command, commands: command ? [command] : [], reason, outsideSuite: 0, outsideTests: [] as string[] };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+/** This deliberately accepts a smaller language than Core's classifier. A report cannot smuggle a
+ * shell program into verify; a command the guard cannot re-prove simply broadens to full validation. */
+function simpleWorkflowTestCommand(command: string): string | undefined {
+  const trimmed = command.trim();
+  if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return undefined;
+  const match = /^(npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?([A-Za-z][\w:.-]*)(?:\s+--(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*)?$/.exec(trimmed);
+  if (!match) return undefined;
+  const script = match[2]!;
+  return script === "test" || script === "t" || script.startsWith("test:") ? trimmed : undefined;
+}
+
+function workflowRunSegments(run: string): string[] | undefined {
+  if (/[|`$<>()\\]/.test(run) || run.replace(/&&/g, "").includes("&")) return undefined;
+  const segments = run.split(/&&|;|\r?\n/).map((segment) => segment.replace(/\s+#.*$/, "").trim()).filter(Boolean);
+  return segments.length > 0 ? segments : undefined;
+}
+
+function declaredWorkflowTestCommands(workflowText: string, job: string): string[] | undefined {
+  let document: unknown;
+  try { document = parse(workflowText); } catch { return undefined; }
+  if (!isRecord(document) || !isRecord(document.jobs) || !Object.hasOwn(document.jobs, job)) return undefined;
+  const value = document.jobs[job];
+  if (!isRecord(value) || !Array.isArray(value.steps)) return undefined;
+  const commands: string[] = [];
+  for (const step of value.steps) {
+    if (!isRecord(step) || typeof step.run !== "string") continue;
+    const segments = workflowRunSegments(step.run);
+    if (!segments) continue;
+    for (const segment of segments) {
+      const command = simpleWorkflowTestCommand(segment);
+      if (command) commands.push(command);
+    }
+  }
+  return [...new Set(commands)];
+}
+
+/** Reports are untrusted input. Re-read the current workflow before executing its job-scoped command. */
+function verifiedWorkflowCommands(repoPath: string, result: NonNullable<ObservationReport["result"]>): { commands?: string[]; reason: string } | undefined {
+  const planned = result.workflowTestCommands;
+  if (!planned?.length) return undefined;
+  const commands: string[] = [];
+  for (const entry of planned) {
+    if (!/^\.github\/workflows\/[^/]+\.ya?ml$/.test(entry.workflow) || !entry.job) {
+      return { reason: "the report's CI workflow test command has an invalid workflow or job" };
+    }
+    const file = join(repoPath, entry.workflow);
+    if (!existsSync(file)) return { reason: `the report's CI workflow no longer exists: ${entry.workflow}` };
+    let declared: string[] | undefined;
+    try { declared = declaredWorkflowTestCommands(readFileSync(file, "utf8"), entry.job); } catch { /* handled below */ }
+    if (!declared?.includes(entry.command)) {
+      return { reason: `the report's command is not the current test command of ${entry.workflow} job ${entry.job}` };
+    }
+    commands.push(entry.command);
+  }
+  return { commands: [...new Set(commands)], reason: `CI workflow test job(s): ${planned.map((entry) => `${entry.workflow}#${entry.job}`).join(", ")}` };
 }
 
 /**
@@ -1077,6 +1347,27 @@ function findReusablePass(options: VerifyOptions, treeSha: string, selection: "s
 
 /** Shared executable plan for read-only agent selection and verification. */
 export function executableSelection(repoPath: string, result: NonNullable<ObservationReport["result"]>, ordering?: SelectedOrdering, shard?: { tests: ReadonlySet<string>; first: boolean }) {
+  const workflow = result.mode === "SELECTIVE" ? verifiedWorkflowCommands(repoPath, result) : undefined;
+  if (workflow) {
+    if (!workflow.commands?.length) {
+      return fullSelection(repoPath, `selected workflow verification was not executable (${workflow.reason}); broadened to full verification`);
+    }
+    // A mixed source-and-workflow change needs both independently-derived selections. The workflow
+    // command has no file-level coverage proof for those source changes, so do not silently omit them.
+    if (result.selectedTests.length > 0) {
+      return fullSelection(repoPath, `CI workflow test job changed alongside selected source tests (${workflow.reason}); broadened to full verification`);
+    }
+    return {
+      selection: "selected" as const,
+      command: workflow.commands.join(" && "),
+      commands: workflow.commands,
+      reason: workflow.reason,
+      outsideSuite: 0,
+      outsideTests: [] as string[],
+      // Matrix/job commands are whole invocations, never paths DiffCI can cut across shards.
+      unshardable: true,
+    };
+  }
   let selection: "selected" | "full";
   let command: string | undefined;
   let reason: string;

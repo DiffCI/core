@@ -29,6 +29,12 @@ const NON_TEST_ACTIONS = [
   // DiffCI's own observer Action only analyses; it runs no repository command (action.yml).
   "diffci/core",
 ];
+
+/** Actions a test job may use to prepare its checkout without becoming an opaque test runner. */
+const TEST_SETUP_ACTIONS = [
+  "actions/checkout", "actions/setup-node", "actions/setup-go", "actions/setup-java", "actions/setup-python",
+  "actions/cache", "pnpm/action-setup", "oven-sh/setup-bun",
+];
 /** DiffCI subcommands that run no tests. `verify`, `check`, `pilot` and `enforce-misses` do, so `diffci`
  * followed by anything else stays a test runner (2026-10-29: DiffCI's own observation workflows were
  * 60 of 65 workflow-triggered fallbacks in one dogfood repository's telemetry). */
@@ -137,4 +143,188 @@ export function workflowMayRunTests(workflowText: string | undefined, scripts: R
     }
   }
   return false;
+}
+
+/** A test command whose surrounding GitHub Actions job was understood statically. */
+export interface WorkflowTestJob {
+  job: string;
+  /** A simple package-manager test invocation, retained verbatim for the CI job's environment. */
+  command: string;
+}
+
+export type WorkflowChange =
+  | { kind: "no-tests" }
+  | { kind: "test-jobs"; jobs: WorkflowTestJob[] }
+  | { kind: "unknown"; reason: string; job?: string };
+
+type WorkflowRecord = Record<string, unknown>;
+type JobInspection =
+  | { kind: "no-tests" }
+  | { kind: "test-jobs"; commands: string[] }
+  | { kind: "unknown"; reason: string };
+
+function isRecord(value: unknown): value is WorkflowRecord {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseWorkflow(text: string | undefined): WorkflowRecord | undefined {
+  if (text === undefined) return undefined;
+  try {
+    const document: unknown = parse(text);
+    return isRecord(document) ? document : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function sameYamlValue(left: unknown, right: unknown): boolean {
+  try { return JSON.stringify(left) === JSON.stringify(right); } catch { return false; }
+}
+
+function actionIsKnown(action: string, allowed: readonly string[]): boolean {
+  const name = action.split("@")[0]!.toLowerCase();
+  return allowed.some((known) => known.endsWith("/") ? name.startsWith(known) : name === known);
+}
+
+/** A workflow command we can reproduce as the test job's own test invocation, not a shell program. */
+function simpleTestCommand(command: string, scripts: Readonly<Record<string, string>>): string | undefined {
+  const trimmed = command.trim();
+  // No quotes, substitutions, interpolation or redirection: the selected command is later executed by
+  // DiffCI, so an opaque shell fragment must stay a full fallback rather than becoming report data.
+  if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return undefined;
+  const match = /^(npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?([A-Za-z][\w:.-]*)(?:\s+--(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*)?$/.exec(trimmed);
+  if (!match || !commandRunsTests(trimmed, scripts, new Set(), true)) return undefined;
+  return trimmed;
+}
+
+function setupCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return false;
+  return /^corepack\s+enable(?:\s+--install-directory\s+[A-Za-z0-9_./-]+)?$/.test(trimmed)
+    || /^(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i)(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)
+    || /^(?:echo(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*|true)$/.test(trimmed);
+}
+
+/** Splits the deliberately tiny shell subset we understand. Anything more expressive is opaque. */
+function runSegments(run: string): string[] | undefined {
+  if (/[|`$<>()\\]/.test(run) || run.replace(/&&/g, "").includes("&")) return undefined;
+  const segments = run
+    .split(/&&|;|\r?\n/)
+    .map((segment) => segment.replace(/\s+#.*$/, "").trim())
+    .filter(Boolean);
+  return segments.length > 0 ? segments : undefined;
+}
+
+function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, string>>): JobInspection {
+  if (!isRecord(value)) return { kind: "unknown", reason: "is not a mapping" };
+  if (jobDisabled(value)) return { kind: "no-tests" };
+  if (value.uses !== undefined) return { kind: "unknown", reason: "uses a reusable workflow" };
+  const allowedJobKeys = new Set(["name", "if", "runs-on", "permissions", "env", "strategy", "steps", "timeout-minutes", "continue-on-error"]);
+  const unsupportedJobKey = Object.keys(value).find((key) => !allowedJobKeys.has(key));
+  if (unsupportedJobKey) return { kind: "unknown", reason: `changes job field \`${unsupportedJobKey}\`` };
+  if (value.if !== undefined && value.if !== true) return { kind: "unknown", reason: "has a conditional job" };
+  if (value.env !== undefined && !isRecord(value.env)) return { kind: "unknown", reason: "has a non-mapping job environment" };
+  if (value.strategy !== undefined) {
+    if (!isRecord(value.strategy) || Object.keys(value.strategy).some((key) => !["matrix", "fail-fast", "max-parallel"].includes(key))) {
+      return { kind: "unknown", reason: "has an unsupported strategy" };
+    }
+  }
+  if (!Array.isArray(value.steps)) return { kind: "unknown", reason: "has no step list" };
+
+  const commands: string[] = [];
+  for (const step of value.steps) {
+    if (!isRecord(step)) return { kind: "unknown", reason: "has a non-mapping step" };
+    const allowedStepKeys = new Set(["name", "id", "uses", "with", "env", "run", "continue-on-error", "timeout-minutes"]);
+    const unsupportedStepKey = Object.keys(step).find((key) => !allowedStepKeys.has(key));
+    if (unsupportedStepKey) return { kind: "unknown", reason: `has a step field \`${unsupportedStepKey}\` DiffCI cannot model` };
+    if (step.env !== undefined && !isRecord(step.env)) return { kind: "unknown", reason: "has a non-mapping step environment" };
+    if (step.uses !== undefined && step.run !== undefined) return { kind: "unknown", reason: "has a step with both \`uses\` and \`run\`" };
+    if (typeof step.uses === "string") {
+      if (!actionIsKnown(step.uses, TEST_SETUP_ACTIONS)) return { kind: "unknown", reason: `uses unrecognised action \`${step.uses}\`` };
+      continue;
+    }
+    if (step.uses !== undefined) return { kind: "unknown", reason: "has a non-string action" };
+    if (typeof step.run !== "string") return { kind: "unknown", reason: "has a step without \`uses\` or \`run\`" };
+    const segments = runSegments(step.run);
+    if (!segments) return { kind: "unknown", reason: "has a shell program DiffCI cannot reproduce" };
+    for (const segment of segments) {
+      const test = simpleTestCommand(segment, scripts);
+      if (test) { commands.push(test); continue; }
+      if (!setupCommand(segment)) return { kind: "unknown", reason: `runs unsupported command \`${segment}\`` };
+    }
+  }
+  return commands.length > 0
+    ? { kind: "test-jobs", commands: [...new Set(commands)] }
+    : { kind: "no-tests" };
+}
+
+function workflowJobs(document: WorkflowRecord): WorkflowRecord | undefined {
+  return isRecord(document.jobs) ? document.jobs : undefined;
+}
+
+/**
+ * Test commands in one current workflow job, for verifying an observation's job-scoped command before
+ * it is executed. `undefined` deliberately combines no command and an unmodelled job: callers must
+ * refuse either rather than trust a command from a report.
+ */
+export function workflowJobTestCommands(workflowText: string, job: string, scripts: Readonly<Record<string, string>> = {}): string[] | undefined {
+  const document = parseWorkflow(workflowText);
+  const jobs = document && workflowJobs(document);
+  if (!jobs || !Object.hasOwn(jobs, job)) return undefined;
+  const inspected = inspectWorkflowJob(jobs[job], scripts);
+  return inspected.kind === "test-jobs" ? inspected.commands : undefined;
+}
+
+/**
+ * Narrows a changed GitHub Actions workflow only when each changed job is either test-free or a small,
+ * statically understood setup followed by simple package-manager test commands. This is intentionally
+ * stricter than workflowMayRunTests: a job can be known to run tests without being safe to reproduce.
+ */
+export function classifyWorkflowChange(
+  beforeText: string | undefined,
+  afterText: string | undefined,
+  beforeScripts: Readonly<Record<string, string>> = {},
+  afterScripts: Readonly<Record<string, string>> = {},
+): WorkflowChange {
+  if (beforeText === undefined && afterText === undefined) return { kind: "unknown", reason: "could not be read" };
+  const mayRunBefore = beforeText !== undefined && workflowMayRunTests(beforeText, beforeScripts);
+  const mayRunAfter = afterText !== undefined && workflowMayRunTests(afterText, afterScripts);
+  if (!mayRunBefore && !mayRunAfter) return { kind: "no-tests" };
+
+  const before = parseWorkflow(beforeText);
+  const after = parseWorkflow(afterText);
+  if ((beforeText !== undefined && !before) || (afterText !== undefined && !after)) return { kind: "unknown", reason: "could not be parsed" };
+  if (!before && !after) return { kind: "unknown", reason: "could not be parsed" };
+  if (before && after) {
+    const changedTopLevel = new Set([...Object.keys(before), ...Object.keys(after)]);
+    changedTopLevel.delete("jobs");
+    changedTopLevel.delete("name");
+    if ([...changedTopLevel].some((key) => !sameYamlValue(before[key], after[key]))) {
+      return { kind: "unknown", reason: "changes workflow-level configuration" };
+    }
+  }
+  const beforeJobs = before && workflowJobs(before);
+  const afterJobs = after && workflowJobs(after);
+  if ((before && !beforeJobs) || (after && !afterJobs)) return { kind: "unknown", reason: "has no job mapping" };
+
+  const commands: WorkflowTestJob[] = [];
+  for (const job of new Set([...Object.keys(beforeJobs ?? {}), ...Object.keys(afterJobs ?? {})])) {
+    const oldJob = beforeJobs?.[job];
+    const newJob = afterJobs?.[job];
+    if (oldJob !== undefined && newJob !== undefined && sameYamlValue(oldJob, newJob)) continue;
+    if (newJob === undefined) {
+      const previous = inspectWorkflowJob(oldJob, beforeScripts);
+      if (previous.kind === "no-tests") continue;
+      return { kind: "unknown", job, reason: previous.kind === "unknown" ? previous.reason : "removes a test job" };
+    }
+    const next = inspectWorkflowJob(newJob, afterScripts);
+    if (next.kind === "unknown") return { kind: "unknown", job, reason: next.reason };
+    if (oldJob !== undefined) {
+      const previous = inspectWorkflowJob(oldJob, beforeScripts);
+      if (previous.kind === "unknown") return { kind: "unknown", job, reason: previous.reason };
+      if (previous.kind === "test-jobs" && next.kind === "no-tests") return { kind: "unknown", job, reason: "stops a test job from running" };
+    }
+    if (next.kind === "test-jobs") commands.push(...next.commands.map((command) => ({ job, command })));
+  }
+  return commands.length > 0 ? { kind: "test-jobs", jobs: commands } : { kind: "no-tests" };
 }

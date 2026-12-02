@@ -11,13 +11,14 @@ import {
   type RepositoryInventory,
 } from "./types.js";
 import { infrastructureRole, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
-import { workflowMayRunTests } from "../repo/workflow-test-steps.js";
+import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
 import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
+import { inspectCiConfigChanges } from "./ci-config-findings.js";
 
 export const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 export const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -754,6 +755,30 @@ export async function analyzeGitDelta(
     const isCiConfig = ciConfigPredicate([baseSha, headSha].map((sha) =>
       gitlabLocalIncludes((path) => readFileAtSha(sha, path, repoPath), () => listFilesAtSha(sha, repoPath))));
     const analysis = computeAnalysis(filesWithBinary, isCiConfig);
+    // #361 is deliberately additive to the normal workflow fallback below. A full test run on a PR
+    // cannot prove a schedule-/push-only job or a PR-excluded job will work after merge, so retain a
+    // named finding even when #365 can narrow the workflow's test command.
+    const touchesGitHubConfig = filesWithBinary.some((file) => {
+      const paths = file.oldPath ? [file.path, file.oldPath] : [file.path];
+      return paths.some((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path) || /(?:^|\/)action\.ya?ml$/i.test(path));
+    });
+    if (touchesGitHubConfig) {
+      const headWorkflows = new Map(listFilesAtSha(headSha, repoPath)
+        .filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path))
+        .flatMap((path) => {
+          const text = readFileAtSha(headSha, path, repoPath);
+          return text === undefined ? [] : [[path, text] as const];
+        }));
+      const ciInspection = inspectCiConfigChanges({
+        changes: filesWithBinary,
+        read: (sha, path) => readFileAtSha(sha, path, repoPath),
+        baseSha,
+        headSha,
+        headWorkflows,
+      });
+      if (ciInspection.findings.length) analysis.ciConfigFindings = ciInspection.findings;
+      if (ciInspection.uses.length) analysis.ciUsesReferences = ciInspection.uses;
+    }
     // Stage 1B fix (2026-08-21): narrow the path-based dependencyManifestChanged signal to whether a
     // behaviorally-relevant field actually changed - only attempted when the root package.json itself
     // was modified (not added/deleted/renamed, which stay unambiguously true - see
@@ -1038,20 +1063,31 @@ export async function analyzeGitDelta(
       if (JSON.stringify(parsePackageScripts(before)) !== JSON.stringify(parsePackageScripts(after))) continue;
       referenceResolvedPaths.push(file.path);
     }
-    // 2026-10-21: a workflow that cannot run tests (deploy, publish, scan) cannot change a test
-    // outcome. Both sides of the change are inspected, since removing a test step changes CI too.
+    // A workflow that cannot run tests (deploy, publish, scan) cannot change a test outcome. A small,
+    // statically understood test job is narrower too: only that job's test command has to run. Both
+    // revisions are inspected, since removing a test step changes CI just as much as adding one.
     if (analysis.workflowChanged) {
       const headScripts = scriptRecord(parsePackageScripts(readFileAtSha(headSha, "package.json", repoPath))) ?? {};
       const baseScripts = scriptRecord(parsePackageScripts(readFileAtSha(baseSha, "package.json", repoPath))) ?? {};
       for (const file of filesWithBinary) {
         const sides = file.oldPath ? [file.path, file.oldPath] : [file.path];
         if (!sides.every((p) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p))) continue;
-        const before = file.changeType === "added" ? "" : readFileAtSha(baseSha, file.oldPath ?? file.path, repoPath);
-        const after = file.changeType === "deleted" ? "" : readFileAtSha(headSha, file.path, repoPath);
-        const mayRunTests = (text: string | undefined, scripts: Record<string, string>) => text !== "" && workflowMayRunTests(text, scripts);
-        if (mayRunTests(before, baseScripts) || mayRunTests(after, headScripts)) continue;
+        const before = file.changeType === "added" ? undefined : readFileAtSha(baseSha, file.oldPath ?? file.path, repoPath);
+        const after = file.changeType === "deleted" ? undefined : readFileAtSha(headSha, file.path, repoPath);
+        const unreadable = (file.changeType !== "added" && before === undefined) || (file.changeType !== "deleted" && after === undefined);
+        const change = unreadable
+          ? { kind: "unknown" as const, reason: "could not be read" }
+          : classifyWorkflowChange(before, after, baseScripts, headScripts);
+        if (change.kind === "unknown") {
+          const job = change.job ? ` job ${change.job}` : "";
+          (analysis.workflowFallbackReasons ??= []).push(`CI workflow ${file.path}${job} is not safely understood (${change.reason}); full validation required`);
+          continue;
+        }
         narrowed.add(file);
         referenceResolvedPaths.push(file.path);
+        if (change.kind === "test-jobs") {
+          (analysis.workflowTestCommands ??= []).push(...change.jobs.map(({ job, command }) => ({ workflow: file.path, job, command })));
+        }
       }
     }
     if (narrowed.size > 0) {
@@ -1064,6 +1100,11 @@ export async function analyzeGitDelta(
         ...(analysis.dependencyManifestChanged ? {} : { dependencyManifest: [] }),
         ...(analysis.lockfileChanged ? {} : { lockfile: [] }) };
     }
+    if (analysis.workflowTestCommands?.length) {
+      analysis.workflowTestCommands = Array.from(new Map(analysis.workflowTestCommands.map((entry) => [`${entry.workflow}\0${entry.job}\0${entry.command}`, entry])).values())
+        .sort((left, right) => `${left.workflow}\0${left.job}\0${left.command}`.localeCompare(`${right.workflow}\0${right.job}\0${right.command}`));
+    }
+    if (analysis.workflowFallbackReasons?.length) analysis.workflowFallbackReasons = [...new Set(analysis.workflowFallbackReasons)].sort();
     if (referenceResolvedPaths.length > 0) analysis.referenceResolvedPaths = referenceResolvedPaths.sort();
 
     const delta: GitDelta = {

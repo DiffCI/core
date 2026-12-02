@@ -20,6 +20,7 @@ const base = {
   "tsconfig.json": JSON.stringify({ compilerOptions: { module: "ESNext", moduleResolution: "Bundler" }, include: ["src", "scripts", "tests"] }),
   "src/other.ts": "export const other = 1;\n",
   "scripts/build.ts": "export const build = () => 1;\n",
+  "scripts/data.json": "{\"version\": 1}\n",
   "tests/other.test.ts": "import { other } from '../src/other';\nexport { other };\n",
   "tests/scripts/shell-invariant.test.ts": [
     "import { readdirSync, readFileSync } from 'node:fs';",
@@ -27,6 +28,24 @@ const base = {
     "for (const name of readdirSync(join(process.cwd(), 'scripts'))) {",
     "  if (readFileSync(join('scripts', name), 'utf8').includes('execSync(')) throw new Error(name);",
     "}",
+    "",
+  ].join("\n"),
+  "tests/scripts/only-walk.test.ts": [
+    "import { readdirSync } from 'node:fs';",
+    // This literal is intentionally outside the walk. Before #369, seeing one `readdirSync` made the
+    // FILE_REFERENCE fallback treat every other path in this test as another walked directory.
+    "const documentationExample = 'src';",
+    "for (const name of readdirSync('scripts')) void name;",
+    "",
+  ].join("\n"),
+  "tests/scripts/types-only.test.ts": [
+    "import { readdirSync } from 'node:fs';",
+    "for (const name of readdirSync('scripts').filter((name) => name.endsWith('.ts'))) void name;",
+    "",
+  ].join("\n"),
+  "tests/scripts/glob-only.test.ts": [
+    "import { globSync } from 'node:fs';",
+    "for (const name of globSync('scripts/**/*.ts')) void name;",
     "",
   ].join("\n"),
   "tests/scripts/build-text.test.ts": "import { readFileSync } from 'node:fs';\nreadFileSync('scripts/build.ts', 'utf8');\n",
@@ -65,7 +84,7 @@ describe("tests that walk a directory", () => {
   it("are selected when a code file is added under the directory they list", async () => {
     const impact = await analyzeChange({ "scripts/ci-reproduction.ts": "import { execSync } from 'node:child_process';\nexecSync('true');\n" });
     assert.deepEqual(impact.fallbackReasons, []);
-    assert.deepEqual(selected(impact), ["tests/scripts/shell-invariant.test.ts"]);
+    assert.ok(selected(impact).includes("tests/scripts/shell-invariant.test.ts"));
   });
 
   it("are selected when a code file under that directory changes", async () => {
@@ -76,5 +95,18 @@ describe("tests that walk a directory", () => {
   it("are not selected for a change outside the directory they list", async () => {
     const impact = await analyzeChange({ "src/other.ts": "export const other = 2;\n" });
     assert.deepEqual(selected(impact), ["tests/other.test.ts"]);
+  });
+
+  it("does not let an unrelated literal elsewhere in a directory test leak into the walk", async () => {
+    const impact = await analyzeChange({ "src/other.ts": "export const other = 2;\n" });
+    assert.ok(!selected(impact).includes("tests/scripts/only-walk.test.ts"));
+  });
+
+  it("honours static suffix and glob filters on a listed directory", async () => {
+    const impact = await analyzeChange({ "scripts/data.json": "{\"version\": 2}\n" });
+    assert.ok(selected(impact).includes("tests/scripts/shell-invariant.test.ts"));
+    assert.ok(selected(impact).includes("tests/scripts/only-walk.test.ts"));
+    assert.ok(!selected(impact).includes("tests/scripts/types-only.test.ts"));
+    assert.ok(!selected(impact).includes("tests/scripts/glob-only.test.ts"));
   });
 });

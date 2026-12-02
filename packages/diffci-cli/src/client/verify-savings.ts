@@ -439,8 +439,12 @@ function assessFailures(trials: readonly SavingsTrial[]): FailureAssessment {
  * process (an agent's harness, DiffCI's own tests) must still measure the real suite (2026-10-21). */
 /** The launcher's spec: the shell, its arguments, the time limit and the file it writes when the time runs out. */
 const TREE_SPEC_ENV = "DIFFCI_TREE_SPEC";
-/** How long past the limit spawnSync waits for the launcher to end the tree before killing the launcher. */
-const TREE_KILL_GRACE_MS = 30_000;
+/**
+ * A short handoff after the launcher sends `taskkill /T /F`. This is not extra command budget: it only
+ * lets Windows close the launcher's pipes before its own backstop ends the launcher. Keeping it small
+ * means a timed-out gate still leaves verify enough time to write its receipt.
+ */
+const TREE_KILL_GRACE_MS = 1_000;
 /**
  * Runs the shell as a child, passes its output through and exits with its exit code. On time-out it first
  * stops passing output on, so nothing a dying test runner prints (a killed test file reported as failed)

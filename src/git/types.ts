@@ -31,12 +31,52 @@ export interface GitDeltaSummary {
   total: number;
 }
 
+/** A statically-understood CI test job whose environment or invocation changed. */
+export interface WorkflowTestCommand {
+  workflow: string;
+  job: string;
+  /** A simple package-manager test command, never an arbitrary workflow shell program. */
+  command: string;
+}
+
+/** A changed CI job which the current pull request cannot exercise (#361). Reporting this never changes
+ * the selector's existing fallback decision: it names a limitation of PR evidence rather than claiming a
+ * test failure. */
+export interface CiConfigFinding {
+  workflow: string;
+  job: string;
+  /** The non-PR trigger, or the job condition that excludes pull_request. */
+  trigger: string;
+  message: string;
+  /** A suggested manual proof run; never executed by DiffCI. */
+  dispatch_command?: string;
+}
+
+/** A newly changed GitHub Actions `uses:` reference. `inputs` contains input names only, never values. */
+export interface CiUsesReference {
+  file: string;
+  job?: string;
+  step?: number;
+  uses: string;
+  inputs?: string[];
+}
+
 export interface GitDeltaAnalysis {
   empty: boolean;
   configChanged: boolean;
   dependencyManifestChanged: boolean;
   lockfileChanged: boolean;
   workflowChanged: boolean;
+  /** Test commands extracted from changed, fully-understood GitHub Actions jobs. Their workflow files
+   * have been removed from the generic global-risk signals, but these job commands still have to run. */
+  workflowTestCommands?: WorkflowTestCommand[];
+  /** Why a changed workflow could not be narrowed. Kept separate from signalPaths so the fallback can
+   * name the precise workflow/job rather than only saying that some CI configuration changed. */
+  workflowFallbackReasons?: string[];
+  /** CI jobs whose configured triggers/conditions do not exercise this change on a pull request. */
+  ciConfigFindings?: CiConfigFinding[];
+  /** Changed `uses:` references, for verify's resolution gate. */
+  ciUsesReferences?: CiUsesReference[];
   infrastructureChanged: boolean;
   databaseChanged: boolean;
   /** Changed files whose content shows they cannot change how tests run - a workflow with no test

@@ -576,6 +576,55 @@ describe("nested-package test visibility (2026-08-24, biomejs/biome finding)", (
     return buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules"] });
   }
 
+  it("resolves CSS and SVG aliases from the importing package's tsconfig", async () => {
+    const result = await buildNoRootTsconfigFixture({
+      "packages/ui/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          target: "ES2022", module: "ESNext", moduleResolution: "Bundler",
+          // Deliberately no baseUrl: TypeScript resolves these from this tsconfig's directory.
+          paths: { "@assets/*": ["./assets/*"] },
+        },
+        include: ["src/**/*.ts"],
+      }),
+      "packages/ui/src/theme.ts": "import css from '@assets/theme.css';\nimport icon from '@assets/logo.svg';\nexport const assets = [css, icon];\n",
+      "packages/ui/src/theme.test.ts": "import { assets } from './theme';\nexport const testAssets = assets;\n",
+      "packages/ui/assets/theme.css": ".theme { color: rebeccapurple; }\n",
+      "packages/ui/assets/logo.svg": "<svg/>\n",
+    });
+
+    assert.deepEqual(nodePaths(result, "packages/ui/src/theme.ts").dependencies(), [
+      "packages/ui/assets/logo.svg",
+      "packages/ui/assets/theme.css",
+    ]);
+    assert.ok(result.graph.edges.every((edge) => edge.from !== "packages/ui/src/theme.ts" || edge.kind === "asset"));
+    assert.deepEqual(result.unresolved, []);
+
+    const impact = new ImpactAnalyzer().analyze({
+      baseSha: "base", headSha: "head", files: [{ path: "packages/ui/assets/theme.css", changeType: "modified" }], directories: [],
+      summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+      analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+    }, result, result.profile);
+    assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("\n"));
+    assert.deepEqual(impact.affectedTests.map((test) => test.path), ["packages/ui/src/theme.test.ts"]);
+  });
+
+  it("resolves asset aliases from a nested tsconfig baseUrl instead of the repository root", async () => {
+    const result = await buildNoRootTsconfigFixture({
+      "packages/icons/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          target: "ES2022", module: "ESNext", moduleResolution: "Bundler",
+          baseUrl: ".", paths: { "@icons/*": ["assets/*"] },
+        },
+        include: ["src/**/*.ts"],
+      }),
+      "packages/icons/src/icon.ts": "import logo from '@icons/logo.svg';\nexport { logo };\n",
+      "packages/icons/assets/logo.svg": "<svg/>\n",
+    });
+
+    assert.deepEqual(nodePaths(result, "packages/icons/src/icon.ts").dependencies(), ["packages/icons/assets/logo.svg"]);
+    assert.deepEqual(result.unresolved, []);
+  });
+
   it("a test file excluded from its package's own tsconfig still becomes a graph test node", async () => {
     const result = await buildNoRootTsconfigFixture({
       "packages/js-api/package.json": JSON.stringify({ name: "js-api", version: "1.0.0" }),
@@ -922,6 +971,71 @@ describe("runtime module references", () => {
       assert.ok(!reasons.join(" ").includes("src/"), "no paths");
       const clean = await buildDependencyGraph({ repoPath: createTempRepo({ "src/a.ts": "export const a = 1;" }) });
       assert.deepEqual(explainGraphConfidence(clean), []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("models Astro content collection glob loaders as root-relative data edges", async () => {
+    const root = createTempRepo({
+      "src/content.config.ts": `import { glob as projectGlob } from "astro/loaders";
+export const projects = projectGlob({ pattern: "**/*.{yml,yaml,json,md}", base: "_data/projects" });`,
+      "src/content/config.ts": `import { glob } from "astro/loaders";
+export const posts = glob({ pattern: "**/*.json", base: "_data/blog" });`,
+      "_data/projects/alpha.yml": "name: Alpha\n",
+      "_data/projects/catalog.json": "{}\n",
+      "_data/projects/nested/bravo.yaml": "name: Bravo\n",
+      "_data/projects/readme.md": "# Projects\n",
+      "_data/projects/ignored.txt": "not content collection data\n",
+      "_data/blog/first.json": "{}\n",
+      "src/projects-page.ts": "import { projects } from './content.config'; export const page = projects;",
+      "src/blog-page.ts": "import { posts } from './content/config'; export const page = posts;",
+      "tests/projects.test.ts": "import { page } from '../src/projects-page'; export const value = page;",
+      "tests/blog.test.ts": "import { page } from '../src/blog-page'; export const value = page;",
+    });
+    try {
+      const result = await buildDependencyGraph({ repoPath: root });
+      assert.equal(result.confidence, "COMPLETE", JSON.stringify(result.unresolved));
+      assert.deepEqual(result.graph.dependenciesOf("src/content.config.ts"), [
+        "_data/projects/alpha.yml",
+        "_data/projects/catalog.json",
+        "_data/projects/nested/bravo.yaml",
+        "_data/projects/readme.md",
+      ]);
+      assert.deepEqual(result.graph.dependenciesOf("src/content/config.ts"), ["_data/blog/first.json"]);
+
+      const projectImpact = new ImpactAnalyzer().analyze(delta("_data/projects/alpha.yml"), result, result.profile);
+      assert.equal(projectImpact.fallbackRequired, false, projectImpact.fallbackReasons.join("; "));
+      assert.deepEqual(projectImpact.affectedTests.map((test) => test.path), ["tests/projects.test.ts"]);
+      const blogImpact = new ImpactAnalyzer().analyze(delta("_data/blog/first.json"), result, result.profile);
+      assert.equal(blogImpact.fallbackRequired, false, blogImpact.fallbackReasons.join("; "));
+      assert.deepEqual(blogImpact.affectedTests.map((test) => test.path), ["tests/blog.test.ts"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back with the Astro config named when content glob fields are nonliteral", async () => {
+    const root = createTempRepo({
+      "src/content.config.ts": `import { glob } from "astro/loaders";
+declare const pattern: string;
+declare const base: string;
+export const projects = glob({ pattern, base });`,
+      "src/changed.ts": "export const changed = true;",
+      "tests/content.test.ts": "import { projects } from '../src/content.config'; export const value = projects;",
+    });
+    try {
+      const result = await buildDependencyGraph({ repoPath: root });
+      const unresolved = result.unresolved.find((ref) => ref.importer === "src/content.config.ts" && ref.astroContentGlob);
+      assert.ok(unresolved, JSON.stringify(result.unresolved));
+      assert.match(unresolved.reason, /Astro content glob pattern or base could not be resolved statically/);
+
+      const impact = new ImpactAnalyzer().analyze(delta("src/changed.ts"), result, result.profile);
+      assert.equal(impact.fallbackRequired, true);
+      assert.ok(
+        impact.fallbackReasons.some((reason) => reason.includes("Astro content glob in src/content.config.ts") && reason.includes("full validation required")),
+        impact.fallbackReasons.join("; "),
+      );
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

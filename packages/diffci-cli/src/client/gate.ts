@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { inferFullCommand } from "./full-command.js";
 import { plannedChecks, type PlannedCheck } from "./gate-checks.js";
 import { observe } from "./observe.js";
-import type { ObservationReport, SelectionReason } from "./report.js";
+import type { CiConfigFinding, ObservationReport, SelectionReason } from "./report.js";
 import { executableSelection } from "./verify.js";
 import { measureCommand, type CommandMeasurement } from "./verify-savings.js";
 
@@ -75,7 +75,7 @@ export interface GateReport {
    * planning step, not this report. */
   plan?: "supplied" | "unusable";
   range?: { base_sha: string; head_sha: string; source: string };
-  analysis: { status: string; reason?: string; mode?: string; fallback_reasons: string[]; duration_ms?: number };
+  analysis: { status: string; reason?: string; mode?: string; fallback_reasons: string[]; duration_ms?: number; ci_config_findings?: CiConfigFinding[] };
   gate: { status: "passed" | "failed"; wall_ms: number; reason: string };
   checks: GateCheckReport[];
   tests?: GateTestReport;
@@ -179,6 +179,7 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       ...(analysisError ?? observation?.reason ? { reason: unanalysed } : {}),
       ...(result?.mode ? { mode: result.mode } : {}),
       fallback_reasons: result?.fallbackReasons ?? [],
+      ...(result?.ciConfigFindings?.length ? { ci_config_findings: result.ciConfigFindings } : {}),
       ...(observation?.timings?.totalMs !== undefined ? { duration_ms: observation.timings.totalMs } : {}),
     },
     checks,
@@ -337,6 +338,10 @@ export function formatGateSummary(report: GateReport): string {
     ...(report.range ? [`  range: ${report.range.base_sha.slice(0, 12)}..${report.range.head_sha.slice(0, 12)}`] : []),
     `  analysis: ${report.analysis.status}${report.analysis.mode ? ` (${report.analysis.mode})` : ""}${report.analysis.reason ? ` - ${report.analysis.reason}` : ""}`,
   ];
+  for (const finding of report.analysis.ci_config_findings ?? []) {
+    lines.push(`  ${finding.message}`);
+    if (finding.dispatch_command) lines.push(`    proof run: ${finding.dispatch_command}`);
+  }
   for (const check of report.checks) {
     lines.push(`  ${stepLabel(check.full.status)} ${check.id} ${seconds(check.full.wall_ms ?? 0)}${notRun(check.full.status)} - DiffCI: ${check.decision}${check.missed ? " (MISSED)" : ""}`);
   }

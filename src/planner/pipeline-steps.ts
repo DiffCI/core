@@ -15,6 +15,9 @@
  * `npm:x` or quoted commands, and a repository runner whose every argument is a script name
  * (`node scripts/run-parallel.mjs lint:a check:b`).
  *
+ * READ-ONLY. A mutating script (`lint:fix`, `--fix`, `--write`, a formatter without a check flag, or a
+ * conventional generator) is never a gate check. Verification must not rewrite a developer's checkout.
+ *
  * FAILING CLOSED. A script whose body cannot be split safely (`||`, pipes, redirects, subshells, variables,
  * environment assignments, unknown arguments) stays one leaf, run as `npm run <script>`, so it runs exactly
  * as the gate would. Leaves that run a test runner are left to test selection. Every leaf discovered here is
@@ -65,6 +68,25 @@ const REPO_RUNNER = /^(?:node|tsx|bun)\s+(\.{0,2}\/?[\w./-]+\.(?:m?[jt]s|c[jt]s)
 /** Shell syntax whose meaning changes when the script is split into parts or run outside its shell. */
 const UNSPLITTABLE = /\|\||[|<>`$()\\]|^\s*\w+=|\s\w+=\S/;
 const TEST_RUNNER = /(?:^|[\s/])(?:vitest|jest|mocha|ava|tap|playwright|cypress|karma|jasmine)(?:\s|$)|(?:node|tsx|bun|deno)(?:\s+-\S*)*\s+--test\b|^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:\s|$)/;
+const MUTATING_SCRIPT_NAME = /(?:^|:)(?:fix|write|generate|codegen|prebuild)(?:$|:)/i;
+const MUTATING_FLAG = /(?:^|\s)--(?:fix|write)(?:=|\s|$)/;
+const SCRIPT_REFERENCE = /\b(?:npm|pnpm|yarn|bun)\s+(?:run(?:-script)?\s+)?([\w:.-]+)/g;
+const FORMATTER = /(?:^|[\s/])(?:oxfmt|prettier)\b|(?:^|\s)(?:biome|dprint)\s+(?:format|fmt)\b/i;
+const FORMATTER_CHECK = /(?:^|\s)--(?:check|list-different|diff)(?:\s|$|=(?:true|1)(?:\s|$))/i;
+const GENERATOR = /(?:^|[\s/])(?:graphql-codegen|openapi-generator|prisma\s+generate|(?:generate|codegen|prebuild)(?:[-_.][\w.-]*)?)(?:\s|$)/i;
+
+/** Conventional script names that promise to change generated or formatted files. */
+function mutatingScriptName(name: string): boolean {
+  return MUTATING_SCRIPT_NAME.test(name);
+}
+
+/** A leaf that can rewrite the checkout, so it must never be run as a check. */
+function mutatingCommand(command: string): boolean {
+  if (MUTATING_FLAG.test(command) || GENERATOR.test(command)) return true;
+  if (FORMATTER.test(command) && !FORMATTER_CHECK.test(command)) return true;
+  for (const match of command.matchAll(SCRIPT_REFERENCE)) if (mutatingScriptName(match[1]!)) return true;
+  return false;
+}
 
 function kindOf(command: string): GateCheckKind {
   if (/(?:^|[\s/])(?:tsc|vue-tsc|svelte-check|tsgo)(?:\s|$)/.test(command)) return "typecheck";
@@ -186,7 +208,7 @@ export function workflowGateScripts(workflowTexts: readonly string[], scripts: R
         if (typeof run !== "string") continue;
         for (const match of run.matchAll(WORKFLOW_SCRIPT)) {
           const name = match[1]!;
-          if (CHECK_NAME.test(name) && scripts[name] !== undefined && !names.includes(name)) names.push(name);
+    if (CHECK_NAME.test(name) && scripts[name] !== undefined && !mutatingScriptName(name) && !names.includes(name)) names.push(name);
         }
       }
     }
@@ -208,12 +230,13 @@ export function discoverGateChecks(scripts: Readonly<Record<string, string>>, op
   const packageRoots = scripts["check"] !== undefined ? ["check"]
     : scripts["validate"] !== undefined ? ["validate"]
       : GATE_FALLBACK_ROOTS.filter((name) => scripts[name] !== undefined);
-  const roots = [...packageRoots, ...(options.workflowScripts ?? []).filter((name) => scripts[name] !== undefined && !packageRoots.includes(name))];
+  const roots = [...packageRoots, ...(options.workflowScripts ?? []).filter((name) => scripts[name] !== undefined && !mutatingScriptName(name) && !packageRoots.includes(name))];
   const checks: GateCheck[] = [];
   const coveredByTests: string[] = [];
   const seen = new Set<string>();
 
   const add = (check: Omit<GateCheck, "kind" | "decision">): void => {
+    if (mutatingScriptName(check.script) || mutatingCommand(check.command)) return;
     if (seen.has(check.id)) return;
     seen.add(check.id);
     if (onlyRunsTests(check.command)) { coveredByTests.push(check.id); return; }
@@ -223,6 +246,7 @@ export function discoverGateChecks(scripts: Readonly<Record<string, string>>, op
   const whole = (script: string, reason: string): void => add({ id: script, script, runsScript: true, command: scripts[script]!, reason });
 
   const expand = (script: string, stack: readonly string[], reason: string): void => {
+    if (mutatingScriptName(script)) return;
     if (stack.includes(script) || stack.length >= MAX_DEPTH) { whole(script, reason); return; }
     const body = scripts[script]!;
     const parts = splitParts(body);

@@ -2,7 +2,7 @@ import type { ImpactResult } from "../repo/impact-types.js";
 import type { RepositoryProfile } from "../repo/types.js";
 import { planSelectiveTestCommands } from "./test-command.js";
 import type { CITaskDefinition, TaskRegistry } from "./task-registry.js";
-import type { CIPlanner, CIPlannerInput, ExecutionPlan, PlanEvidence, TaskDecision, TaskStatus } from "./types.js";
+import type { CIPlanner, CIPlannerInput, CommandSpec, ExecutionPlan, PlanEvidence, TaskDecision, TaskStatus } from "./types.js";
 
 const PLAN_VERSION = "5.0.0";
 
@@ -75,6 +75,16 @@ function matchesAny(path: string, patterns: string[] | undefined): boolean {
 
 function toPosix(p: string): string { return p.replace(/\\/g, "/"); }
 
+/** Workflow extraction admits only these shell-free package-manager commands (workflow-test-steps.ts).
+ * Recheck here because planners may be called with persisted or third-party ImpactResult data. */
+function workflowCommandSpec(command: string): CommandSpec | undefined {
+  const parts = command.trim().split(/\s+/);
+  const executable = parts.shift();
+  if (!executable || !["npm", "pnpm", "yarn", "bun"].includes(executable) || parts.length === 0) return undefined;
+  if (!parts.every((part) => /^[A-Za-z0-9_./:@=,+%?{}\[\]-]+$/.test(part))) return undefined;
+  return { executable, args: parts };
+}
+
 export class DefaultCIPlanner implements CIPlanner {
   private readonly taskRegistry: TaskRegistry;
   private readonly alwaysRunIds: Set<string>;
@@ -108,12 +118,27 @@ export class DefaultCIPlanner implements CIPlanner {
     // when the command cannot be constructed, none is emitted and `commandSynthesis` says why. Any
     // caller that intends to EXECUTE a plan must check that field - an empty command list means
     // "DiffCI cannot run this subset here", never "there is nothing to run".
-    const commandPlan = fallbackRequired
+    const workflowCommands = !fallbackRequired ? impact.workflowTestCommands ?? [] : [];
+    const workflowSpecs = workflowCommands.map(({ command }) => workflowCommandSpec(command));
+    const commandPlan = fallbackRequired || workflowCommands.length > 0
       ? undefined
       : planSelectiveTestCommands(profile, selectedTests);
-    const commandSpecs = commandPlan?.commands ?? [];
+    const commandSpecs = workflowCommands.length > 0
+      ? workflowSpecs.filter((spec): spec is CommandSpec => spec !== undefined)
+      : commandPlan?.commands ?? [];
     const commandSynthesis: ExecutionPlan["commandSynthesis"] = fallbackRequired
       ? { status: "NOT_APPLICABLE", reason: "full fallback: the repository's own full test command applies" }
+      : workflowCommands.length > 0 && workflowSpecs.some((spec) => spec === undefined)
+        ? { status: "UNAVAILABLE", reason: "A changed CI test job did not contain a safe package-manager command" }
+        : workflowCommands.length > 0
+          ? {
+              status: "OK",
+              groups: workflowCommands.map(({ workflow, job }, index) => ({
+                runnerId: `workflow:${workflow}#${job}:${index}`,
+                label: `CI workflow ${workflow} job ${job}`,
+                paths: [],
+              })),
+            }
       : commandPlan?.refusalReason !== undefined
         ? { status: "UNAVAILABLE", reason: commandPlan.refusalReason }
         : { status: "OK", groups: commandPlan?.groups.map((g) => ({ runnerId: g.runnerId, label: g.label, paths: g.paths })) };

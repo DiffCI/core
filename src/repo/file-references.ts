@@ -319,9 +319,10 @@ const PLAIN_LITERAL = /^(["'`])([^"'`\\\n$]*)\1$/;
 const MAX_JOIN_CALL = 1000;
 
 interface CallArgument { start: number; end: number; literal?: string }
+interface ParsedCall { args: CallArgument[]; end: number }
 
 /** The arguments of the call whose `(` ends just before `start`, or undefined if it does not close. */
-function callArguments(content: string, start: number): CallArgument[] | undefined {
+function callArguments(content: string, start: number): ParsedCall | undefined {
   const args: CallArgument[] = [];
   const limit = Math.min(content.length, start + MAX_JOIN_CALL);
   let depth = 0;
@@ -342,7 +343,7 @@ function callArguments(content: string, start: number): CallArgument[] | undefin
       i = j;
     } else if (char === "(" || char === "[" || char === "{") depth++;
     else if (char === ")" || char === "]" || char === "}") {
-      if (depth === 0) { if (char !== ")") return undefined; finish(i); return args; }
+      if (depth === 0) { if (char !== ")") return undefined; finish(i); return { args, end: i }; }
       depth--;
     } else if (char === "," && depth === 0) { finish(i); argStart = i + 1; }
   }
@@ -369,8 +370,9 @@ export function foldJoinedLiterals(content: string, bases?: ReadonlyMap<string, 
   for (const call of content.matchAll(PATH_JOIN_CALL)) {
     const start = call.index + call[0].length;
     if (start < last) continue;
-    const args = callArguments(content, start);
-    if (!args) continue;
+    const parsed = callArguments(content, start);
+    if (!parsed) continue;
+    const { args } = parsed;
     let from = 0;
     // A known directory first, then literals: one repository path, anchored at the root (`$repo/...`),
     // which names exactly that path instead of any directory of the same name (knownPathBases).
@@ -597,7 +599,16 @@ export function knownPathBases(content: string, readerPath: string): Map<string,
   return known;
 }
 
-export function contentNamesPath(content: string, readerPath: string, target: string, pattern: RegExp, ancestors: boolean, readGlobs = true): boolean {
+export function contentNamesPath(
+  content: string,
+  readerPath: string,
+  target: string,
+  pattern: RegExp,
+  ancestors: boolean,
+  readGlobs = true,
+  /** Known bases from the containing source when `content` is one call rather than the whole file. */
+  bases?: ReadonlyMap<string, string>,
+): boolean {
   if (!pattern.test(content)) return false;
   // A script that names the path only in comments does not read it.
   const script = SCRIPT_FILE.test(readerPath);
@@ -606,7 +617,7 @@ export function contentNamesPath(content: string, readerPath: string, target: st
     if (!pattern.test(content)) return false;
   }
   // Every path a join folds to was spelled out by its parts, so the raw test above stays a valid filter.
-  content = foldJoinedLiterals(content, script ? knownPathBases(content, readerPath) : undefined);
+  content = foldJoinedLiterals(content, script ? (bases ?? knownPathBases(content, readerPath)) : undefined);
   const dirs: string[] = [];
   for (let dir = posix.dirname(target); ancestors && dir !== "." && dir !== "/"; dir = posix.dirname(dir)) dirs.push(dir);
   const names = [target, ...dirs];
@@ -664,6 +675,68 @@ export function contentNamesPath(content: string, readerPath: string, target: st
 
 /** Calls that list a directory's contents, in the languages Core analyses and the scripts tests run. */
 const DIRECTORY_WALK = /\b(?:readdir(?:Sync)?|opendir(?:Sync)?|globSync|glob|fastGlob|fg|globby|walk(?:Sync)?|scandir|listdir|iterdir|rglob|WalkDir|Walk|ReadDir|Files\.(?:walk|list|find)|listFiles)\s*\(/;
+const DIRECTORY_WALK_CALL = new RegExp(DIRECTORY_WALK.source, "g");
+
+interface DirectoryWalkerCall { arguments: string; filters: string[] }
+
+/**
+ * The path-bearing arguments and immediate `Array#filter` predicates for each directory walk.
+ *
+ * It is tempting to scan a whole test after finding one `readdir`, but a test can also mention an
+ * unrelated fixture elsewhere. That made Sentry's directory tests select packages their walk never
+ * visits (#369). Keeping each call's input separate means a path only counts when it is actually an
+ * input to that walk. Unknown chained operations stay conservative: only literal filter forms narrow.
+ */
+function directoryWalkerCalls(content: string): DirectoryWalkerCall[] {
+  const calls: DirectoryWalkerCall[] = [];
+  for (const match of content.matchAll(DIRECTORY_WALK_CALL)) {
+    const parsed = callArguments(content, match.index + match[0].length);
+    if (!parsed || parsed.args.length === 0) continue;
+    const first = parsed.args[0]!;
+    const last = parsed.args[parsed.args.length - 1]!;
+    const filters: string[] = [];
+    let cursor = parsed.end + 1;
+    // Preserve a directly chained `.filter(...)`; a later `.map(...).filter(...)` may transform names,
+    // so it deliberately remains un-narrowed.
+    for (;;) {
+      const chain = /^\s*(?:\?\.|\.)\s*filter\s*\(/.exec(content.slice(cursor));
+      if (!chain) break;
+      const predicate = callArguments(content, cursor + chain[0].length);
+      if (!predicate) break;
+      filters.push(content.slice(cursor + chain[0].length, predicate.end));
+      cursor = predicate.end + 1;
+    }
+    calls.push({ arguments: content.slice(first.start, last.end), filters });
+  }
+  return calls;
+}
+
+const ENDS_WITH_FILTER = /(?:!\s*)?[\w$.]+\s*\.\s*endsWith\s*\(\s*(["'`])([^"'`\\\n$]*)\1\s*\)/g;
+const GLOB_FILTER = /(?:minimatch|isMatch|matchesGlob|micromatch\.isMatch)\s*\(\s*[^,]+,\s*(["'`])([^"'`\\\n$]*)\1/g;
+
+/** Whether the static suffix/glob predicates immediately chained to a walk admit this path. */
+function directoryFiltersAllow(path: string, filters: readonly string[]): boolean {
+  const basename = posix.basename(path);
+  for (const filter of filters) {
+    const positives: ((candidate: string) => boolean)[] = [];
+    const negatives: ((candidate: string) => boolean)[] = [];
+    for (const match of filter.matchAll(ENDS_WITH_FILTER)) {
+      const suffix = match[2]!;
+      const predicate = (candidate: string) => candidate.endsWith(suffix);
+      (match[0]!.trimStart().startsWith("!") ? negatives : positives).push(predicate);
+    }
+    for (const match of filter.matchAll(GLOB_FILTER)) {
+      const glob = match[2]!;
+      const predicate = (candidate: string) => matchesGlob(candidate, glob);
+      positives.push(predicate);
+    }
+    if (negatives.some(predicate => predicate(basename) || predicate(path))) return false;
+    // `a.endsWith(".ts") || a.endsWith(".tsx")` is the usual shape. Treating an unfamiliar compound
+    // predicate as an OR can only retain an extra test, while rejecting a known non-match is precise.
+    if (positives.length && !positives.some(predicate => predicate(basename) || predicate(path))) return false;
+  }
+  return true;
+}
 
 /** Whether `content` calls a directory-listing API; callers pre-filter tests with it once per analysis. */
 export function listsDirectories(content: string | undefined): boolean {
@@ -682,7 +755,16 @@ export function directoryWalkers(filePath: string, tests: readonly string[], rea
   const pattern = referencePattern(referenceTokens(filePath));
   return tests.filter((test) => {
     const content = read(test);
-    return listsDirectories(content) && contentNamesPath(content!, test, filePath, pattern, true);
+    if (!listsDirectories(content)) return false;
+    // Comments must not fabricate a directory reader, but keep the original file's known path bases so
+    // `readdirSync(join(root, "scripts"))` remains anchored at exactly that repository directory.
+    const script = SCRIPT_FILE.test(test);
+    const walkerContent = script ? withoutCodeComments(content!, test) : content!;
+    const bases = script ? knownPathBases(walkerContent, test) : undefined;
+    return directoryWalkerCalls(walkerContent).some((walk) =>
+      contentNamesPath(walk.arguments, test, filePath, pattern, true, true, bases)
+      && directoryFiltersAllow(filePath, walk.filters),
+    );
   });
 }
 
@@ -918,6 +1000,7 @@ function namersOf(target: string, ancestors: boolean, input: ReferenceResolution
   const cached = cache.get(key);
   if (cached) return cached;
   const pattern = referencePattern(referenceTokens(target, { ancestors }));
+  const exactPattern = ancestors ? referencePattern(referenceTokens(target, { ancestors: false })) : pattern;
   const targetIsCode = input.isCodeFile(target);
   const found = new Set<string>();
   for (const candidate of input.files) {
@@ -928,7 +1011,17 @@ function namersOf(target: string, ancestors: boolean, input: ReferenceResolution
     // make the runner read it; an exact path in the config still counts (2026-11-05: LobeHub's
     // packages/alint/vitest.config.mts excludes fixture directories under scripts/).
     const globsSelectTests = loadsWithoutNaming(candidate) && !targetIsCode;
-    if (content !== undefined && contentNamesPath(content, candidate, target, pattern, ancestors, !globsSelectTests)) found.add(candidate);
+    if (content === undefined) continue;
+    if (ancestors && input.isTestFile(candidate) && listsDirectories(content)) {
+      // A test which walks a directory needs a stricter answer than generic path text: the directory
+      // must be an argument to that walk and its static filter must admit the changed path. Preserve a
+      // true direct file reference elsewhere in the test, but do not let an unrelated `"src"` or a
+      // glob filter turn every directory mention into a reader (#369).
+      if (contentNamesPath(content, candidate, target, exactPattern, false, !globsSelectTests)
+        || directoryWalkers(target, [candidate], read).length > 0) found.add(candidate);
+      continue;
+    }
+    if (contentNamesPath(content, candidate, target, pattern, ancestors, !globsSelectTests)) found.add(candidate);
   }
   cache.set(key, found);
   return found;

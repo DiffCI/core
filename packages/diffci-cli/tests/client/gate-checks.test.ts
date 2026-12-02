@@ -2,15 +2,19 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { onPath, plannedChecks, runChecks } from "../../src/client/gate-checks.js";
 import { selectionInstruction, type AgentSelectionPlan } from "../../src/client/agent-selection.js";
+import { discoverCiConfigChecks, validateChangedUses } from "../../src/client/ci-config-checks.js";
 
 function repo(pkg: unknown, files: Record<string, string> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "diffci-gate-"));
   writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
-  for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+  for (const [name, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    writeFileSync(join(dir, name), content);
+  }
   return dir;
 }
 
@@ -67,6 +71,16 @@ test("a repository without a readable gate has no checks", () => {
   }
 });
 
+test("marks a check found only in a CI workflow as workflow-only", () => {
+  const dir = repo({ scripts: { "validate:ci": "node scripts/validate.js", test: "node --test" } }, {
+    ".github/workflows/ci.yml": "jobs:\n  verify:\n    steps:\n      - run: npm run validate:ci\n",
+    "scripts/validate.js": "",
+  });
+  try {
+    assert.deepEqual(plannedChecks(dir).map((check) => [check.id, check.origin]), [["validate:ci", "workflow-only"]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("checks stop at the first failure", () => {
   const dir = mkdtempSync(join(tmpdir(), "diffci-gate-"));
   try {
@@ -86,6 +100,63 @@ test("verify declines a previously planned session when its workflow is gone", (
     { cwd: dir, timeoutMs: 60_000, tailBytes: 0 });
   assert.equal(run.results[0].status, "skipped");
   assert.match(run.results[0].reason, /could not be confirmed/);
+});
+
+test("CI configuration checks run actionlint only when it is installed and retain changed uses refs", () => {
+  const dir = repo({ scripts: { test: "node --test" } }, {
+    ".github/workflows/ci.yml": "on: [pull_request]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org/actions/x@main\n",
+  });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: dir, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q"); git("add", "-A"); git("commit", "-qm", "base");
+    const base = git("rev-parse", "HEAD");
+    writeFileSync(join(dir, ".github/workflows/ci.yml"), "on: [pull_request]\njobs:\n  verify:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: org/actions/x@does-not-exist\n");
+    git("commit", "-am", "repin");
+    const head = git("rev-parse", "HEAD");
+    const missingTool = discoverCiConfigChecks(dir, { baseSha: base, headSha: head }, () => false);
+    assert.deepEqual(missingTool.map((check) => check.id), ["ci-config:uses"]);
+    const installed = discoverCiConfigChecks(dir, { baseSha: base, headSha: head }, () => true);
+    assert.deepEqual(installed.map((check) => check.id), ["ci-config:actionlint", "ci-config:uses"]);
+    assert.match(installed[0]!.command, /^actionlint /);
+    assert.equal(installed[1]!.uses?.[0]?.uses, "org/actions/x@does-not-exist");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("an unresolvable external uses ref fails the CI resolver check", () => {
+  const result = validateChangedUses(process.cwd(), [{
+    file: ".github/workflows/ci.yml", job: "verify", step: 1, uses: "org/actions/x@does-not-exist", inputs: [],
+  }], (repository, ref) => {
+    assert.equal(repository, "org/actions");
+    assert.equal(ref, "does-not-exist");
+    return { ok: false, message: "no matching ref" };
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.message, /does-not-exist.*no matching ref/);
+});
+
+test("the external resolver receives a composite action's directory and input names", () => {
+  const result = validateChangedUses(process.cwd(), [{
+    file: ".github/workflows/ci.yml", job: "verify", step: 2, uses: "org/actions/setup@main", inputs: ["token"],
+  }], (repository, ref, path, inputs) => {
+    assert.equal(repository, "org/actions");
+    assert.equal(ref, "main");
+    assert.equal(path, "setup");
+    assert.deepEqual(inputs, ["token"]);
+    return { ok: true, message: "resolved" };
+  });
+  assert.equal(result.ok, true);
+});
+
+test("the internal uses resolver produces a failed gate result for an invalid local target", () => {
+  const dir = repo({ scripts: { test: "node --test" } });
+  try {
+    const run = runChecks([{
+      id: "ci-config:uses", kind: "script", decision: "RUN", command: "diffci internal: resolve changed CI uses references", reason: "test", origin: "ci-config",
+      ciUses: [{ file: ".github/workflows/ci.yml", job: "verify", step: 1, uses: "./.github/actions/missing", inputs: [] }],
+    }], { cwd: dir, timeoutMs: 60_000, tailBytes: 0 });
+    assert.equal(run.failure?.check.id, "ci-config:uses");
+    assert.equal(run.failure?.check.status, "failed");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("the MCP instruction puts the gate checks before the tests", () => {

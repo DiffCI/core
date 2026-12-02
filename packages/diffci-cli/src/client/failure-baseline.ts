@@ -64,8 +64,17 @@ function declaresDependencies(repoPath: string): boolean {
   }
 }
 
-function git(repoPath: string, args: string[]) {
-  return spawnSync("git", args, { cwd: repoPath, encoding: "buffer", maxBuffer: 1024 * 1024 * 1024 });
+function git(repoPath: string, args: string[], timeoutMs?: number) {
+  return spawnSync("git", args, {
+    cwd: repoPath,
+    encoding: "buffer",
+    maxBuffer: 1024 * 1024 * 1024,
+    ...(timeoutMs === undefined ? {} : { timeout: Math.max(1, Math.ceil(timeoutMs)) }),
+  });
+}
+
+function childTimedOut(result: { error?: Error | undefined }): boolean {
+  return (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
 }
 
 /**
@@ -87,13 +96,19 @@ export function compareWithBaseline(input: {
   commands: readonly string[];
   headFailures: readonly string[];
   timeoutMs: number;
+  /** Remaining time from verify's one deadline, re-read after exporting the base tree. */
+  remainingMs?: () => number;
 }): FailureBaseline {
   const report = (status: FailureBaseline["status"], reason: string, extra: Partial<FailureBaseline> = {}): FailureBaseline => ({
     status, base_sha: input.baseSha, reason, failing_at_head: input.headFailures.length, preexisting: [], introduced: [], ...extra,
   });
   if (input.headFailures.length === 0) return report("unknown", "no failing test names could be identified in the verification output");
+  const remaining = () => input.remainingMs?.() ?? input.timeoutMs;
+  if (remaining() <= 0) return report("unknown", "the time limit ran out before the base run");
   const run = withBaseTree(input, (directory): FailureBaseline => {
-    const execution = measureCommands(input.commands, { cwd: directory, timeoutMs: input.timeoutMs, tailBytes: 0 });
+    const timeoutMs = remaining();
+    if (timeoutMs <= 0) return report("unknown", "the time limit ran out before the base run");
+    const execution = measureCommands(input.commands, { cwd: directory, timeoutMs, tailBytes: 0 });
     const baseExecution = { exit_code: execution.exitCode, wall_ms: execution.wallMs, timed_out: execution.timedOut };
     if (execution.timedOut) return report("unknown", "the base run timed out", { base_execution: baseExecution });
     const killed = killedReason(execution);
@@ -131,8 +146,12 @@ export interface CheckBaseline {
 export function checkAtBaseline(input: {
   repoPath: string; baseSha: string; headSha: string; command: string; timeoutMs: number;
   canRunSession?: (directory: string, command: string) => boolean;
+  /** Remaining time from verify's one deadline, re-read after exporting the base tree. */
+  remainingMs?: () => number;
 }): CheckBaseline {
   const report = (status: CheckBaseline["status"], reason: string, extra: Partial<CheckBaseline> = {}): CheckBaseline => ({ status, base_sha: input.baseSha, reason, ...extra });
+  const remaining = () => input.remainingMs?.() ?? input.timeoutMs;
+  if (remaining() <= 0) return report("unknown", "the time limit ran out before the base run");
   const run = withBaseTree(input, (directory): CheckBaseline => {
     if (isPythonSession(input.command)) {
       if (!input.canRunSession?.(directory, input.command)) return report("unknown", "the workflow session could not be confirmed at the base commit");
@@ -142,7 +161,9 @@ export function checkAtBaseline(input: {
         return report("unknown", "the workflow session configuration differs between the base and head");
       }
     }
-    const execution = withSessionEnvironment(input.command, (env) => measureCommands([input.command], { cwd: directory, timeoutMs: input.timeoutMs, tailBytes: 0, env }));
+    const timeoutMs = remaining();
+    if (timeoutMs <= 0) return report("unknown", "the time limit ran out before the base run");
+    const execution = withSessionEnvironment(input.command, (env) => measureCommands([input.command], { cwd: directory, timeoutMs, tailBytes: 0, env }));
     if (!execution) return report("unknown", "a private Python bytecode cache could not be prepared for the base run");
     const baseExecution = { exit_code: execution.exitCode, wall_ms: execution.wallMs, timed_out: execution.timedOut };
     if (execution.timedOut) return report("unknown", "the base run timed out", { base_execution: baseExecution });
@@ -156,15 +177,38 @@ export function checkAtBaseline(input: {
 }
 
 type BaseTree<T> = { ok: true; value: T } | { ok: false; reason: string };
+type BaseTreeInput = { repoPath: string; baseSha: string; headSha: string; remainingMs?: () => number };
+
+const BASE_PREPARATION_TIMEOUT = "the time limit ran out while preparing the base run";
+
+function remainingPreparationMs(input: BaseTreeInput): number | undefined {
+  const remaining = input.remainingMs?.();
+  return remaining === undefined ? undefined : Math.max(0, Math.ceil(remaining));
+}
+
+function preparationExpired(input: BaseTreeInput): boolean {
+  const remaining = remainingPreparationMs(input);
+  return remaining !== undefined && remaining <= 0;
+}
+
+function preparationTimeout<T>(): BaseTree<T> {
+  return { ok: false, reason: BASE_PREPARATION_TIMEOUT };
+}
 
 /** Directories holding a tracked package.json and an installed node_modules: the root, then every
  * workspace package. pnpm and Yarn workspaces install each package's own dependencies there, so a base
  * tree with only the root's linked cannot resolve them, and a type check fails at the base for that
  * alone (2026-11-03, LobeHub replay: a type error the change introduced read as already broken). */
-function installedModuleDirs(repoPath: string): string[] {
-  const listed = git(repoPath, ["ls-files", "-z", "--", "package.json", "*/package.json"]);
+function installedModuleDirs(repoPath: string, timeoutMs: number | undefined, withinBudget: () => boolean): { dirs: string[]; timedOut: boolean } {
+  const listed = git(repoPath, ["ls-files", "-z", "--", "package.json", "*/package.json"], timeoutMs);
+  if (childTimedOut(listed) || !withinBudget()) return { dirs: [], timedOut: true };
   const dirs = listed.status === 0 ? listed.stdout.toString("utf8").split("\0").filter(Boolean).map((file) => posix.dirname(file)) : ["."];
-  return [...new Set(dirs)].filter((dir) => !dir.split("/").includes("node_modules") && existsSync(join(repoPath, dir, "node_modules"))).sort();
+  const installed: string[] = [];
+  for (const dir of [...new Set(dirs)].sort()) {
+    if (!withinBudget()) return { dirs: [], timedOut: true };
+    if (!dir.split("/").includes("node_modules") && existsSync(join(repoPath, dir, "node_modules"))) installed.push(dir);
+  }
+  return { dirs: installed, timedOut: false };
 }
 
 /**
@@ -175,9 +219,11 @@ function installedModuleDirs(repoPath: string): string[] {
  * broken. Such an entry now links to the same package in the base tree; every other entry, scoped
  * packages included, links to the installed one. Plain files (`.modules.yaml`) are copied.
  */
-function linkModules(source: string, target: string, tree: { repoReal: string; baseTree: string }, links: string[]): void {
+function linkModules(source: string, target: string, tree: { repoReal: string; baseTree: string }, links: string[], withinBudget: () => boolean): boolean {
+  if (!withinBudget()) return false;
   mkdirSync(target);
   for (const entry of readdirSync(source, { withFileTypes: true })) {
+    if (!withinBudget()) return false;
     const from = join(source, entry.name);
     const to = join(target, entry.name);
     // pnpm may rewrite these shims when it runs a script. They must not lead back into the
@@ -187,7 +233,7 @@ function linkModules(source: string, target: string, tree: { repoReal: string; b
       continue;
     }
     if (entry.name.startsWith("@") && entry.isDirectory()) {
-      linkModules(from, to, tree, links);
+      if (!linkModules(from, to, tree, links, withinBudget)) return false;
       continue;
     }
     if (entry.isFile() || (entry.isSymbolicLink() && statSync(from, { throwIfNoEntry: false })?.isFile())) {
@@ -210,6 +256,7 @@ function linkModules(source: string, target: string, tree: { repoReal: string; b
     symlinkSync(linkTo, to, process.platform === "win32" ? "junction" : "dir");
     links.push(to);
   }
+  return withinBudget();
 }
 
 /**
@@ -225,50 +272,103 @@ function linkModules(source: string, target: string, tree: { repoReal: string; b
  * container may keep in memory.
  */
 /** `<git common dir>/diffci`, created if needed, or the system temporary directory when that fails. */
-function baselineRoot(repoPath: string): string {
-  const common = git(repoPath, ["rev-parse", "--git-common-dir"]);
-  if (common.status !== 0) return tmpdir();
+function baselineRoot(repoPath: string, timeoutMs?: number): { path: string; timedOut: boolean } {
+  const common = git(repoPath, ["rev-parse", "--git-common-dir"], timeoutMs);
+  if (childTimedOut(common)) return { path: tmpdir(), timedOut: true };
+  if (common.status !== 0) return { path: tmpdir(), timedOut: false };
   const root = join(resolve(repoPath, common.stdout.toString("utf8").trim()), "diffci");
-  try { mkdirSync(root, { recursive: true }); return root; } catch { return tmpdir(); }
+  try { mkdirSync(root, { recursive: true }); return { path: root, timedOut: false }; } catch { return { path: tmpdir(), timedOut: false }; }
 }
 
-function withBaseTree<T>(input: { repoPath: string; baseSha: string; headSha: string }, use: (directory: string) => T): BaseTree<T> {
-  const changedDependencies = git(input.repoPath, ["diff", "--quiet", input.baseSha, input.headSha, "--", ...DEPENDENCY_FILES, ...DEPENDENCY_FILES.map((file) => `*/${file}`)]);
+function withBaseTree<T>(input: BaseTreeInput, use: (directory: string) => T): BaseTree<T> {
+  const withinBudget = () => !preparationExpired(input);
+  const dependencyBudget = remainingPreparationMs(input);
+  if (dependencyBudget !== undefined && dependencyBudget <= 0) return preparationTimeout();
+  const changedDependencies = git(input.repoPath, ["diff", "--quiet", input.baseSha, input.headSha, "--", ...DEPENDENCY_FILES, ...DEPENDENCY_FILES.map((file) => `*/${file}`)], dependencyBudget);
+  if (childTimedOut(changedDependencies) || !withinBudget()) return preparationTimeout();
   if (changedDependencies.status !== 0) return { ok: false, reason: "dependency manifests or lockfiles differ between base and head" };
   const modules = join(input.repoPath, "node_modules");
   if (declaresDependencies(input.repoPath) && !existsSync(modules)) {
     return { ok: false, reason: "no installed node_modules to run the base commit with" };
   }
+  if (!withinBudget()) return preparationTimeout();
 
-  const directory = mkdtempSync(join(baselineRoot(input.repoPath), "diffci-baseline-"));
-  const links: string[] = [];
+  const rootBudget = remainingPreparationMs(input);
+  if (rootBudget !== undefined && rootBudget <= 0) return preparationTimeout();
+  const root = baselineRoot(input.repoPath, rootBudget);
+  if (root.timedOut || !withinBudget()) return preparationTimeout();
+  let directory: string;
   try {
-    const tarball = `${directory}.tar`;
-    const archive = git(input.repoPath, ["archive", "--format=tar", `--output=${tarball}`, input.baseSha]);
-    if (archive.status !== 0) { rmSync(tarball, { force: true }); return { ok: false, reason: "the base commit could not be exported" }; }
+    directory = mkdtempSync(join(root.path, "diffci-baseline-"));
+  } catch (error) {
+    return { ok: false, reason: `the base run could not be prepared: ${error instanceof Error ? error.message : String(error)}` };
+  }
+  const links: string[] = [];
+  let tarball: string | undefined;
+  let preserveTree = false;
+  try {
+    if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
+    const archivePath = `${directory}.tar`;
+    tarball = archivePath;
+    const archiveBudget = remainingPreparationMs(input);
+    if (archiveBudget !== undefined && archiveBudget <= 0) { preserveTree = true; return preparationTimeout(); }
+    const archive = git(input.repoPath, ["archive", "--format=tar", `--output=${archivePath}`, input.baseSha], archiveBudget);
+    if (childTimedOut(archive) || !withinBudget()) { preserveTree = true; return preparationTimeout(); }
+    if (archive.status !== 0) return { ok: false, reason: "the base commit could not be exported" };
     // By a relative name: GNU tar reads `C:\...` as a remote host.
-    const extract = spawnSync("tar", ["-x", "-f", basename(tarball), "-C", directory], { cwd: dirname(tarball), maxBuffer: 64 * 1024 * 1024 });
-    rmSync(tarball, { force: true });
+    const extractBudget = remainingPreparationMs(input);
+    if (extractBudget !== undefined && extractBudget <= 0) { preserveTree = true; return preparationTimeout(); }
+    const extract = spawnSync("tar", ["-x", "-f", basename(archivePath), "-C", directory], {
+      cwd: dirname(archivePath),
+      maxBuffer: 64 * 1024 * 1024,
+      ...(extractBudget === undefined ? {} : { timeout: Math.max(1, extractBudget) }),
+    });
+    if (childTimedOut(extract) || !withinBudget()) { preserveTree = true; return preparationTimeout(); }
     if (extract.status !== 0) return { ok: false, reason: "the base commit could not be extracted" };
-    for (const dir of installedModuleDirs(input.repoPath)) {
+    // Keep the archive's disk footprint out of the base run, but never begin cleanup after expiry.
+    if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
+    rmSync(archivePath, { force: true });
+    tarball = undefined;
+    if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
+    const modulesBudget = remainingPreparationMs(input);
+    if (modulesBudget !== undefined && modulesBudget <= 0) { preserveTree = true; return preparationTimeout(); }
+    const moduleDirs = installedModuleDirs(input.repoPath, modulesBudget, withinBudget);
+    if (moduleDirs.timedOut) { preserveTree = true; return preparationTimeout(); }
+    const repoReal = realpathSync(input.repoPath);
+    if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
+    for (const dir of moduleDirs.dirs) {
+      if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
       const target = join(directory, dir, "node_modules");
-      if (!existsSync(join(directory, dir)) || lstatSync(target, { throwIfNoEntry: false })) continue;
-      linkModules(join(input.repoPath, dir, "node_modules"), target, { repoReal: realpathSync(input.repoPath), baseTree: directory }, links);
+      const hasBaseDirectory = existsSync(join(directory, dir));
+      const hasTarget = lstatSync(target, { throwIfNoEntry: false });
+      if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
+      if (!hasBaseDirectory || hasTarget) continue;
+      if (!linkModules(join(input.repoPath, dir, "node_modules"), target, { repoReal, baseTree: directory }, links, withinBudget)) {
+        preserveTree = true;
+        return preparationTimeout();
+      }
     }
+    if (!withinBudget()) { preserveTree = true; return preparationTimeout(); }
     return { ok: true, value: use(directory) };
   } catch (error) {
     return { ok: false, reason: `the base run could not be prepared: ${error instanceof Error ? error.message : String(error)}` };
   } finally {
-    // Remove the dependency links themselves first, so cleanup can never descend into a real node_modules.
-    let linked = false;
-    for (const link of links) {
-      try {
-        if (lstatSync(link, { throwIfNoEntry: false })) {
-          try { unlinkSync(link); } catch { rmdirSync(link); }
-        }
-      } catch { linked = true; }
+    // A deadline is a receipt deadline too. Leave a partial tree for later cleanup rather than spend
+    // unbounded synchronous filesystem work after it has expired.
+    if (!preserveTree && withinBudget()) {
+      if (tarball) rmSync(tarball, { force: true });
+      // Remove the dependency links themselves first, so cleanup can never descend into a real node_modules.
+      let linked = false;
+      for (const link of links) {
+        if (!withinBudget()) { linked = true; break; }
+        try {
+          if (lstatSync(link, { throwIfNoEntry: false })) {
+            try { unlinkSync(link); } catch { rmdirSync(link); }
+          }
+        } catch { linked = true; }
+      }
+      // If a link could not be removed, leave the temporary directory rather than risk the real one.
+      if (!linked && withinBudget()) rmSync(directory, { recursive: true, force: true });
     }
-    // If a link could not be removed, leave the temporary directory rather than risk the real one.
-    if (!linked) rmSync(directory, { recursive: true, force: true });
   }
 }

@@ -8,6 +8,9 @@ import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { planSelectiveTestCommands, workspaceVitestScript } from "../../src/planner/test-command.js";
 import { declaredWorkspaceRoots } from "../../src/repo/workspaces.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { testDiscoveryErrors } from "../../src/repo/test-discovery.js";
+import type { GitDelta } from "../../src/git/types.js";
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "diffci-workspaces-"));
@@ -21,6 +24,14 @@ function fixture() {
     write(`packages/${name}/src/value.test.ts`, "import {test} from 'vitest'; test('value',()=>{});");
   }
   return { dir, write };
+}
+
+function changed(path: string): GitDelta {
+  return {
+    baseSha: "base", headSha: "head", files: [{ path, changeType: "modified" }], directories: [],
+    summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+    analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+  };
 }
 
 it("uses each package's aliases and follows newly resolved implementations", async () => {
@@ -104,6 +115,31 @@ it("routes identical test filenames through their declared package configs and r
     ]);
     assert.ok(planSelectiveTestCommands(profile, ["packages/excluded/src/value.test.ts"]).refusalReason);
     assert.ok(planSelectiveTestCommands(profile, ["packages/a/src/unknown.test.ts"]).refusalReason);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("scopes a shared Vitest helper's unreadable config to the workspace it governs (#376)", async () => {
+  const { dir, write } = fixture();
+  try {
+    // The default config delegates to a shared `defineConfig` helper, so static discovery cannot see
+    // its literal includes. Its named sibling makes that ambiguity a real child-suite blocker.
+    write("vitest.shared.ts", "import { defineConfig } from 'vitest/config'; export const sharedVitestConfig = () => defineConfig({ test: { include: ['src/**/*.test.ts'] } });\n");
+    write("packages/b/vitest.config.ts", "import { sharedVitestConfig } from '../../vitest.shared'; export default sharedVitestConfig();\n");
+    write("packages/b/vitest.unit.config.ts", "export default { test: { include: ['src/**/*.test.ts'] } };\n");
+    const graph = await buildDependencyGraph({ repoPath: dir });
+    const profile = graph.profile;
+    assert.match(testDiscoveryErrors(profile).join("\n"), /packages\/b\/vitest\.config\.ts: Multiple runner configurations/);
+    assert.deepEqual(testDiscoveryErrors(profile, ["packages/a/src/value.test.ts"]), []);
+
+    const unrelated = new ImpactAnalyzer().analyze(changed("packages/a/src/value.test.ts"), graph, profile);
+    assert.equal(unrelated.fallbackRequired, false, unrelated.fallbackReasons.join("\n"));
+    assert.deepEqual(unrelated.affectedTests.map(test => test.path), ["packages/a/src/value.test.ts"]);
+    assert.equal(planSelectiveTestCommands(profile, unrelated.affectedTests.map(test => test.path)).refusalReason, undefined);
+
+    const reached = new ImpactAnalyzer().analyze(changed("packages/b/src/value.test.ts"), graph, profile);
+    assert.equal(reached.fallbackRequired, true);
+    assert.match(reached.fallbackReasons.join("\n"), /packages\/b\/vitest\.config\.ts: Multiple runner configurations/);
+    assert.match(planSelectiveTestCommands(profile, reached.affectedTests.map(test => test.path)).refusalReason ?? "", /packages\/b\/vitest\.config\.ts/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

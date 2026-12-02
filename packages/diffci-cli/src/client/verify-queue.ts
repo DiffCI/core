@@ -137,7 +137,9 @@ export async function acquireVerifyLock(repoPath: string, options: QueueOptions)
         const { token: _token, ...shown } = waitedFor ?? current ?? holder;
         return unqueued({ ...(waitedFor ?? current ? { waited_for: shown } : {}), timed_out: true }, start);
       }
-      await sleep(pollMs);
+      // A poll interval is not permission to overshoot the caller's deadline. In particular, verify
+      // passes its remaining shared budget here, which can be shorter than the normal one-second poll.
+      await sleep(Math.min(pollMs, Math.max(0, options.timeoutMs - (now() - start))));
     }
   } catch {
     return unqueued({}, start);

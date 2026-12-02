@@ -325,7 +325,18 @@ describe("observe with a graph cache", () => {
 
     const broken = await run({ load: async () => { throw new Error("down"); }, save: () => { throw new Error("down"); } });
 
-    const strip = (report: typeof plain) => ({ ...report.result, graph: { ...report.result!.graph, durationMs: 0, phasesMs: undefined, typescriptProgram: undefined, adapterMetrics: undefined } });
+    // Heap use belongs to the disposable analysis worker, so it varies between cold and cached runs even
+    // when the portable graph and resulting test plan are identical.
+    const strip = (report: typeof plain) => ({ ...report.result, graph: {
+      ...report.result!.graph,
+      durationMs: 0,
+      phasesMs: undefined,
+      heapUsedMb: undefined,
+      heapAfterExtractionMb: undefined,
+      workerHeapLimitMb: undefined,
+      typescriptProgram: undefined,
+      adapterMetrics: undefined,
+    } });
     for (const report of [cold, warm, broken]) {
       assert.equal(report.status, "OBSERVED");
       assert.deepEqual(strip(report), strip(plain));

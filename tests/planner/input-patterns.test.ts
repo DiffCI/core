@@ -51,3 +51,23 @@ test("existing globstar forms are unchanged", () => {
   assert.equal(decide("**/__tests__/**/*", "pkg/__tests__/x/y.ts").status, "RUN");
   assert.equal(decide("src/*.ts", "src/a/b.ts").status, "SKIP_CANDIDATE");
 });
+
+test("uses a recognised changed workflow job command instead of inventing a file selection", () => {
+  const input = {
+    delta: { files: [{ path: ".github/workflows/ci.yml", status: "modified" }] },
+    impact: {
+      fallbackRequired: false,
+      fallbackReasons: [],
+      affectedTests: [],
+      evidence: [],
+      riskSignals: [],
+      workflowTestCommands: [{ workflow: ".github/workflows/ci.yml", job: "test", command: "npm test -- --runInBand" }],
+    },
+    profile: { testFilePaths: ["test/unused.test.ts"] },
+  } as unknown as CIPlannerInput;
+  const plan = new DefaultCIPlanner(createTaskRegistry([])).plan(input);
+  assert.equal(plan.mode, "SELECTIVE");
+  assert.deepEqual(plan.commandSpecs, [{ executable: "npm", args: ["test", "--", "--runInBand"] }]);
+  assert.equal(plan.commandSynthesis?.status, "OK");
+  assert.equal(plan.commandSynthesis?.groups?.[0]?.label, "CI workflow .github/workflows/ci.yml job test");
+});

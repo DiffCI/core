@@ -7,6 +7,7 @@ import { discoverPythonChecks, narrowPythonChecks, type WorkflowFile } from "@di
 import type { CheckBaseline } from "./failure-baseline.js";
 import { isPythonSession, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
 import { measureCommand } from "./verify-savings.js";
+import { discoverCiConfigChecks, validateChangedUses, type ChangedUsesReference } from "./ci-config-checks.js";
 
 /** One leaf of the repository's gate (`npm run check`), as an agent or verify runs it. */
 export interface PlannedCheck {
@@ -16,6 +17,10 @@ export interface PlannedCheck {
   decision: "RUN" | "NARROWED" | "SKIP";
   command: string;
   reason: string;
+  /** Whether the package's own check/validate gate reaches this check, or only a CI workflow does. */
+  origin?: "package-gate" | "workflow-only" | "ci-config";
+  /** A non-shell CI reference resolver check (#361). */
+  ciUses?: ChangedUsesReference[];
 }
 
 export interface CheckResult extends PlannedCheck {
@@ -112,8 +117,22 @@ function treesHaveNoLinks(repoPath: string, change: CheckChange): boolean {
  */
 export function plannedChecks(repoPath: string, change?: CheckChange, options: { extraRoots?: readonly string[] } = {}): PlannedCheck[] {
   const checks = packageChecks(repoPath, change, options);
+  const ciChecks = ciConfigChecks(repoPath, change);
   // `extraRoots` names exactly the scripts the caller's build runs; workflow-read Python checks would add others.
-  return options.extraRoots ? checks : [...checks, ...pythonChecks(repoPath, change)];
+  return options.extraRoots ? [...checks, ...ciChecks] : [...checks, ...ciChecks, ...pythonChecks(repoPath, change)];
+}
+
+/** Static CI checks are gated on an actual range and optional local tool availability. */
+function ciConfigChecks(repoPath: string, change: CheckChange | undefined): PlannedCheck[] {
+  return discoverCiConfigChecks(repoPath, change, onPath).map((check) => ({
+    id: check.id,
+    kind: check.kind,
+    decision: "RUN" as const,
+    command: check.command,
+    reason: check.reason,
+    origin: "ci-config" as const,
+    ...(check.uses ? { ciUses: check.uses } : {}),
+  }));
 }
 
 function packageChecks(repoPath: string, change: CheckChange | undefined, options: { extraRoots?: readonly string[] }): PlannedCheck[] {
@@ -127,7 +146,11 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
   const manager = packageManager(repoPath, pkg.packageManager);
   const lifecycleHooks = manager !== "pnpm";
   const workflowScripts = options.extraRoots ?? workflowGateScripts(workflowTexts(repoPath), scripts);
-  let { checks } = discoverGateChecks(scripts, { lifecycleHooks, workflowScripts });
+  // Keep the source separately from the combined discovery: a check reached by the package gate stays a
+  // package-gate check even when a workflow happens to run it too.
+  const packageGate = discoverGateChecks(scripts, { lifecycleHooks });
+  const packageGateIds = new Set(packageGate.checks.map((check) => check.id));
+  let { checks } = workflowScripts.length ? discoverGateChecks(scripts, { lifecycleHooks, workflowScripts }) : packageGate;
   if (change) {
     try {
       const changes = changedPaths(repoPath, change);
@@ -143,6 +166,7 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
       ? `${manager} run ${check.script}`
       : /^(?:npm|pnpm|yarn|bun|npx|node)\s/.test(check.command) ? check.command : `npx --no-install ${check.command}`,
     reason: check.reason,
+    origin: packageGateIds.has(check.id) ? "package-gate" : "workflow-only",
   }));
 }
 
@@ -176,6 +200,7 @@ function pythonChecks(repoPath: string, change: CheckChange | undefined): Planne
       decision: missing ? "SKIP" : check.decision,
       command: check.command,
       reason: missing ? `${check.reason}; \`${program}\` is not installed here, so CI runs it` : check.reason,
+      origin: "workflow-only" as const,
     };
   });
 }
@@ -194,9 +219,20 @@ export function canRunPythonSession(repoPath: string, command: string): boolean 
  * cannot hide what the change itself broke. */
 export function runChecks(
   checks: readonly PlannedCheck[],
-  options: { cwd: string; timeoutMs: number; tailBytes: number; baseline?: (check: PlannedCheck, remainingMs: number) => CheckBaseline },
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    tailBytes: number;
+    baseline?: (check: PlannedCheck, remainingMs: number) => CheckBaseline;
+    /** Remaining time from verify's one deadline, re-read immediately before each child launch. */
+    remainingMs?: () => number;
+    /** Lets verify record the exact deadline stage and command without changing check ordering. */
+    onCheckStart?: (check: PlannedCheck) => void;
+    onBaselineStart?: (check: PlannedCheck) => void;
+  },
 ) {
   const started = Date.now();
+  const remainingMs = () => options.remainingMs?.() ?? options.timeoutMs - (Date.now() - started);
   const results: CheckResult[] = [];
   const preexisting: CheckResult[] = [];
   let failure: { check: CheckResult; measurement: ReturnType<typeof measureCommand> } | undefined;
@@ -205,16 +241,24 @@ export function runChecks(
       results.push({ ...check, status: "skipped" });
       continue;
     }
-    const remaining = options.timeoutMs - (Date.now() - started);
+    const remaining = remainingMs();
     if (failure || remaining <= 0) {
       results.push({ ...check, status: "not_run" });
       continue;
     }
-    if (!canRunPythonSession(options.cwd, check.command)) {
+    if (!check.ciUses && !canRunPythonSession(options.cwd, check.command)) {
       results.push({ ...check, decision: "SKIP", status: "skipped", reason: "the workflow session could not be confirmed before execution; CI runs it" });
       continue;
     }
-    const measurement = withSessionEnvironment(check.command, (env) => measureCommand(check.command, { ...options, env, timeoutMs: remaining }));
+    const launchRemaining = remainingMs();
+    if (launchRemaining <= 0) {
+      results.push({ ...check, status: "not_run" });
+      continue;
+    }
+    options.onCheckStart?.(check);
+    const measurement = check.ciUses
+      ? usesMeasurement(options.cwd, check.command, check.ciUses, launchRemaining)
+      : withSessionEnvironment(check.command, (env) => measureCommand(check.command, { ...options, env, timeoutMs: launchRemaining }));
     if (!measurement) {
       results.push({ ...check, decision: "SKIP", status: "skipped", reason: "a private Python bytecode cache could not be prepared; CI runs this session" });
       continue;
@@ -224,8 +268,10 @@ export function runChecks(
     results.push(result);
     if (status === "passed") continue;
     // Only a check run as written is comparable at the base: a NARROWED one names files the base may not have.
-    if (status === "failed" && check.decision === "RUN" && options.baseline) {
-      result.baseline = options.baseline(check, options.timeoutMs - (Date.now() - started));
+    if (status === "failed" && check.decision === "RUN" && !check.ciUses && options.baseline) {
+      const remaining = remainingMs();
+      if (remaining > 0) options.onBaselineStart?.(check);
+      result.baseline = options.baseline(check, remaining);
       if (result.baseline.status === "preexisting") {
         preexisting.push(result);
         continue;
@@ -235,4 +281,22 @@ export function runChecks(
   }
   const outOfTime = !failure && results.some((result) => result.status === "not_run");
   return { results, failure, preexisting, outOfTime, wallMs: Date.now() - started };
+}
+
+/** A deterministic gate measurement for `uses:` resolution. No reference ever enters a shell command. */
+function usesMeasurement(cwd: string, command: string, references: readonly ChangedUsesReference[], timeoutMs: number): ReturnType<typeof measureCommand> {
+  const started = Date.now();
+  const resolution = validateChangedUses(cwd, references, undefined, timeoutMs);
+  const finished = new Date().toISOString();
+  return {
+    command,
+    exitCode: resolution.ok ? 0 : resolution.timedOut ? null : 1,
+    signal: null,
+    timedOut: resolution.timedOut === true,
+    startedAt: new Date(started).toISOString(),
+    finishedAt: finished,
+    wallMs: Date.now() - started,
+    stdoutTail: resolution.ok ? resolution.message : "",
+    stderrTail: resolution.ok ? "" : resolution.message,
+  };
 }

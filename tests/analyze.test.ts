@@ -47,16 +47,19 @@ test("analysis refuses a different checkout, dirty files, untracked files and in
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test("workflow changes retain full fallback and always-run security policy", async () => {
+test("an understood workflow test job is selected without dropping always-run security policy", async () => {
   const f = fixture();
   try {
     mkdirSync(join(f.root, ".github/workflows"), { recursive: true });
     writeFileSync(join(f.root, ".github/workflows/ci.yml"), "name: CI\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n");
     f.git("add", "."); f.git("commit", "-m", "workflow");
     const result = await analyzeCheckout({ repoPath: f.root, base: f.head, head: "HEAD" });
-    assert.equal(result.plan.mode, "FULL");
-    assert.equal(result.plan.safety.fallbackRequired, true);
-    assert.deepEqual(result.plan.skippedTests, []);
+    // #365: a small, statically understood CI test job does not need the repository-wide fallback.
+    assert.equal(result.plan.mode, "SELECTIVE");
+    assert.equal(result.plan.safety.fallbackRequired, false);
+    assert.deepEqual(result.plan.selectedTests, []);
+    assert.deepEqual(result.plan.skippedTests, ["src/value.test.js"]);
+    assert.deepEqual(result.plan.commandSpecs, [{ executable: "npm", args: ["test"] }]);
     assert.ok(result.plan.alwaysRunTasks.includes("security:default"));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

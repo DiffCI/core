@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import type { PlannedCheck } from "../../src/client/gate-checks.js";
 import { GATE_PLAN_SCHEMA, type GatePlan } from "../../src/client/gate.js";
-import { githubOutput, outputKey, planSteps, type StepPlan } from "../../src/client/plan-steps.js";
+import { formatStepPlan, githubOutput, outputKey, planSteps, type StepPlan } from "../../src/client/plan-steps.js";
 
 function write(root: string, path: string, contents: string): void {
   mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -244,6 +244,22 @@ describe("diffci plan --steps", () => {
       assert.ok(plan.jobs.every((entry) => entry.decision === "run" && entry.should_run));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
+});
+
+it("prints CI jobs the pull request cannot exercise", () => {
+  const output = formatStepPlan({
+    schema: "diffci.step-plan.v1", mode: "observe", jobs: [],
+    analysis: {
+      status: "OBSERVED", fallback_reasons: [],
+      ci_config_findings: [{
+        workflow: ".github/workflows/nightly.yml", job: "nightly", trigger: "schedule",
+        message: 'ci-config: job "nightly.yml / nightly" runs only on schedule; this PR does not exercise it',
+        dispatch_command: "gh workflow run nightly.yml --ref <branch>",
+      }],
+    },
+  });
+  assert.match(output, /runs only on schedule/);
+  assert.match(output, /gh workflow run nightly\.yml --ref <branch>/);
 });
 
 describe("examples/github-actions-step-plan.yml", () => {

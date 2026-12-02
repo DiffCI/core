@@ -19,6 +19,6 @@
     "declarationMap": false,
     "sourceMap": false
   },
-  "files": ["src/client/cli.ts", "src/client/mcp.ts"],
+  "files": ["src/client/cli.ts", "src/client/mcp.ts", "src/client/analysis-worker.ts", "src/client/plan-analysis-worker.ts"],
   "include": []
 }

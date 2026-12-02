@@ -14,7 +14,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 13: tsd and tstyche scope type edges to their own files (typeTestGlobs) (2026-11-10).
 // 14: path-literal edges from strings naming code files (2026-11-10).
 // 15: registered Rust graph, target ownership and conservative runtime-input inventory (2026-11-15).
-export const GRAPH_CACHE_SCHEMA_VERSION = "15";
+// 16: unresolved computed imports carry their containing workspace package for scoped impact selection.
+export const GRAPH_CACHE_SCHEMA_VERSION = "16";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

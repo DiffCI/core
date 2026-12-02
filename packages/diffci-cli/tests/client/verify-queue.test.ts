@@ -110,6 +110,20 @@ describe("acquireVerifyLock", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it("does not oversleep a short queue deadline by its normal poll interval", async () => {
+    const dir = repo();
+    try {
+      holdLock(dir, 4242);
+      const time = clock();
+      const lock = await acquireVerifyLock(dir, {
+        scope: "verify --changed", timeoutMs: 250, pollMs: 1000, isAlive: () => true, ...time,
+      });
+      assert.equal(lock.timed_out, true);
+      assert.equal(lock.queued_ms, 250);
+      assert.equal(lock.waited_for?.pid, 4242);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("does not remove a lock another run took over", async () => {
     const dir = repo();
     try {

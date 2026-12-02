@@ -66,6 +66,34 @@ describe("discoverGateChecks", () => {
     assert.deepEqual(ids(scripts, { lifecycleHooks: false }), ["check[1]", "check[2]"]);
   });
 
+  it("never expands scripts that rewrite files (#374)", () => {
+    const scripts = {
+      check: "npm run lint:fix && npm run typecheck",
+      "lint:fix": "npm run format && npm run chore:oxlint:fix && npm run css:types",
+      format: "oxfmt .",
+      "chore:oxlint:fix": "oxlint --fix",
+      "css:types": "node scripts/generate-css-types.mjs",
+      typecheck: "tsc --noEmit",
+    };
+    assert.deepEqual(ids(scripts), ["typecheck"]);
+    assert.deepEqual(workflowGateScripts(["jobs:\n  verify:\n    steps:\n      - run: npm run lint:fix"], scripts), []);
+    assert.deepEqual(ids({ lint: "oxlint --fix ." }), []);
+    assert.deepEqual(ids({ check: "oxfmt ." }), []);
+    assert.deepEqual(ids({ check: "oxfmt . && tsc --noEmit" }), ["check[2]"]);
+    assert.deepEqual(ids({ check: "node scripts/generate-css-types.mjs && tsc --noEmit" }), ["check[2]"]);
+    assert.deepEqual(ids({ check: "graphql-codegen && tsc --noEmit" }), ["check[2]"]);
+    assert.deepEqual(ids({ check: "node scripts/generated.mjs && tsc --noEmit" }), ["check[1]", "check[2]"]);
+
+    const workflowScripts = { "validate:ci": "npm run lint:fix && tsc --noEmit", "lint:fix": "oxlint --fix ." };
+    const workflow = workflowGateScripts(["jobs:\n  verify:\n    steps:\n      - run: npm run validate:ci"], workflowScripts);
+    assert.deepEqual(workflow, ["validate:ci"]);
+    assert.deepEqual(ids(workflowScripts, { workflowScripts: workflow }), ["validate:ci[2]"]);
+  });
+
+  it("keeps read-only formatter and dry-run checks (#374)", () => {
+    assert.deepEqual(ids({ check: "oxfmt --check . && prettier --check . && oxlint --fix-dry-run ." }), ["check[1]", "check[2]", "check[3]"]);
+  });
+
   it("adds check-named scripts that CI workflows run, never deploys", () => {
     const scripts = { check: "tsc", "validate:release": "node scripts/check-architecture-boundaries.js && node scripts/release.mjs", "deploy:staging": "wrangler deploy", lint: "eslint ." };
     const workflow = [

@@ -78,6 +78,7 @@ import { runRedBuildsCommand } from "./red-builds.js";
 import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
 import { confidenceCurve, formatConfidenceCurve } from "./test-ranking.js";
 import { parseShard, readTimings, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
+import { analyzePlanIsolated, planAnalysisFailure } from "./plan-analysis.js";
 import {
   findReceipt,
   findWindowStart,
@@ -140,14 +141,18 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
     }
     const base = values.get("--base");
     if (!base) throw new Error("Expected: diffci plan --base <commit> [--head HEAD] [--repo <path>]");
-    const { analyzeCheckout } = await import("@diffci.com/core/analyze");
     repoPath = values.get("--repo") ?? process.cwd();
-    const plan = await analyzeCheckout({ repoPath, base, head: values.get("--head") ?? "HEAD" });
+    const plan = await analyzePlanIsolated({ repoPath, base, head: values.get("--head") ?? "HEAD" });
     console.log(JSON.stringify(plan, null, 2));
     await recordUsage("plan", plan.plan.mode === "SELECTIVE" ? "selective" : "full", observerIdentity().version, {}, process.env, repoPath, planSelection(plan.plan));
     return 0;
   } catch (error: unknown) {
-    console.error(JSON.stringify({ error: error instanceof Error ? error.message : String(error), recommendation: "RUN_FULL_CI" }));
+    const failure = planAnalysisFailure(error);
+    console.error(JSON.stringify({
+      error: error instanceof Error ? error.message : String(error),
+      ...(failure ? { stage: failure.stage, heap_limit_mb: failure.heapLimitMb, ...(failure.timedOut ? { timed_out: true } : {}) } : {}),
+      recommendation: "RUN_FULL_CI",
+    }));
     if (repoPath !== undefined) await recordUsage("plan", "error", observerIdentity().version, {}, process.env, repoPath);
     return 1;
   }
@@ -705,7 +710,7 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
   let lock: VerifyLock | undefined;
   let taking: Promise<void> | undefined;
   const waitForTurn = flags["no-queue"] === true || env.DIFFCI_QUEUE === "0" ? undefined
-    : () => taking ??= acquireVerifyLock(repoPath, { scope: `verify ${modes[0] ?? "--base/--head"}`, timeoutMs: queueTimeoutMs, log: (message) => console.error(message) })
+    : (remainingMs: number) => taking ??= acquireVerifyLock(repoPath, { scope: `verify ${modes[0] ?? "--base/--head"}`, timeoutMs: Math.min(queueTimeoutMs, remainingMs), log: (message) => console.error(message) })
       .then((taken) => { lock = taken; });
   try {
     return await runQueuedVerify();
@@ -964,6 +969,10 @@ function summarise(report: ObservationReport, executionFollows = false): string 
         lines.push(`  why ${path} is unknown:`);
         for (const blocker of blockers) lines.push(`    - ${blocker}`);
       }
+    }
+    for (const finding of result.ciConfigFindings ?? []) {
+      lines.push(`  ${finding.message}`);
+      if (finding.dispatch_command) lines.push(`  proof run: ${finding.dispatch_command}`);
     }
     for (const command of result.proposedCommands) lines.push(`  would have run: ${command}`);
     if (result.commandRefusalReason) lines.push(`  no command: ${result.commandRefusalReason}`);

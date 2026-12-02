@@ -167,6 +167,12 @@ export interface ObservationGraph {
   confidenceReasons?: string[];
   durationMs: number;
   phasesMs?: Record<string, number>;
+  /** Peak heap observed by Core while extracting the dependency graph. */
+  heapUsedMb?: number;
+  /** Heap retained after Core releases graph-extraction intermediates. */
+  heapAfterExtractionMb?: number;
+  /** Old-space cap for the disposable graph worker, when this run built rather than reused a graph. */
+  workerHeapLimitMb?: number;
   typescriptProgram?: TypeScriptProgramMetrics;
   adapterMetrics?: Record<string, { phasesMs: Record<string, number>; counts: Record<string, number> }>;
 }
@@ -210,6 +216,16 @@ export interface SelectionReason {
   changed_file: string;
 }
 
+/** A CI job this pull request cannot exercise. It is advisory evidence, not a test-selection fallback. */
+export interface CiConfigFinding {
+  workflow: string;
+  job: string;
+  trigger: string;
+  message: string;
+  /** An exact command template the developer may choose to run; DiffCI never dispatches it. */
+  dispatch_command?: string;
+}
+
 export interface ObservationResult {
   mode: "SELECTIVE" | "FULL";
   changedFileCount: number;
@@ -242,6 +258,12 @@ export interface ObservationResult {
   fallbackDetails?: Record<string, string[]>;
   /** The command DiffCI would have run. Present even in observe mode - it is the claim being tested. */
   proposedCommands: string[];
+  /** A changed GitHub Actions test job that was statically understood. `workflow` is redacted together
+   * with the other paths when `payload.pathRedaction` is set; `command` is a simple package-manager
+   * test invocation which verify re-checks against the current workflow before executing. */
+  workflowTestCommands?: Array<{ workflow: string; job: string; command: string }>;
+  /** Changed CI jobs that run only after merge or outside pull_request (#361). */
+  ciConfigFindings?: CiConfigFinding[];
   /** Workspace execution can widen affected files to whole state-sharing suites. */
   workspaceCommands?: boolean;
   /** Explicit Go CI universe, when configured by the repository. */
@@ -281,6 +303,8 @@ export interface ObservationReport {
   stage: ObservationStage;
   /** Present for REFUSED and ERROR. Written for a reader who has to decide whether to act. */
   reason?: string;
+  /** The parent ended the isolated analysis worker at its deadline. */
+  timedOut?: boolean;
   result?: ObservationResult;
   economics?: import("./economics.js").EconomicsDecision;
   /** Opt-in (`--agent`): which AI coding agent the caller says produced this change. */

@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { isInsideRepository, observe, separateProjectReason } from "../../src/client/observe.js";
+import { analysisHeapLimitMb, isInsideRepository, observe, separateProjectReason } from "../../src/client/observe.js";
 import { validateObservationReport, worktreeChangeSuspected } from "../../src/client/report.js";
 import { formatJobSummary } from "../../src/client/job-summary.js";
 
@@ -70,6 +70,13 @@ function createFixtureRepo(options: { tsconfig?: boolean } = {}): string {
 }
 
 describe("client-side observation", () => {
+  it("caps the disposable graph worker below the available container memory", () => {
+    const mib = 1024 * 1024;
+    assert.equal(analysisHeapLimitMb(8 * 1024 * mib, 64 * 1024 * mib), 8 * 1024 - 1536);
+    assert.equal(analysisHeapLimitMb(undefined, 64 * 1024 * mib), 12 * 1024);
+    assert.equal(analysisHeapLimitMb(128 * mib, 64 * 1024 * mib), 128 - Math.floor(128 * 0.2));
+  });
+
   it("selects only the tests that reach the changed file, and proves it changed nothing", async () => {
     const repoPath = createFixtureRepo();
     try {
@@ -104,6 +111,7 @@ describe("client-side observation", () => {
       assert.equal(result.commandRefusalReason, undefined);
       assert.deepEqual(result.unroutedTestPaths, []);
       assert.equal(result.blindSpot, false);
+      assert.ok(result.graph.workerHeapLimitMb && result.graph.workerHeapLimitMb >= 256);
 
       // The comparator is carried on every report, never left to be reconstructed later.
       assert.ok(["SELECTIVE", "FULL"].includes(result.pathBaseline.mode));
@@ -189,6 +197,25 @@ describe("client-side observation", () => {
       assert.equal(report.stage, "eligibility");
       assert.equal(report.result, undefined);
       assert.match(report.reason ?? "", /TypeScript/);
+    } finally {
+      rmSync(repoPath, { recursive: true, force: true });
+    }
+  });
+
+  it("returns a graph-stage receipt when the isolated analysis deadline expires", async () => {
+    const repoPath = createFixtureRepo();
+    try {
+      const base = git(repoPath, "rev-parse HEAD").trim();
+      write(repoPath, "src/alpha.ts", "export const alpha = () => 42;\n");
+      git(repoPath, "commit --quiet -am change");
+      const report = await observe({
+        repoPath, env: {}, version: "test", baseOverride: base, headOverride: git(repoPath, "rev-parse HEAD").trim(), analysisTimeoutMs: 1,
+      });
+      assert.equal(report.status, "ERROR");
+      assert.equal(report.stage, "graph");
+      assert.equal(report.timedOut, true);
+      assert.match(report.reason ?? "", /analysis timed out after 1ms/);
+      assert.equal(report.result, undefined);
     } finally {
       rmSync(repoPath, { recursive: true, force: true });
     }

@@ -67,7 +67,7 @@ test("--redact-paths keeps the paths out of gate checks, test results and output
   try {
     writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { test: "node --test", check: "node scripts/check.js" } }));
     mkdirSync(join(repo, "scripts"));
-    writeFileSync(join(repo, "scripts", "check.js"), `import "../src/a.js";\n`);
+    writeFileSync(join(repo, "scripts", "check.js"), `import "../src/a.js";\nconsole.error("src/a.js failed the gate");\nprocess.exit(1);\n`);
     writeFileSync(join(repo, "test", "a.test.js"), `import { test } from "node:test";\nimport { a } from "../src/a.js";\ntest("a", () => { if (a === 2) throw new Error("a is 2"); });\n`);
     writeFileSync(join(repo, "src", "a.js"), "export const a = 1;\n");
     git(repo, "add", "-A");
@@ -77,6 +77,7 @@ test("--redact-paths keeps the paths out of gate checks, test results and output
     assert.equal(report.verification, "failed", report.reason);
     assert.equal(report.selection, "selected", report.reason);
     assert.ok(report.checks?.length, "the gate check ran");
+    assert.ok(report.failed_gate_check, "the failed gate measurement is retained");
     assert.ok(report.execution?.testResults?.length, "the run has per-file results");
     const receipt = JSON.stringify(report);
     assert.equal(receipt.includes("test/a.test.js"), false, "the receipt names no selected test path");

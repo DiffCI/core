@@ -279,6 +279,10 @@ export function githubOutput(plan: StepPlan): string {
 export function formatStepPlan(plan: StepPlan): string {
   const lines = [`DiffCI step plan (${plan.mode}${plan.mode === "observe" ? ": every job still runs" : ""}):`];
   for (const job of plan.jobs) lines.push(`  ${job.workflow}#${job.job}: ${job.decision} - ${job.reason}`);
+  for (const finding of plan.analysis.ci_config_findings ?? []) {
+    lines.push(`  ${finding.message}`);
+    if (finding.dispatch_command) lines.push(`    proof run: ${finding.dispatch_command}`);
+  }
   if (plan.jobs.length === 0) lines.push("  no GitHub Actions jobs found");
   return lines.join("\n");
 }

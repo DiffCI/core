@@ -1,4 +1,4 @@
-import type { ChangedFile, GitDelta } from "../git/types.js";
+import type { ChangedFile, GitDelta, WorkflowTestCommand } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphResult, GraphConfidence, RepositoryProfile } from "./types.js";
 
 export type ImpactReason =
@@ -97,6 +97,9 @@ export interface ImpactResult {
    * test files (`node scripts/test-security.js`). Only produced with `selectTestPhases`; present
    * whenever the selection relies on them. */
   testPhases?: string[];
+  /** Changed CI jobs DiffCI fully understood. Their simple test commands run in place of the ordinary
+   * dependency selection, preserving the job's CI environment and matrix. */
+  workflowTestCommands?: WorkflowTestCommand[];
   affectedEntryPoints: EntryPointImpact[];
   affectedScripts: string[];
 

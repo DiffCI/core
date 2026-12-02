@@ -205,6 +205,10 @@ export interface UnresolvedDependency {
   dynamic: boolean;
   /** The specifier is an expression, not a module name, so the target is unknown. */
   computed?: boolean;
+  /** Declared workspace package containing a computed importer. Absent for root or unowned importers. */
+  workspaceRoot?: string;
+  /** An Astro content-collection glob loader whose pattern or base could not be read statically. */
+  astroContentGlob?: boolean;
   typeOnly: boolean;
 }
 

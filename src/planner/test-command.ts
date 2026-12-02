@@ -295,8 +295,14 @@ export function workspaceVitestScript(script: string | undefined): { config?: st
 export function planSelectiveTestCommands(
   profile: RepositoryProfile,
   selectedPaths: readonly string[],
+  options: { diagnoseEmptySelection?: boolean } = {},
 ): SelectiveTestCommandPlan {
-  const blockers = [...(profile.adapterBlockers ?? profile.adapters?.flatMap((adapter) => adapter.blockers) ?? []), ...testDiscoveryErrors(profile)];
+  // A workspace runner declaration only governs tests in that workspace. A config DiffCI cannot
+  // safely narrow in package B must not prevent constructing package A's independent command (#376).
+  // An empty selection has no reached runtime path to scope a discovery error to. Keep the all-suite
+  // diagnostic conservative, unless workspace routing is merely retaining another package's type phase.
+  const discoveryPaths = selectedPaths.length === 0 && options.diagnoseEmptySelection !== false ? undefined : selectedPaths;
+  const blockers = [...(profile.adapterBlockers ?? profile.adapters?.flatMap((adapter) => adapter.blockers) ?? []), ...testDiscoveryErrors(profile, discoveryPaths)];
   if (blockers.length) return { commands: [], groups: [], unroutedPaths: [...selectedPaths], refusalReason: blockers.join("; ") };
   if (selectedPaths.some(path => path.endsWith(".rs"))) return planRustTestCommands(profile, selectedPaths);
   if (profile.workspaceTestPackages?.length) {
@@ -367,7 +373,9 @@ export function planSelectiveTestCommands(
         else if (vitest.typecheck) groups.push({ runnerId: `${suite.packageRoot}:types`, label: "Full workspace type tests", paths: [], commandSpec: wrap(["run", "--typecheck.only", "--passWithNoTests"]) });
         continue;
       }
-      const local = planSelectiveTestCommands({ ...child, packageManager: "pnpm" }, paths);
+      // An unselected workspace can still contribute a package-wide type phase. Its runtime config is
+      // not part of this command, so do not turn an empty local plan into an all-suite diagnostic (#376).
+      const local = planSelectiveTestCommands({ ...child, packageManager: "pnpm" }, paths, { diagnoseEmptySelection: false });
       if (local.refusalReason) return refuse(local.refusalReason);
       if (local.outsideSuitePaths?.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...local.outsideSuitePaths.map(path => `${suite.packageRoot}/${path}`)];
       for (const group of local.groups) {

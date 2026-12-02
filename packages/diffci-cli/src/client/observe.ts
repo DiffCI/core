@@ -23,7 +23,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { totalmem } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import type { ObservationAgent } from "./agent-identity.js";
 import { economicsContext, evaluateEconomics, type EconomicsDecision } from "./economics.js";
@@ -45,11 +49,17 @@ import {
   type SelectionReason,
 } from "./report.js";
 import { auditWorkflows } from "./workflow-guard.js";
-import { deriveSharedGraphCacheKey } from "./shared-graph-cache.js";
+import { deriveSharedGraphCacheKey, fromPortableGraph } from "./shared-graph-cache.js";
+import type { AnalysisWorkerInput, AnalysisWorkerMessage } from "./analysis-worker.js";
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 
 /** Build output and dependencies are never sources of truth about a repository's own structure. */
 const EXCLUDE_DIRS = ["node_modules", ".next", "dist", "build"];
+const MEBIBYTE = 1024 * 1024;
+/** Large monorepos (Paperclip) need double-digit GiB heaps; leave the parent and OS 1.5 GiB first. */
+const DEFAULT_ANALYSIS_HEAP_LIMIT_MB = 12 * 1024;
+const ANALYSIS_MEMORY_RESERVE_MB = 1536;
+const DEFAULT_ANALYSIS_TIMEOUT_MS = 30 * 60 * 1000;
 
 export interface ObserveOptions {
   /** The checked-out repository to observe. Never written to. */
@@ -89,6 +99,13 @@ export interface ObserveOptions {
   agent?: ObservationAgent;
   /** Called with the dependency graph once built, for callers that read its edges (scoped verify). */
   onGraph?: (result: DependencyGraphResult) => void;
+  /**
+   * Bound the isolated dependency-graph worker. Verify supplies its remaining whole-run deadline; a
+   * standalone observation gets the conservative default. Zero disables this guard for controlled runs.
+   */
+  analysisTimeoutMs?: number;
+  /** Max old-space allocation, in MiB, for the isolated graph worker. */
+  analysisHeapLimitMb?: number;
 }
 
 export function makeGitRunner(repoPath: string): GitRunner {
@@ -150,6 +167,100 @@ export function isInsideRepository(repoPath: string, candidate: string): boolean
   return rel !== "" && !rel.startsWith("..") && !/^[a-zA-Z]:/.test(rel);
 }
 
+/** A graph build must not spend the entire container: reserve room for the parent and operating system. */
+export function analysisHeapLimitMb(constrainedBytes: number | undefined = (() => {
+  try { return typeof process.constrainedMemory === "function" ? process.constrainedMemory() : undefined; }
+  catch { return undefined; }
+})(), physicalBytes = totalmem()): number {
+  const bytes = constrainedBytes && constrainedBytes > 0 ? constrainedBytes : physicalBytes;
+  if (!Number.isFinite(bytes) || bytes < MEBIBYTE) return DEFAULT_ANALYSIS_HEAP_LIMIT_MB;
+  const availableMb = Math.floor(bytes / MEBIBYTE);
+  // A tiny cgroup cannot honour a fixed 1.5 GiB reserve. Keep 20% for its parent/OS instead, and never
+  // ask its worker for more old space than the cgroup actually has.
+  const reserveMb = Math.min(ANALYSIS_MEMORY_RESERVE_MB, Math.floor(availableMb * 0.2));
+  return Math.max(16, Math.min(DEFAULT_ANALYSIS_HEAP_LIMIT_MB, availableMb - reserveMb));
+}
+
+function analysisWorkerUrl(): URL {
+  const compiled = new URL("./analysis-worker.js", import.meta.url);
+  // `tsx` tests run the source tree, while published DiffCI runs the emitted .js worker.
+  return existsSync(fileURLToPath(compiled)) ? compiled : new URL("./analysis-worker.ts", import.meta.url);
+}
+
+// Source-mode verification can run from a temporary worktree with no node_modules. Resolve tsx relative
+// to this installed CLI module, not the worker's cwd, before starting a TypeScript worker there.
+function tsxPreload(): string {
+  return pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
+}
+
+type IsolatedGraph =
+  | { ok: true; result: DependencyGraphResult; heapLimitMb: number }
+  | { ok: false; reason: string; heapLimitMb: number; timedOut?: boolean };
+
+/**
+ * Builds the memory-heavy graph in an isolate the parent can terminate. The portable representation is
+ * intentional: V8 structured cloning does not preserve graph indexes, and the parent rehydrates them.
+ */
+async function buildGraphIsolated(input: AnalysisWorkerInput, options: { timeoutMs?: number; heapLimitMb?: number }): Promise<IsolatedGraph> {
+  const heapLimitMb = Math.max(16, Math.floor(options.heapLimitMb ?? analysisHeapLimitMb()));
+  const timeoutMs = options.timeoutMs ?? DEFAULT_ANALYSIS_TIMEOUT_MS;
+  return new Promise<IsolatedGraph>((resolveResult) => {
+    let settled = false;
+    let stage = "starting analysis";
+    const url = analysisWorkerUrl();
+    let worker: Worker;
+    try {
+      worker = new Worker(url, {
+        workerData: input,
+        // Test runners append their own flags, many of which Node forbids in workers. A source-tree
+        // worker needs only tsx; the emitted JavaScript worker needs no inherited flags at all.
+        execArgv: url.pathname.endsWith(".ts") ? ["--import", tsxPreload()] : [],
+        resourceLimits: { maxOldGenerationSizeMb: heapLimitMb },
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      resolveResult({ ok: false, heapLimitMb, reason: `could not start the analysis worker: ${message}` });
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (result: IsolatedGraph) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolveResult(result);
+    };
+    worker.on("message", (message: AnalysisWorkerMessage) => {
+      if (message.type === "stage") {
+        stage = message.stage === "graph" ? "building the dependency graph" : message.stage;
+        return;
+      }
+      if (message.type === "error") {
+        finish({ ok: false, heapLimitMb, reason: `analysis worker failed while ${stage}: ${message.message}` });
+        return;
+      }
+      const result = fromPortableGraph(message.graph, input.repoPath);
+      finish(result
+        ? { ok: true, result, heapLimitMb }
+        : { ok: false, heapLimitMb, reason: "analysis worker returned an invalid dependency graph" });
+    });
+    worker.once("error", (error) => {
+      finish({ ok: false, heapLimitMb, reason: `analysis worker stopped while ${stage}: ${error.message}` });
+    });
+    worker.once("exit", (code) => {
+      if (code !== 0) {
+        finish({ ok: false, heapLimitMb, reason: `analysis worker exited with code ${code} while ${stage}; it may have exceeded its ${heapLimitMb} MiB heap limit` });
+      }
+    });
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        finish({ ok: false, heapLimitMb, timedOut: true, reason: `analysis timed out after ${timeoutMs}ms while ${stage}` });
+        void worker.terminate();
+      }, timeoutMs);
+      timer.unref();
+    }
+  });
+}
+
 export async function observe(options: ObserveOptions): Promise<ObservationReport> {
   const startedAt = Date.now();
   const preObserveMs = Math.round(process.uptime() * 1000);
@@ -173,7 +284,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
   const finish = (
     status: ObservationStatus,
     stage: ObservationStage,
-    extra: { reason?: string; result?: ObservationReport["result"] },
+    extra: { reason?: string; result?: ObservationReport["result"]; timedOut?: boolean },
   ): ObservationReport => {
     const after = { head: headSha(git), worktree: worktreeDigest(git) };
     const nonInterference: NonInterferenceEvidence = {
@@ -220,6 +331,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
       status,
       stage,
       reason: extra.reason,
+      ...(extra.timedOut ? { timedOut: true } : {}),
       result: extra.result,
       economics,
       ...(options.agent ? { agent: options.agent } : {}),
@@ -261,7 +373,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     const [{ analyzeGitDelta }, graphEngine, { ImpactAnalyzer }, { runPathBaseline }, { commandSpecToString, planSelectiveTestCommands }, { repositoryFileReader }] = await Promise.all([
       import("@diffci.com/core/git/git-diff"), import("@diffci.com/core/repo/graph"), import("@diffci.com/core/repo/impact"), import("@diffci.com/core/planner/path-baseline"), import("@diffci.com/core/planner/test-command"), import("@diffci.com/core/repo/file-references"),
     ]);
-    const { classifyRepositoryProject, buildDependencyGraph, hydrateDependencyGraph } = graphEngine;
+    const { classifyRepositoryProject, hydrateDependencyGraph } = graphEngine;
     // Engines before 2026-11-06 do not explain their confidence; the report then omits the reasons.
     const explainGraphConfidence = (graphEngine as unknown as { explainGraphConfidence?: (result: DependencyGraphResult) => string[] }).explainGraphConfidence;
     markPhase("engineLoad");
@@ -293,9 +405,27 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
         if (hit) cachedGraph = { ...hit.result, graph: hydrateDependencyGraph(hit.result.graph, repoPath, hit.result.profile?.testPatterns) };
       } catch { cachedGraph = undefined; }
     }
-    const graphResult = cachedGraph ?? await buildDependencyGraph({ repoPath, excludeDirs: EXCLUDE_DIRS, vueAnalysisCache: options.vueAnalysisCacheDir ? { directory: options.vueAnalysisCacheDir, version: `${options.version}:${options.engineSha ?? ""}` } : undefined });
-    if (!cachedGraph && options.graphCache && graphCacheKey) {
-      try { options.graphCache.save(graphCacheKey, graphResult); } catch { /* caching never fails an observation */ }
+    let graphResult: DependencyGraphResult;
+    let workerHeapLimitMb: number | undefined;
+    if (cachedGraph) {
+      graphResult = cachedGraph;
+    } else {
+      const built = await buildGraphIsolated({
+        repoPath,
+        excludeDirs: EXCLUDE_DIRS,
+        ...(options.vueAnalysisCacheDir ? { vueAnalysisCacheDir: options.vueAnalysisCacheDir, cacheVersion: `${options.version}:${options.engineSha ?? ""}` } : {}),
+      }, { timeoutMs: options.analysisTimeoutMs, heapLimitMb: options.analysisHeapLimitMb });
+      if (!built.ok) {
+        const reason = built.timedOut
+          ? built.reason
+          : `${built.reason}; run the repository's full test command after increasing the available analysis memory`;
+        return finish("ERROR", "graph", { reason, ...(built.timedOut ? { timedOut: true } : {}) });
+      }
+      workerHeapLimitMb = built.heapLimitMb;
+      graphResult = { ...built.result, graph: hydrateDependencyGraph(built.result.graph, repoPath, built.result.profile?.testPatterns) };
+      if (options.graphCache && graphCacheKey) {
+        try { options.graphCache.save(graphCacheKey, graphResult); } catch { /* caching never fails an observation */ }
+      }
     }
     markPhase(cachedGraph ? "graphCached" : "graph");
     try { options.onGraph?.(graphResult); } catch { /* a reader of the graph never fails an observation */ }
@@ -321,6 +451,23 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     const baseline = runPathBaseline(profile.testFilePaths, delta.files, profile);
 
     const affected = impact.affectedTests.map((test) => test.path).sort();
+    // The CLI intentionally remains source-compatible with an older bundled Core. Newer Core emits
+    // this additive field for #365; absent data simply follows the ordinary command plan below.
+    const workflowTestCommands = impact.fallbackRequired ? [] : (impact as typeof impact & {
+      workflowTestCommands?: Array<{ workflow: string; job: string; command: string }>;
+    }).workflowTestCommands ?? [];
+    // Like workflowTestCommands, this is additive to an older bundled Core. It tells a PR what its
+    // green result cannot prove without changing the Core fallback decision (#361).
+    const ciConfigFindings = (delta.analysis as typeof delta.analysis & {
+      ciConfigFindings?: Array<{ workflow: string; job: string; trigger: string; message: string; dispatch_command?: string }>;
+    }).ciConfigFindings ?? [];
+    const reportedCiFindings = ciConfigFindings.map((finding) => {
+      if (!options.redactPaths) return finding;
+      const basename = finding.workflow.slice(finding.workflow.lastIndexOf("/") + 1);
+      const hidden = hashPath(finding.workflow);
+      const redactText = (text: string) => text.split(finding.workflow).join(hidden).split(basename).join(hidden);
+      return { ...finding, workflow: hidden, message: redactText(finding.message), ...(finding.dispatch_command ? { dispatch_command: redactText(finding.dispatch_command) } : {}) };
+    });
     // `outsideSuitePaths` is newer than some bundled engines, which never return it.
     const firstPlan: (ReturnType<typeof planSelectiveTestCommands> & { outsideSuitePaths?: string[] }) | undefined =
       impact.fallbackRequired ? undefined : planSelectiveTestCommands(profile, affected);
@@ -356,13 +503,19 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
         } : {}),
         fallbackReasons: impact.fallbackReasons,
         ...(fallbackDetails ? { fallbackDetails } : {}),
-        proposedCommands: (commandPlan?.commands ?? []).map(commandSpecToString),
+        proposedCommands: workflowTestCommands.length
+          ? workflowTestCommands.map(({ command }) => command)
+          : (commandPlan?.commands ?? []).map(commandSpecToString),
+        ...(workflowTestCommands.length ? {
+          workflowTestCommands: workflowTestCommands.map(({ workflow, job, command }) => ({ workflow: hashPath(workflow), job, command })),
+        } : {}),
+        ...(reportedCiFindings.length ? { ciConfigFindings: reportedCiFindings } : {}),
         ...(impact.testPhases?.length ? { testPhases: [...impact.testPhases] } : {}),
         workspaceCommands: Boolean(profile.workspaceTestPackages?.length),
         goScope: profile.diffciConfig?.go?.scope,
         vueScope: profile.vueScope ? { packageRoot: hashPath(profile.vueScope.packageRoot), testConfig: hashPath(profile.vueScope.testConfig) } : undefined,
         scopedTestFiles: profile.vueScope ? profile.testFilePaths.map(hashPath) : undefined,
-        commandRefusalReason: commandPlan?.refusalReason,
+        commandRefusalReason: workflowTestCommands.length ? undefined : commandPlan?.refusalReason,
         unroutedTestPaths: (commandPlan?.unroutedPaths ?? []).map(hashPath),
         blindSpot: profile.testUniverse?.blindSpot === true,
         riskSignals: impact.riskSignals.map((signal) => ({ level: signal.level, reason: signal.reason })),
@@ -374,6 +527,9 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
           ...(graphResult.confidence !== "COMPLETE" && explainGraphConfidence ? { confidenceReasons: explainGraphConfidence(graphResult) } : {}),
           durationMs: Math.round(graphResult.performance.durationMs),
           phasesMs: graphResult.performance.phasesMs,
+          ...(graphResult.performance.heapUsedMb !== undefined ? { heapUsedMb: graphResult.performance.heapUsedMb } : {}),
+          ...(graphResult.performance.heapAfterExtractionMb !== undefined ? { heapAfterExtractionMb: graphResult.performance.heapAfterExtractionMb } : {}),
+          ...(workerHeapLimitMb !== undefined ? { workerHeapLimitMb } : {}),
           typescriptProgram: readTypeScriptProgramMetrics((graphResult.performance as unknown as Record<string, unknown>).typescriptProgram),
           adapterMetrics: graphResult.performance.adapterMetrics,
         },

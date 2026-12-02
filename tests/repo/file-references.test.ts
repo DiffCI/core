@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput } from "../../src/repo/file-references.js";
-import { workflowFeedsTests, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
+import { classifyWorkflowChange, workflowFeedsTests, workflowJobTestCommands, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
 import { analyzeGitDelta, packageJsonChangeKind } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
@@ -328,6 +328,49 @@ describe("workflowMayRunTests", () => {
   });
 });
 
+describe("workflow change classification", () => {
+  const testWorkflow = (matrix = "20", extra = "") => `on: pull_request
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [${matrix}]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: \${{ matrix.node }}
+      - run: npm ci && npm test
+${extra}`;
+
+  it("keeps deploy, release, label and schedule-only workflows out of the test plan", () => {
+    const before = `on:\n  schedule:\n    - cron: '0 0 * * *'\njobs:\n  release:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm publish\n  labels:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/labeler@v6\n`;
+    const after = before.replace("npm publish", "npm publish --tag next");
+    assert.deepEqual(classifyWorkflowChange(before, after, {}, {}), { kind: "no-tests" });
+  });
+
+  it("extracts an understood test job when its command, environment, Node or matrix changes", () => {
+    const before = testWorkflow();
+    const after = testWorkflow("22", "    env:\n      CI: true\n").replace("npm test", "npm test -- --test-concurrency=1");
+    assert.deepEqual(classifyWorkflowChange(before, after, { test: "node --test" }, { test: "node --test" }), {
+      kind: "test-jobs",
+      jobs: [{ job: "test", command: "npm test -- --test-concurrency=1" }],
+    });
+    assert.deepEqual(workflowJobTestCommands(after, "test", { test: "node --test" }), ["npm test -- --test-concurrency=1"]);
+  });
+
+  it("keeps unsupported test job edits global and names the job", () => {
+    const before = testWorkflow();
+    const after = testWorkflow("20", "    services:\n      postgres:\n        image: postgres\n");
+    assert.deepEqual(classifyWorkflowChange(before, after, { test: "node --test" }, { test: "node --test" }), {
+      kind: "unknown",
+      job: "test",
+      reason: "changes job field `services`",
+    });
+  });
+});
+
 describe("packageJsonChangeKind", () => {
   const pkg = (fields: Record<string, unknown>) => JSON.stringify({ name: "x", scripts: { test: "node --test", release: "npm publish" }, dependencies: { a: "1" }, ...fields });
   it("classifies version, files and non-test scripts as data", () => {
@@ -412,7 +455,7 @@ describe("end to end on a temporary repository", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  it("narrows a deploy-only workflow, but not one that runs tests, and names the file", async () => {
+  it("narrows deploy workflows and understood test-job changes, but names unsupported job changes", async () => {
     const dir = repo(base);
     try {
       const deploy = await analyze(dir, { ".github/workflows/deploy.yml": base[".github/workflows/deploy.yml"].replace("deploy\n", "deploy --env staging\n") });
@@ -421,8 +464,19 @@ describe("end to end on a temporary repository", () => {
       assert.deepEqual(deploy.fallbackReasons, []);
       assert.deepEqual(deploy.affectedTests, []);
       const ci = await analyze(dir, { ".github/workflows/ci.yml": base[".github/workflows/ci.yml"].replace("npm test", "npm test -- --test-concurrency=1") });
-      assert.ok(ci.fallbackReasons.includes("CI workflow definition(s) changed; full validation required: .github/workflows/ci.yml"));
-      assert.ok(ci.fallbackReasons.includes("Configuration file(s) changed; full validation required: .github/workflows/ci.yml"));
+      assert.deepEqual(ci.fallbackReasons, []);
+      assert.deepEqual(ci.affectedTests, []);
+      assert.deepEqual(ci.workflowTestCommands, [{ workflow: ".github/workflows/ci.yml", job: "t", command: "npm test -- --test-concurrency=1" }]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps an unsupported workflow test job global and names its workflow and job", async () => {
+    const dir = repo(base);
+    try {
+      const unsupported = `${base[".github/workflows/ci.yml"]}    services:\n      db:\n        image: postgres\n`;
+      const impact = await analyze(dir, { ".github/workflows/ci.yml": unsupported });
+      assert.ok(impact.fallbackRequired);
+      assert.ok(impact.fallbackReasons.some((reason) => reason.includes(".github/workflows/ci.yml job t") && reason.includes("services")));
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

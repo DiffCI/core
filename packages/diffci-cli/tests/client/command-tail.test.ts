@@ -45,7 +45,9 @@ setTimeout(() => {}, 60_000);
 `);
     const measurement = measureCommand("node parent.js", { cwd: dir, timeoutMs: 3_000, tailBytes: 1_000 });
     assert.equal(measurement.timedOut, true, measurement.stderrTail);
-    assert.ok(measurement.wallMs < 30_000, `ended at the limit, not the backstop (${measurement.wallMs} ms)`);
+    // The launcher may need a short handoff to reap the whole process tree, but it must not consume the
+    // old 30-second backstop after the verification deadline.
+    assert.ok(measurement.wallMs < 8_000, `ended near the 3 s limit, not after a long tree-kill grace (${measurement.wallMs} ms)`);
     const pid = Number(readFileSync(join(dir, "pid"), "utf8"));
     let alive = true;
     for (let attempt = 0; attempt < 20 && alive; attempt++) {

@@ -197,11 +197,30 @@ interface TestDiscoveryProfile {
   workspaceTestPackages?: { packageRoot: string; profile: TestDiscoveryProfile }[];
 }
 
-/** Discovery blockers also apply to declared workspace suites and empty selections. */
-export function testDiscoveryErrors(profile: TestDiscoveryProfile): string[] {
+/**
+ * Discovery blockers from the root suite always matter. A workspace package's config, however, only
+ * governs that package's test command: an unsupported shared Vitest helper in one package must not
+ * turn a change confined to a different package into a repository-wide FULL fallback (#376).
+ *
+ * `reachedPaths` is repo-relative at this level. Recursive calls strip the owning workspace prefix,
+ * so nested workspaces are scoped the same way. Omit it only for diagnostics that intentionally list
+ * every known blocker.
+ */
+export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?: readonly string[]): string[] {
+  // Planner recursion visits an otherwise-unselected package to retain e.g. a package-wide type phase.
+  // With no runtime path for this profile, its runner config does not participate in this command.
+  const own = reachedPaths === undefined || reachedPaths.length > 0
+    ? (profile.testRunnerConfigs ?? []).flatMap(config => config.discoveryError ? [`${config.file}: ${config.discoveryError}`] : [])
+    : [];
   return [
-    ...(profile.testRunnerConfigs ?? []).flatMap(config => config.discoveryError ? [`${config.file}: ${config.discoveryError}`] : []),
-    ...(profile.workspaceTestPackages ?? []).flatMap(suite => testDiscoveryErrors(suite.profile).map(reason => `${suite.packageRoot}/${reason}`)),
+    ...own,
+    ...(profile.workspaceTestPackages ?? []).flatMap((suite) => {
+      const prefix = `${suite.packageRoot}/`;
+      const reached = reachedPaths?.filter(path => path.startsWith(prefix));
+      if (reachedPaths !== undefined && !reached?.length) return [];
+      return testDiscoveryErrors(suite.profile, reached?.map(path => path.slice(prefix.length)))
+        .map(reason => `${suite.packageRoot}/${reason}`);
+    }),
   ];
 }
 

@@ -30,32 +30,78 @@ export interface IsolatedWorktree {
   dispose(): boolean;
 }
 
+/** Optional wall-clock budget inherited from `verify --timeout-ms`. */
+export interface IsolatedWorktreeOptions {
+  /** The time left in the caller's one verification deadline. */
+  remainingMs?: () => number;
+}
+
+export interface IsolatedWorktreeError {
+  error: string;
+  /** The error is a bounded deadline expiry, not a failed Git operation. */
+  timedOut?: true;
+}
+
 const LOCKFILES = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 
-function git(cwd: string, args: string[], input?: string) {
-  const result = spawnSync("git", args, { cwd, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true });
-  return { ok: result.status === 0, stdout: (result.stdout ?? "").trim(), stderr: (result.stderr ?? "").trim() };
+function remaining(options?: IsolatedWorktreeOptions): number | undefined {
+  const value = options?.remainingMs?.();
+  return value === undefined ? undefined : Math.max(0, Math.floor(value));
+}
+
+function hasTime(options?: IsolatedWorktreeOptions): boolean {
+  const value = remaining(options);
+  return value === undefined || value > 0;
+}
+
+function commandTimeout(options?: IsolatedWorktreeOptions): number | undefined {
+  const value = remaining(options);
+  return value === undefined ? undefined : Math.max(1, value);
+}
+
+function git(cwd: string, args: string[], input?: string, timeoutMs?: number) {
+  const result = spawnSync("git", args, {
+    cwd, input, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, windowsHide: true,
+    ...(timeoutMs === undefined ? {} : { timeout: timeoutMs }),
+  });
+  const timedOut = (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+  return { ok: result.status === 0 && !timedOut, stdout: (result.stdout ?? "").trim(), stderr: (result.stderr ?? "").trim(), timedOut };
+}
+
+function deadlineError(): IsolatedWorktreeError {
+  return { error: "the time limit ran out while preparing the temporary worktree", timedOut: true };
 }
 
 /** Root lockfiles whose content in `treeSha` differs from the checkout's file on disk. */
-export function lockfileMismatches(repoPath: string, treeSha: string): string[] {
+function checkedLockfileMismatches(repoPath: string, treeSha: string, options?: IsolatedWorktreeOptions): { mismatched: string[]; timedOut: boolean } {
   const mismatched: string[] = [];
   for (const lock of LOCKFILES) {
-    const onDisk = existsSync(join(repoPath, lock)) ? git(repoPath, ["hash-object", "--", lock]).stdout : "";
-    const inTree = git(repoPath, ["rev-parse", "-q", "--verify", `${treeSha}:${lock}`]).stdout;
+    if (!hasTime(options)) return { mismatched, timedOut: true };
+    const onDiskResult = existsSync(join(repoPath, lock)) ? git(repoPath, ["hash-object", "--", lock], undefined, commandTimeout(options)) : undefined;
+    if (onDiskResult?.timedOut || !hasTime(options)) return { mismatched, timedOut: true };
+    const inTreeResult = git(repoPath, ["rev-parse", "-q", "--verify", `${treeSha}:${lock}`], undefined, commandTimeout(options));
+    if (inTreeResult.timedOut || !hasTime(options)) return { mismatched, timedOut: true };
+    const onDisk = onDiskResult?.stdout ?? "";
+    const inTree = inTreeResult.stdout;
     // Blob ids, not bytes: Git applies the same line-ending normalization on both sides.
     if ((onDisk || inTree) && onDisk !== inTree) mismatched.push(lock);
   }
-  return mismatched;
+  return { mismatched, timedOut: false };
+}
+
+export function lockfileMismatches(repoPath: string, treeSha: string): string[] {
+  return checkedLockfileMismatches(repoPath, treeSha).mismatched;
 }
 
 /** Checkout-relative `node_modules` directories, at most four levels deep, never inside one another. */
-export function dependencyDirectories(repoPath: string, maxDepth = 4): string[] {
+export function dependencyDirectories(repoPath: string, maxDepth = 4, shouldContinue?: () => boolean): string[] {
   const found: string[] = [];
   const walk = (relative: string, depth: number) => {
+    if (shouldContinue && !shouldContinue()) return;
     let entries;
     try { entries = readdirSync(join(repoPath, relative), { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
+      if (shouldContinue && !shouldContinue()) return;
       if (!entry.isDirectory() || entry.name === ".git") continue;
       const child = relative ? `${relative}/${entry.name}` : entry.name;
       if (entry.name === "node_modules") { found.push(child); continue; }
@@ -79,12 +125,14 @@ export function dependencyDirectories(repoPath: string, maxDepth = 4): string[] 
  * one starts from it. TypeScript records each file's content hash and re-checks any file that differs, so a
  * cached copy only saves work; it can never make a changed file look checked.
  */
-export function buildInfoFiles(root: string, maxDepth = 4): string[] {
+export function buildInfoFiles(root: string, maxDepth = 4, shouldContinue?: () => boolean): string[] {
   const found: string[] = [];
   const walk = (relative: string, depth: number) => {
+    if (shouldContinue && !shouldContinue()) return;
     let entries;
     try { entries = readdirSync(join(root, relative), { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
+      if (shouldContinue && !shouldContinue()) return;
       if (entry.name === ".git" || entry.name === "node_modules") continue;
       const child = relative ? `${relative}/${entry.name}` : entry.name;
       if (entry.isFile() && entry.name.endsWith(".tsbuildinfo")) found.push(child);
@@ -96,14 +144,16 @@ export function buildInfoFiles(root: string, maxDepth = 4): string[] {
 }
 
 /** Where temporary worktrees keep their build information: inside the git directory, shared by every worktree. */
-export function buildInfoCache(repoPath: string): string | undefined {
-  const common = git(repoPath, ["rev-parse", "--git-common-dir"]);
+export function buildInfoCache(repoPath: string, options?: IsolatedWorktreeOptions): string | undefined {
+  if (!hasTime(options)) return undefined;
+  const common = git(repoPath, ["rev-parse", "--git-common-dir"], undefined, commandTimeout(options));
   return common.ok && common.stdout ? join(resolve(repoPath, common.stdout), "diffci", "tsbuildinfo") : undefined;
 }
 
 /** Copies each build information file from one tree to the other, through a temporary file and a rename. */
-function copyBuildInfo(from: string, to: string, onlyIntoExistingDirectories: boolean): void {
-  for (const relative of buildInfoFiles(from)) {
+function copyBuildInfo(from: string, to: string, onlyIntoExistingDirectories: boolean, shouldContinue?: () => boolean): boolean {
+  for (const relative of buildInfoFiles(from, 4, shouldContinue)) {
+    if (shouldContinue && !shouldContinue()) return false;
     const target = join(to, relative);
     try {
       if (onlyIntoExistingDirectories) { if (!existsSync(dirname(target)) || existsSync(target)) continue; }
@@ -113,6 +163,7 @@ function copyBuildInfo(from: string, to: string, onlyIntoExistingDirectories: bo
       renameSync(partial, target);
     } catch { /* without it, the type check only runs from scratch */ }
   }
+  return !shouldContinue || shouldContinue();
 }
 
 function removeLink(path: string): boolean {
@@ -185,11 +236,13 @@ function removeAllLinks(root: string): boolean {
  * registrations. Directories of other repositories go too: they are just as abandoned, and their
  * repositories prune the registration on their next worktree command. Returns the directories removed.
  */
-export function sweepAbandonedWorktrees(repoPath: string, now = Date.now(), temporaryRoot = tmpdir()): string[] {
+export function sweepAbandonedWorktrees(repoPath: string, now = Date.now(), temporaryRoot = tmpdir(), options?: IsolatedWorktreeOptions): string[] {
+  if (!hasTime(options)) return [];
   let names: string[];
   try { names = readdirSync(temporaryRoot); } catch { return []; }
   const removed: string[] = [];
   for (const name of names) {
+    if (!hasTime(options)) break;
     if (!TEMPORARY_NAME.test(name)) continue;
     const directory = join(temporaryRoot, name);
     if (!abandonedTemporary(directory, now)) continue;
@@ -197,31 +250,37 @@ export function sweepAbandonedWorktrees(repoPath: string, now = Date.now(), temp
     try { rmSync(directory, { recursive: true, force: true, maxRetries: 2 }); } catch { /* a locked file: the next sweep retries */ }
     if (!existsSync(directory)) removed.push(directory);
   }
-  if (removed.length) git(repoPath, ["worktree", "prune"]);
+  if (removed.length && hasTime(options)) git(repoPath, ["worktree", "prune"], undefined, commandTimeout(options));
   return removed;
 }
 
-export function createIsolatedWorktree(repoPathInput: string, baseSha: string, treeSha: string): IsolatedWorktree | { error: string } {
+export function createIsolatedWorktree(repoPathInput: string, baseSha: string, treeSha: string, options: IsolatedWorktreeOptions = {}): IsolatedWorktree | IsolatedWorktreeError {
   const repoPath = resolve(repoPathInput);
-  const mismatched = lockfileMismatches(repoPath, treeSha);
-  if (mismatched.length) {
-    return { error: `${mismatched.join(", ")} in the verified files differs from this checkout's, so its installed dependencies do not match; install dependencies for it, or include the lockfile change the installed dependencies were made from` };
+  if (!hasTime(options)) return deadlineError();
+  const locks = checkedLockfileMismatches(repoPath, treeSha, options);
+  if (locks.timedOut || !hasTime(options)) return deadlineError();
+  if (locks.mismatched.length) {
+    return { error: `${locks.mismatched.join(", ")} in the verified files differs from this checkout's, so its installed dependencies do not match; install dependencies for it, or include the lockfile change the installed dependencies were made from` };
   }
-  sweepAbandonedWorktrees(repoPath);
+  sweepAbandonedWorktrees(repoPath, Date.now(), tmpdir(), options);
+  if (!hasTime(options)) return deadlineError();
   // The long form of the path: an 8.3 temporary directory (C:\Users\ABCDEF~1) would not match the
   // repository root Git reports inside the worktree.
   const temporary = realpathSync.native(mkdtempSync(join(tmpdir(), "diffci-scoped-")));
   try { writeFileSync(join(temporary, OWNER_FILE), `${JSON.stringify({ pid: process.pid, created: new Date().toISOString() })}\n`); } catch { /* unowned: swept only once old */ }
+  if (!hasTime(options)) return deadlineError();
   const path = join(temporary, "tree");
-  const added = git(repoPath, ["worktree", "add", "--quiet", "--detach", "--no-checkout", path, baseSha]);
+  const added = git(repoPath, ["worktree", "add", "--quiet", "--detach", "--no-checkout", path, baseSha], undefined, commandTimeout(options));
+  if (added.timedOut || !hasTime(options)) return deadlineError();
   if (!added.ok) {
     rmSync(temporary, { recursive: true, force: true });
     return { error: `could not create a temporary worktree: ${added.stderr.split("\n")[0] ?? "git worktree add failed"}` };
   }
 
   const linked: string[] = [];
-  const cache = buildInfoCache(repoPath);
+  const cache = buildInfoCache(repoPath, options);
   let disposed = false;
+  let disposeResult: boolean | undefined;
   const signals: NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
   const onSignal = (signal: NodeJS.Signals) => {
     dispose();
@@ -229,33 +288,50 @@ export function createIsolatedWorktree(repoPathInput: string, baseSha: string, t
   };
   const onExit = () => { dispose(); };
   function dispose(): boolean {
-    if (disposed) return true;
+    if (disposed) return disposeResult ?? false;
     disposed = true;
     for (const signal of signals) process.removeListener(signal, onSignal);
     process.removeListener("exit", onExit);
+    // Once verification has spent its wall-clock budget, return its receipt instead of making cleanup
+    // (or cached build-info copying) another unbounded phase. The next run sweeps this owned directory.
+    if (!hasTime(options)) return disposeResult = false;
     // The next temporary worktree starts its type check from this one's (buildInfoFiles).
-    if (cache) copyBuildInfo(path, cache, false);
+    if (cache && !copyBuildInfo(path, cache, false, () => hasTime(options))) return disposeResult = false;
+    if (!hasTime(options)) return disposeResult = false;
     // Links first: removing the worktree must never reach through a link into the checkout.
-    const unlinked = linked.every((relative) => removeLink(join(path, relative)));
-    let removed = git(repoPath, ["worktree", "remove", "--force", path]).ok;
+    let unlinked = true;
+    for (const relative of linked) {
+      if (!hasTime(options)) return disposeResult = false;
+      if (!removeLink(join(path, relative))) unlinked = false;
+    }
+    const removedResult = git(repoPath, ["worktree", "remove", "--force", path], undefined, commandTimeout(options));
+    if (removedResult.timedOut || !hasTime(options)) return disposeResult = false;
+    let removed = removedResult.ok;
     if (!removed && unlinked) {
       try { rmSync(path, { recursive: true, force: true, maxRetries: 3 }); removed = !existsSync(path); } catch { removed = false; }
     }
-    git(repoPath, ["worktree", "prune"]);
-    if (removed) {
+    if (!hasTime(options)) return disposeResult = false;
+    const pruned = git(repoPath, ["worktree", "prune"], undefined, commandTimeout(options));
+    if (pruned.timedOut || !hasTime(options)) return disposeResult = false;
+    if (removed && hasTime(options)) {
       try { rmSync(temporary, { recursive: true, force: true }); } catch { /* an empty directory left in the temp folder is harmless */ }
     }
-    return removed && unlinked;
+    return disposeResult = removed && unlinked && hasTime(options);
   }
   for (const signal of signals) process.once(signal, onSignal);
   process.once("exit", onExit);
 
-  const checkout = git(path, ["read-tree", "--reset", "-u", treeSha]);
+  if (!hasTime(options)) { dispose(); return deadlineError(); }
+  const checkout = git(path, ["read-tree", "--reset", "-u", treeSha], undefined, commandTimeout(options));
+  if (checkout.timedOut || !hasTime(options)) { dispose(); return deadlineError(); }
   if (!checkout.ok) {
     dispose();
     return { error: `could not check out the verified files in the temporary worktree: ${checkout.stderr.split("\n")[0] ?? "git read-tree failed"}` };
   }
-  for (const relative of dependencyDirectories(repoPath)) {
+  const dependencyDirs = dependencyDirectories(repoPath, 4, () => hasTime(options));
+  if (!hasTime(options)) { dispose(); return deadlineError(); }
+  for (const relative of dependencyDirs) {
+    if (!hasTime(options)) { dispose(); return deadlineError(); }
     const target = join(path, relative);
     if (!existsSync(dirname(target)) || existsSync(target)) continue;
     try {
@@ -264,6 +340,7 @@ export function createIsolatedWorktree(repoPathInput: string, baseSha: string, t
     } catch { /* a missing dependency link shows up as a failing or unrunnable test, never as a pass */ }
   }
   // Copied, not linked: this worktree's type check rewrites them, and dispose saves them back.
-  if (cache) copyBuildInfo(cache, path, true);
+  if (cache && !copyBuildInfo(cache, path, true, () => hasTime(options))) { dispose(); return deadlineError(); }
+  if (!hasTime(options)) { dispose(); return deadlineError(); }
   return { path, linked, dispose };
 }
