@@ -1768,6 +1768,13 @@ export class ImpactAnalyzer {
     for (const code of resolution.code) {
       if (!affectedSources.has(code)) affectedSources.set(code, []);
       affectedSources.get(code)!.push(makeEvidence("FILE_REFERENCE", changedPath, `${code} reads ${changedPath}`, code));
+      // A Next route can read an asset directly from disk (for example, a public llms.txt served by a
+      // dynamic route). It has no graph dependent to carry the entry-point relationship, so record the
+      // reader itself before following its dependents. Route-visit selection can then retain the specs
+      // that exercise that route.
+      if (isEntryPoint(profile, code) || classifyNextEntryPoint(code, this.layout)) {
+        this.addAffectedEntryPoint(code, profile, affectedEntryPoints, "FILE_REFERENCE", changedPath, evidence);
+      }
       const codeDependents = graph.transitiveDependentsOf(code);
       const testDependents = this.testDependents(graph, code, codeDependents);
       for (const dependent of codeDependents) {

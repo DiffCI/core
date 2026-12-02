@@ -573,6 +573,53 @@ describe("end-to-end specs by the routes they visit (2026-11-06)", () => {
     assert.deepStrictEqual(selected(result), ["e2e/blog.spec.ts", "e2e/search.spec.ts"]);
   });
 
+  it("selects specs visiting a route that dynamically reads a changed public document (#383)", () => {
+    const route = "src/app/llms-content/[file]/route.ts";
+    const publicDocument = "public/llms.txt";
+    const dynamicSources: Record<string, string> = {
+      [publicDocument]: "# Product documentation\n",
+      [route]: "import { readFile } from 'node:fs/promises'; import { join } from 'node:path'; export async function GET(_: Request, { params }: { params: { file: string } }) { return new Response(await readFile(join(process.cwd(), 'public', params.file))); }",
+      "e2e/llms-route.spec.ts": "import { test } from '@playwright/test'; test('llms route', async ({ page }) => { await page.goto('/llms-content/guide'); });",
+      "e2e/unrelated.spec.ts": "import { test } from '@playwright/test'; test('unrelated route', async ({ page }) => { await page.goto('/elsewhere'); });",
+    };
+    // Public assets are not graph nodes until a static import names them. The route reads this one
+    // through the filesystem, so the graph deliberately contains the reader and tests, not the asset.
+    const dynamicGraph = makeGraph(Object.keys(dynamicSources).filter((path) => path !== publicDocument), []);
+    const dynamicProfile = makeProfile({ next: true, entryPoints: [route], tests: ["e2e/**/*.spec.ts"] });
+    const dynamicOptions = {
+      readRepositoryFile: (path: string) => dynamicSources[path],
+      repositoryFiles: new Set(Object.keys(dynamicSources)),
+    };
+    const delta = makeDelta("base", "head", [{ path: publicDocument, changeType: "modified" }], {}, { modified: 1 });
+    const result = analyzer.analyze(delta, makeDependencyGraphResult(dynamicGraph), dynamicProfile, dynamicOptions);
+    assert.strictEqual(result.fallbackRequired, false, result.fallbackReasons.join("; "));
+    assert.deepStrictEqual(result.affectedEntryPoints.map((entry) => entry.path), [route]);
+    assert.deepStrictEqual(selected(result), ["e2e/llms-route.spec.ts"]);
+    assert.ok(result.evidence.some((e) => e.message === "e2e/llms-route.spec.ts visits /llms-content/guide, served by src/app/llms-content/[file]/route.ts"));
+  });
+
+  it("selects specs visiting a route that dynamically reads a changed OpenAPI document (#383)", () => {
+    const route = "src/app/download/[area]/route.ts";
+    const specification = "specs/admin/openapi.full.yaml";
+    const dynamicSources: Record<string, string> = {
+      [specification]: "openapi: 3.1.0\ninfo: { title: API, version: 1 }\npaths: {}\n",
+      [route]: "import { readFile } from 'node:fs/promises'; import { join } from 'node:path'; export async function GET(_: Request, { params }: { params: { area: string } }) { return new Response(await readFile(join(process.cwd(), 'specs', params.area, 'openapi.full.yaml'))); }",
+      "e2e/download.spec.ts": "import { test } from '@playwright/test'; test('download', async ({ page }) => { await page.goto('/download/admin'); });",
+    };
+    const dynamicGraph = makeGraph(Object.keys(dynamicSources).filter((path) => path !== specification), []);
+    const dynamicProfile = makeProfile({ next: true, entryPoints: [route], tests: ["e2e/**/*.spec.ts"] });
+    const dynamicOptions = {
+      readRepositoryFile: (path: string) => dynamicSources[path],
+      repositoryFiles: new Set(Object.keys(dynamicSources)),
+    };
+    const delta = makeDelta("base", "head", [{ path: specification, changeType: "modified" }], {}, { modified: 1 });
+    const result = analyzer.analyze(delta, makeDependencyGraphResult(dynamicGraph), dynamicProfile, dynamicOptions);
+    assert.strictEqual(result.fallbackRequired, false, result.fallbackReasons.join("; "));
+    assert.deepStrictEqual(result.affectedEntryPoints.map((entry) => entry.path), [route]);
+    assert.deepStrictEqual(selected(result), ["e2e/download.spec.ts"]);
+    assert.ok(result.evidence.some((e) => e.message === "e2e/download.spec.ts visits /download/admin, served by src/app/download/[area]/route.ts"));
+  });
+
   it("leaves selection to the graph without repository contents", () => {
     const delta = makeDelta("base", "head", [{ path: "src/components/header.tsx", changeType: "modified" }], {}, { modified: 1 });
     const result = analyzer.analyze(delta, makeDependencyGraphResult(graph), profile, { repositoryFiles: options.repositoryFiles });
