@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { readRepositoryConfig } from "@diffci.com/core/repo/repo-config";
 import { analyzeRepository } from "@diffci.com/core/repo/analyzer";
 import { commandSpecToString, planSelectiveTestCommands } from "@diffci.com/core/planner/test-command";
+import { parse } from "yaml";
 import { batchCommand } from "./command-batches.js";
 
 /**
@@ -66,6 +67,68 @@ export function inferWorkspaceComparison(repoPath: string, proposed: readonly st
 export interface FullCommandDecision {
   command?: string;
   reason: string;
+}
+
+type PackageManager = "npm" | "pnpm" | "yarn" | "bun";
+
+/** A workflow command must be an unscoped root test alias, never a compound shell program or subset. */
+const PACKAGE_SCRIPT_COMMAND = /^(npm|pnpm|yarn|bun)\s+(?:(run|run-script)\s+)?(test|unit)\s*$/;
+
+function packageManager(repoPath: string, declared: unknown): PackageManager | undefined {
+  const manager = typeof declared === "string" ? declared.split("@")[0] : undefined;
+  if (manager === "npm" || manager === "pnpm" || manager === "yarn" || manager === "bun") return manager;
+  if (manager) return undefined;
+  if (existsSync(join(repoPath, "pnpm-lock.yaml"))) return "pnpm";
+  if (existsSync(join(repoPath, "yarn.lock"))) return "yarn";
+  if (existsSync(join(repoPath, "bun.lock")) || existsSync(join(repoPath, "bun.lockb"))) return "bun";
+  return "npm";
+}
+
+/** The package-manager form that always means “run this package script.” */
+function runScriptCommand(manager: PackageManager, script: string): string {
+  return manager === "npm" || manager === "bun" ? `${manager} run ${script}` : `${manager} ${script}`;
+}
+
+function disabled(condition: unknown): boolean {
+  return condition === false || (typeof condition === "string" && /^\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$/.test(condition));
+}
+
+/**
+ * A CI workflow is evidence for an existing root test alias, not permission to run an arbitrary shell
+ * program. Returning only a simple package-script invocation means a checked-in workflow cannot turn
+ * automatic verification into an unrelated install, deployment or command chain.
+ */
+function workflowTestCommand(repoPath: string, scripts: Readonly<Record<string, string>>): string | undefined {
+  const directory = join(repoPath, ".github", "workflows");
+  let names: string[];
+  try { names = readdirSync(directory).filter((name) => /\.ya?ml$/i.test(name)).sort(); }
+  catch { return undefined; }
+  for (const name of names) {
+    let document: unknown;
+    try { document = parse(readFileSync(join(directory, name), "utf8")); }
+    catch { continue; }
+    const jobs = document && typeof document === "object" ? (document as { jobs?: unknown }).jobs : undefined;
+    if (!jobs || typeof jobs !== "object") continue;
+    for (const job of Object.values(jobs as Record<string, unknown>)) {
+      if (!job || typeof job !== "object" || disabled((job as { if?: unknown }).if)) continue;
+      const steps = (job as { steps?: unknown }).steps;
+      if (!Array.isArray(steps)) continue;
+      for (const step of steps) {
+        if (!step || typeof step !== "object" || disabled((step as { if?: unknown }).if)) continue;
+        const run = (step as { run?: unknown }).run;
+        if (typeof run !== "string") continue;
+        for (const line of run.split(/\r?\n/)) {
+          const match = PACKAGE_SCRIPT_COMMAND.exec(line.trim());
+          if (!match) continue;
+          const [, manager, runner, script] = match;
+          // npm only has a bare `npm test` alias; `npm unit` is not a package-script command.
+          if (manager === "npm" && script === "unit" && runner === undefined) continue;
+          if (scripts[script] !== undefined) return line.trim();
+        }
+      }
+    }
+  }
+  return undefined;
 }
 
 /** Automatic timing must retain the non-selected phases of the declared test script. */
@@ -133,19 +196,28 @@ export function inferFullCommand(repoPath: string): FullCommandDecision {
   // Go or Python project, whose own runner is then the full command, as it is for the selection.
   let noTestScript: FullCommandDecision | undefined;
   if (existsSync(packagePath)) {
-    let pkg: { scripts?: { test?: unknown }; packageManager?: unknown };
+    let pkg: { scripts?: Record<string, unknown>; packageManager?: unknown };
     try { pkg = JSON.parse(readFileSync(packagePath, "utf8")); }
     catch { return { reason: "package.json could not be read" }; }
-    if (typeof pkg.scripts?.test !== "string" || !pkg.scripts.test.trim()) {
+    const scripts = Object.fromEntries(Object.entries(pkg.scripts ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].trim().length > 0));
+    if (typeof scripts.test !== "string") {
       noTestScript = { reason: "package.json has no test script" };
+      const workflow = workflowTestCommand(repoPath, scripts);
+      if (workflow) return { command: workflow, reason: "test script run by a CI workflow" };
+      const unit = Object.keys(scripts).find((name) => name === "unit");
+      if (unit) {
+        const manager = packageManager(repoPath, pkg.packageManager);
+        if (!manager) return { reason: `unsupported package manager: ${String(pkg.packageManager).split("@")[0]}` };
+        return { command: runScriptCommand(manager, unit), reason: `package.json unit script via ${manager}` };
+      }
     } else {
-      const manager = typeof pkg.packageManager === "string" ? pkg.packageManager.split("@")[0] : undefined;
+      const manager = packageManager(repoPath, pkg.packageManager);
       // `bun test` is Bun's own test runner and ignores scripts.test; `bun run test` runs the script.
       if (manager === "bun") return { command: "bun run test", reason: "package.json test script via bun" };
       if (manager === "pnpm" || manager === "yarn") {
         return { command: `${manager} test`, reason: `package.json test script via ${manager}` };
       }
-      if (manager && manager !== "npm") return { reason: `unsupported package manager: ${manager}` };
+      if (!manager) return { reason: `unsupported package manager: ${String(pkg.packageManager).split("@")[0]}` };
       if (existsSync(join(repoPath, "pnpm-lock.yaml"))) return { command: "pnpm test", reason: "package.json test script with pnpm lockfile" };
       if (existsSync(join(repoPath, "yarn.lock"))) return { command: "yarn test", reason: "package.json test script with Yarn lockfile" };
       if (existsSync(join(repoPath, "bun.lock")) || existsSync(join(repoPath, "bun.lockb"))) return { command: "bun run test", reason: "package.json test script with Bun lockfile" };

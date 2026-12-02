@@ -310,6 +310,28 @@ describe("framework blockers confined to nested package directories", () => {
     });
   }
 
+  it("maps a GitBook-style declaration export through an inferred source root", async () => {
+    const root = sdkRepo({ consumer: true });
+    try {
+      // GitBook's workspace packages export dist declarations and use outDir plus include(src/**), but omit
+      // rootDir. TypeScript's default rootDir is therefore src, so the mapping is exact.
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0",
+        exports: { ".": { types: "./dist/index.d.ts", default: "./dist/index.js" } },
+        scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" },
+      }));
+      write(root, "packages/utils/tsconfig.json", JSON.stringify({
+        compilerOptions: { outDir: "dist", declaration: true }, include: ["src/**/*.ts", "src/**/*.tsx"],
+      }));
+      write(root, "packages/utils/src/index.ts", "export { bedrock } from './bedrock';\nexport { other } from './other';\n");
+      const { graph, impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/src/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+      assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("follows a built and linked workspace package to its source, not to its generated declarations", async () => {
     const root = sdkRepo({ consumer: true });
     try {

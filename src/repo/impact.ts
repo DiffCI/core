@@ -72,6 +72,7 @@ function toolConfigurationSubject(filePath: string): string | undefined {
   if (base === ".tool-versions" || /^\.?mise(?:\.local)?\.toml$/.test(base)) return "tool versions";
   if (base === ".bun-version") return "Bun version";
   if (base === "turbo.json" || base === "nx.json") return "monorepo task runner";
+  if (/^\.oxlintrc(?:\.[^/]+)?$/i.test(base) || /^oxlint\.config\./i.test(base)) return "Oxlint settings";
   return undefined;
 }
 

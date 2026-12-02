@@ -9,10 +9,11 @@
  * selective plan would skip every downstream package.
  *
  * The mapping is exact or absent. A declaration entry maps to source only through a tsconfig in the
- * package root that states both an output directory (`declarationDir` or `outDir`) containing the entry and
- * a `rootDir`; `outDir/x.d.ts` becomes `rootDir/x.ts` (or `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`) when that file
- * exists. An entry that is itself a TypeScript source file is used as is. Anything else is unmapped, and the
- * caller must fall back rather than guess.
+ * package root that states an output directory (`declarationDir` or `outDir`) containing the entry and either
+ * a `rootDir`, or one package-contained common source directory for every input file that tsconfig declares.
+ * In the latter case TypeScript uses that common directory as its default `rootDir`. `outDir/x.d.ts` becomes `rootDir/x.ts`
+ * (or `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`) when that file exists. An entry that is itself a TypeScript source
+ * file is used as is. Anything else is unmapped, and the caller must fall back rather than guess.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -177,8 +178,13 @@ export class WorkspaceSources {
       const file = toPosix(join(directory, name));
       const read = ts.readConfigFile(file, ts.sys.readFile);
       if (read.error) continue;
-      const options = ts.parseJsonConfigFileContent(read.config, ts.sys, toPosix(directory), undefined, file).options;
-      const rootDir = this.relative(options.rootDir);
+      // parseJsonConfigFileContent folds inherited include/files into config, so capture whether this
+      // config itself declares its inputs before parsing it.
+      const declaresOwnInputs = declaresInputs(read.config);
+      const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, toPosix(directory), undefined, file);
+      const options = parsed.options;
+      const rootDir = this.relative(options.rootDir)
+        ?? (declaresOwnInputs ? this.inferredRootDir(pkg, parsed.fileNames, options.composite === true) : undefined);
       // Every directory must stay inside the package; a rootDir elsewhere would map onto another package's files.
       const within = (path: string | undefined): path is string => path !== undefined && (path === pkg.root || path.startsWith(`${pkg.root}/`));
       if (!within(rootDir)) continue;
@@ -189,6 +195,24 @@ export class WorkspaceSources {
     }
     this.outputs.set(pkg.root, found);
     return found;
+  }
+
+  /** TypeScript's default rootDir is the common source directory, except for composite projects. Reproduce
+   * that default only when this config declares its inputs and every configured source is inside this workspace package. This lets a package such
+   * as GitBook's (`outDir: "dist"`, with its include rooted at `src`) map `dist/index.d.ts` back to `src/index.ts`
+   * without guessing across a package boundary or a multi-root program. */
+  private inferredRootDir(pkg: WorkspacePackage, fileNames: readonly string[], composite: boolean): string | undefined {
+    if (composite) return undefined;
+    const sources = fileNames
+      .map((file) => this.relative(file))
+      .filter((file): file is string => file !== undefined && SOURCE.test(file));
+    if (!sources.length || sources.some((file) => !file.startsWith(`${pkg.root}/`))) return undefined;
+    let common = posix.dirname(sources[0]!);
+    for (const source of sources.slice(1)) {
+      while (common !== pkg.root && !source.startsWith(`${common}/`)) common = posix.dirname(common);
+      if (!source.startsWith(`${common}/`)) return undefined;
+    }
+    return common;
   }
 
   private relative(path: string | undefined): string | undefined {
@@ -209,6 +233,13 @@ export class WorkspaceSources {
     this.manifests.set(root, manifest);
     return manifest;
   }
+}
+
+/** A secondary tsconfig may inherit its input set for declaration-only or tooling work. Without an input
+ * declaration of its own, it has not asserted a source root, so leave its output unmapped. */
+function declaresInputs(config: unknown): boolean {
+  return config !== null && typeof config === "object" && !Array.isArray(config)
+    && (Object.hasOwn(config, "files") || Object.hasOwn(config, "include"));
 }
 
 /** The entry the manifest gives for `subpath`: the `types` target of its export (or a TypeScript source

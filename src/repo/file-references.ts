@@ -174,7 +174,7 @@ export function referencePattern(tokens: readonly ReferenceToken[]): RegExp {
   return new RegExp(parts.join("|"), "m");
 }
 
-export type ReaderKind = "test" | "graph-code" | "package-script" | "documentation" | "transitive" | "unresolvable";
+export type ReaderKind = "test" | "graph-code" | "package-script" | "documentation" | "transitive" | "stylesheet" | "unresolvable";
 
 export interface ReferenceResolutionInput {
   /** Repo-relative paths present at HEAD. */
@@ -234,15 +234,19 @@ const MAX_DEPTH = 5;
 const MAX_TRANSITIVE_READERS = 50;
 const LOCKFILES: ReadonlySet<string> = new Set(LOCKFILE_NAMES);
 const TEST_LIFECYCLE = ["pretest", "test", "posttest", "prepare", "preinstall", "install", "postinstall"];
+const UNIT_LIFECYCLE = ["preunit", "unit", "postunit", "prepare", "preinstall", "install", "postinstall"];
 /** Non-code files that can run something or direct what code reads: shell and interpreter scripts,
- * and structured manifests. Only these are followed to their own readers. */
-export const DIRECTING_EXTENSIONS = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|rb|pl|json|jsonc|json5|ya?ml|toml|ini|cfg|conf)$/i;
+ * structured manifests, and stylesheets whose static imports direct bundler reads. Only these are
+ * followed to their own readers. */
+export const DIRECTING_EXTENSIONS = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|rb|pl|json|jsonc|json5|ya?ml|toml|ini|cfg|conf|css|scss|sass|less)$/i;
 
-/** Script names reachable from `npm test`, including lifecycle hooks and any script one of those bodies
- * names. Over-inclusive by design: a script name appearing anywhere in a reachable body is followed. */
+/** Script names reachable from `npm test`, or from the conventional `unit` fallback when no test script
+ * exists, including lifecycle hooks and any script one of those bodies names. Over-inclusive by design:
+ * a script name appearing anywhere in a reachable body is followed. */
 export function testScriptClosure(scripts: Readonly<Record<string, string>>): Set<string> {
   const closure = new Set<string>();
-  const queue = TEST_LIFECYCLE.filter((name) => typeof scripts[name] === "string");
+  const queue = (typeof scripts.test === "string" ? TEST_LIFECYCLE : typeof scripts.unit === "string" ? UNIT_LIFECYCLE : TEST_LIFECYCLE)
+    .filter((name) => typeof scripts[name] === "string");
   while (queue.length > 0) {
     const name = queue.shift()!;
     if (closure.has(name)) continue;
@@ -744,9 +748,9 @@ function copiesOnly(content: string, target: string): boolean {
   return lines.every((line) => /^\s*(?:COPY|ADD)\s/i.test(line));
 }
 
-/** A Cloudflare Workers deployment config (`wrangler.toml`, `wrangler.product.jsonc`). */
+/** A Cloudflare Workers deployment config (`wrangler.toml`, `wrangler.product.jsonc`, `defaultWrangler.jsonc`). */
 export function isWorkerConfig(filePath: string): boolean {
-  return /^wrangler(?:\.[^./]+)?\.(?:toml|json|jsonc)$/i.test(posix.basename(filePath));
+  return /^(?:wrangler(?:\.[^./]+)?|[a-z0-9_-]+wrangler)\.(?:toml|json|jsonc)$/i.test(posix.basename(filePath));
 }
 
 const RUNS_WORKER = /unstable_dev|unstable_startWorker|\bminiflare\b|getPlatformProxy|vitest-pool-workers|\b(?:spawn|exec|execFile|execa|fork)(?:Sync)?\([^)]{0,80}["'`](?:npx\s+)?wrangler\b|["'`]wrangler["'`]\s*,\s*\[/i;
@@ -754,23 +758,30 @@ const RUNS_WORKER = /unstable_dev|unstable_startWorker|\bminiflare\b|getPlatform
 /**
  * Whether anything in the repository may run a Worker during tests (2026-10-29). Tooling loads a
  * wrangler config without code naming it, but only when wrangler, Miniflare or the Workers test pool
- * runs. If no code file and no test-closure script does, a test can only observe the config by reading
- * it by name - which the reference resolver handles - so the config need not force full validation.
+ * runs. If no code file and no root or package-level test-closure script does, a test can only observe the
+ * config by reading it by name - which the reference resolver handles - so the config need not force full
+ * validation. Package manifests are deliberately checked repository-wide: task runners can invoke package
+ * scripts even when package-manager workspace metadata does not declare them.
  * Deliberately repository-wide rather than limited to tests' imports: a test helper may spawn wrangler.
  * Missing contents or an unparseable manifest answer true.
  */
 export function suiteMayRunWorkers(files: readonly string[], read: (path: string) => string | undefined, isCodeFile: (path: string) => boolean): boolean {
-  const manifest = read("package.json");
-  if (manifest === undefined) return true;
-  let scripts: Record<string, string>;
-  try {
-    const parsed = (JSON.parse(manifest) as { scripts?: unknown }).scripts ?? {};
-    if (!parsed || typeof parsed !== "object") return true;
-    scripts = Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
-  } catch {
-    return true;
+  const manifests = files.filter((path) => posix.basename(path) === "package.json");
+  // Without a root manifest we cannot know what invokes package-level test commands.
+  if (!manifests.includes("package.json")) return true;
+  for (const path of manifests) {
+    const manifest = read(path);
+    if (manifest === undefined) return true;
+    let scripts: Record<string, string>;
+    try {
+      const parsed = (JSON.parse(manifest) as { scripts?: unknown }).scripts ?? {};
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return true;
+      scripts = Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    } catch {
+      return true;
+    }
+    if ([...testScriptClosure(scripts)].some((name) => /\b(?:wrangler|miniflare)\b/i.test(scripts[name] ?? ""))) return true;
   }
-  if ([...testScriptClosure(scripts)].some((name) => /\b(?:wrangler|miniflare)\b/i.test(scripts[name] ?? ""))) return true;
   return files.some((path) => {
     if (!isCodeFile(path) && !/\.config\.[cm]?[jt]s$/.test(path)) return false;
     const content = read(path);
@@ -1011,7 +1022,11 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
           resolution.readers.push({ path: candidate, kind: "graph-code", via: target.path });
           code.add(candidate);
         } else if (!target.lint && (input.isCodeFile(candidate) || DIRECTING_EXTENSIONS.test(candidate))) {
-          resolution.readers.push({ path: candidate, kind: "transitive", via: target.path });
+          // A stylesheet can direct a bundler to another stylesheet, but cannot itself execute. It must
+          // ultimately lead to graph code or a test; unlike scripts and manifests it is not evidence that
+          // the suite cannot observe an otherwise-unreferenced asset.
+          const stylesheet = /\.(?:css|scss|sass|less)$/i.test(candidate);
+          resolution.readers.push({ path: candidate, kind: stylesheet ? "stylesheet" : "transitive", via: target.path });
           if (++transitiveCount > MAX_TRANSITIVE_READERS) { block(`more than ${MAX_TRANSITIVE_READERS} non-code files name ${filePath}`, target.path); break; }
           parent.set(candidate, target.path);
           next.push({ path: candidate, via: target.path, lint: isLintConfig(candidate) });

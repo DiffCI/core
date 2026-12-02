@@ -32,6 +32,50 @@ test("a Bun repository's full command runs its test script, not Bun's own test r
   }
 });
 
+test("a CI unit step supplies the full command when the root has no test script (#378)", () => {
+  const dir = bunRepository({
+    "package.json": JSON.stringify({ packageManager: "bun@1.3.0", scripts: { unit: "turbo run unit" } }),
+    ".github/workflows/ci.yml": "jobs:\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: oven-sh/setup-bun@v2\n      - name: Unit tests\n        run: bun unit\n",
+  });
+  try {
+    assert.deepEqual(inferFullCommand(dir), {
+      command: "bun unit",
+      reason: "test script run by a CI workflow",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a scoped CI test alias cannot replace the root full suite (#378)", () => {
+  for (const command of ["bun unit:docs", "bun unit --filter docs", "npm run unit --workspace=docs", "npm unit"]) {
+    const dir = bunRepository({
+      "package.json": JSON.stringify({ packageManager: "bun@1.3.0", scripts: { unit: "turbo run unit", "unit:docs": "turbo run unit --filter docs" } }),
+      ".github/workflows/ci.yml": `jobs:\n  unit:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ${command}\n`,
+    });
+    try {
+      assert.deepEqual(inferFullCommand(dir), {
+        command: "bun run unit",
+        reason: "package.json unit script via bun",
+      }, command);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("a unit script is a full-command fallback when CI does not name it (#378)", () => {
+  const dir = bunRepository({ "package.json": JSON.stringify({ packageManager: "bun@1.3.0", scripts: { unit: "turbo run unit" } }) });
+  try {
+    assert.deepEqual(inferFullCommand(dir), {
+      command: "bun run unit",
+      reason: "package.json unit script via bun",
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the enforce audit does not count `bun test` as a Bun repository's test script", () => {
   const workflow = (run: string) => `on:\n  push:\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: ${run}\n`;
   const runs = (run: string) => {

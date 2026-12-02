@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 
@@ -180,6 +180,12 @@ function linkModules(source: string, target: string, tree: { repoReal: string; b
   for (const entry of readdirSync(source, { withFileTypes: true })) {
     const from = join(source, entry.name);
     const to = join(target, entry.name);
+    // pnpm may rewrite these shims when it runs a script. They must not lead back into the
+    // checkout, or a base run can leave its node_modules/.bin pointing at this temporary tree.
+    if (entry.name === ".bin" && entry.isDirectory()) {
+      cpSync(from, to, { recursive: true, verbatimSymlinks: true });
+      continue;
+    }
     if (entry.name.startsWith("@") && entry.isDirectory()) {
       linkModules(from, to, tree, links);
       continue;

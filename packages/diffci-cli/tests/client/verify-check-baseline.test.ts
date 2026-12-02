@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -15,7 +15,7 @@ function git(repo: string, ...args: string[]): string {
  * A two-commit repository whose gate runs `scripts/check.js` before the tests. The test fails when
  * `a` is 2; the check fails when `checkFails` is true for the current `a`. The change sets `a` to `head`.
  */
-function fixture(checkFails: string, head: number) {
+function fixture(checkFails: string, head: number, checkSource = `import { a } from "../src/a.js";\nif (${checkFails}) process.exit(1);\n`) {
   const repo = mkdtempSync(join(tmpdir(), "diffci-verify-check-baseline-"));
   git(repo, "init", "-q");
   git(repo, "config", "user.email", "test@diffci.local");
@@ -24,7 +24,7 @@ function fixture(checkFails: string, head: number) {
   writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "fixture", private: true, type: "module", scripts: { check: "node scripts/check.js", test: "node --test test/" } }));
   writeFileSync(join(repo, "tsconfig.json"), JSON.stringify({ compilerOptions: { allowJs: true, noEmit: true, module: "esnext", target: "es2022" }, include: ["src", "test"] }));
   writeFileSync(join(repo, "src", "a.js"), "export const a = 1;\n");
-  writeFileSync(join(repo, "scripts", "check.js"), `import { a } from "../src/a.js";\nif (${checkFails}) process.exit(1);\n`);
+  writeFileSync(join(repo, "scripts", "check.js"), checkSource);
   writeFileSync(join(repo, "test", "a.test.js"), `import { test } from "node:test";\nimport { a } from "../src/a.js";\ntest("a", () => { if (a === 2) throw new Error("a"); });\n`);
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "base");
@@ -54,6 +54,27 @@ test("a session the exported base does not declare has no baseline execution", (
     assert.equal(result.status, "unknown");
     assert.equal(result.base_execution, undefined);
   } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("a baseline check cannot rewrite the checkout's pnpm-style shims", () => {
+  const { repo, base, head } = fixture("false", 4, `import { writeFileSync } from "node:fs";\nwriteFileSync("node_modules/.bin/turbo", "rewritten by the baseline\\n");\nwriteFileSync("node_modules/.bin/turbo.cmd", "rewritten by the baseline\\r\\n");\n`);
+  try {
+    const shim = join(repo, "node_modules", ".bin", "turbo");
+    const windowsShim = join(repo, "node_modules", ".bin", "turbo.cmd");
+    const original = "#!/usr/bin/env node\nconsole.log('checkout shim');\n";
+    const originalWindows = "@echo off\r\nnode \"%~dp0\\..\\turbo\\bin\\turbo.js\" %*\r\n";
+    mkdirSync(join(repo, "node_modules", ".bin"), { recursive: true });
+    writeFileSync(shim, original);
+    writeFileSync(windowsShim, originalWindows);
+
+    const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 60_000 });
+
+    assert.equal(baseline.status, "introduced", baseline.reason);
+    assert.equal(readFileSync(shim, "utf8"), original, "the baseline must keep .bin private when a package manager rewrites a shim");
+    assert.equal(readFileSync(windowsShim, "utf8"), originalWindows, "the baseline must keep Windows .cmd shims private too");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });
 
 test("a check already failing at the base does not hide a test the change broke", async () => {

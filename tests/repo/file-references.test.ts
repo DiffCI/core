@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput } from "../../src/repo/file-references.js";
+import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput } from "../../src/repo/file-references.js";
 import { workflowFeedsTests, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
 import { analyzeGitDelta, packageJsonChangeKind } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
@@ -62,6 +62,11 @@ describe("implicitly loaded and infrastructure files", () => {
     assert.equal(infrastructureRole("src/ops.ts"), undefined);
     assert.equal(infrastructureRole("Dockerfile"), "definition");
   });
+  it("recognises custom-named Wrangler configs", () => {
+    assert.equal(isWorkerConfig("openNext/customWorkers/defaultWrangler.jsonc"), true);
+    assert.equal(isWorkerConfig("openNext/customWorkers/middlewareWrangler.jsonc"), true);
+    assert.equal(isWorkerConfig("openNext/customWorkers/defaultWorker.jsonc"), false);
+  });
 });
 
 describe("resolveFileReferences", () => {
@@ -90,6 +95,23 @@ describe("resolveFileReferences", () => {
       "tests/load.test.ts": `execFileSync("bash", ["scripts/load.sh"])`,
     }));
     assert.deepEqual(result.tests, ["tests/load.test.ts"]);
+  });
+  it("follows stylesheet imports through graph code (#378)", () => {
+    const result = resolveFileReferences("packages/gitbook/src/components/DocumentView/OpenAPI/method-badge.css", input({
+      "packages/gitbook/src/components/DocumentView/OpenAPI/method-badge.css": ".badge { color: green; }\n",
+      "packages/gitbook/src/components/RootLayout/globals.css": '@import "../DocumentView/OpenAPI/method-badge.css";\n',
+      "packages/gitbook/src/components/RootLayout/CustomizationRootLayout.ts": 'import "./globals.css"; export const Layout = () => null;\n',
+      "packages/gitbook/src/components/RootLayout/CustomizationRootLayout.test.ts": 'import { Layout } from "./CustomizationRootLayout"; void Layout;\n',
+    }));
+    assert.deepEqual(result.unresolvable, []);
+    assert.deepEqual(result.code, ["packages/gitbook/src/components/RootLayout/CustomizationRootLayout.ts"]);
+  });
+  it("does not let an otherwise-unreferenced stylesheet prove an asset is outside the suite", () => {
+    const result = resolveFileReferences("styles/method-badge.css", input({
+      "styles/method-badge.css": ".badge { color: green; }\n",
+      "styles/globals.css": '@import "./method-badge.css";\n',
+    }));
+    assert.match(result.unresolvable[0] ?? "", /no test or source file names/);
   });
   it("follows second-hand readers by name only, not by their directories", () => {
     const result = resolveFileReferences("package.json", input({
@@ -272,6 +294,10 @@ describe("testScriptClosure", () => {
     const closure = testScriptClosure({ pretest: "npm run build", build: "tsc", test: "node --test", release: "npm publish", prepare: "husky" });
     assert.deepEqual([...closure].sort(), ["build", "prepare", "pretest", "test"]);
   });
+  it("uses unit and its lifecycle hooks when no test script exists (#378)", () => {
+    const closure = testScriptClosure({ preunit: "node setup.mjs", unit: "turbo run unit", postunit: "node teardown.mjs" });
+    assert.deepEqual([...closure].sort(), ["postunit", "preunit", "unit"]);
+  });
 });
 
 describe("workflowMayRunTests", () => {
@@ -420,6 +446,31 @@ describe("end to end on a temporary repository", () => {
       const docker = await analyze(dir, { "ops/cloudflare/Dockerfile": "FROM node:24\n" });
       assert.ok(docker.fallbackReasons.some((reason) => reason.startsWith("Infrastructure definition(s) changed")));
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("treats custom-named Worker configs as outside the suite only when no Worker can run (#378)", async () => {
+    const path = "openNext/customWorkers/defaultWrangler.jsonc";
+    const dir = repo({ ...base, [path]: '{ "name": "worker" }\n' });
+    try {
+      const outside = await analyze(dir, { [path]: '{ "name": "worker-v2" }\n' });
+      assert.deepEqual(outside.fallbackReasons, []);
+      const workers = await analyze(dir, {
+        "tests/worker.test.js": `import test from "node:test";\nimport { Miniflare } from "miniflare";\ntest("w", () => new Miniflare({}));\n`,
+        [path]: '{ "name": "worker-v3" }\n',
+      });
+      assert.ok(workers.fallbackReasons.some((reason) => reason.includes(path)), workers.fallbackReasons.join("\n"));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+
+    // A workspace unit command can load the same config even when no source file names a Workers API.
+    const workspaceDir = repo({
+      ...base,
+      [path]: '{ "name": "worker" }\n',
+      "packages/worker/package.json": JSON.stringify({ name: "worker", scripts: { unit: "wrangler test --config ../../openNext/customWorkers/defaultWrangler.jsonc" } }),
+    });
+    try {
+      const workspaceWorker = await analyze(workspaceDir, { [path]: '{ "name": "worker-v2" }\n' });
+      assert.ok(workspaceWorker.fallbackReasons.some((reason) => reason.includes(path)), workspaceWorker.fallbackReasons.join("\n"));
+    } finally { rmSync(workspaceDir, { recursive: true, force: true }); }
   });
 
   it("selects a test added to an explicit test list instead of falling back", async () => {
