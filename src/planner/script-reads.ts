@@ -43,6 +43,10 @@ const MAX_CLOSURE = 400;
 const SCRIPT_FILE = /\.(?:[cm]?js|[cm]?ts|tsx|jsx)$/;
 const RESOLVE_EXTENSIONS = ["", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", "/index.js", "/index.mjs", "/index.ts", "/index.tsx"];
 const VALUE_FLAGS = new Set(["--import", "-r", "--require", "--loader", "--experimental-loader", "--conditions", "-C", "--env-file", "--tsconfig"]);
+/** Runner inputs that can load code or configuration outside the entry script's import closure.
+ * The normal selector can still use its existing conservative analysis, but a cross-tree input
+ * key must refuse these until it can fingerprint their exact effects. */
+const STATIC_INPUT_UNSAFE_RUNNER_FLAGS = new Set(["--import", "-r", "--require", "--loader", "--experimental-loader", "--env-file", "--tsconfig"]);
 
 const SPAWNS = /\bchild_process\b|\bexeca\b|\bzx\b|\bBun\.spawn|\bDeno\.Command/;
 const ROOT_NAME = String.raw`(?:root|ROOT|repoRoot|REPO_ROOT|rootDir|ROOT_DIR|projectRoot|PROJECT_ROOT|repositoryRoot|REPOSITORY_ROOT|cwd|process\.cwd\(\)|["'\`]\.{0,2}\/?["'\`])`;
@@ -150,19 +154,41 @@ interface Reads {
   importsPackages: boolean;
 }
 
+/** A script input set that is safe to fingerprint across verification snapshots.
+ *
+ * `decideScriptCheck` can conservatively select a script from a bare basename such as
+ * `settings.json`. That is enough to decide whether to run it, but not enough to form a
+ * stable content key: several tracked files can have that basename. Consumers that want to
+ * reuse an earlier pass therefore receive no model for that case. The same is true for every
+ * situation where `collectReads` cannot bound the script's closure or filesystem reads.
+ */
+export interface StaticScriptReadInputs {
+  /** The entry script and every statically resolved relative module it imports. */
+  closure: string[];
+  /** Concrete tracked files or directory roots the closure names. */
+  paths: string[];
+  /** A package or tool import makes package metadata and lockfiles relevant to a fingerprint. */
+  importsPackages: boolean;
+}
+
 /** The file a `node`/`tsx`/`bun` leaf runs, and its remaining arguments. */
-function scriptOf(command: string): { file: string; args: string[] } | undefined {
+function scriptOf(command: string): { file: string; args: string[]; staticInputUnsafe: boolean } | undefined {
   const words = command.trim().split(/\s+/);
   let index = 0;
   if (words[index] === "npx") { index++; if (words[index] === "--no-install") index++; }
   if (!["node", "tsx", "bun", "ts-node"].includes(words[index] ?? "")) return undefined;
   if (words[index] === "bun" && words[index + 1] === "run") index++;
+  let staticInputUnsafe = false;
   for (index++; index < words.length && words[index]!.startsWith("-"); index++) {
-    if (VALUE_FLAGS.has(words[index]!) ) index++;
+    const token = words[index]!;
+    const equals = token.indexOf("=");
+    const flag = equals === -1 ? token : token.slice(0, equals);
+    if (STATIC_INPUT_UNSAFE_RUNNER_FLAGS.has(flag)) staticInputUnsafe = true;
+    if (VALUE_FLAGS.has(flag) && equals === -1) index++;
   }
   const file = words[index];
   if (!file || !SCRIPT_FILE.test(file) || /["'$`]/.test(command)) return undefined;
-  return { file: posix.normalize(file), args: words.slice(index + 1) };
+  return { file: posix.normalize(file), args: words.slice(index + 1), staticInputUnsafe };
 }
 
 function directories(files: readonly string[]): Set<string> {
@@ -218,6 +244,33 @@ function collectReads(entry: string, args: readonly string[], input: NarrowingIn
     if (/__dirname|import\.meta\.(?:dirname|url)/.test(text) && posix.dirname(module) !== ".") reads.paths.add(posix.dirname(module));
   }
   return reads;
+}
+
+/**
+ * The bounded filesystem model behind a static repository-script check. This deliberately
+ * returns `undefined` rather than a partial model whenever the normal narrowing analysis
+ * falls back to "run for any change". It is used by the offline check-reuse replay; it does
+ * not change which checks the planner selects.
+ */
+export function staticScriptReadInputs(check: GateCheck, input: NarrowingInput): StaticScriptReadInputs | undefined {
+  if (check.kind !== "script" || !input.files) return undefined;
+  if (check.runsScript && input.lifecycleHooks !== false
+    && (input.scripts[`pre${check.script}`] !== undefined || input.scripts[`post${check.script}`] !== undefined)) return undefined;
+  const script = scriptOf(check.command);
+  if (!script || script.staticInputUnsafe) return undefined;
+  const reads = collectReads(script.file, script.args, input, input.files);
+  // A basename is intentionally ambiguous in the selection model. Do not pretend it names one
+  // stable input merely because the current tree happens to have one matching file.
+  if (typeof reads === "string" || reads.basenames.size > 0) return undefined;
+  // Selection only needs to identify environment values that look like paths. Reuse needs a
+  // stronger guarantee: an arbitrary environment value can steer a check to different input or
+  // policy, so no script that reads process.env gets a cross-tree content key.
+  if ([...reads.closure].some((path) => /\bprocess\.env(?:\.|\[)/.test(input.read(path) ?? ""))) return undefined;
+  return {
+    closure: [...reads.closure].sort(),
+    paths: [...reads.paths].sort(),
+    importsPackages: reads.importsPackages,
+  };
 }
 
 /** RUN or SKIP for a check that runs one repository script; other checks are returned unchanged. */
