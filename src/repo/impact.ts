@@ -78,8 +78,15 @@ function toolConfigurationSubject(filePath: string): string | undefined {
 
 // Name these settings only after reader resolution or the orphan-code check requires a full run.
 function toolConfigurationReason(filePath: string, subject?: string): string | undefined {
-  if (!subject && [".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(posix.basename(filePath))) {
-    subject = "package manager settings";
+  if (!subject) {
+    const base = posix.basename(filePath);
+    if ([".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(base)) {
+      subject = "package manager settings";
+    } else if (["uv.toml", "poetry.toml", "pdm.toml", "hatch.toml"].includes(base)) {
+      subject = "Python packaging settings";
+    } else if (base === ".coveragerc") {
+      subject = "coverage settings";
+    }
   }
   return subject && `Tool configuration changed: ${subject} (${filePath}); full validation required`;
 }
