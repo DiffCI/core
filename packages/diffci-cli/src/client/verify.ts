@@ -12,7 +12,7 @@ import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
 import { checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
 import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
-import { canRunPythonSession, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
+import { canRunPythonSession, globalGateRiskSignals, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
 import { makeGitRunner, observe, separateProjectReason } from "./observe.js";
 import { redactPath, type ObservationCommitRange, type ObservationReport, type SelectionReason } from "./report.js";
 import { createIsolatedWorktree } from "./isolated-worktree.js";
@@ -475,7 +475,11 @@ async function executeWithPolicy(
   // these are the failures agents met only after push (docs/design/pipeline-impact.md).
   const checkBase = scope === "commit-range" ? range?.baseSha : before.baseSha;
   const checkHead = scope === "commit-range" ? range?.headSha : before.commitSha;
-  const planned = options.skipChecks ? [] : plannedChecks(options.repoPath, checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined);
+  const planned = options.skipChecks ? [] : plannedChecks(
+    options.repoPath,
+    checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
+    { globalRiskSignals: globalGateRiskSignals(result?.riskSignals) },
+  );
   // An earlier pass of this exact tree that covers these tests and checks ends the run here (2026-11-06).
   // Never under enforce, whose receipt must show the decision it applied. Tests outside the full suite are
   // covered only by a pass that ran them too (2026-11-26: refusing reuse for any of them made the pre-push

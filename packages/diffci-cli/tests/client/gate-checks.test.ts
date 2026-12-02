@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
-import { onPath, plannedChecks, runChecks } from "../../src/client/gate-checks.js";
+import { globalGateRiskSignals, onPath, plannedChecks, runChecks } from "../../src/client/gate-checks.js";
 import { selectionInstruction, type AgentSelectionPlan } from "../../src/client/agent-selection.js";
 import { discoverCiConfigChecks, validateChangedUses } from "../../src/client/ci-config-checks.js";
 
@@ -17,6 +17,18 @@ function repo(pkg: unknown, files: Record<string, string> = {}): string {
   }
   return dir;
 }
+
+test("keeps every analyzer-global dependency and configuration signal when planning checks", () => {
+  assert.deepEqual(globalGateRiskSignals([
+    { level: "info", reason: "DEPENDENCY_MANIFEST" },
+    { level: "info", reason: "LOCKFILE_GLOBAL" },
+    { level: "warning", reason: "CONFIG_GLOBAL" },
+    { level: "warning", reason: "WORKFLOW_GLOBAL" },
+    { level: "warning", reason: "INFRASTRUCTURE_GLOBAL" },
+    { level: "warning", reason: "DATABASE_GLOBAL" },
+    { level: "info", reason: "EMPTY_DELTA" },
+  ]), ["DEPENDENCY_MANIFEST", "LOCKFILE_GLOBAL", "CONFIG_GLOBAL", "WORKFLOW_GLOBAL", "INFRASTRUCTURE_GLOBAL", "DATABASE_GLOBAL"]);
+});
 
 test("gate checks run as the repository's package manager would", () => {
   const scripts = { check: "npm run lint && tsc --noEmit && node scripts/arch.js", lint: "eslint .", test: "vitest run" };
@@ -74,6 +86,81 @@ test("with a change, per-file lint is narrowed to the changed files and skipped 
     assert.equal(plannedChecks(dir, { baseSha: "0".repeat(40), headSha: docs })[0]!.decision, "RUN");
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+for (const variant of [
+  { name: "npm", lockfile: "package-lock.json", packageManager: undefined, workspace: false },
+  { name: "Yarn", lockfile: "yarn.lock", packageManager: "yarn@4.0.0", workspace: false },
+  { name: "pnpm", lockfile: "pnpm-lock.yaml", packageManager: "pnpm@9.0.0", workspace: false },
+  { name: "pnpm workspace", lockfile: "pnpm-lock.yaml", packageManager: "pnpm@9.0.0", workspace: true },
+]) {
+  test(`a narrowed ${variant.name} lockfile bump runs every gate leaf`, () => {
+    const pkg = {
+      scripts: {
+        check: "npm run lint && npm run format:check && npm run typecheck && npm run build",
+        lint: "eslint \"src/**/*.ts\"",
+        "format:check": "prettier --check .",
+        typecheck: "tsc --noEmit",
+        build: "node scripts/build.mjs",
+      },
+      ...(variant.packageManager ? { packageManager: variant.packageManager } : {}),
+      ...(variant.workspace ? { workspaces: ["packages/*"] } : {}),
+    };
+    const initial = {
+      "eslint.config.mjs": "export default [];",
+      "src/a.ts": "export const a = 1;\n",
+      "scripts/build.mjs": "",
+      [variant.lockfile]: "version: 1\n",
+      ...(variant.workspace ? { "pnpm-workspace.yaml": "packages:\n  - packages/*\n", "packages/web/package.json": JSON.stringify({ name: "@fixture/web" }) } : {}),
+    };
+    const dir = repo(pkg, initial);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+    try {
+      git("init", "-q");
+      git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A");
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+      const base = git("rev-parse", "HEAD");
+      writeFileSync(join(dir, variant.lockfile), "version: 2\n");
+      if (variant.workspace) writeFileSync(join(dir, "packages/web/package.json"), JSON.stringify({ name: "@fixture/web", dependencies: { left: "2.0.0" } }));
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-am", "dependency bump");
+      const head = git("rev-parse", "HEAD");
+      const checks = plannedChecks(dir, { baseSha: base, headSha: head }, { globalRiskSignals: ["DEPENDENCY_MANIFEST"] });
+      assert.deepEqual(checks.map((check) => [check.id, check.decision]), [
+        ["format:check", "RUN"],
+        ["lint", "RUN"],
+        ["typecheck", "RUN"],
+        ["build", "RUN"],
+      ]);
+      assert.ok(checks.every((check) => /DEPENDENCY_MANIFEST/.test(check.reason)));
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+for (const manager of [
+  { name: "npm", packageManager: undefined, command: "npm --prefix packages/web run lint" },
+  { name: "Yarn", packageManager: "yarn@4.0.0", command: "yarn --cwd packages/web run lint" },
+  { name: "pnpm", packageManager: "pnpm@9.0.0", command: "pnpm --dir packages/web run lint" },
+]) {
+  test(`a lockfile-free ${manager.name} workspace dependency bump runs that package's lint`, () => {
+    const workspace = (eslint: string) => JSON.stringify({ name: "@fixture/web", scripts: { lint: "eslint src" }, devDependencies: { eslint } });
+    const dir = repo({ name: "fixture", workspaces: ["packages/*"], ...(manager.packageManager ? { packageManager: manager.packageManager } : {}) }, {
+      "packages/web/package.json": workspace("1.0.0"),
+      "packages/web/src/a.ts": "export const a = 1;\n",
+    });
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
+    try {
+      git("init", "-q");
+      git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A");
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+      const base = git("rev-parse", "HEAD");
+      writeFileSync(join(dir, "packages/web/package.json"), workspace("2.0.0"));
+      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-am", "bump workspace lint plugin");
+      const head = git("rev-parse", "HEAD");
+      const lint = plannedChecks(dir, { baseSha: base, headSha: head }, { globalRiskSignals: ["DEPENDENCY_MANIFEST"] })
+        .find((check) => check.id === "packages/web:lint");
+      assert.deepEqual(lint && [lint.decision, lint.command, lint.origin], ["RUN", manager.command, "workspace-gate"]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
 
 test("a repository without a readable gate has no checks", () => {
   const dir = repo({ scripts: { test: "vitest run" } });

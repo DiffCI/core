@@ -184,6 +184,19 @@ describe("planSteps", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it("runs every job when a selective global risk reaches the persisted gate plan", () => {
+    const dir = repo();
+    try {
+      const gate = gatePlan({ analysis: {
+        status: "OBSERVED", mode: "SELECTIVE", fallback_reasons: [], global_risk_signals: ["DEPENDENCY_MANIFEST"],
+      } });
+      const result = plan(dir, { gate, checks: [check("lint", "SKIP"), check("typecheck", "SKIP")], mode: "enforce" });
+      assert.ok(result.jobs.length > 0);
+      assert.ok(result.jobs.every((entry) => entry.decision === "run" && entry.should_run));
+      assert.match(job(result, "test").reason, /DEPENDENCY_MANIFEST/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("runs a step whose script needs a shell DiffCI does not model", () => {
     const dir = repo();
     try {

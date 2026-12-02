@@ -29,6 +29,7 @@
         "reason": { "type": "string", "description": "Why the change was not analysed." },
         "mode": { "enum": ["SELECTIVE", "FULL"], "description": "FULL when the analysis fell back to the whole suite." },
         "fallback_reasons": { "type": "array", "items": { "type": "string" }, "description": "Why the analysis fell back to the full suite; empty when it did not." },
+        "global_risk_signals": { "type": "array", "items": { "type": "string" }, "description": "Risk reasons that require every recognized gate check and workflow job to run, even when test selection remains selective." },
         "duration_ms": { "type": "number", "minimum": 0 }
       }
     },

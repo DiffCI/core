@@ -41,6 +41,9 @@ export interface ChangedPath {
 export interface NarrowingInput {
   scripts: Readonly<Record<string, string>>;
   changes: readonly ChangedPath[];
+  /** Risk reasons already classified by the caller as global to the gate. A global risk cannot safely
+   * narrow or skip any discovered gate leaf. */
+  globalRiskSignals?: readonly string[];
   /** Repository-relative read of the checked-out content; undefined when absent. */
   read: (path: string) => string | undefined;
   /** Every tracked path, for finding nested configuration. Without it nested configs are not looked for. */
@@ -281,6 +284,11 @@ function decide(check: GateCheck, input: NarrowingInput, cache: RootTextCache): 
 /** Narrows or skips each lint and format check, and runs or skips each repository-script check
  * (script-reads.ts), for this change; other checks are returned unchanged. */
 export function narrowGateChecks(checks: readonly GateCheck[], input: NarrowingInput): GateCheck[] {
+  const globalRiskSignals = [...new Set(input.globalRiskSignals ?? [])];
+  if (globalRiskSignals.length) {
+    const reason = `global risk signal${globalRiskSignals.length === 1 ? "" : "s"} ${globalRiskSignals.join(", ")}: runs the whole check`;
+    return checks.map((check) => ({ ...check, decision: "RUN", reason }));
+  }
   // A whole-script leaf's command is the script body, so the same parse applies; a RUN keeps running the
   // script as written.
   const cache: RootTextCache = new Map();

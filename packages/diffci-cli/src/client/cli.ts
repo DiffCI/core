@@ -194,7 +194,10 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
     const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
     plan = planSteps({
       repoPath, plan: gatePlan, mode: mode as "observe" | "enforce", ...(workflow ? { workflow } : {}),
-      checksFor: (extraRoots) => plannedChecks(repoPath, range, extraRoots ? { extraRoots } : {}),
+      checksFor: (extraRoots) => plannedChecks(repoPath, range, {
+        ...(extraRoots ? { extraRoots } : {}),
+        ...(gatePlan.analysis.global_risk_signals?.length ? { globalRiskSignals: gatePlan.analysis.global_risk_signals } : {}),
+      }),
     });
   } catch (error) {
     // Never fail the build: with no job outputs, `!= 'false'` conditions run every job.

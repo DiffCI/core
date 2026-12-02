@@ -110,6 +110,7 @@ interface LineDecision { decision: StepDecision; reason: string; command?: strin
 export function planSteps(options: StepPlanOptions): StepPlan {
   const { plan } = options;
   const analysed = plan.analysis.status === "OBSERVED";
+  const globalRiskSignals = plan.analysis.global_risk_signals ?? [];
   // Every check DiffCI plans, for steps that run one as written; and the package's own gate alone, so the
   // leaves a workflow-run script adds can be told apart from the gate's.
   const all = analysed ? options.checksFor() : [];
@@ -176,6 +177,7 @@ export function planSteps(options: StepPlanOptions): StepPlan {
       let decision: StepDecision = "skip";
       let reason = "";
       const force = (why: string) => { decision = "run"; reason ||= why; };
+      if (globalRiskSignals.length) force(`global risk signal${globalRiskSignals.length === 1 ? "" : "s"} ${globalRiskSignals.join(", ")} requires every job to run`);
       if (!analysed) force(`the change could not be analysed (${plan.analysis.reason ?? plan.analysis.status}), so every job runs`);
       if (typeof job.uses === "string") force(`calls the reusable workflow ${job.uses}, which DiffCI does not read`);
       const rawSteps = Array.isArray(job.steps) ? job.steps : [];

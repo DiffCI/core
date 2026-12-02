@@ -38,6 +38,18 @@ describe("narrowGateChecks", () => {
     }
   });
 
+  it("runs every discovered leaf when the caller carries a global risk signal", () => {
+    const checks = plan({
+      check: "npm run lint && npm run typecheck && npm run build",
+      lint: "eslint src",
+      typecheck: "tsc --noEmit",
+      build: "node scripts/build.mjs",
+    }, ["docs/guide.md"], {}, { globalRiskSignals: ["DEPENDENCY_MANIFEST"] });
+    assert.ok(checks.length > 0);
+    assert.ok(checks.every((check) => check.decision === "RUN"));
+    assert.ok(checks.every((check) => /DEPENDENCY_MANIFEST/.test(check.reason)));
+  });
+
   it("treats type-aware and import-plugin configs as whole-program", () => {
     const typeAware = { "eslint.config.mjs": "export default [{ languageOptions: { parserOptions: { projectService: true } } }];" };
     assert.deepEqual(decisions(plan({ lint: "eslint \"src/**/*.ts\"" }, ["src/a.ts"], typeAware)), [["lint", "RUN", "eslint \"src/**/*.ts\""]]);
