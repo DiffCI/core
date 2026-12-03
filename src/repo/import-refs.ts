@@ -1,0 +1,530 @@
+import { isAbsolute, sep } from "node:path";
+import ts from "typescript";
+import type { DependencyEdgeKind } from "./types.js";
+
+// Import extraction, kept apart from graph.ts so worker threads (import-refs-worker.ts) can load it
+// without the rest of the graph builder. Everything here is a pure function of a file's text and parse
+// options, which is what lets import-ref-extraction.ts run it off the main thread and cache its output.
+
+function toPosix(p: string): string {
+  return p.split(sep).join("/");
+}
+
+export interface ImportRef {
+  specifier: string;
+  kind: DependencyEdgeKind;
+  dynamic: boolean;
+  /** A static import whose `with { type: "json" }` attribute declares it is data, not a source module. */
+  jsonAsset?: boolean;
+  computed?: boolean;
+  /** For a computed load whose target set is still bounded by literal text: `` import(`./x/${a}.json`) ``
+   * or `import.meta.glob("./x/*.json")`. `base` is the literal directory prefix (a specifier ending in
+   * "/"); `regex` matches paths relative to it. Unresolvable patterns keep the load computed. */
+  patterns?: { base: string; regex: string; negated: boolean; viteRoot?: boolean; astroContentBase?: boolean }[];
+  /** A `glob({ pattern, base })` loader imported from `astro/loaders` in an Astro content config. */
+  astroContentGlob?: boolean;
+  /** `import { type A, type B }` or `export { type A } from`: every specifier is inline `type`, so the
+   * statement is erased unless the importer's tsconfig preserves imports (see `keepsTypeOnlyImports`). */
+  inlineTypeOnly?: boolean;
+  /** A `vi.mock("./x")` / `jest.mock("./x")` target. Vitest counts these as dependencies of the test;
+   * an unresolvable one (a virtual or aliased module) is dropped rather than made unsafe. */
+  mock?: boolean;
+  /** Runtime names an `import` statement binds (`default` for a default import); absent means the whole
+   * module (namespace and side-effect imports, dynamic imports, require, mocks). */
+  names?: string[];
+  /** For `export ... from`: the names it forwards as [exported, imported] pairs, `star` for `export *`,
+   * or `namespace` for `export * as ns`. */
+  reexport?: { pairs?: [string, string][]; star?: boolean; namespace?: string };
+  /** A computed load outside any function body (or in an immediately invoked one): it runs when the
+   * module loads, so a test that merely loads the module may run it. */
+  atLoad?: boolean;
+}
+
+/** Test-runner calls whose literal first argument names a module the test depends on. */
+const MOCK_MODULE_CALLS = new Set([
+  "vi.mock", "vi.doMock", "vi.unmock", "vi.doUnmock", "vi.importActual", "vi.importMock",
+  "jest.mock", "jest.doMock", "jest.unmock", "jest.dontMock", "jest.requireActual", "jest.requireMock", "jest.createMockFromModule",
+]);
+
+function allInlineType(elements: readonly (ts.ImportSpecifier | ts.ExportSpecifier)[]): boolean {
+  return elements.length > 0 && elements.every((element) => element.isTypeOnly);
+}
+
+const escapeRegex = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// A specifier may omit the extension or name a directory's index module.
+const OPTIONAL_MODULE_SUFFIX = "(?:\\.[A-Za-z0-9]+|/index\\.[A-Za-z0-9]+)?";
+
+/** A specifier expression folded into literal text and unknown holes (`undefined`), adjacent text joined. */
+type SpecifierParts = (string | undefined)[];
+
+/** `const` bindings with an initializer, by name, for names the file binds exactly once. A name bound
+ * twice anywhere (a parameter, a `let`, a second `const` in another scope) could mean either binding at
+ * a given use, so it is left out and its uses stay unknown. */
+function singleConstBindings(sourceFile: ts.SourceFile): Map<string, ts.Expression> {
+  const counts = new Map<string, number>();
+  const consts = new Map<string, ts.Expression>();
+  const count = (name: ts.BindingName | undefined) => {
+    if (!name) return;
+    if (ts.isIdentifier(name)) { counts.set(name.text, (counts.get(name.text) ?? 0) + 1); return; }
+    for (const element of name.elements) if (!ts.isOmittedExpression(element)) count(element.name);
+  };
+  // Source files parsed by the Program have no parent pointers, so `const` is read from the list.
+  const visit = (node: ts.Node) => {
+    if (ts.isVariableDeclarationList(node)) {
+      const isConst = (node.flags & ts.NodeFlags.Const) !== 0;
+      for (const declaration of node.declarations) {
+        if (isConst && ts.isIdentifier(declaration.name) && declaration.initializer) consts.set(declaration.name.text, declaration.initializer);
+      }
+    } else if (ts.isVariableDeclaration(node)) count(node.name);
+    else if (ts.isParameter(node) || ts.isBindingElement(node)) count(node.name);
+    else if ((ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node) || ts.isFunctionExpression(node)) && node.name) count(node.name);
+    else if (ts.isImportClause(node) && node.name) count(node.name);
+    else if (ts.isImportSpecifier(node) || ts.isNamespaceImport(node)) count(node.name);
+    else if (ts.isImportEqualsDeclaration(node)) count(node.name);
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  for (const name of [...consts.keys()]) if (counts.get(name) !== 1) consts.delete(name);
+  return consts;
+}
+
+/** Folds string concatenation, templates and single `const` bindings (2026-11-06: LobeHub's
+ * `import('./genServerAiProviderConfig?v=' + Date.now())` and `const modulePath = '../x' + '.mts'`
+ * made both tests COMPUTED_IMPORT selections on every commit). Anything else is an unknown hole. */
+function specifierParts(expression: ts.Expression, consts: ReadonlyMap<string, ts.Expression>, depth = 0): SpecifierParts {
+  const join = (parts: SpecifierParts): SpecifierParts => {
+    const joined: SpecifierParts = [];
+    for (const part of parts) {
+      const last = joined.length - 1;
+      if (typeof part === "string" && typeof joined[last] === "string") joined[last] += part;
+      else if (part !== undefined || joined[last] !== undefined || last < 0) joined.push(part);
+    }
+    return joined;
+  };
+  if (depth > 8) return [undefined];
+  if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression)) return [expression.text];
+  if (ts.isParenthesizedExpression(expression)) return specifierParts(expression.expression, consts, depth + 1);
+  if (ts.isTemplateExpression(expression)) {
+    return join([expression.head.text, ...expression.templateSpans.flatMap((span) => [...specifierParts(span.expression, consts, depth + 1), span.literal.text])]);
+  }
+  if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = specifierParts(expression.left, consts, depth + 1);
+    // `+` concatenates only when one side is a string; two unknowns could be a numeric sum.
+    if (!left.some((part) => typeof part === "string")) {
+      const right = specifierParts(expression.right, consts, depth + 1);
+      return right.some((part) => typeof part === "string") ? join([...left, ...right]) : [undefined];
+    }
+    return join([...left, ...specifierParts(expression.right, consts, depth + 1)]);
+  }
+  if (ts.isIdentifier(expression)) {
+    const initializer = consts.get(expression.text);
+    if (initializer) return specifierParts(initializer, consts, depth + 1);
+  }
+  // `url.href` or `url.toString()` of a URL resolved against the importer's own location names the same file
+  // as a relative specifier (Paperclip, 2026-11-12: server/src/vendor/paperclip-runner/index.ts does
+  // `const sourceUrl = new URL("../../../../packages/paperclip-runner/src/index.ts", import.meta.url);
+  // await import(sourceUrl.href)`, and about 1,900 tests were selected for every change through it).
+  const urlTarget = ts.isPropertyAccessExpression(expression) && expression.name.text === "href" ? expression.expression
+    : ts.isCallExpression(expression) && expression.arguments.length === 0 && ts.isPropertyAccessExpression(expression.expression)
+      && expression.expression.name.text === "toString" ? expression.expression.expression : undefined;
+  if (urlTarget) {
+    const relativeParts = moduleRelativeUrlParts(urlTarget, consts, depth + 1);
+    if (relativeParts) return join(relativeParts);
+  }
+  return [undefined];
+}
+
+/** The specifier parts of `new URL(<parts>, import.meta.url)`, directly or through a single `const`, as a
+ * relative specifier ("x.ts" becomes "./x.ts"). Undefined for any other base, or a first argument that is
+ * absolute, has a scheme, starts with an unknown part or carries a fragment. */
+function moduleRelativeUrlParts(expression: ts.Expression, consts: ReadonlyMap<string, ts.Expression>, depth: number): SpecifierParts | undefined {
+  if (depth > 8) return undefined;
+  while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+  if (ts.isIdentifier(expression)) {
+    const initializer = consts.get(expression.text);
+    return initializer ? moduleRelativeUrlParts(initializer, consts, depth + 1) : undefined;
+  }
+  if (!ts.isNewExpression(expression) || !ts.isIdentifier(expression.expression) || expression.expression.text !== "URL"
+    || expression.arguments?.length !== 2 || consts.has("URL")) return undefined;
+  const base = expression.arguments[1]!;
+  if (!(ts.isPropertyAccessExpression(base) && base.name.text === "url" && ts.isMetaProperty(base.expression)
+    && base.expression.keywordToken === ts.SyntaxKind.ImportKeyword)) return undefined;
+  const parts = specifierParts(expression.arguments[0]!, consts, depth + 1);
+  const head = parts[0];
+  if (typeof head !== "string" || head === "" || head.startsWith("/") || /^[a-z][a-z0-9+.-]*:/i.test(head)
+    || parts.some((part) => typeof part === "string" && part.includes("#"))) return undefined;
+  return head.startsWith("./") || head.startsWith("../") ? parts : [`./${head}`, ...parts.slice(1)];
+}
+
+/** A folded specifier: its literal text, or the patterns bounding it. A query (`?v=...`) selects no file
+ * of its own: Vite and Node strip it before resolving, so text after the first `?` is dropped. */
+function foldedSpecifier(parts: SpecifierParts): { literal: string } | { patterns: ImportRef["patterns"] } {
+  const cut: SpecifierParts = [];
+  for (const part of parts) {
+    if (typeof part === "string" && part.includes("?")) { cut.push(part.slice(0, part.indexOf("?"))); break; }
+    cut.push(part);
+  }
+  if (cut.every((part) => typeof part === "string")) return { literal: cut.join("") };
+  const head = typeof cut[0] === "string" ? cut[0] : "";
+  const slash = head.lastIndexOf("/");
+  if (slash < 0) return { patterns: undefined };
+  // A hole can hold "/" so it matches across directories, which can only over-select.
+  const regex = escapeRegex(head.slice(slash + 1)) + cut.slice(1).map((part) => part === undefined ? ".*" : escapeRegex(part)).join("");
+  return { patterns: [{ base: head.slice(0, slash + 1), regex: `${regex}${OPTIONAL_MODULE_SUFFIX}`, negated: false }] };
+}
+
+/** One Vite `import.meta.glob` pattern; `[...]` classes are not translated and keep the load computed. */
+function globPattern(glob: string): NonNullable<ImportRef["patterns"]>[number] | undefined {
+  const negated = glob.startsWith("!");
+  const body = negated ? glob.slice(1) : glob;
+  const firstWild = body.search(/[*?{[]/);
+  const cut = body.lastIndexOf("/", firstWild < 0 ? body.length : firstWild);
+  if (cut < 0 || body.includes("[")) return undefined;
+  // Brace alternatives are globs too (`{index,*-icon}.ts`); escaping them as literals matched only the
+  // literal ones and dropped the rest. Nested braces are not translated and keep the load computed.
+  const translate = (text: string): string | undefined => {
+    let regex = "";
+    for (let i = 0; i < text.length; i++) {
+      const char = text[i]!;
+      if (text.startsWith("**/", i)) { regex += "(?:.*/)?"; i += 2; }
+      else if (text.startsWith("**", i)) { regex += ".*"; i += 1; }
+      else if (char === "*") regex += "[^/]*";
+      else if (char === "?") regex += "[^/]";
+      else if (char === "{") {
+        const close = text.indexOf("}", i);
+        if (close < 0 || text.slice(i + 1, close).includes("{")) return undefined;
+        const alternatives = text.slice(i + 1, close).split(",").map(translate);
+        if (alternatives.some((alternative) => alternative === undefined)) return undefined;
+        regex += `(?:${alternatives.join("|")})`;
+        i = close;
+      } else if (char === "}") return undefined;
+      else regex += escapeRegex(char);
+    }
+    return regex;
+  };
+  const regex = translate(body.slice(cut + 1));
+  if (regex === undefined) return undefined;
+  // Vite resolves a glob starting with "/" from its project root, not the filesystem root.
+  return { base: body.slice(0, cut + 1), regex, negated, ...(body.startsWith("/") ? { viteRoot: true } : {}) };
+}
+
+function isImportMetaGlob(expression: ts.Expression): boolean {
+  return ts.isPropertyAccessExpression(expression) && /^glob(?:Eager)?$/.test(expression.name.text)
+    && ts.isMetaProperty(expression.expression) && expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
+}
+
+function isAstroContentConfig(fileName: string): boolean {
+  return /(?:^|\/)src\/content(?:\.config|\/config)\.[cm]?[jt]sx?$/.test(toPosix(fileName));
+}
+
+/** Local bindings that are definitely the `glob` loader, rather than an unrelated helper named `glob`. */
+function astroContentGlobBindings(sourceFile: ts.SourceFile): Set<string> {
+  if (!isAstroContentConfig(sourceFile.fileName)) return new Set();
+  const bindings = new Set<string>();
+  for (const statement of sourceFile.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "astro/loaders") continue;
+    const clause = statement.importClause;
+    if (!clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
+    for (const element of clause.namedBindings.elements) {
+      if (!element.isTypeOnly && (element.propertyName ?? element.name).text === "glob") bindings.add(element.name.text);
+    }
+  }
+  return bindings;
+}
+
+function staticString(expression: ts.Expression, consts: ReadonlyMap<string, ts.Expression>): string | undefined {
+  const parts = specifierParts(expression, consts);
+  return parts.every((part) => typeof part === "string") ? parts.join("") : undefined;
+}
+
+/** Bounded patterns for Astro's root-relative content-collection `glob({ pattern, base })` loader. */
+function astroContentGlobPatterns(
+  argument: ts.Expression,
+  consts: ReadonlyMap<string, ts.Expression>,
+): NonNullable<ImportRef["patterns"]> | undefined {
+  if (!ts.isObjectLiteralExpression(argument)) return undefined;
+  let patternExpression: ts.Expression | undefined;
+  let baseExpression: ts.Expression | undefined;
+  for (const property of argument.properties) {
+    let name: string | undefined;
+    let initializer: ts.Expression | undefined;
+    if (ts.isPropertyAssignment(property) && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))) {
+      name = property.name.text;
+      initializer = property.initializer;
+    } else if (ts.isShorthandPropertyAssignment(property)) {
+      name = property.name.text;
+      initializer = property.name;
+    } else {
+      // An unrelated method/getter is not part of the loader's file set. A spread, computed key, or
+      // a non-data `pattern`/`base` can replace one at runtime and must stay unresolved.
+      if ((ts.isMethodDeclaration(property) || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property))
+        && (ts.isIdentifier(property.name) || ts.isStringLiteral(property.name))
+        && property.name.text !== "pattern" && property.name.text !== "base") continue;
+      return undefined;
+    }
+    if (name === "pattern") {
+      if (patternExpression) return undefined;
+      patternExpression = initializer;
+    } else if (name === "base") {
+      if (baseExpression) return undefined;
+      baseExpression = initializer;
+    }
+  }
+  if (!patternExpression || !baseExpression) return undefined;
+  const base = staticString(baseExpression, consts)?.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!base || isAbsolute(base) || ["*", "?", "{", "}", "[", "]"].some((character) => base.includes(character))) return undefined;
+  const patternExpressions = ts.isArrayLiteralExpression(patternExpression) ? [...patternExpression.elements] : [patternExpression];
+  const patterns: NonNullable<ImportRef["patterns"]> = [];
+  for (const patternExpression of patternExpressions) {
+    if (!ts.isExpression(patternExpression)) return undefined;
+    const pattern = staticString(patternExpression, consts)?.replace(/\\/g, "/");
+    const negated = pattern?.startsWith("!") ?? false;
+    const body = negated ? pattern!.slice(1) : pattern;
+    if (!body || isAbsolute(body) || body.startsWith("/")) return undefined;
+    const parsed = globPattern(`${negated ? "!" : ""}${base}/${body.replace(/^\.\//, "")}`);
+    if (!parsed) return undefined;
+    patterns.push({ ...parsed, astroContentBase: true });
+  }
+  return patterns.length ? patterns : undefined;
+}
+
+
+/**
+ * Whether `require` at this call names a local binding rather than the module loader, as in an
+ * assertion helper `const require = (condition, code) => ...`. Such calls load nothing, so treating
+ * their arguments as computed specifiers made every delta in one dogfood repository UNSAFE. A local
+ * `require` initialised from `createRequire(...)` is the loader and is not a shadow. Scopes are
+ * tracked during the walk: source files parsed by the Program have no parent pointers.
+ */
+function scopeShadowsRequire(scope: ts.Node): boolean {
+  const declares = (name: ts.BindingName | ts.Identifier | undefined) => !!name && ts.isIdentifier(name) && name.text === "require";
+  const loaderInitializer = (init: ts.Expression | undefined) =>
+    !!init && ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "createRequire";
+  const statementShadows = (statement: ts.Statement) =>
+    (ts.isFunctionDeclaration(statement) && declares(statement.name)) ||
+    (ts.isVariableStatement(statement) && statement.declarationList.declarations.some((d) => declares(d.name) && !loaderInitializer(d.initializer)));
+  if ((ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isModuleBlock(scope)) && scope.statements.some(statementShadows)) return true;
+  return ts.isFunctionLike(scope) && scope.parameters.some((p) => declares(p.name));
+}
+
+export function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
+  const refs: ImportRef[] = [];
+  const astroGlobBindings = astroContentGlobBindings(sourceFile);
+  let shadowDepth = 0;
+  let consts: Map<string, ts.Expression> | undefined;
+
+  // A function body runs when called, not when the module loads; an immediately invoked one runs at load.
+  // Program source files have no parent pointers, so a call marks the function it invokes on the way down.
+  let functionDepth = 0;
+  const invokedAtOnce = new Set<ts.Node>();
+  function visit(node: ts.Node) {
+    const shadows = scopeShadowsRequire(node);
+    if (shadows) shadowDepth++;
+    if (ts.isCallExpression(node)) {
+      let callee: ts.Expression = node.expression;
+      while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
+      if (ts.isFunctionLike(callee)) invokedAtOnce.add(callee);
+    }
+    const body = ts.isFunctionLike(node) && !invokedAtOnce.has(node);
+    if (body) functionDepth++;
+    if (ts.isImportDeclaration(node)) {
+      const specifier = node.moduleSpecifier;
+      if (ts.isStringLiteral(specifier)) {
+        const clause = node.importClause;
+        const isTypeOnly = clause?.isTypeOnly ?? false;
+        const kind: DependencyEdgeKind = isTypeOnly ? "type-import" : "import";
+        const inlineTypeOnly = !isTypeOnly && !!clause && !clause.name && !!clause.namedBindings
+          && ts.isNamedImports(clause.namedBindings) && allInlineType(clause.namedBindings.elements);
+        const bindings = clause && !(clause.namedBindings && ts.isNamespaceImport(clause.namedBindings))
+          ? [...(clause.name ? ["default"] : []), ...(clause.namedBindings && ts.isNamedImports(clause.namedBindings)
+            ? clause.namedBindings.elements.filter((el) => !el.isTypeOnly).map((el) => (el.propertyName ?? el.name).text) : [])]
+          : undefined;
+        refs.push({ specifier: specifier.text, kind, dynamic: false, ...(jsonImportAttribute(node) ? { jsonAsset: true } : {}), ...(inlineTypeOnly ? { inlineTypeOnly } : {}), ...(bindings ? { names: bindings } : {}) });
+      }
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      const specifier = node.moduleReference.expression;
+      if (specifier && ts.isStringLiteral(specifier)) {
+        refs.push({ specifier: specifier.text, kind: node.isTypeOnly ? "type-import" : "require", dynamic: false });
+      }
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const specifier = node.moduleSpecifier;
+      if (ts.isStringLiteral(specifier)) {
+        const kind: DependencyEdgeKind = node.isTypeOnly ? "type-import" : "re-export";
+        const inlineTypeOnly = !node.isTypeOnly && !!node.exportClause && ts.isNamedExports(node.exportClause) && allInlineType(node.exportClause.elements);
+        const clause = node.exportClause;
+        const reexport = !clause ? { star: true }
+          : ts.isNamespaceExport(clause) ? { namespace: clause.name.text }
+          : { pairs: clause.elements.filter((el) => !el.isTypeOnly).map((el): [string, string] => [el.name.text, (el.propertyName ?? el.name).text]) };
+        refs.push({ specifier: specifier.text, kind, dynamic: false, ...(inlineTypeOnly ? { inlineTypeOnly } : {}), reexport });
+      }
+    } else if (ts.isCallExpression(node)) {
+      const firstArg = node.arguments[0];
+      const isImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require" && shadowDepth === 0;
+      if ((isImport || isRequire) && firstArg) {
+        const syntaxLiteral = ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg);
+        const folded = foldedSpecifier(specifierParts(firstArg, consts ??= singleConstBindings(sourceFile)));
+        const literal = "literal" in folded;
+        const patterns = "patterns" in folded ? folded.patterns : undefined;
+        refs.push({
+          specifier: syntaxLiteral ? firstArg.text : literal ? folded.literal : firstArg.getText(sourceFile).slice(0, 200),
+          kind: isImport ? "dynamic-import" : "require",
+          dynamic: isImport || !syntaxLiteral,
+          computed: !literal,
+          ...(patterns ? { patterns } : {}),
+          ...(!literal && functionDepth === 0 ? { atLoad: true } : {}),
+        });
+      } else if (firstArg && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+        && MOCK_MODULE_CALLS.has(`${node.expression.expression.text}.${node.expression.name.text}`)
+        && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
+        refs.push({ specifier: firstArg.text, kind: "import", dynamic: false, mock: true });
+      } else if (isImportMetaGlob(node.expression) && firstArg) {
+        // Vite expands these at build time; without them a file loaded only through a glob had no edge.
+        const items = ts.isArrayLiteralExpression(firstArg) ? [...firstArg.elements] : [firstArg];
+        const globs = items.map((item) => ts.isStringLiteral(item) || ts.isNoSubstitutionTemplateLiteral(item) ? item.text : undefined);
+        const patterns = globs.every((glob) => glob !== undefined) ? globs.map((glob) => globPattern(glob!)) : [];
+        refs.push({
+          specifier: firstArg.getText(sourceFile).slice(0, 200),
+          kind: "dynamic-import",
+          dynamic: true,
+          computed: true,
+          ...(patterns.length && patterns.every(Boolean) ? { patterns: patterns as NonNullable<ImportRef["patterns"]> } : {}),
+          ...(functionDepth === 0 ? { atLoad: true } : {}),
+        });
+      } else if (firstArg && ts.isIdentifier(node.expression) && astroGlobBindings.has(node.expression.text)) {
+        const patterns = astroContentGlobPatterns(firstArg, consts ??= singleConstBindings(sourceFile));
+        refs.push({
+          specifier: `astro/loaders glob(${firstArg.getText(sourceFile).slice(0, 160)})`,
+          kind: "dynamic-import",
+          dynamic: true,
+          computed: true,
+          astroContentGlob: true,
+          ...(patterns ? { patterns } : {}),
+          ...(functionDepth === 0 ? { atLoad: true } : {}),
+        });
+      }
+    }
+
+    ts.forEachChild(node, visit);
+    if (body) functionDepth--;
+    if (shadows) shadowDepth--;
+  }
+
+  visit(sourceFile);
+  return refs;
+}
+
+/** A `with { type: "json" }` import is an asset dependency even if a build task has not generated it yet. */
+function jsonImportAttribute(node: ts.ImportDeclaration): boolean {
+  return node.attributes?.elements.some((attribute) => {
+    const name = ts.isIdentifier(attribute.name) || ts.isStringLiteral(attribute.name) ? attribute.name.text : "";
+    return name === "type" && ts.isStringLiteral(attribute.value) && attribute.value.text === "json";
+  }) === true;
+}
+
+/**
+ * Runtime names a module defines itself, for export-level selection. `opaque` when they cannot be listed
+ * (CommonJS `module.exports`/`exports.x`, `export =`, destructured `export const { a } = ...`): an import of
+ * such a module always counts as the whole module.
+ */
+export function exportedLocals(sourceFile: ts.SourceFile): { locals: string[]; opaque: boolean } {
+  const locals = new Set<string>();
+  let opaque = false;
+  const has = (node: ts.Node, kind: ts.SyntaxKind) => ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === kind);
+  for (const st of sourceFile.statements) {
+    if (ts.isExportDeclaration(st)) {
+      if (!st.moduleSpecifier && !st.isTypeOnly && st.exportClause && ts.isNamedExports(st.exportClause)) {
+        for (const el of st.exportClause.elements) if (!el.isTypeOnly) locals.add(el.name.text);
+      }
+    } else if (ts.isExportAssignment(st)) {
+      locals.add("default");
+      if (st.isExportEquals) opaque = true;
+    } else if (has(st, ts.SyntaxKind.ExportKeyword)) {
+      if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) continue;
+      if (has(st, ts.SyntaxKind.DefaultKeyword)) locals.add("default");
+      else if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name)) locals.add(d.name.text);
+          else opaque = true;
+        }
+      } else if ((ts.isFunctionDeclaration(st) || ts.isClassDeclaration(st) || ts.isEnumDeclaration(st) || ts.isModuleDeclaration(st)) && st.name && ts.isIdentifier(st.name)) {
+        locals.add(st.name.text);
+      } else opaque = true;
+    }
+  }
+  const visit = (node: ts.Node): void => {
+    if (opaque) return;
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
+      && (node.expression.text === "exports" || (node.expression.text === "module" && node.name.text === "exports"))) opaque = true;
+    else ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return { locals: [...locals].sort(), opaque };
+}
+
+/** A string that reads as a relative path to a code file: `./x`, `../x`, or a relative path ending in a code
+ * extension (`config.ts`, `jobs/handler.js`). */
+const PATH_LITERAL = /^(?:\.{1,2}\/[^\s:*?"<>|]+|(?:[\w@.-]+\/)*[\w@.-]+\.[cm]?[jt]sx?)$/;
+
+/**
+ * Strings that name a code file by path, outside import and require specifiers, which already are edges
+ * (2026-11-10). payloadcms/payload's integration tests pass `{ config: './config.ts' }` to a helper that
+ * `import()`s it; the string is the only trace of that dependency. Type positions are skipped.
+ */
+export function extractPathLiterals(sourceFile: ts.SourceFile): string[] {
+  const found = new Set<string>();
+  const specifiers = new Set<ts.Node>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isTypeNode(node)) return;
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) specifiers.add(node.moduleSpecifier);
+    if (ts.isExternalModuleReference(node)) specifiers.add(node.expression);
+    if (ts.isCallExpression(node) && node.arguments[0]) {
+      const e = node.expression;
+      const loads = e.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(e) && e.text === "require")
+        || (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && MOCK_MODULE_CALLS.has(`${e.expression.text}.${e.name.text}`));
+      if (loads) specifiers.add(node.arguments[0]);
+    }
+    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && !specifiers.has(node) && node.text.length < 300 && PATH_LITERAL.test(node.text)) {
+      found.add(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return [...found];
+}
+
+/** The options TypeScript's Program hands its host for one root file. Parsing with the same options
+ * yields the same tree the Program would have built for it. */
+export interface ParseOptions {
+  languageVersion: ts.ScriptTarget;
+  impliedNodeFormat?: ts.ResolutionMode;
+  jsDocParsingMode?: ts.JSDocParsingMode;
+}
+
+/** Everything the graph reads from a file's syntax tree; it keeps no trees. */
+export interface ExtractedImports {
+  refs: ImportRef[];
+  /** Count of `/// <reference path>` directives (scoped Vue suites refuse files that have any). */
+  referencedFiles: number;
+  /** Runtime names the module defines itself (see exportedLocals). */
+  locals: string[];
+  opaque: boolean;
+  /** Strings that name a code file by path (see extractPathLiterals). */
+  pathLiterals: string[];
+}
+
+/** Extracts what the graph needs from one parsed file. */
+export function extractFromSourceFile(sourceFile: ts.SourceFile): ExtractedImports {
+  const { locals, opaque } = exportedLocals(sourceFile);
+  return { refs: extractImportRefs(sourceFile), referencedFiles: sourceFile.referencedFiles.length, locals, opaque, pathLiterals: extractPathLiterals(sourceFile) };
+}
+
+/** Parses `text` as the Program would (no parent pointers, script kind from the file name) and extracts
+ * its imports. */
+export function parseImportRefs(fileName: string, text: string, parse: ParseOptions): ExtractedImports {
+  return extractFromSourceFile(ts.createSourceFile(fileName, text, {
+    languageVersion: parse.languageVersion,
+    impliedNodeFormat: parse.impliedNodeFormat,
+    jsDocParsingMode: parse.jsDocParsingMode,
+  }));
+}

@@ -254,6 +254,8 @@ export interface GraphPerformanceMetrics {
   adapterMetrics?: Record<string, { phasesMs: Record<string, number>; counts: Record<string, number> }>;
   heapUsedMb?: number;
   heapAfterExtractionMb?: number;
+  /** Import extraction: files, cache hits/misses, worker threads and files parsed in them. */
+  importExtraction?: Record<string, number>;
   filesDiscovered: number;
   filesParsed: number;
 }
