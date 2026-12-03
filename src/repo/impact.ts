@@ -92,7 +92,8 @@ function toolConfigurationSubject(filePath: string): string | undefined {
   if (/^\.yarn\/(?:releases|plugins)\//.test(filePath)) return "package manager";
   if (/^tsconfig\.[^/]+\.json$/.test(base) || /^jsconfig\.[^/]+\.json$/.test(base)) return "TypeScript configuration";
   if (base === ".mocharc" || base.startsWith(".mocharc.")) return "Mocha settings";
-  if (base === ".tool-versions" || /^\.?mise(?:\.local)?\.toml$/.test(base)) return "tool versions";
+  if ([".ruby-version", ".java-version", ".go-version", "rust-toolchain", "rust-toolchain.toml", ".python-version", ".tool-versions"].includes(base)
+    || /^\.?mise(?:\.local)?\.toml$/.test(base)) return "tool versions";
   if (base === ".bun-version") return "Bun version";
   if (base === "turbo.json" || base === "nx.json") return "monorepo task runner";
   if (/^\.oxlintrc(?:\.[^/]+)?$/i.test(base) || /^oxlint\.config\./i.test(base)) return "Oxlint settings";
