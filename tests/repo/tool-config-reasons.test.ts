@@ -103,6 +103,12 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: "stylelint.config.js", before: "module.exports = {};\n", after: "module.exports = { rules: {} };\n", reason: "Tool configuration changed: lint settings" },
   { file: "stylelint.config.mjs", before: "export default {};\n", after: "export default { rules: {} };\n", reason: "Tool configuration changed: lint settings" },
   { file: "stylelint.config.cjs", before: "module.exports = {};\n", after: "module.exports = { rules: {} };\n", reason: "Tool configuration changed: lint settings" },
+  { file: "ruff.toml", before: "line-length = 88\n", after: "line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: ".ruff.toml", before: "line-length = 88\n", after: "line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: ".flake8", before: "max-line-length = 88\n", after: "max-line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: "mypy.ini", before: "[mypy]\nstrict = false\n", after: "[mypy]\nstrict = true\n", reason: "Tool configuration changed: type-check settings" },
+  { file: ".editorconfig", before: "root = true\n", after: "root = true\n[*]\nindent_size = 2\n", reason: "Tool configuration changed: text and line-ending settings" },
+  { file: ".gitattributes", before: "*.txt text\n", after: "*.txt text eol=lf\n", reason: "Tool configuration changed: text and line-ending settings" },
   { file: "turbo.json", before: '{"tasks":{"test":{"dependsOn":[]}}}\n', after: '{"tasks":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
   { file: "nx.json", before: '{"targetDefaults":{"test":{"dependsOn":[]}}}\n', after: '{"targetDefaults":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
   // Yarn Berry's binary and plugins (2026-11-23): `.yarnrc.yml` loads them by path, and nothing imports

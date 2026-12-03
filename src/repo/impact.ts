@@ -116,9 +116,13 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       subject = "coverage settings";
     } else if ([
       "biome.json", "biome.jsonc", ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yml",
-      "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs",
+      "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "ruff.toml", ".ruff.toml", ".flake8",
     ].includes(base)) {
       subject = "lint settings";
+    } else if (base === "mypy.ini") {
+      subject = "type-check settings";
+    } else if ([".editorconfig", ".gitattributes"].includes(base)) {
+      subject = "text and line-ending settings";
     }
   }
   return subject && `Tool configuration changed: ${subject} (${filePath}); full validation required`;
