@@ -52,6 +52,10 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // Runtime environment files are loaded implicitly; copyable templates stay selective below.
+  { file: ".env", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
+  { file: ".env.test", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
+  { file: ".env.local", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
   { file: ".nvmrc", before: "22\n", after: "24\n", reason: "Tool configuration changed: Node version" },
   { file: ".node-version", before: "22.5.0\n", after: "24.1.0\n", reason: "Tool configuration changed: Node version" },
   { file: ".npmrc", before: "save-exact=true\n", after: "save-exact=false\n", reason: "Tool configuration changed: package manager settings" },
@@ -97,6 +101,15 @@ test("a change to only a Yarn editor SDK file selects no tests", async () => {
   assert.deepEqual(plan.selectedTests, []);
   assert.deepEqual(plan.fallbackReasons, []);
 });
+
+for (const file of [".env.example", ".env.sample"]) {
+  test(`a change to only ${file} stays selective`, async () => {
+    const plan = await planForChanges(jestProject(file, "FEATURE_FLAG=before\n"), { [file]: "FEATURE_FLAG=after\n" });
+    assert.equal(plan.mode, "SELECTIVE");
+    assert.deepEqual(plan.selectedTests, []);
+    assert.deepEqual(plan.fallbackReasons, []);
+  });
+}
 
 for (const { file, before, after, reason } of CASES) {
   test(`a change to only ${file} runs every test and names what the file controls`, async () => {

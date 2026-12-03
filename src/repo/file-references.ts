@@ -88,6 +88,12 @@ const IMPLICIT_BASENAMES = new Set([
 const IMPLICIT_PREFIXES = ["tsconfig", "jsconfig", "wrangler.", "dockerfile", "docker-compose", ".dockerignore", ".mocharc.", ".c8rc.", ".nycrc.", "babel.config", ".babelrc."];
 const ENV_TEMPLATE_SUFFIX = /\.(?:example|sample|template|dist)$/;
 
+/** True for environment files tools load at runtime, but not copyable templates such as `.env.example`. */
+export function isEnvironmentSettingsFile(filePath: string): boolean {
+  const base = posix.basename(filePath).toLowerCase();
+  return base === ".env" || (base.startsWith(".env.") && !ENV_TEMPLATE_SUFFIX.test(base));
+}
+
 /**
  * Coding-agent configuration (2026-11-07): MCP server lists, agent hooks, rules and skills. Only coding
  * agents read these; no build, test runner or CI job does, so a change to one, or a package it names,
@@ -118,7 +124,7 @@ export function isImplicitlyLoadedFile(filePath: string): boolean {
   if (IMPLICIT_BASENAMES.has(base)) return true;
   if (IMPLICIT_PREFIXES.some((prefix) => base.startsWith(prefix))) return true;
   if (/\.config\.[^.]+$/.test(base)) return true;
-  if (base === ".env" || (base.startsWith(".env.") && !ENV_TEMPLATE_SUFFIX.test(base))) return true;
+  if (isEnvironmentSettingsFile(filePath)) return true;
   return /\.(?:tf|tfvars|hcl)$/.test(base);
 }
 
