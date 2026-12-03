@@ -97,7 +97,10 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       subject = "package manager settings";
     } else if (["uv.toml", "poetry.toml", "pdm.toml", "hatch.toml"].includes(base)) {
       subject = "Python packaging settings";
-    } else if (base === ".coveragerc") {
+    } else if ([
+      ".coveragerc", ".c8rc", ".c8rc.json", ".nycrc", ".nycrc.json", ".nycrc.yml",
+      "codecov.yml", ".codecov.yml",
+    ].includes(base)) {
       subject = "coverage settings";
     } else if ([
       "biome.json", "biome.jsonc", ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yml",

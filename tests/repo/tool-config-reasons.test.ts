@@ -68,6 +68,13 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: "pdm.toml", before: "[venv]\nin_project = false\n", after: "[venv]\nin_project = true\n", reason: "Tool configuration changed: Python packaging settings" },
   { file: "hatch.toml", before: '[dirs]\ncache = "cache-a"\n', after: '[dirs]\ncache = "cache-b"\n', reason: "Tool configuration changed: Python packaging settings" },
   { file: ".coveragerc", before: "[report]\nfail_under = 80\n", after: "[report]\nfail_under = 90\n", reason: "Tool configuration changed: coverage settings" },
+  { file: ".c8rc", before: '{"all":false}\n', after: '{"all":true}\n', reason: "Tool configuration changed: coverage settings" },
+  { file: ".c8rc.json", before: '{"all":false}\n', after: '{"all":true}\n', reason: "Tool configuration changed: coverage settings" },
+  { file: ".nycrc", before: '{"all":false}\n', after: '{"all":true}\n', reason: "Tool configuration changed: coverage settings" },
+  { file: ".nycrc.json", before: '{"all":false}\n', after: '{"all":true}\n', reason: "Tool configuration changed: coverage settings" },
+  { file: ".nycrc.yml", before: "all: false\n", after: "all: true\n", reason: "Tool configuration changed: coverage settings" },
+  { file: "codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
+  { file: ".codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   // Tool versions (issue #321): the Node, Python and Bun versions the suite runs on.
   { file: ".tool-versions", before: "nodejs 22.5.0\n", after: "nodejs 24.1.0\n", reason: "Tool configuration changed: tool versions" },
   { file: "mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
