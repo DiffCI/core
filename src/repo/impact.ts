@@ -68,6 +68,15 @@ type IsTestFile = (filePath: string) => boolean;
 // exact directories.
 function isScriptFile(filePath: string, layout: RepositoryLayout): boolean { return layout.isScriptPath(filePath); }
 function isDocumentationFile(filePath: string, layout: RepositoryLayout): boolean { return layout.isDocumentationPath(filePath); }
+/** Git hook and commit tooling loaded by conventional root names. */
+function isGitHookSettingsFile(filePath: string): boolean {
+  const base = posix.basename(filePath);
+  return filePath.startsWith(".husky/") || [
+    "lefthook.yml", ".lefthook.yml", ".lintstagedrc", ".lintstagedrc.json", "lint-staged.config.js",
+    ".commitlintrc", ".commitlintrc.json", "commitlint.config.js",
+  ].includes(base);
+}
+
 /**
  * What a tool configuration file controls, when that is worth naming in the fallback reason
  * (issue #142). A change to one of these falls back to the full suite either way; "Unknown changed
@@ -77,6 +86,7 @@ function isDocumentationFile(filePath: string, layout: RepositoryLayout): boolea
 function toolConfigurationSubject(filePath: string): string | undefined {
   const base = posix.basename(filePath);
   if (isEnvironmentSettingsFile(filePath)) return "environment settings";
+  if (isGitHookSettingsFile(filePath)) return "Git hook settings";
   if (base === ".nvmrc" || base === ".node-version") return "Node version";
   if (base === ".npmrc") return "package manager settings";
   if (/^\.yarn\/(?:releases|plugins)\//.test(filePath)) return "package manager";
@@ -91,6 +101,7 @@ function toolConfigurationSubject(filePath: string): string | undefined {
 
 // Name these settings only after reader resolution or the orphan-code check requires a full run.
 function toolConfigurationReason(filePath: string, subject?: string): string | undefined {
+  subject ??= toolConfigurationSubject(filePath);
   if (!subject) {
     const base = posix.basename(filePath);
     if ([".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(base)) {
