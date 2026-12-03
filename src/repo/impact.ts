@@ -86,6 +86,11 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       subject = "Python packaging settings";
     } else if (base === ".coveragerc") {
       subject = "coverage settings";
+    } else if ([
+      "biome.json", "biome.jsonc", ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yml",
+      "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs",
+    ].includes(base)) {
+      subject = "lint settings";
     }
   }
   return subject && `Tool configuration changed: ${subject} (${filePath}); full validation required`;

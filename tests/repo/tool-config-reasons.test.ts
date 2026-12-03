@@ -73,6 +73,14 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: ".mise.local.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
   { file: ".bun-version", before: "1.1.0\n", after: "1.2.0\n", reason: "Tool configuration changed: Bun version" },
   { file: ".oxlintrc.json", before: '{ "rules": { "no-debugger": "error" } }\n', after: '{ "rules": { "no-debugger": "warn" } }\n', reason: "Tool configuration changed: Oxlint settings" },
+  { file: "biome.json", before: '{}\n', after: '{"linter":{"enabled":true}}\n', reason: "Tool configuration changed: lint settings" },
+  { file: "biome.jsonc", before: '{}\n', after: '{\n  // Format source files\n  "formatter": {"enabled": true}\n}\n', reason: "Tool configuration changed: lint settings" },
+  { file: ".stylelintrc", before: '{}\n', after: '{"rules":{"block-no-empty":true}}\n', reason: "Tool configuration changed: lint settings" },
+  { file: ".stylelintrc.json", before: '{}\n', after: '{"rules":{"block-no-empty":true}}\n', reason: "Tool configuration changed: lint settings" },
+  { file: ".stylelintrc.yml", before: "rules: {}\n", after: "rules:\n  block-no-empty: true\n", reason: "Tool configuration changed: lint settings" },
+  { file: "stylelint.config.js", before: "module.exports = {};\n", after: "module.exports = { rules: {} };\n", reason: "Tool configuration changed: lint settings" },
+  { file: "stylelint.config.mjs", before: "export default {};\n", after: "export default { rules: {} };\n", reason: "Tool configuration changed: lint settings" },
+  { file: "stylelint.config.cjs", before: "module.exports = {};\n", after: "module.exports = { rules: {} };\n", reason: "Tool configuration changed: lint settings" },
   { file: "turbo.json", before: '{"tasks":{"test":{"dependsOn":[]}}}\n', after: '{"tasks":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
   { file: "nx.json", before: '{"targetDefaults":{"test":{"dependsOn":[]}}}\n', after: '{"targetDefaults":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
   // Yarn Berry's binary and plugins (2026-11-23): `.yarnrc.yml` loads them by path, and nothing imports
@@ -111,6 +119,8 @@ for (const { file, before, after, reason } of CASES) {
 for (const [file, reader, changedContent] of [
   ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
   [".pnpmfile.cjs", "import '../.pnpmfile.cjs';", "module.exports = { hooks: {} };\n"],
+  ["biome.json", "import { readFileSync } from 'node:fs';\nreadFileSync('biome.json', 'utf8');", '{"linter":{"enabled":true}}\n'],
+  ["stylelint.config.js", "import '../stylelint.config.js';", "module.exports = { rules: {} };\n"],
 ]) {
   test(`a resolved test reader of ${file} keeps the existing selective plan`, async () => {
     const files = jestProject(file, "");
