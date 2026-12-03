@@ -575,7 +575,7 @@ describe("end-to-end specs by the routes they visit (2026-11-06)", () => {
 
   it("selects specs visiting a route that dynamically reads a changed public document (#383)", () => {
     const route = "src/app/llms-content/[file]/route.ts";
-    const publicDocument = "public/llms.txt";
+    const publicDocument = "apps/book/public/llms.txt";
     const dynamicSources: Record<string, string> = {
       [publicDocument]: "# Product documentation\n",
       [route]: "import { readFile } from 'node:fs/promises'; import { join } from 'node:path'; export async function GET(_: Request, { params }: { params: { file: string } }) { return new Response(await readFile(join(process.cwd(), 'public', params.file))); }",
@@ -596,6 +596,24 @@ describe("end-to-end specs by the routes they visit (2026-11-06)", () => {
     assert.deepStrictEqual(result.affectedEntryPoints.map((entry) => entry.path), [route]);
     assert.deepStrictEqual(selected(result), ["e2e/llms-route.spec.ts"]);
     assert.ok(result.evidence.some((e) => e.message === "e2e/llms-route.spec.ts visits /llms-content/guide, served by src/app/llms-content/[file]/route.ts"));
+  });
+
+  it("does not require reader evidence for an app-owned static LLM document (#389)", () => {
+    const publicDocument = "www/apps/book/public/llms.txt";
+    const staticSources: Record<string, string> = {
+      [publicDocument]: "# Product documentation\n",
+      "e2e/unrelated.spec.ts": "import { test } from '@playwright/test'; test('unrelated', async ({ page }) => { await page.goto('/elsewhere'); });",
+    };
+    const staticGraph = makeGraph(["e2e/unrelated.spec.ts"], []);
+    const staticProfile = makeProfile({ next: true, tests: ["e2e/**/*.spec.ts"] });
+    const staticOptions = {
+      readRepositoryFile: (path: string) => staticSources[path],
+      repositoryFiles: new Set(Object.keys(staticSources)),
+    };
+    const delta = makeDelta("base", "head", [{ path: publicDocument, changeType: "modified" }], {}, { modified: 1 });
+    const result = analyzer.analyze(delta, makeDependencyGraphResult(staticGraph), staticProfile, staticOptions);
+    assert.strictEqual(result.fallbackRequired, false, result.fallbackReasons.join("; "));
+    assert.deepStrictEqual(selected(result), []);
   });
 
   it("selects specs visiting a route that dynamically reads a changed OpenAPI document (#383)", () => {

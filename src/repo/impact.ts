@@ -30,6 +30,18 @@ const JS_TS_CODE = /\.[cm]?[jt]sx?$/;
 /** `karma.conf.js`, `ava.config.mjs`, `.c8rc.js`, `.mocharc.cjs`: names a tool looks for, not a module. */
 const TOOL_LOADED_NAME = /(?:\.(?:config|conf)\.[cm]?[jt]sx?|^\.[^/]*rc\.[cm]?[jt]s)$/;
 function isAssetFilePath(filePath: string): boolean { return ASSET_EXTENSIONS.has(extname(filePath).toLowerCase()); }
+/**
+ * `apps/<app>/public/llms.txt` is a conventional static LLM documentation endpoint, not an
+ * application input. A test or source reader still selects normally; only an unreferenced document
+ * may be outside the suite. Keep this deliberately narrower than every `public/` asset: images and
+ * generic static files can affect visual or route tests without being named (#389, Medusa).
+ */
+function isAppPublicLlmDocument(filePath: string): boolean {
+  const parts = filePath.split("/");
+  const publicIndex = parts.lastIndexOf("public");
+  return publicIndex >= 2 && parts[publicIndex - 2] === "apps" && parts[publicIndex - 1] !== undefined
+    && publicIndex === parts.length - 2 && parts[publicIndex + 1] === "llms.txt";
+}
 function isGoReaderFile(filePath: string): boolean { return filePath.endsWith(".go"); }
 /**
  * Reads a go reader's references without its import clauses: an import names the package, not any
@@ -1491,7 +1503,8 @@ export class ImpactAnalyzer {
       // src/spawn/__fixtures__/copilotAcp/handshake.json beside the spawn tests).
       if (this.claimFixture(changedPath, graph, affectedTests, evidence)) return;
       const subject = toolConfigurationSubject(changedPath);
-      if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence)
+      if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence,
+        { allowNoReaders: isAppPublicLlmDocument(changedPath) })
         && subject === undefined) return;
       if (covered) return;
       // `.mocharc.json` is an asset by extension; it is still a runner configuration, so it keeps the

@@ -1678,12 +1678,21 @@ export async function buildDependencyGraph(
 
       // A workspace package's build output is not its source (2026-11-09, Sentry: `@sentry/server-utils`
       // resolves to nothing before a build and to build/types/index.d.ts after one). Map the import to the
-      // package's source file, or leave it external so the workspace guard falls back.
+      // package's source file, or keep the missing edge on its importer so only a delta that reaches that
+      // importer falls back (#389).
       const workspaceImport = !scope && specifierCategory === "package" && workspaceSources.size && inWorkspace(importerRel)
         ? workspaceSources.packageFor(resolvableSpecifier)
         : undefined;
       if (workspaceImport) {
         const { pkg, subpath } = workspaceImport;
+        // An explicit `exports: { "./internal/*": null }` is a deliberately unavailable
+        // module, not an unmappable package interface. Keep its uncertainty on this importer;
+        // otherwise one stale/internal import makes every change to the package fall back (#389).
+        if (workspaceSources.blocksSubpath(pkg, subpath)) {
+          recordUnresolved(importerRel, ref, "workspace package export explicitly blocks this subpath");
+          recordReference("unresolved", importerRel, ref);
+          continue;
+        }
         const resolvedFile = resolution.resolvedModule?.resolvedFileName;
         // Through real paths: a workspace link, or a repository path spelled differently (a Windows 8.3
         // short name), must still land inside the package.
@@ -1703,7 +1712,8 @@ export async function buildDependencyGraph(
             addEdge(importerRel, source, ref.kind, ref);
             recordReference("internal-source", importerRel, ref);
           } else {
-            recordReference("external-package", importerRel, ref);
+            recordUnresolved(importerRel, ref, `workspace package ${pkg.name} import could not be mapped to source`);
+            recordReference("unresolved", importerRel, ref);
           }
           continue;
         }
@@ -1874,7 +1884,6 @@ export async function buildDependencyGraph(
     if (!pathLiteralOnly.has(ref.importer) || ref.resolution !== "external-package" || !workspaceSources.packageFor(stripImportQuery(ref.specifier))) continue;
     unresolved.push({ importer: ref.importer, specifier: ref.specifier, reason: "workspace import not mapped to source, in a file only path strings name", dynamic: ref.dynamic, typeOnly: ref.kind === "type-import" });
   }
-  scopedAdapterBlockers.push(...uninstalledWorkspaceBlockers(repoPath, workspaceRefs.filter((ref) => !pathLiteralOnly.has(ref.importer)), workspaceRoots));
   profile.adapterBlockers = [...adapterBlockers];
   markPhase("importExtractionAndResolution");
 
@@ -2476,37 +2485,6 @@ function scopeAdapterBlockers(adapterBlockers: string[], scopes: Map<string, Set
   }
   for (let i = adapterBlockers.length - 1; i >= 0; i--) if (scoped.has(adapterBlockers[i]!)) adapterBlockers.splice(i, 1);
   return [...scoped].map(([reason, directories]) => ({ reason, directories: [...directories].sort() }));
-}
-
-/** A declared workspace package imported by name from a workspace member whose import could not be mapped
- * to the package's source files hides every edge into that package (2026-11-08: in an uninstalled Sentry
- * checkout, 18 packages import `@sentry/server-utils`, and none of those edges existed). A change reaching
- * the package then falls back instead of skipping its dependents. Imports from outside the workspace get
- * the package from elsewhere (a registry or a tarball) and are left out by the caller. */
-function uninstalledWorkspaceBlockers(repoPath: string, references: ResolutionReference[], workspaceRoots: ReadonlySet<string>): ScopedAdapterBlocker[] {
-  const external = references.filter((ref) => ref.resolution === "external-package");
-  if (!external.length) return [];
-  const packages = new Map<string, string>();
-  for (const root of workspaceRoots) {
-    try {
-      const name = JSON.parse(readFileSync(join(repoPath, root, "package.json"), "utf8"))?.name;
-      if (typeof name === "string" && name) packages.set(name, root);
-    } catch { /* an unreadable manifest names no package */ }
-  }
-  if (!packages.size) return [];
-  const importers = new Map<string, Set<string>>();
-  for (const ref of external) {
-    const parts = ref.specifier.split("/");
-    const name = ref.specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
-    if (!packages.has(name)) continue;
-    let set = importers.get(name);
-    if (!set) importers.set(name, set = new Set());
-    set.add(ref.importer);
-  }
-  return [...importers].sort(([a], [b]) => a.localeCompare(b)).map(([name, files]) => ({
-    reason: `Workspace package ${name} is imported by ${files.size} file${files.size === 1 ? "" : "s"} but DiffCI cannot map the import to the package's source files; point the package's types entry at a tsconfig outDir or declarationDir with a rootDir, or at source`,
-    directories: [packages.get(name)!],
-  }));
 }
 
 /** Why the graph's own confidence is below COMPLETE, in counts only (no paths), so a report can say why a

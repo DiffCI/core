@@ -308,24 +308,29 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("falls back when a changed workspace package is imported by name but not installed", async () => {
+  it("confines an unmapped workspace import to its importer", async () => {
     const root = sdkRepo({ consumer: true });
     try {
       const { graph, impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
-      const reason = "Workspace package @sdk/utils is imported by 1 file but DiffCI cannot map the import to the package's source files; point the package's types entry at a tsconfig outDir or declarationDir with a rootDir, or at source";
-      assert.ok((graph.scopedAdapterBlockers ?? []).some((b) => b.reason === reason && b.directories.join() === "packages/utils"), JSON.stringify(graph.scopedAdapterBlockers));
-      assert.ok(impact.fallbackReasons.includes(reason), JSON.stringify(impact.fallbackReasons));
-      assert.equal(plan.mode, "FULL");
+      assert.ok(graph.unresolved.some((entry) => entry.importer === "packages/node/src/index.ts" && /workspace package @sdk\/utils import could not be mapped/.test(entry.reason)), JSON.stringify(graph.unresolved));
+      assert.ok(!(graph.scopedAdapterBlockers ?? []).some((entry) => entry.reason.startsWith("Workspace package @sdk/utils")), JSON.stringify(graph.scopedAdapterBlockers));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+      assert.ok(plan.selectedTests.includes("packages/utils/test/bedrock.test.ts"), JSON.stringify(plan.selectedTests));
+      const reached = await planFor(root, "packages/node/src/index.ts");
+      assert.equal(reached.plan.mode, "FULL");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("still narrows a change the uninstalled workspace import cannot reach", async () => {
+  it("still narrows a change the unmapped workspace import cannot reach", async () => {
     const root = sdkRepo({ consumer: true });
     try {
-      const { impact, plan } = await planFor(root, "packages/node/src/index.ts");
+      write(root, "packages/node/src/unrelated.ts", "export const unrelated = true;\n");
+      write(root, "packages/node/test/unrelated.test.ts", "import { it } from 'vitest'; import { unrelated } from '../src/unrelated'; it('works', () => { unrelated; });\n");
+      const { impact, plan } = await planFor(root, "packages/node/src/unrelated.ts");
       assert.deepEqual(impact.fallbackReasons, []);
       assert.equal(plan.mode, "SELECTIVE");
-      assert.deepEqual(plan.selectedTests, ["packages/node/test/index.test.ts"]);
+      assert.deepEqual(plan.selectedTests, ["packages/node/test/unrelated.test.ts"]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -414,6 +419,159 @@ describe("framework blockers confined to nested package directories", () => {
 
       const { graph, impact, plan } = await planFor(root, "packages/utils/implementation/bedrock.ts");
       assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/implementation/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("maps literal tsup, tsdown, Vite and Rollup entry declarations to differently named artifacts", () => {
+    const cases = [
+      ["tsup.config.ts", "import { defineConfig } from 'tsup'; export default defineConfig({ entry: { app: 'src/runtime/bootstrap.ts' } });"],
+      ["tsup.config.cjs", "const { defineConfig } = require('tsup'); module.exports = defineConfig({ entry: { app: 'src/runtime/bootstrap.ts' } });"],
+      ["tsdown.config.ts", "import { defineConfig } from 'tsdown'; export default defineConfig({ entry: { app: 'src/runtime/bootstrap.ts' } });"],
+      ["vite.config.ts", "import { defineConfig } from 'vite'; export default defineConfig({ build: { lib: { entry: { app: 'src/runtime/bootstrap.ts' } } } });"],
+      ["rollup.config.ts", "export default { input: { app: 'src/runtime/bootstrap.ts' } };"],
+    ];
+    for (const [config, contents] of cases) {
+      const root = sdkRepo();
+      try {
+        write(root, "packages/utils/package.json", JSON.stringify({ name: "@sdk/utils", version: "1.0.0", exports: { ".": "./dist/app.mjs" } }));
+        write(root, `packages/utils/${config}`, contents);
+        write(root, "packages/utils/src/runtime/bootstrap.ts", "export const bootstrap = true;\n");
+        const sources = new WorkspaceSources(root, ["packages/utils"]);
+        const pkg = sources.packageFor("@sdk/utils");
+        assert.ok(pkg);
+        assert.equal(sources.sourceForSubpath(pkg.pkg, "."), "packages/utils/src/runtime/bootstrap.ts", config);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
+  });
+
+  it("does not trust a local defineConfig wrapper to name a bundler entry", () => {
+    const root = sdkRepo();
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({ name: "@sdk/utils", version: "1.0.0", exports: { ".": "./dist/app.mjs" } }));
+      write(root, "packages/utils/tsdown.config.ts", "const defineConfig = (config: object) => ({ ...config, entry: { app: 'src/rewritten.ts' } }); export default defineConfig({ entry: { app: 'src/runtime/bootstrap.ts' } });");
+      write(root, "packages/utils/src/runtime/bootstrap.ts", "export const bootstrap = true;\n");
+      const sources = new WorkspaceSources(root, ["packages/utils"]);
+      const pkg = sources.packageFor("@sdk/utils");
+      assert.ok(pkg);
+      assert.equal(sources.sourceForSubpath(pkg.pkg, "."), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not treat another bundler's root option as an entry", () => {
+    const cases = [
+      ["vite.config.ts", "export default { input: { app: 'src/runtime/bootstrap.ts' } };"],
+      ["rollup.config.ts", "export default { entry: { app: 'src/runtime/bootstrap.ts' } };"],
+    ];
+    for (const [config, contents] of cases) {
+      const root = sdkRepo();
+      try {
+        write(root, "packages/utils/package.json", JSON.stringify({ name: "@sdk/utils", version: "1.0.0", exports: { ".": "./dist/app.mjs" } }));
+        write(root, `packages/utils/${config}`, contents);
+        write(root, "packages/utils/src/runtime/bootstrap.ts", "export const bootstrap = true;\n");
+        const sources = new WorkspaceSources(root, ["packages/utils"]);
+        const pkg = sources.packageFor("@sdk/utils");
+        assert.ok(pkg);
+        assert.equal(sources.sourceForSubpath(pkg.pkg, "."), undefined, config);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
+  });
+
+  it("maps conventional root and dist artifact names to existing source entries", () => {
+    const root = sdkRepo();
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0", main: "./index.cjs",
+        exports: { ".": "./index.cjs", "./app": "./dist/app.mjs" },
+      }));
+      write(root, "packages/utils/src/index.ts", "export const index = true;\n");
+      write(root, "packages/utils/src/app.ts", "export const app = true;\n");
+      const sources = new WorkspaceSources(root, ["packages/utils"]);
+      const pkg = sources.packageFor("@sdk/utils");
+      assert.ok(pkg);
+      assert.equal(sources.sourceForSubpath(pkg.pkg, "."), "packages/utils/src/index.ts");
+      assert.equal(sources.sourceForSubpath(pkg.pkg, "./app"), "packages/utils/src/app.ts");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("derives an unconfigured bundler source root from the package's files", () => {
+    const root = sdkRepo();
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0", exports: { ".": "./dist/index.js" },
+      }));
+      write(root, "packages/utils/implementation/index.ts", "export const index = true;\n");
+      write(root, "packages/utils/test/index.ts", "export const fixture = true;\n");
+      const sources = new WorkspaceSources(root, ["packages/utils"]);
+      const pkg = sources.packageFor("@sdk/utils");
+      assert.ok(pkg);
+      assert.equal(sources.sourceForSubpath(pkg.pkg, "."), "packages/utils/implementation/index.ts");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not infer a test root as an unconfigured package source", () => {
+    const root = sdkRepo();
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0", exports: { ".": "./dist/index.js" },
+      }));
+      write(root, "packages/utils/test/index.ts", "export const fixture = true;\n");
+      const sources = new WorkspaceSources(root, ["packages/utils"]);
+      const pkg = sources.packageFor("@sdk/utils");
+      assert.ok(pkg);
+      assert.equal(sources.sourceForSubpath(pkg.pkg, "."), undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("follows wildcard source exports and confines an explicitly blocked subpath to its importer", async () => {
+    const root = sdkRepo({ consumer: true });
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({
+        name: "@sdk/utils", version: "1.0.0",
+        exports: { ".": "./src/index.ts", "./*": "./src/*.ts", "./internal/*": null },
+        scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" },
+      }));
+      write(root, "packages/utils/src/Effect.ts", "export const effect = () => 'effect';\n");
+      write(root, "packages/node/src/index.ts", "import { effect } from '@sdk/utils/Effect'; export const init = () => effect();\n");
+      write(root, "packages/node/src/blocked.ts", "import { hidden } from '@sdk/utils/internal/errors'; export const blocked = hidden;\n");
+      const { graph, impact, plan } = await planFor(root, "packages/utils/src/Effect.ts");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/src/Effect.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.ok(graph.unresolved.some((entry) => entry.importer === "packages/node/src/blocked.ts" && /explicitly blocks/.test(entry.reason)), JSON.stringify(graph.unresolved));
+      assert.ok(!(graph.scopedAdapterBlockers ?? []).some((entry) => entry.reason.startsWith("Workspace package @sdk/utils")), JSON.stringify(graph.scopedAdapterBlockers));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("honors suffix specificity for overlapping wildcard exports in either declaration order", () => {
+    const exportOrders = [
+      { "./internal/*": "./src/internal/*.js", "./internal/*.secret": null },
+      { "./internal/*.secret": null, "./internal/*": "./src/internal/*.js" },
+    ];
+    for (const exports of exportOrders) {
+      const root = sdkRepo();
+      try {
+        write(root, "packages/utils/package.json", JSON.stringify({ name: "@sdk/utils", version: "1.0.0", exports }));
+        write(root, "packages/utils/src/internal/value.secret.js", "export const secret = true;\n");
+        const sources = new WorkspaceSources(root, ["packages/utils"]);
+        const pkg = sources.packageFor("@sdk/utils");
+        assert.ok(pkg);
+        assert.equal(sources.blocksSubpath(pkg.pkg, "./internal/value.secret"), true);
+        assert.equal(sources.sourceForSubpath(pkg.pkg, "./internal/value.secret"), undefined);
+        assert.equal(sources.names(pkg.pkg, "./internal/value.secret"), false);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
+  });
+
+  it("maps deep source subpaths when a package has no exports field", async () => {
+    const root = sdkRepo({ consumer: true });
+    try {
+      write(root, "packages/utils/package.json", JSON.stringify({ name: "@sdk/utils", version: "1.0.0", main: "index.js" }));
+      write(root, "packages/utils/lib/utils.js", "export const utility = true;\n");
+      write(root, "packages/node/src/index.ts", "import { utility } from '@sdk/utils/lib/utils.js'; export const init = () => utility;\n");
+      const { graph, impact, plan } = await planFor(root, "packages/utils/lib/utils.js");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/lib/utils.js"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
       assert.deepEqual(impact.fallbackReasons, []);
       assert.ok(plan.selectedTests.includes("packages/node/test/index.test.ts"), JSON.stringify(plan.selectedTests));
     } finally { rmSync(root, { recursive: true, force: true }); }
@@ -587,13 +745,17 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("still falls back for a runtime import of a workspace subpath it cannot map", async () => {
+  it("confines a runtime workspace subpath it cannot map to its importer", async () => {
     const root = sdkRepo({ consumer: true });
     try {
       buildOutputManifest(root, "flat");
       write(root, "packages/node/src/missing.ts", "import { x } from '@sdk/utils/missing';\nexport const m = x;\n");
-      const { impact } = await planFor(root, "packages/utils/src/bedrock.ts");
-      assert.ok(impact.fallbackReasons.some((reason) => reason.startsWith("Workspace package @sdk/utils is imported by 1 file")), JSON.stringify(impact.fallbackReasons));
+      const unrelated = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(unrelated.graph.unresolved.some((entry) => entry.importer === "packages/node/src/missing.ts" && /workspace package @sdk\/utils import could not be mapped/.test(entry.reason)), JSON.stringify(unrelated.graph.unresolved));
+      assert.deepEqual(unrelated.impact.fallbackReasons, []);
+      assert.equal(unrelated.plan.mode, "SELECTIVE");
+      const reached = await planFor(root, "packages/node/src/missing.ts");
+      assert.equal(reached.plan.mode, "FULL");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -618,14 +780,15 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("falls back when the types entry has no tsconfig mapping back to source", async () => {
+  it("maps a root types entry through an existing declared source index when no compiler output mapping exists", async () => {
     const root = sdkRepo({ consumer: true });
     try {
       buildOutputManifest(root, "flat");
       write(root, "packages/utils/tsconfig.types.json", JSON.stringify({ extends: "./tsconfig.json", compilerOptions: { declaration: true, emitDeclarationOnly: true, outDir: "build/types" } }));
-      const { impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
-      assert.ok(impact.fallbackReasons.some((reason) => reason.startsWith("Workspace package @sdk/utils is imported by 1 file but DiffCI cannot map")), JSON.stringify(impact.fallbackReasons));
-      assert.equal(plan.mode, "FULL");
+      const { graph, impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(graph.graph.dependenciesOf("packages/node/src/index.ts").includes("packages/utils/src/index.ts"), JSON.stringify(graph.graph.dependenciesOf("packages/node/src/index.ts")));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

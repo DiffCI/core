@@ -15,8 +15,10 @@
  * (or `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`) when that file exists. A package that explicitly emits to its
  * conventional `dist/` directory may also map an otherwise-unmappable `dist/x` entry when exactly one declared
  * source root produces that path (Vite and other bundlers do not always expose their source root through an
- * emitting tsconfig). An entry that is itself a TypeScript source file is used as is. Anything else is unmapped,
- * and the caller must fall back rather than guess.
+ * emitting tsconfig). Literal entry declarations in a package-local bundler config, and a conventional existing
+ * source-file fallback that no declared source set contradicts, cover common bundler-only packages. An entry that is
+ * itself a TypeScript source file is used as is. Anything else is unmapped, and the caller must fall back rather
+ * than guess.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -42,12 +44,199 @@ interface DeclaredSourceDirectory {
   files: readonly string[];
 }
 
+/** A literal source entry declared by a package-local bundler configuration. `output` is the
+ * object key used by tsup/tsdown/Vite/Rollup when the configuration gives one. */
+interface BundlerEntry {
+  source: string;
+  output?: string;
+}
+
+type BundlerKind = "vite" | "tsup" | "tsdown" | "rollup";
+
 const DECLARATION = /\.d\.([mc]?)ts$/;
 const SOURCE = /\.([mc]?tsx?|[mc]?jsx?)$/;
 const EMITTED = /\.([mc]?)jsx?$/;
+/** Build output directories are never inferred to be workspace source roots. */
+const CONVENTIONAL_OUTPUT_DIRECTORIES = new Set(["dist", "build", "out"]);
+/** Test roots are never inferred as a package's public source; an explicit tsconfig root still wins. */
+const CONVENTIONAL_TEST_DIRECTORIES = new Set(["test", "tests", "__tests__"]);
 
 function toPosix(path: string): string {
   return path.replace(/\\/g, "/");
+}
+
+/** Remove a source extension without treating a directory named `src` as an entry. */
+function sourceStem(path: string): string {
+  return path.replace(SOURCE, "");
+}
+
+/** An emitted JavaScript/declaration path's stem. Bundlers sometimes append `.cjs.js`, so peel
+ * two JavaScript suffixes at most; source files never go through this helper. */
+function emittedStem(path: string): string | undefined {
+  const declaration = DECLARATION.exec(path);
+  if (declaration) return path.slice(0, -declaration[0].length);
+  let stem = path;
+  let removed = false;
+  for (let count = 0; count < 2; count += 1) {
+    const suffix = EMITTED.exec(stem);
+    if (!suffix) break;
+    stem = stem.slice(0, -suffix[0].length);
+    removed = true;
+  }
+  return removed ? stem : undefined;
+}
+
+function propertyName(name: ts.PropertyName): string | undefined {
+  return ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name) ? name.text : undefined;
+}
+
+interface BundlerConfigHelpers {
+  named: ReadonlySet<string>;
+  namespaces: ReadonlySet<string>;
+}
+
+const BUNDLER_CONFIG_PACKAGES = new Set(["vite", "tsup", "tsdown", "rollup"]);
+
+function knownBundlerRequire(expression: ts.Expression | undefined): boolean {
+  if (expression === undefined || !ts.isCallExpression(expression) || !ts.isIdentifier(expression.expression)
+    || expression.expression.text !== "require" || expression.arguments.length !== 1) return false;
+  const packageName = literalText(expression.arguments[0]!);
+  return packageName !== undefined && BUNDLER_CONFIG_PACKAGES.has(packageName);
+}
+
+/** Only helpers imported from the bundlers themselves may unwrap a config call. */
+function bundlerConfigHelpers(file: ts.SourceFile): BundlerConfigHelpers {
+  const named = new Set<string>();
+  const namespaces = new Set<string>();
+  for (const statement of file.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)
+      || !BUNDLER_CONFIG_PACKAGES.has(statement.moduleSpecifier.text)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings) continue;
+    if (ts.isNamespaceImport(bindings)) {
+      namespaces.add(bindings.name.text);
+      continue;
+    }
+    for (const element of bindings.elements) {
+      const imported = element.propertyName?.text ?? element.name.text;
+      if (imported === "defineConfig" || imported === "defineBuildConfig") named.add(element.name.text);
+    }
+  }
+  for (const statement of file.statements) {
+    if (!ts.isVariableStatement(statement) || (statement.declarationList.flags & ts.NodeFlags.Const) === 0) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!knownBundlerRequire(declaration.initializer)) continue;
+      if (ts.isIdentifier(declaration.name)) {
+        namespaces.add(declaration.name.text);
+        continue;
+      }
+      if (!ts.isObjectBindingPattern(declaration.name)) continue;
+      for (const element of declaration.name.elements) {
+        const imported = element.propertyName ? propertyName(element.propertyName) : ts.isIdentifier(element.name) ? element.name.text : undefined;
+        if ((imported === "defineConfig" || imported === "defineBuildConfig") && ts.isIdentifier(element.name)) named.add(element.name.text);
+      }
+    }
+  }
+  return { named, namespaces };
+}
+
+function isBundlerConfigCall(expression: ts.LeftHandSideExpression, helpers: BundlerConfigHelpers): boolean {
+  if (ts.isIdentifier(expression)) return helpers.named.has(expression.text);
+  return ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
+    && helpers.namespaces.has(expression.expression.text)
+    && (expression.name.text === "defineConfig" || expression.name.text === "defineBuildConfig");
+}
+
+/** Strip syntax wrappers and a known imported `defineConfig`-style call without evaluating JavaScript. */
+function configObject(expression: ts.Expression, helpers: BundlerConfigHelpers): ts.ObjectLiteralExpression | undefined {
+  let value = expression;
+  while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isTypeAssertionExpression(value)
+    || ("isSatisfiesExpression" in ts && ts.isSatisfiesExpression(value))) {
+    value = ts.isParenthesizedExpression(value) ? value.expression
+      : ts.isAsExpression(value) || ts.isTypeAssertionExpression(value) ? value.expression
+        : (value as ts.SatisfiesExpression).expression;
+  }
+  if (ts.isObjectLiteralExpression(value)) return value;
+  if (!ts.isCallExpression(value) || value.arguments.length !== 1) return undefined;
+  if (!isBundlerConfigCall(value.expression, helpers)) return undefined;
+  return configObject(value.arguments[0]!, helpers);
+}
+
+function namedProperty(object: ts.ObjectLiteralExpression, name: string): ts.Expression | undefined {
+  const property = object.properties.find((member): member is ts.PropertyAssignment => ts.isPropertyAssignment(member) && propertyName(member.name) === name);
+  return property?.initializer;
+}
+
+function literalText(expression: ts.Expression): string | undefined {
+  return ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression) ? expression.text : undefined;
+}
+
+function safeEntryPath(path: string): string | undefined {
+  const normalized = posix.normalize(path.replace(/\\/g, "/").replace(/^\.\//, ""));
+  return normalized && normalized !== "." && !normalized.startsWith("../") && !normalized.startsWith("/")
+    && !/^[A-Za-z]:/.test(normalized) && !/[?*${}]/.test(normalized) ? normalized : undefined;
+}
+
+/** Literal string, string array, or named entry object. Any computed/spread form is deliberately ignored. */
+function literalEntryValues(expression: ts.Expression): BundlerEntry[] {
+  const one = literalText(expression);
+  if (one !== undefined) {
+    const source = safeEntryPath(one);
+    return source ? [{ source }] : [];
+  }
+  if (ts.isArrayLiteralExpression(expression)) {
+    const values = expression.elements.flatMap((element) => ts.isExpression(element) ? literalEntryValues(element) : []);
+    return values.length === expression.elements.length ? values : [];
+  }
+  if (!ts.isObjectLiteralExpression(expression)) return [];
+  const values: BundlerEntry[] = [];
+  for (const member of expression.properties) {
+    if (!ts.isPropertyAssignment(member)) return [];
+    const output = propertyName(member.name);
+    const sourceText = literalText(member.initializer);
+    const source = sourceText === undefined ? undefined : safeEntryPath(sourceText);
+    if (!output || !source) return [];
+    values.push({ source, output });
+  }
+  return values;
+}
+
+/** ESM's `export default` and CommonJS's `module.exports` are the only config exports we evaluate. */
+function bundledConfigExpression(file: ts.SourceFile): ts.Expression | undefined {
+  const esm = file.statements.find((statement): statement is ts.ExportAssignment => ts.isExportAssignment(statement) && !statement.isExportEquals);
+  if (esm) return esm.expression;
+  for (const statement of file.statements) {
+    if (!ts.isExpressionStatement(statement) || !ts.isBinaryExpression(statement.expression)
+      || statement.expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) continue;
+    const left = statement.expression.left;
+    if (ts.isPropertyAccessExpression(left) && ts.isIdentifier(left.expression) && left.expression.text === "module" && left.name.text === "exports") {
+      return statement.expression.right;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Read only the literal entry forms documented by Vite, tsup/tsdown, and Rollup. This is not a
+ * bundler evaluator: a function, spread, identifier, or computed entry returns no mapping.
+ */
+function literalBundlerEntries(source: string, bundler: BundlerKind): BundlerEntry[] {
+  const file = ts.createSourceFile("bundler.config.ts", source, ts.ScriptTarget.Latest, true);
+  const helpers = bundlerConfigHelpers(file);
+  const expression = bundledConfigExpression(file);
+  const root = expression ? configObject(expression, helpers) : undefined;
+  if (!root) return [];
+  // These option names are not interchangeable. For example Vite's root `input` is not its library
+  // entry point, and Rollup's root `entry` may be an arbitrary plugin option (#389).
+  const direct = bundler === "tsup" || bundler === "tsdown"
+    ? namedProperty(root, "entry")
+    : bundler === "rollup" ? namedProperty(root, "input") : undefined;
+  const build = namedProperty(root, "build");
+  const buildObject = build ? configObject(build, helpers) : undefined;
+  const lib = buildObject ? namedProperty(buildObject, "lib") : undefined;
+  const libObject = lib ? configObject(lib, helpers) : undefined;
+  const viteEntry = libObject ? namedProperty(libObject, "entry") : undefined;
+  return [...(direct ? literalEntryValues(direct) : []), ...(bundler === "vite" && viteEntry ? literalEntryValues(viteEntry) : [])];
 }
 
 export class WorkspaceSources {
@@ -55,6 +244,7 @@ export class WorkspaceSources {
   private readonly manifests = new Map<string, Record<string, unknown> | undefined>();
   private readonly outputs = new Map<string, OutputDirectories[]>();
   private readonly sourceDirectories = new Map<string, DeclaredSourceDirectory[]>();
+  private readonly bundlerEntriesByRoot = new Map<string, BundlerEntry[]>();
 
   constructor(private readonly repoPath: string, workspaceRoots: Iterable<string>) {
     for (const root of workspaceRoots) {
@@ -92,6 +282,9 @@ export class WorkspaceSources {
   sourceForSubpath(pkg: WorkspacePackage, subpath: string): string | undefined {
     const manifest = this.manifest(pkg.root);
     if (!manifest) return undefined;
+    // A null export is an intentional denial, not an invitation to probe the package filesystem.
+    // In particular Effect uses `./internal/*: null` beside `./*: ./src/*.ts`.
+    if (this.blocksSubpath(pkg, subpath)) return undefined;
     const entry = entryTarget(manifest, subpath);
     if (entry === undefined && subpath !== ".") {
       // A deep import of a file path the manifest does not export, such as Sentry's
@@ -107,7 +300,15 @@ export class WorkspaceSources {
     if (!entry || entry.startsWith("/") || /^[A-Za-z]:/.test(entry)) return undefined;
     const target = posix.normalize(posix.join(pkg.root, entry));
     if (target !== pkg.root && !target.startsWith(`${pkg.root}/`)) return undefined;
-    return this.toSource(pkg, target);
+    return this.toSource(pkg, target) ?? this.bundledSource(pkg, subpath, target);
+  }
+
+  /** Whether package exports expressly blocks this subpath. A blocked import is unresolved at its
+   * importer, rather than becoming an unmapped edge for every importer of the package. */
+  blocksSubpath(pkg: WorkspacePackage, subpath: string): boolean {
+    const manifest = this.manifest(pkg.root);
+    if (!manifest || manifest.exports === undefined) return false;
+    return exportNode(manifest.exports, subpath)?.entry === null;
   }
 
   /** Repository-relative non-code file (a stylesheet, JSON, an image) an `exports` entry names for `subpath`,
@@ -129,6 +330,7 @@ export class WorkspaceSources {
   names(pkg: WorkspacePackage, subpath: string): boolean {
     const manifest = this.manifest(pkg.root);
     if (!manifest) return true;
+    if (this.blocksSubpath(pkg, subpath)) return false;
     if (manifest.exports === undefined ? subpath === "." : exportNode(manifest.exports, subpath)) return true;
     if (subpath === ".") return true;
     const file = posix.normalize(posix.join(pkg.root, subpath));
@@ -208,6 +410,109 @@ export class WorkspaceSources {
       }
     }
     return candidates.size === 1 ? [...candidates][0] : undefined;
+  }
+
+  /**
+   * Bundlers commonly publish a path that `tsc` never emits: `main: index.cjs`, Vite's
+   * `dist/app.mjs`, or a tsup/tsdown named entry. Use only literal package-local config entries
+   * and conventional source names; every candidate must be an existing source file and ties stay
+   * unmapped. This intentionally supplements, never replaces, the exact tsconfig mapping above.
+   */
+  private bundledSource(pkg: WorkspacePackage, subpath: string, targetRel: string): string | undefined {
+    const candidates = new Set<string>();
+    const stem = emittedStem(targetRel);
+    if (stem) {
+      const dist = `${pkg.root}/dist/`;
+      if (stem.startsWith(dist)) {
+        const outputRelative = stem.slice(dist.length);
+        // The artifact's relative path is meaningful, but the source directory name is not: use
+        // the package's declared inputs, or its actual directories when it declares none. This
+        // maps both `dist/x` and `dist/<source-root>/x` without assuming a particular layout.
+        for (const source of this.conventionalSourcesAtStem(pkg, outputRelative, dist)) candidates.add(source);
+      }
+      const outputName = posix.basename(stem);
+      const entries = this.bundlerEntries(pkg);
+      const matching = entries.filter((entry) => entry.output === outputName || posix.basename(sourceStem(entry.source)) === outputName);
+      for (const entry of matching) candidates.add(entry.source);
+      // A bundler with one literal entry proves its root export even if it writes `index.cjs` at
+      // package root rather than under its configured outDir (inngest-js and Backstage).
+      if (subpath === "." && candidates.size === 0 && entries.length === 1) candidates.add(entries[0]!.source);
+    }
+    // A package-root artifact can likewise be backed by an existing source-root index, even when
+    // a bundler renames it or the declaration output has a different directory structure.
+    if (subpath === "." && candidates.size === 0) {
+      const targetRelative = posix.relative(pkg.root, targetRel);
+      const outputDirectory = targetRelative.includes("/") ? posix.join(pkg.root, targetRelative.split("/")[0]!) : undefined;
+      for (const source of this.conventionalSourcesAtStem(pkg, "index", outputDirectory)) candidates.add(source);
+    }
+    return candidates.size === 1 ? [...candidates][0] : undefined;
+  }
+
+  /** Existing sources at a package-relative stem, with roots discovered from the package itself rather than assumed. */
+  private conventionalSourcesAtStem(pkg: WorkspacePackage, stem: string, outputDirectory?: string): string[] {
+    this.outputDirectories(pkg);
+    const roots = new Set<string>([""]);
+    for (const { root } of this.sourceDirectories.get(pkg.root) ?? []) {
+      const relative = posix.relative(pkg.root, root);
+      if (relative && !relative.startsWith("../") && !relative.startsWith("/")) roots.add(relative);
+    }
+    try {
+      for (const entry of readdirSync(join(this.repoPath, pkg.root), { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name !== "node_modules" && !CONVENTIONAL_TEST_DIRECTORIES.has(entry.name.toLowerCase())) roots.add(entry.name);
+      }
+    } catch { /* an unreadable package contributes no discovered source roots */ }
+
+    const ignored = new Set(CONVENTIONAL_OUTPUT_DIRECTORIES);
+    if (outputDirectory !== undefined) ignored.add(posix.relative(pkg.root, outputDirectory).replace(/\/$/, ""));
+    const sources = new Set<string>();
+    for (const root of roots) {
+      if (ignored.has(root)) continue;
+      const candidateStem = root ? posix.join(root, stem) : stem;
+      for (const source of this.sourcesAtStem(pkg, candidateStem)) {
+        if (this.isDeclaredSourceOrUnconstrained(pkg, source)) sources.add(source);
+      }
+    }
+    return [...sources];
+  }
+
+  /** A conventional layout fallback cannot override tsconfig input evidence that excludes the source. */
+  private isDeclaredSourceOrUnconstrained(pkg: WorkspacePackage, source: string): boolean {
+    // `bundledSource` follows `toSource`, but keep this helper self-contained if that ordering changes.
+    this.outputDirectories(pkg);
+    const directories = this.sourceDirectories.get(pkg.root) ?? [];
+    return directories.length === 0 || directories.some(({ files }) => files.includes(source));
+  }
+
+  /** Existing source files at a package-relative stem, preserving extensions rather than guessing one. */
+  private sourcesAtStem(pkg: WorkspacePackage, stem: string): string[] {
+    const normalized = posix.normalize(stem).replace(/^\.\//, "");
+    if (!normalized || normalized === "." || normalized.startsWith("../") || normalized.startsWith("/")) return [];
+    const base = posix.join(pkg.root, sourceStem(normalized));
+    if (!base.startsWith(`${pkg.root}/`)) return [];
+    return [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+      .map((extension) => `${base}${extension}`)
+      .filter((candidate) => existsSync(join(this.repoPath, candidate)));
+  }
+
+  /** Literal entries in package-local Vite, tsup, tsdown, and Rollup configs. */
+  private bundlerEntries(pkg: WorkspacePackage): BundlerEntry[] {
+    const cached = this.bundlerEntriesByRoot.get(pkg.root);
+    if (cached) return cached;
+    const entries: BundlerEntry[] = [];
+    try {
+      for (const name of readdirSync(join(this.repoPath, pkg.root)).filter((name) => /^(vite|tsup|tsdown|rollup)\.config\.[cm]?[jt]sx?$/.test(name)).sort()) {
+        let source: string;
+        try { source = readFileSync(join(this.repoPath, pkg.root, name), "utf8"); } catch { continue; }
+        const bundler = /^(vite|tsup|tsdown|rollup)\./.exec(name)?.[1] as BundlerKind | undefined;
+        if (!bundler) continue;
+        for (const entry of literalBundlerEntries(source, bundler)) {
+          for (const candidate of this.sourcesAtStem(pkg, entry.source)) entries.push({ source: candidate, ...(entry.output ? { output: entry.output } : {}) });
+        }
+      }
+    } catch { /* an unreadable package declares no bundler entry */ }
+    const unique = [...new Map(entries.map((entry) => [`${entry.output ?? ""}\0${entry.source}`, entry])).values()];
+    this.bundlerEntriesByRoot.set(pkg.root, unique);
+    return unique;
   }
 
   /** Output directories stated by tsconfig*.json files in the package root, with their rootDir. */
@@ -321,14 +626,18 @@ function exportNode(exports: unknown, subpath: string): { entry: unknown; star: 
   const map = exports as Record<string, unknown>;
   if (subpath in map) return { entry: map[subpath], star: undefined };
   // Subpath patterns: the longest matching prefix wins, as in Node.
-  let best: { key: string; star: string } | undefined;
+  let best: { key: string; star: string; prefixLength: number; suffixLength: number } | undefined;
   for (const key of Object.keys(map)) {
     const star = key.indexOf("*");
     if (star < 0 || key.indexOf("*", star + 1) >= 0) continue;
     const prefix = key.slice(0, star);
     const suffix = key.slice(star + 1);
     if (subpath.length < prefix.length + suffix.length || !subpath.startsWith(prefix) || !subpath.endsWith(suffix)) continue;
-    if (!best || prefix.length > best.key.indexOf("*")) best = { key, star: subpath.slice(prefix.length, subpath.length - suffix.length) };
+    // Node orders overlapping patterns by their longest prefix, then their longest suffix. The
+    // suffix tie-break matters for a blocked `./internal/*.secret` beside `./internal/*`.
+    if (!best || prefix.length > best.prefixLength || (prefix.length === best.prefixLength && suffix.length > best.suffixLength)) {
+      best = { key, star: subpath.slice(prefix.length, subpath.length - suffix.length), prefixLength: prefix.length, suffixLength: suffix.length };
+    }
   }
   return best ? { entry: map[best.key], star: best.star } : undefined;
 }
