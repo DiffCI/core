@@ -41,16 +41,44 @@ describe("Python import resolution (2026-11-06)", () => {
     assert.deepEqual(from("tests/unit/test_tax.py"), ["conftest.py", "src/shop/__init__.py", "src/shop/pricing/__init__.py", "src/shop/pricing/tax.py", "tests/conftest.py"]);
   });
 
-  it("records computed imports for runner selection, while retaining parse and unresolved-module blockers", () => {
-    const { blockers, computedImportPaths } = resolvePythonGraph(files, {
+  it("records computed imports for runner selection, while retaining parse blockers and scoping unresolved modules", () => {
+    const { blockers, computedImportPaths, unresolved } = resolvePythonGraph(files, {
       ...parsed,
       "src/shop/cart.py": { imports: [["shop.gone", 0, []], ["requests", 0, []]], dynamic: true },
       "tests/helpers.py": { error: "SyntaxError" },
     }, defaults, tests);
     assert.deepEqual(computedImportPaths, ["src/shop/cart.py"]);
     assert.ok(blockers.some((b) => /could not be parsed \(SyntaxError\): tests\/helpers\.py/.test(b)));
-    assert.ok(blockers.some((b) => /Unresolved first-party Python import in src\/shop\/cart\.py: shop\.gone/.test(b)));
+    assert.deepEqual(unresolved, [{ importer: "src/shop/cart.py", reason: "Unresolved first-party Python import in src/shop/cart.py: shop.gone" }]);
     assert.ok(!blockers.some((b) => /requests/.test(b)));
+  });
+
+  it("only ignores an ImportError fallback when its protected import resolves", () => {
+    const fallback: NonNullable<PythonFileImports["imports"]>[number] = ["prefect._experimental.bundles._zip_extractor", 0, [], {
+      fallbackWhen: [["prefect.bundles._zip_extractor", 0, []]],
+    }];
+    const unresolved = resolvePythonGraph([
+      "src/prefect/__init__.py",
+      "src/prefect/bundles/__init__.py",
+      "src/prefect/bundles/_zip_extractor.py",
+      "src/prefect/execute.py",
+      "src/prefect/missing.py",
+    ], {
+      "src/prefect/__init__.py": { imports: [] },
+      "src/prefect/bundles/__init__.py": { imports: [] },
+      "src/prefect/bundles/_zip_extractor.py": { imports: [] },
+      "src/prefect/execute.py": { imports: [["prefect.bundles._zip_extractor", 0, []], fallback] },
+      "src/prefect/missing.py": {
+        imports: [
+          ["prefect.not_there", 0, []],
+          ["prefect.also_missing", 0, [], { fallbackWhen: [["prefect.not_there", 0, []]] }],
+        ],
+      },
+    }, defaults, new Set()).unresolved;
+    assert.deepEqual(unresolved, [
+      { importer: "src/prefect/missing.py", reason: "Unresolved first-party Python import in src/prefect/missing.py: prefect.not_there" },
+      { importer: "src/prefect/missing.py", reason: "Unresolved first-party Python import in src/prefect/missing.py: prefect.also_missing" },
+    ]);
   });
 });
 
@@ -212,6 +240,68 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
 
       const project = analyze([{ path: "pyproject.toml", changeType: "modified" }]);
       assert.equal(project.fallbackRequired, true, "a changed pyproject.toml runs everything");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps Prefect-style optional and generated imports from blocking unrelated pytest changes (#391)", async () => {
+    const root = fixture({
+      ".gitignore": "src/integrations/*/**/_version.py\n",
+      "pyproject.toml": "[project]\nname = \"prefect-like\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+      "src/prefect/__init__.py": "",
+      "src/prefect/bundles/__init__.py": "",
+      "src/prefect/bundles/_zip_extractor.py": "def extract():\n    return 1\n",
+      "src/integrations/prefect-aws/prefect_aws/bundles/execute.py": "try:\n    from prefect.bundles import _zip_extractor\nexcept ImportError:\n    from prefect._experimental.bundles import _zip_extractor\n",
+      "src/integrations/prefect-azure/prefect_azure/__init__.py": "from ._version import __version__\n",
+      "src/integrations/prefect-redis/prefect_redis/tasks.py": "from .database import database\n",
+      "tests/test_zip.py": "from prefect.bundles import _zip_extractor\n\ndef test_zip():\n    assert _zip_extractor\n",
+      "tests/test_exceptions.py": "import pytest\n\nwith pytest.raises(ModuleNotFoundError):\n    import prefect.foo\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const missingDatabase = "Unresolved relative import in src/integrations/prefect-redis/prefect_redis/tasks.py: .database";
+      assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
+      assert.deepEqual(graph.scopedAdapterBlockers, [{
+        reason: missingDatabase,
+        directories: ["src/integrations/prefect-redis/prefect_redis"],
+      }]);
+      const analyze = (path: string) => new ImpactAnalyzer().analyze(delta([{ path, changeType: "modified" }]), graph, graph.profile, {
+        repositoryFiles: new Set(graph.graph.nodes.map((node) => node.path)),
+      });
+
+      const coreChange = analyze("src/prefect/bundles/_zip_extractor.py");
+      assert.equal(coreChange.fallbackRequired, false, coreChange.fallbackReasons.join("; "));
+      assert.deepEqual(coreChange.affectedTests.map((test) => test.path), ["tests/test_zip.py"]);
+
+      const brokenPackageChange = analyze("src/integrations/prefect-redis/prefect_redis/tasks.py");
+      assert.equal(brokenPackageChange.fallbackRequired, true);
+      assert.ok(brokenPackageChange.fallbackReasons.includes(missingDatabase), brokenPackageChange.fallbackReasons.join("; "));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps mixed handlers and unproved from-import fallbacks conservative (#391)", async () => {
+    const root = fixture({
+      "pyproject.toml": "[project]\nname = \"prefect-fallback-safety\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+      "src/prefect/__init__.py": "",
+      "src/prefect/bundles/__init__.py": "",
+      "src/prefect/bundles/_zip_extractor.py": "",
+      "src/prefect/package_only.py": "",
+      "src/integrations/prefect-mixed/prefect_mixed/execute.py": "try:\n    from prefect.bundles import _zip_extractor\nexcept (ImportError, OSError):\n    from prefect._experimental.bundles import _zip_extractor\n",
+      "src/integrations/prefect-leaf/prefect_leaf/execute.py": "try:\n    from prefect.package_only import missing_leaf\nexcept ImportError:\n    from prefect._legacy import missing_leaf\n",
+      "tests/test_zip.py": "from prefect.bundles import _zip_extractor\n\ndef test_zip():\n    assert _zip_extractor\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const mixedHandler = "Unresolved first-party Python import in src/integrations/prefect-mixed/prefect_mixed/execute.py: prefect._experimental.bundles";
+      const unprovedLeaf = "Unresolved first-party Python import in src/integrations/prefect-leaf/prefect_leaf/execute.py: prefect._legacy";
+      assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
+      const scoped = new Map((graph.scopedAdapterBlockers ?? []).map(({ reason, directories }) => [reason, directories]));
+      assert.equal(scoped.size, 2, JSON.stringify(graph.scopedAdapterBlockers));
+      assert.deepEqual(scoped.get(mixedHandler), ["src/integrations/prefect-mixed/prefect_mixed"]);
+      assert.deepEqual(scoped.get(unprovedLeaf), ["src/integrations/prefect-leaf/prefect_leaf"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

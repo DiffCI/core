@@ -22,9 +22,9 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * A computed `importlib.import_module` / `__import__` / `pytest_plugins` entry has no static edge, so it
  * is recorded for the shared computed-import selector: every test that reaches it runs on code changes,
  * while an unreachable benchmark or helper does not block the repository. Full validation remains for no
- * Python interpreter, a file that does not parse, a first-party module that cannot be resolved, and pytest
- * configuration this reader cannot follow. Ruff's or Tach's import maps could replace the `ast` script
- * later; neither is needed for correctness.
+ * Python interpreter, a file that does not parse, and pytest configuration this reader cannot follow. An
+ * unresolved first-party module conservatively scopes validation to its importer directory. Ruff's or
+ * Tach's import maps could replace the `ast` script later; neither is needed for correctness.
  */
 
 const PARSE_SCRIPT = String.raw`
@@ -38,11 +38,72 @@ for path in json.load(sys.stdin):
         out[path] = {"error": type(error).__name__}
         continue
     imports, dynamic = [], False
+    parents = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    def exception_name(node):
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return node.attr
+        return None
+    def is_import_error(node):
+        if isinstance(node, ast.Tuple):
+            return bool(node.elts) and all(is_import_error(item) for item in node.elts)
+        return exception_name(node) in ("ImportError", "ModuleNotFoundError")
+    def catches_import_error(node):
+        return is_import_error(node)
+    def pytest_raises_import_error(expr):
+        if not isinstance(expr, ast.Call) or not expr.args:
+            return False
+        func = expr.func
+        return isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "pytest" and func.attr == "raises" and is_import_error(expr.args[0])
+    def imports_in(statement):
+        if isinstance(statement, ast.Import):
+            return [[alias.name, 0, []] for alias in statement.names]
+        if isinstance(statement, ast.ImportFrom):
+            return [[statement.module or "", statement.level, [alias.name for alias in statement.names]]]
+        return []
+    def fallback_when(handler):
+        attempt = parents.get(id(handler))
+        # Only model the conventional import-only try/except fallback. A broader try block can
+        # catch an ImportError from arbitrary execution, so treating its handler as unreachable
+        # would hide a real dependency.
+        if not isinstance(attempt, ast.Try) or not attempt.body or not all(isinstance(statement, (ast.Import, ast.ImportFrom)) for statement in attempt.body):
+            return []
+        imports = []
+        for statement in attempt.body:
+            imports.extend(imports_in(statement))
+        return imports
+    def import_options(node):
+        fallback_imports, expected_missing = [], False
+        current = node
+        while id(current) in parents:
+            parent = parents[id(current)]
+            if isinstance(parent, ast.ExceptHandler) and catches_import_error(parent.type):
+                fallback_imports = fallback_when(parent)
+            if isinstance(parent, (ast.With, ast.AsyncWith)) and any(pytest_raises_import_error(item.context_expr) for item in parent.items):
+                expected_missing = True
+            current = parent
+        options = {}
+        if fallback_imports:
+            options["fallbackWhen"] = fallback_imports
+        if expected_missing:
+            options["expectedMissing"] = True
+        return options
+    def add_import(module, level, names, node):
+        options = import_options(node)
+        value = [module, level, names]
+        if options:
+            value.append(options)
+        imports.append(value)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            imports.extend([alias.name, 0, []] for alias in node.names)
+            for alias in node.names:
+                add_import(alias.name, 0, [], node)
         elif isinstance(node, ast.ImportFrom):
-            imports.append([node.module or "", node.level, [alias.name for alias in node.names]])
+            add_import(node.module or "", node.level, [alias.name for alias in node.names], node)
         elif isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
@@ -63,11 +124,66 @@ for path in json.load(sys.stdin):
 json.dump(out, sys.stdout)
 `;
 
-export type PythonImport = [module: string, level: number, names: string[]];
+/** A static import from the protected `try` block of an ImportError fallback. */
+export type PythonImportTarget = [module: string, level: number, names: string[]];
+
+/** Metadata for imports whose failure is expected by Python's own control flow or a pytest assertion. */
+export interface PythonImportOptions {
+  /** The fallback is unreachable when every import in this protected try block resolves. */
+  fallbackWhen?: PythonImportTarget[];
+  /** The import is inside `with pytest.raises(ImportError|ModuleNotFoundError)`. */
+  expectedMissing?: boolean;
+}
+
+export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
 export interface PythonFileImports { imports?: PythonImport[]; dynamic?: boolean; error?: string }
 
 const EXCLUDED_DIRS = new Set([".venv", "venv", "env", ".env", ".tox", ".nox", "site-packages", "__pycache__", ".eggs", ".mypy_cache", ".pytest_cache", ".ruff_cache"]);
 const PROJECT_FILES = ["pyproject.toml", "setup.py", "setup.cfg", "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "tox.ini", "conftest.py"];
+
+/**
+ * A deliberately small, fail-closed reader for root `.gitignore` entries. It is only used for a
+ * missing Python module that a repository explicitly says is generated. Unsupported positive patterns
+ * are skipped, and an unsupported negative rule makes no path ignorable rather than guessing that a
+ * source file is external. This covers setuptools-scm's common recursive `src` version-file form
+ * without turning ignored source trees into invisible graph nodes.
+ */
+function rootGitIgnoreMatcher(read: (path: string) => string | undefined): (path: string) => boolean {
+  const rules: Array<{ pattern: RegExp; negated: boolean }> = [];
+  let unknownNegation = false;
+  for (const raw of (read(".gitignore") ?? "").split(/\r?\n/)) {
+    let line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const negated = line.startsWith("!");
+    if (negated) line = line.slice(1);
+    // Escapes and character classes have Git-specific rules. Refusing them is safer than a
+    // partial translation that could misclassify a real first-party module as generated.
+    if (!line || /[\\[\]]/.test(line)) { if (negated) unknownNegation = true; continue; }
+    const directory = line.endsWith("/");
+    if (directory) line = line.slice(0, -1);
+    const anchored = line.startsWith("/") || line.includes("/");
+    line = line.replace(/^\//, "");
+    let source = "";
+    for (let index = 0; index < line.length; index += 1) {
+      const char = line[index]!;
+      if (char === "*" && line[index + 1] === "*") {
+        if (line[index + 2] === "/") { source += "(?:.*/)?"; index += 2; }
+        else { source += ".*"; index += 1; }
+      } else if (char === "*") source += "[^/]*";
+      else if (char === "?") source += "[^/]";
+      else source += char.replace(/[.*+^${}()|]/g, "\\$&");
+    }
+    try {
+      rules.push({ pattern: new RegExp(`${anchored ? "^" : "(?:^|.*/)"}${source}${directory ? "(?:/.*)?$" : "$"}`), negated });
+    } catch { if (negated) unknownNegation = true; }
+  }
+  return (path) => {
+    if (unknownNegation) return false;
+    let ignored = false;
+    for (const rule of rules) if (rule.pattern.test(path)) ignored = !rule.negated;
+    return ignored;
+  };
+}
 
 export function isPythonSource(path: string): boolean {
   return path.endsWith(".py") && !path.split("/").some((part) => EXCLUDED_DIRS.has(part) || part.endsWith(".egg-info"));
@@ -309,7 +425,13 @@ export function isPytestFile(path: string, settings: PytestSettings): boolean {
 /**
  * Turns the `ast` imports into repository edges. Pure, so it is tested without an interpreter.
  */
-export function resolvePythonGraph(files: readonly string[], parsed: Record<string, PythonFileImports>, settings: PytestSettings, tests: ReadonlySet<string>): { edges: Array<{ from: string; to: string }>; blockers: string[]; computedImportPaths: string[] } {
+export function resolvePythonGraph(files: readonly string[], parsed: Record<string, PythonFileImports>, settings: PytestSettings, tests: ReadonlySet<string>, isIgnored: (path: string) => boolean = () => false): {
+  edges: Array<{ from: string; to: string }>;
+  blockers: string[];
+  /** Static missing edges, scoped to their importer's directory by the adapter. */
+  unresolved: Array<{ importer: string; reason: string }>;
+  computedImportPaths: string[];
+} {
   const known = new Set(files);
   const edges: Array<{ from: string; to: string }> = [];
   const seen = new Set<string>();
@@ -320,6 +442,7 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     edges.push({ from, to });
   };
   const blockers: string[] = [];
+  const unresolved: Array<{ importer: string; reason: string }> = [];
   const computedImportPaths: string[] = [];
   const roots = [...new Set(["", "src", ...settings.pythonpath.map((path) => path.replace(/^\.\//, "").replace(/\/$/, "").replace(/^\.$/, ""))])];
   const firstParty = new Set<string>();
@@ -331,9 +454,12 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       firstParty.add(top.replace(/\.py$/, ""));
     }
   }
-  const moduleFiles = (base: string, parts: string[]): string[] | undefined => {
+  const moduleCandidates = (base: string, parts: string[]): string[] => {
     const dir = [base, ...parts].filter(Boolean).join("/");
-    const candidate = [`${dir}.py`, `${dir}/__init__.py`].find((path) => known.has(path));
+    return [`${dir}.py`, `${dir}/__init__.py`];
+  };
+  const moduleFiles = (base: string, parts: string[]): string[] | undefined => {
+    const candidate = moduleCandidates(base, parts).find((path) => known.has(path));
     if (!candidate) return undefined;
     // Parent packages run their __init__.py on import.
     const inits: string[] = [];
@@ -366,7 +492,33 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     const basedir = basedirOf(dir);
     const fileRoots = basedir === undefined || roots.includes(basedir) ? roots : [...roots, basedir];
     const add = (targets: string[] | undefined) => { for (const to of targets ?? []) edge(file, to); };
-    for (const [module, level, names] of entry.imports ?? []) {
+    const importResolves = (module: string, level: number, names: string[]): boolean => {
+      if (level > 0) {
+        let base = dir;
+        for (let up = 1; up < level; up += 1) base = posix.dirname(base) === "." ? "" : posix.dirname(base);
+        const parts = module ? module.split(".") : [];
+        const target = parts.length ? moduleFiles(base, parts) : [base ? `${base}/__init__.py` : "__init__.py"].filter((path) => known.has(path));
+        // A package alone does not prove `from package import name`: the name can be absent or be
+        // conditionally exported. A fallback is suppressible only when every imported name is a
+        // concrete sibling module/package (or there are no imported names).
+        return names.length
+          ? names.every((name) => Boolean(moduleFiles(base, [...parts, name])?.length))
+          : Boolean(target?.length);
+      }
+      const parts = module.split(".");
+      return fileRoots.some((root) => {
+        const target = moduleFiles(root, parts);
+        return Boolean(target?.length) && (!names.length || names.every((name) => Boolean(moduleFiles(root, [...parts, name])?.length)));
+      });
+    };
+    for (const [module, level, names, options] of entry.imports ?? []) {
+      const fallbackIsUnreachable = options?.fallbackWhen?.length
+        ? options.fallbackWhen.every(([tryModule, tryLevel, tryNames]) => importResolves(tryModule, tryLevel, tryNames))
+        : false;
+      // A test that explicitly expects an import error has no source dependency, and a conventional
+      // fallback handler is unreachable when every protected import is known to resolve.
+      if (options?.expectedMissing || fallbackIsUnreachable) continue;
+      const recordMissing = (reason: string) => { unresolved.push({ importer: file, reason }); };
       if (level > 0) {
         let base = dir;
         for (let up = 1; up < level; up += 1) base = posix.dirname(base) === "." ? "" : posix.dirname(base);
@@ -374,7 +526,11 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         const target = parts.length ? moduleFiles(base, parts) : [base ? `${base}/__init__.py` : "__init__.py"].filter((path) => known.has(path));
         const submodules = names.map((name) => moduleFiles(base, [...parts, name])).filter((found): found is string[] => Boolean(found));
         // `from . import x` in a namespace package has no __init__.py, only the submodule.
-        if (!target?.length && !submodules.length) { blockers.push(`Unresolved relative import in ${file}: ${".".repeat(level)}${module}`); continue; }
+        if (!target?.length && !submodules.length) {
+          const generated = (parts.length ? moduleCandidates(base, parts) : names.flatMap((name) => moduleCandidates(base, [...parts, name]))).some(isIgnored);
+          if (!generated) recordMissing(`Unresolved relative import in ${file}: ${".".repeat(level)}${module}`);
+          continue;
+        }
         add(target);
         for (const found of submodules) add(found);
         continue;
@@ -382,7 +538,8 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       const parts = module.split(".");
       const target = fileRoots.map((root) => moduleFiles(root, parts)).find(Boolean);
       if (!target) {
-        if (firstParty.has(parts[0]!) && parts.length > 1) blockers.push(`Unresolved first-party Python import in ${file}: ${module}`);
+        const generated = fileRoots.some((root) => moduleCandidates(root, parts).some(isIgnored));
+        if (!generated && firstParty.has(parts[0]!) && parts.length > 1) recordMissing(`Unresolved first-party Python import in ${file}: ${module}`);
         continue;
       }
       add(target);
@@ -407,7 +564,7 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       }
     }
   }
-  return { edges, blockers, computedImportPaths };
+  return { edges, blockers, unresolved, computedImportPaths };
 }
 
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
@@ -419,13 +576,19 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   const parsed = parse(files);
   if (typeof parsed === "string") { result.blockers.push(parsed); return result; }
   const tests = new Set(files.filter((file) => isPytestFile(file, settings)));
-  const graph = resolvePythonGraph(files, parsed, settings, tests);
+  const graph = resolvePythonGraph(files, parsed, settings, tests, rootGitIgnoreMatcher(read));
   result.sourcePaths.push(...files);
   result.testFiles.push(...tests);
   for (const test of tests) result.testPackages[test] = ".";
   result.edges.push(...graph.edges.map((edge) => ({ ...edge, kind: "import" as const })));
   result.computedImportPaths = graph.computedImportPaths;
   result.blockers.push(...graph.blockers);
+  // A static Python edge that cannot be resolved is uncertain only where it is imported. Keeping it
+  // directory-scoped lets the common graph refinement preserve that conservative boundary while a
+  // change in an unrelated package still selects its known pytest tests (#391).
+  if (graph.unresolved.length) result.directoryBlockers = graph.unresolved.map(({ importer, reason }) => ({
+    directory: posix.dirname(importer) === "." ? "" : posix.dirname(importer), reason,
+  }));
   if (!files.length) result.blockers.push("Python analysis found no Python files");
   return result;
 }
