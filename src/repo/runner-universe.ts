@@ -1,3 +1,5 @@
+import ts from "typescript";
+
 /**
  * The runner's OWN test universe — what the configured test runner can actually execute.
  *
@@ -51,12 +53,16 @@ function rootDirIgnoreSource(source: string): string {
 export interface ExtractedTestPatterns {
   /** Declared test globs, `<rootDir>/` stripped. */
   includes: string[];
+  /** Every `include` / `testMatch` value was statically read. */
+  includesComplete: boolean;
   /** Vitest `exclude` globs. */
   excludeGlobs: string[];
   /** Jest `testPathIgnorePatterns` — REGEX sources, not globs. */
   ignoreRegexSources: string[];
   /** Jest `roots`, repo-relative. Empty means no root restriction. */
   roots: string[];
+  /** Every `roots` value was statically read. */
+  rootsComplete: boolean;
   /** The config declared `include`/`testMatch` at all. If false it is relying on runner defaults. */
   declaresTests: boolean;
   /**
@@ -128,6 +134,42 @@ export function blankCoverageBlocks(source: string): string {
 /** A single-quoted, double-quoted or NON-interpolated template literal, and nothing else. */
 const PLAIN_LITERAL = /^(?:'([^'\n]*)'|"([^"\n]*)"|`([^`\n$]*)`)$/;
 
+function literalConstantValue(value: ts.Expression): string | undefined {
+  while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value)
+    || ts.isNonNullExpression(value) || ts.isTypeAssertionExpression(value)) value = value.expression;
+  return ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value) ? value.text : undefined;
+}
+
+/**
+ * Only a unique top-level `const NAME = "literal"` can be substituted into a config declaration.
+ * A whole-source regex would accidentally lift a nested binding with the same name, letting it
+ * overwrite a dynamic outer binding that the exported config actually reads.
+ */
+function topLevelLiteralConstants(source: string): Map<string, string> {
+  const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
+  const values = new Map<string, string>();
+  const declared = new Set<string>();
+  const duplicate = new Set<string>();
+  for (const statement of ast.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name)) continue;
+      const name = declaration.name.text;
+      if (declared.has(name)) {
+        duplicate.add(name);
+        values.delete(name);
+        continue;
+      }
+      declared.add(name);
+      if (!declaration.initializer) continue;
+      const value = literalConstantValue(declaration.initializer);
+      if (value !== undefined) values.set(name, value);
+    }
+  }
+  for (const name of duplicate) values.delete(name);
+  return values;
+}
+
 /**
  * Lift the runner's declared universe out of a config file.
  *
@@ -155,6 +197,20 @@ export function extractTestPatterns(source: string): ExtractedTestPatterns {
     const body = arrayBodyAt(m.index + m[0].length - 1);
     if (body !== undefined) arrays.set(m[1]!, body);
   }
+  // Configs commonly keep one exceptional pattern in a same-file constant:
+  // `const FUZZ = "**/*.fuzz.test.*"; exclude: [FUZZ]`. A literal top-level const is just as
+  // static as an inline string; mutable, nested and duplicate bindings stay unreadable.
+  const literals = topLevelLiteralConstants(source);
+  // `configDefaults` is a named Vitest export, not an arbitrary local object. Its default exclude
+  // list can only remove tests from the documented default suite, so custom exclusions around it
+  // remain statically safe without evaluating repository code.
+  const vitestConfigDefaultNames = new Set<string>();
+  for (const m of stripped.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*["']vitest\/config["']/g)) {
+    for (const item of m[1]!.split(",")) {
+      const binding = /^\s*configDefaults(?:\s+as\s+([A-Za-z_$][\w$]*))?\s*$/.exec(item);
+      if (binding) vitestConfigDefaultNames.add(binding[1] ?? "configDefaults");
+    }
+  }
 
   /** Split on TOP-LEVEL commas, so a nested call or array stays one element. */
   const elementsOf = (body: string): string[] => {
@@ -175,17 +231,31 @@ export function extractTestPatterns(source: string): ExtractedTestPatterns {
   };
 
   let complete = true;
+  let includesComplete = true;
+  let rootsComplete = true;
+  const markIncomplete = (key: string): void => {
+    complete = false;
+    if (key === "include" || key === "testMatch") includesComplete = false;
+    if (key === "roots") rootsComplete = false;
+  };
 
-  const literalsOf = (body: string): string[] => {
+  const literalsOf = (body: string, key: string): string[] => {
     const out: string[] = [];
     for (const element of elementsOf(body)) {
       const m = PLAIN_LITERAL.exec(element);
-      if (!m) {
-        // A spread, an identifier, an interpolated template, a call. Not understood.
-        complete = false;
+      const configDefaultsExclude = /^\.\.\.\s*([A-Za-z_$][\w$]*)\.exclude$/.exec(element);
+      if (m) {
+        out.push(m[1] ?? m[2] ?? m[3] ?? "");
+      } else if (/^[A-Za-z_$][\w$]*$/.test(element) && literals.has(element)) {
+        out.push(literals.get(element)!);
+      } else if (key === "exclude" && configDefaultsExclude && vitestConfigDefaultNames.has(configDefaultsExclude[1]!)) {
+        // Vitest's documented configDefaults.exclude only removes files from the default suite.
+        // Omitting it can over-select, but can never hide a test, and preserves the custom literals.
         continue;
+      } else {
+        // A spread, an identifier, an interpolated template, a call. Not understood.
+        markIncomplete(key);
       }
-      out.push(m[1] ?? m[2] ?? m[3] ?? "");
     }
     return out;
   };
@@ -199,14 +269,17 @@ export function extractTestPatterns(source: string): ExtractedTestPatterns {
       if (m[1] === "[") {
         const body = arrayBodyAt(m.index + m[0].length - 1);
         if (body === undefined) {
-          complete = false;
+          markIncomplete(key);
           continue;
         }
-        found.push(...literalsOf(body));
+        found.push(...literalsOf(body, key));
       } else if (m[2] !== undefined && arrays.has(m[2])) {
-        found.push(...literalsOf(arrays.get(m[2])!));
+        found.push(...literalsOf(arrays.get(m[2])!, key));
+      } else if (key === "exclude" && m[2] !== undefined && vitestConfigDefaultNames.has(m[2]!) && /^\s*\.exclude\b/.test(stripped.slice(m.index + m[0].length))) {
+        // Direct `exclude: configDefaults.exclude` is the same known Vitest default list.
+        continue;
       } else {
-        complete = false;
+        markIncomplete(key);
       }
     }
     return found;
@@ -222,28 +295,34 @@ export function extractTestPatterns(source: string): ExtractedTestPatterns {
     // wildcard would incorrectly mark a partial test universe as complete.
     // Negations are omitted conservatively: retaining their positive matches is wider.
     if (raw.startsWith("!")) continue;
-    if (!raw.length) { complete = false; continue; }
+    if (!raw.length) { markIncomplete("include"); continue; }
     const value = stripRootDir(raw);
     if (value.includes(ROOT_DIR)) {
       // `<rootDir>` somewhere other than the front - not resolvable without evaluating the config.
-      complete = false;
+      markIncomplete("include");
       continue;
     }
     includes.push(value);
   }
   // A declaration that yielded no usable glob is a declaration we failed to read.
-  if (declaresTests && includes.length === 0) complete = false;
+  if (declaresTests && includes.length === 0) markIncomplete("include");
 
   const roots = (readKey("roots") ?? [])
     .map(stripRootDir)
     .map((r) => r.replace(/^\.\//, "").replace(/\/+$/, ""))
-    .filter((r) => r.length > 0 && !r.includes(ROOT_DIR));
+    .filter((r) => {
+      const valid = r.length > 0 && !r.includes(ROOT_DIR);
+      if (!valid) markIncomplete("roots");
+      return valid;
+    });
 
   return {
     includes: Array.from(new Set(includes)),
+    includesComplete,
     excludeGlobs: Array.from(new Set((readKey("exclude") ?? []).map(stripRootDir).filter((g) => g.length > 0 && !g.includes(ROOT_DIR)))),
     ignoreRegexSources: Array.from(new Set((readKey("testPathIgnorePatterns") ?? []).map(rootDirIgnoreSource))),
     roots,
+    rootsComplete,
     declaresTests,
     complete,
   };

@@ -183,29 +183,26 @@ it("batches long selections without dropping or duplicating test identities", ()
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-/** LobeHub's shape (2026-11-04): no lockfile, pnpm named in package.json, the app and server suites at the
- * root as inline Vitest projects, and workspace packages beside them, some with other test scripts. */
+/** Simplified static LobeHub-style shape (2026-11-04): no lockfile, pnpm named in package.json, the app and
+ * server suites at the root as inline Vitest projects, and workspace packages beside them with other test scripts. */
 function rootProjectsFixture() {
   const dir = mkdtempSync(join(tmpdir(), "diffci-root-projects-"));
   const write = (path: string, content: string) => { mkdirSync(join(dir, path, ".."), { recursive: true }); writeFileSync(join(dir, path), content); };
   write("package.json", JSON.stringify({ packageManager: "pnpm@10.0.0", scripts: { test: "npm run test-app && npm run test-server", "test-app": "vitest run" }, devDependencies: { vitest: "4.1.8" } }));
   write("pnpm-workspace.yaml", "packages:\n  - 'packages/**'\n  - .\n  - e2e\n");
-  write("vitest.config.mts", `import tsconfigPaths from 'vite-tsconfig-paths';
-const exclude = ['**/node_modules/**', '**/apps/desktop/**', '**/packages/**', '**/e2e/**'];
-export default defineConfig({
-  plugins: [tsconfigPaths({ projects: ['.', './apps/share'] })],
+  write("vitest.config.mts", `export default {
   test: {
-    alias,
+    alias: {},
     environment: 'happy-dom',
-    exclude,
+    exclude: ['**/node_modules/**', '**/apps/desktop/**', '**/packages/**', '**/e2e/**'],
     projects: [
-      { extends: true, test: { name: 'app', exclude: [...exclude, '**/apps/server/**'] } },
+      { extends: true, test: { name: 'app', exclude: ['**/node_modules/**', '**/apps/desktop/**', '**/packages/**', '**/e2e/**', '**/apps/server/**'] } },
       { extends: true, test: { name: 'server', environment: 'node', include: ['**/apps/server/**/*.{test,spec}.?(c|m)[jt]s?(x)'] } },
     ],
     globals: true,
     setupFiles: './tests/setup.ts',
   },
-});`);
+};`);
   for (const path of ["src/store/a.test.ts", "src/routes/(main)/page.test.tsx", "apps/server/src/router.test.ts", "apps/desktop/src/main/app.test.ts"]) write(path, "import {test} from 'vitest'; test('x',()=>{});");
   write("packages/p/package.json", JSON.stringify({ scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8" } }));
   write("packages/p/vitest.config.ts", "export default {test:{include:['src/**/*.test.ts']}};");

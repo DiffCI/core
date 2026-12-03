@@ -240,6 +240,61 @@ function projectGroups(
   return { groups, excluded: unclaimed.map(path => `${pathPrefix}${path}`) };
 }
 
+function anyVitestProjectIncludes(config: TestRunnerConfig, path: string): boolean {
+  return config.projects?.some(project => project.includes.some(glob => matchesGlob(path, glob))) ?? false;
+}
+
+function anyVitestProjectClaims(config: TestRunnerConfig, path: string): boolean {
+  return config.projects?.some(project => project.includes.some(glob => matchesGlob(path, glob))
+    && !(project.excludes ?? []).some(glob => matchesGlob(path, glob))) ?? false;
+}
+
+/**
+ * Inline Vitest projects and named Vitest configs are separate executions, not competing ways to
+ * describe one suite. A test can therefore belong to both (Nuqs' mutation config is the real case).
+ * Keep their claims separate while retaining project-level options and the existing full auxiliary
+ * project behaviour.
+ */
+function projectAndVariantGroups(
+  config: TestRunnerConfig,
+  variants: readonly TestRunnerConfig[],
+  paths: readonly string[],
+  wrapProject: (args: string[]) => CommandSpec,
+  commandForVariant: (config: TestRunnerConfig, paths: string[]) => CommandSpec,
+  runnerPrefix: string,
+  pathPrefix: string,
+): { groups: SelectiveTestCommandGroup[]; excluded: string[] } | string {
+  const projectPaths = paths.filter(path => anyVitestProjectIncludes(config, path));
+  const planned = projectGroups(config, projectPaths, wrapProject, runnerPrefix, pathPrefix);
+  if (typeof planned === "string") return planned;
+
+  const claimedByVariant = new Set<string>();
+  const groups = [...planned.groups];
+  for (const variant of variants) {
+    const claimed = paths.filter(path => configAllowsPath(variant, path)
+      && variant.includes.some(glob => matchesGlob(path, glob)));
+    if (!claimed.length) continue;
+    // A discovery error already blocks a path the variant could own. Retain this guard for callers
+    // that construct a RepositoryProfile directly, rather than routing under a partial config.
+    if (!variant.authoritative) return "Vitest configurations beside projects require completely understood test includes";
+    for (const path of claimed) claimedByVariant.add(path);
+    groups.push({
+      runnerId: `${runnerPrefix}${variant.file}`,
+      label: `vitest (${variant.file})`,
+      commandSpec: commandForVariant(variant, claimed),
+      paths: claimed.map(path => `${pathPrefix}${path}`),
+    });
+  }
+
+  if (paths.some(path => !anyVitestProjectIncludes(config, path) && !claimedByVariant.has(path))) {
+    return "Selected test has no declared Vitest project";
+  }
+  const excluded = projectPaths
+    .filter(path => !anyVitestProjectClaims(config, path) && !claimedByVariant.has(path))
+    .map(path => `${pathPrefix}${path}`);
+  return { groups, excluded };
+}
+
 /**
  * Whether the `test` script runs only the default Vitest config: each `&&` phase is `vitest` or
  * `vitest run` with flags that keep the config, or a package-manager run of another such script. A
@@ -358,8 +413,18 @@ export function planSelectiveTestCommands(
         : { executable: "pnpm", args: ["--dir", suite.packageRoot, "exec", "vitest", ...args] };
       const projectConfigs = child.testRunnerConfigs?.filter(config => config.projects !== undefined) ?? [];
       if (projectConfigs.length) {
-        if (projectConfigs.length !== 1 || child.testRunnerConfigs?.length !== 1 || !projectConfigs[0]!.projects) return refuse("Vitest projects must be statically declared inline in one configuration");
-        const planned = projectGroups(projectConfigs[0]!, paths, wrap, `${suite.packageRoot}:`, `${suite.packageRoot}/`);
+        const config = projectConfigs[0]!;
+        if (projectConfigs.length !== 1 || !config.projects) return refuse("Vitest projects must be statically declared inline in one configuration");
+        const variants = child.testRunnerConfigs?.filter(other => other !== config && other.runner === "vitest") ?? [];
+        const planned = projectAndVariantGroups(
+          config,
+          variants,
+          paths,
+          wrap,
+          (variant, claimed) => wrap(["run", "--config", variant.file, ...claimed]),
+          `${suite.packageRoot}:`,
+          `${suite.packageRoot}/`,
+        );
         if (typeof planned === "string") return refuse(planned);
         // The package's test script is plain `vitest` (checked above), so files its projects exclude never run.
         groups.push(...planned.groups);
@@ -469,9 +534,18 @@ export function planSelectiveTestCommands(
   if (projectConfigs.length) {
     const refuse = (reason: string): SelectiveTestCommandPlan => ({ commands: [], groups: [], unroutedPaths: paths, refusalReason: reason });
     const config = projectConfigs[0]!;
-    if (projectConfigs.length !== 1 || !config.projects || configs.some(other => other !== config && other.runner === "vitest")) return refuse("Vitest projects must be statically declared inline in one configuration");
+    if (projectConfigs.length !== 1 || !config.projects) return refuse("Vitest projects must be statically declared inline in one configuration");
     const prefix = execPrefix(profile.packageManager, "vitest");
-    const planned = projectGroups(config, paths, args => ({ executable: prefix.executable, args: [...prefix.args, ...args] }), "vitest:", "");
+    const variants = configs.filter(other => other !== config && other.runner === "vitest");
+    const planned = projectAndVariantGroups(
+      config,
+      variants,
+      paths,
+      args => ({ executable: prefix.executable, args: [...prefix.args, ...args] }),
+      (variant, claimed) => buildCommand("vitest", profile.packageManager, variant.file, claimed),
+      "vitest:",
+      "",
+    );
     if (typeof planned === "string") return refuse(planned);
     // Files every including project excludes are outside the full suite only when the test script runs
     // nothing but this config (2026-11-04, LobeHub: `apps/desktop` tests, run by a separate CI job).

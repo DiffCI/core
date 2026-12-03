@@ -21,7 +21,7 @@
  * unaffected.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { compileIgnoreRegexes, extractTestPatterns, isIgnoredPath, isUnderRoots } from "./runner-universe.js";
+import { compileIgnoreRegexes, extractTestPatterns, isIgnoredPath, isUnderRoots, type ExtractedTestPatterns } from "./runner-universe.js";
 import { join } from "node:path";
 import ts from "typescript";
 
@@ -30,6 +30,8 @@ export type TestFamily = "unit" | "snapshot" | "e2e" | "integration" | "benchmar
 export interface TestRunnerConfig {
   /** A known unsupported declaration that makes even a nonempty test universe incomplete. */
   discoveryError?: string;
+  /** Includes a discovery error can plausibly govern. Undefined means it must block the profile. */
+  discoveryErrorIncludes?: string[];
   /** An unreadable Vitest project only blocks changes that can reach its declared directory. */
   projectDiscoveryErrors?: { directory: string; message: string }[];
   /** Inline Vitest projects; undefined means no projects, null means ambiguous. `excludes` holds the
@@ -216,7 +218,10 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
   // With no runtime path for this profile, its runner config does not participate in this command.
   const own = reachedPaths === undefined || reachedPaths.length > 0
     ? (profile.testRunnerConfigs ?? []).flatMap(config => {
-        const global = config.discoveryError ? [`${config.file}: ${config.discoveryError}`] : [];
+        const reachesConfigError = config.discoveryErrorIncludes === undefined || reachedPaths === undefined
+          || reachedPaths.some(path => isUnderRoots(path, config.roots)
+            && config.discoveryErrorIncludes!.some(glob => matchesGlob(path, glob)));
+        const global = config.discoveryError && reachesConfigError ? [`${config.file}: ${config.discoveryError}`] : [];
         const scoped = (config.projectDiscoveryErrors ?? []).flatMap(error => {
           const reachesProject = reachedPaths === undefined || error.directory === ""
             || reachedPaths.some(path => path === error.directory || path.startsWith(`${error.directory}/`));
@@ -274,26 +279,10 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     }
     return values;
   };
-  // Top-level `const exclude = ['...']`, which configs spread into projects (2026-11-04, LobeHub).
-  const constArrays = new Map<string, ts.ArrayLiteralExpression>();
-  for (const statement of ast.statements) {
-    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (ts.isIdentifier(declaration.name) && declaration.initializer && ts.isArrayLiteralExpression(declaration.initializer)) constArrays.set(declaration.name.text, declaration.initializer);
-    }
-  }
-  const strings = (node: ts.Expression, depth = 0): string[] | undefined => {
-    if (depth > 4) return;
-    if (ts.isIdentifier(node)) return constArrays.has(node.text) ? strings(constArrays.get(node.text)!, depth + 1) : undefined;
-    if (!ts.isArrayLiteralExpression(node)) return;
-    const values: string[] = [];
-    for (const element of node.elements) {
-      const lifted = ts.isStringLiteral(element) ? [element.text] : ts.isSpreadElement(element) ? strings(element.expression, depth + 1) : undefined;
-      if (!lifted) return;
-      values.push(...lifted);
-    }
-    return values;
-  };
+  const constants = uniqueTopLevelConstants(ast);
+  const defaults = vitestConfigDefaultNames(ast);
+  const strings = (node: ts.Expression, allowVitestDefaultExclude = false): string[] | undefined =>
+    staticGlobArray(node, constants, defaults, allowVitestDefaultExclude);
   const projects: NonNullable<TestRunnerConfig["projects"]> = [];
   const inherited = properties(found[0].parent.parent);
   // Root options that only shape how each file is loaded or reported. Running a subset of files under
@@ -301,7 +290,7 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
   // environment, exclude, globals and server.deps beside setupFiles and coverage).
   const inheritedSafe = inherited && [...inherited.keys()].every(key => ["projects", "coverage", "setupFiles", "globalSetup", "isolate", "alias", "deps", "environment", "exclude", "globals", "server"].includes(key));
   const inheritedExclude = inherited?.get("exclude");
-  const rootExcludes = inheritedExclude ? strings(inheritedExclude) : [];
+  const rootExcludes = inheritedExclude ? strings(inheritedExclude, true) : [];
   if (!rootExcludes) return null;
   for (const element of found[0].elements) {
     const project = properties(element);
@@ -313,7 +302,7 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     // `extends: true` concatenates arrays, so a project without `include` takes the root's, and with no
     // root include Vitest's default. A root include is not modelled.
     const includes = include ? strings(include) : inherited?.has("include") ? undefined : [VITEST_DEFAULT_INCLUDE];
-    const excludes = exclude ? strings(exclude) : [];
+    const excludes = exclude ? strings(exclude, true) : [];
     if (!project || project.size !== 2 || project.get("extends")?.kind !== ts.SyntaxKind.TrueKeyword || !fields || !name || !ts.isStringLiteral(name) || !/^[\w-]+$/.test(name.text) || !includes?.length || !excludes) return null;
     if (projects.some(value => value.name === name.text)) return null;
     projects.push({
@@ -352,6 +341,191 @@ function objectProperties(node: ts.Node | undefined): Map<string, ts.Expression>
     values.set(name, value);
   }
   return values;
+}
+
+function unwrapConfigExpression(value: ts.Expression): ts.Expression {
+  while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
+  return value;
+}
+
+function staticVitestConfigWrappers(ast: ts.SourceFile): Set<string> {
+  const wrappers = new Set<string>();
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const module = statement.moduleSpecifier.text;
+    if (module !== "vitest/config" && module !== "vite") continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      if ((element.propertyName ?? element.name).text === "defineConfig") wrappers.add(element.name.text);
+    }
+  }
+  return wrappers;
+}
+
+const VITEST_CONFIG_TRANSFORM_FIELDS = new Set(["plugins", "extends"]);
+
+interface StaticVitestConfig extends ExtractedTestPatterns {
+  /** The documented default include is known for this direct static config. */
+  implicitInclude: boolean;
+  /** The direct `test` object names projects, whose dedicated parser must prove them separately. */
+  hasProjects: boolean;
+}
+
+function uniqueTopLevelConstants(ast: ts.SourceFile): Map<string, ts.Expression> {
+  const values = new Map<string, ts.Expression>();
+  const declared = new Set<string>();
+  const duplicate = new Set<string>();
+  for (const statement of ast.statements) {
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      if (!ts.isIdentifier(declaration.name)) continue;
+      const name = declaration.name.text;
+      if (declared.has(name)) {
+        duplicate.add(name);
+        values.delete(name);
+        continue;
+      }
+      declared.add(name);
+      if (declaration.initializer) values.set(name, declaration.initializer);
+    }
+  }
+  for (const name of duplicate) values.delete(name);
+  return values;
+}
+
+function vitestConfigDefaultNames(ast: ts.SourceFile): Set<string> {
+  const names = new Set<string>();
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "vitest/config") continue;
+    const bindings = statement.importClause?.namedBindings;
+    if (!bindings || !ts.isNamedImports(bindings)) continue;
+    for (const element of bindings.elements) {
+      if ((element.propertyName ?? element.name).text === "configDefaults") names.add(element.name.text);
+    }
+  }
+  return names;
+}
+
+function staticVitestRootObject(ast: ts.SourceFile): ts.ObjectLiteralExpression | undefined {
+  const moduleExports = (node: ts.Expression): boolean => (ts.isPropertyAccessExpression(node)
+    && ts.isIdentifier(node.expression) && node.expression.text === "module" && node.name.text === "exports")
+    || (ts.isElementAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "module"
+      && ts.isStringLiteral(node.argumentExpression) && node.argumentExpression.text === "exports");
+  const exports = ast.statements.flatMap((statement): ts.Expression[] => {
+    if (ts.isExportAssignment(statement) && !statement.isExportEquals) return [statement.expression];
+    if (ts.isExpressionStatement(statement) && ts.isBinaryExpression(statement.expression)
+      && statement.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken && moduleExports(statement.expression.left)) return [statement.expression.right];
+    return [];
+  });
+  if (exports.length !== 1) return;
+  const wrappers = staticVitestConfigWrappers(ast);
+  const resolve = (expression: ts.Expression): ts.ObjectLiteralExpression | undefined => {
+    const value = unwrapConfigExpression(expression);
+    if (ts.isObjectLiteralExpression(value)) return value;
+    if (!ts.isCallExpression(value) || !ts.isIdentifier(value.expression) || !wrappers.has(value.expression.text) || value.arguments.length !== 1) return;
+    const argument = unwrapConfigExpression(value.arguments[0]!);
+    return ts.isObjectLiteralExpression(argument) ? argument : undefined;
+  };
+  return resolve(exports[0]!);
+}
+
+function staticLiteralString(value: ts.Expression, constants: ReadonlyMap<string, ts.Expression>, seen = new Set<string>()): string | undefined {
+  const expression = unwrapConfigExpression(value);
+  if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression)) return expression.text;
+  if (!ts.isIdentifier(expression) || seen.has(expression.text)) return;
+  const constant = constants.get(expression.text);
+  if (!constant) return;
+  seen.add(expression.text);
+  const literal = staticLiteralString(constant, constants, seen);
+  seen.delete(expression.text);
+  return literal;
+}
+
+function isVitestDefaultExclude(value: ts.Expression, defaultNames: ReadonlySet<string>): boolean {
+  const expression = unwrapConfigExpression(value);
+  return ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
+    && defaultNames.has(expression.expression.text) && expression.name.text === "exclude";
+}
+
+function staticGlobArray(
+  value: ts.Expression,
+  constants: ReadonlyMap<string, ts.Expression>,
+  defaultNames: ReadonlySet<string>,
+  allowVitestDefaultExclude: boolean,
+): string[] | undefined {
+  const expression = unwrapConfigExpression(value);
+  if (allowVitestDefaultExclude && isVitestDefaultExclude(expression, defaultNames)) return [];
+  if (!ts.isArrayLiteralExpression(expression)) return;
+  const values: string[] = [];
+  for (const element of expression.elements) {
+    if (ts.isSpreadElement(element)) {
+      const spread = staticGlobArray(element.expression, constants, defaultNames, allowVitestDefaultExclude);
+      if (!spread) return;
+      values.push(...spread);
+      continue;
+    }
+    const literal = staticLiteralString(element, constants);
+    if (literal === undefined) return;
+    values.push(literal);
+  }
+  return values;
+}
+
+/**
+ * Reads only a direct exported Vitest config object (or Vitest/Vite's one-argument `defineConfig`)
+ * and only its direct `test` options. This boundary is what makes a config declaration authoritative:
+ * plugin options, callback return values and arbitrary wrappers can all rewrite test discovery.
+ */
+function staticVitestConfig(source: string): StaticVitestConfig | undefined {
+  const ast = ts.createSourceFile("vitest.config.ts", source, ts.ScriptTarget.Latest, true);
+  const constants = uniqueTopLevelConstants(ast);
+  const root = staticVitestRootObject(ast);
+  const config = objectProperties(root);
+  if (!config || [...VITEST_CONFIG_TRANSFORM_FIELDS].some(field => config.has(field))) return;
+  const test = config.get("test");
+  if (!test) {
+    return {
+      includes: [VITEST_DEFAULT_INCLUDE], includesComplete: true, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: true,
+      declaresTests: true, complete: true, implicitInclude: true, hasProjects: false,
+    };
+  }
+  const options = objectProperties(unwrapConfigExpression(test));
+  if (!options) return;
+  const defaults = vitestConfigDefaultNames(ast);
+  const hasInclude = options.has("include");
+  const hasProjects = options.has("projects");
+  const rawIncludes = hasInclude ? staticGlobArray(options.get("include")!, constants, defaults, false) : undefined;
+  const rawExcludes = options.has("exclude") ? staticGlobArray(options.get("exclude")!, constants, defaults, true) : [];
+  const includesComplete = !hasInclude || rawIncludes !== undefined;
+  const excludesComplete = rawExcludes !== undefined;
+  const implicitInclude = !hasInclude && !hasProjects;
+  const raw = rawIncludes ?? [];
+  const includes = raw.filter(value => value.length > 0 && !value.startsWith("!"));
+  const complete = includesComplete && excludesComplete && (!hasInclude || includes.length > 0);
+  return {
+    includes: implicitInclude ? [VITEST_DEFAULT_INCLUDE] : Array.from(new Set(includes)),
+    includesComplete,
+    excludeGlobs: Array.from(new Set((rawExcludes ?? []).filter(value => value.length > 0))),
+    ignoreRegexSources: [],
+    roots: [],
+    rootsComplete: true,
+    declaresTests: hasInclude || implicitInclude,
+    complete,
+    implicitInclude,
+    hasProjects,
+  };
+}
+
+/**
+ * Vitest has a documented default `test.include`. A plain object config that neither provides an
+ * include nor spreads unknown test options is therefore complete enough to model its default suite.
+ * A direct call to an imported `defineConfig` helper is equally static; arbitrary wrappers and
+ * callbacks, plugins and extended configs can transform the eventual test object, so they remain
+ * conservative. Inline `test.projects` are handled by their dedicated parser instead.
+ */
+function hasStaticVitestImplicitInclude(config: StaticVitestConfig | undefined): boolean {
+  return Boolean(config?.implicitInclude);
 }
 
 function safeProjectDirectory(value: ts.Expression | undefined): string | undefined {
@@ -407,27 +581,9 @@ function helperProjects(source: string): HelperProjectDiscovery | undefined {
   const projectList = found[0]!;
   if (!projectList.elements.some(element => ts.isSpreadElement(element) && ts.isCallExpression(element.expression))) return;
 
-  const constArrays = new Map<string, ts.ArrayLiteralExpression>();
-  for (const statement of ast.statements) {
-    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
-    for (const declaration of statement.declarationList.declarations) {
-      if (ts.isIdentifier(declaration.name) && declaration.initializer && ts.isArrayLiteralExpression(declaration.initializer)) constArrays.set(declaration.name.text, declaration.initializer);
-    }
-  }
-  const strings = (node: ts.Expression, depth = 0): string[] | undefined => {
-    if (depth > 4) return;
-    if (ts.isIdentifier(node)) return constArrays.has(node.text) ? strings(constArrays.get(node.text)!, depth + 1) : undefined;
-    if (!ts.isArrayLiteralExpression(node)) return;
-    const values: string[] = [];
-    for (const element of node.elements) {
-      const lifted = ts.isStringLiteral(element) || ts.isNoSubstitutionTemplateLiteral(element)
-        ? [element.text]
-        : ts.isSpreadElement(element) ? strings(element.expression, depth + 1) : undefined;
-      if (!lifted) return;
-      values.push(...lifted);
-    }
-    return values;
-  };
+  const constants = uniqueTopLevelConstants(ast);
+  const defaults = vitestConfigDefaultNames(ast);
+  const strings = (node: ts.Expression): string[] | undefined => staticGlobArray(node, constants, defaults, false);
 
   const unwrap = (value: ts.Expression): ts.Expression => {
     while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
@@ -757,13 +913,30 @@ export function discoverTestRunnerConfigs(repoPath: string, scripts: Record<stri
     try { source = readFileSync(full, "utf8"); } catch { continue; }
     const runner = m[1]!.toLowerCase() as "vitest" | "jest";
     const isDefault = m[2] === undefined;
-    const extracted = extractTestPatterns(source);
-    const helperProjectDiscovery = runner === "vitest" ? helperProjects(source) : undefined;
+    const staticVitest = runner === "vitest" ? staticVitestConfig(source) : undefined;
+    // Generic extraction remains useful for Jest, but keys in a Vite plugin, callback or arbitrary
+    // wrapper must never narrow a Vitest suite. Fall back to an explicitly incomplete declaration.
+    const extracted = runner === "vitest"
+      ? staticVitest ?? { includes: [], includesComplete: false, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: false, declaresTests: false, complete: false }
+      : extractTestPatterns(source);
+    const helperProjectDiscovery = runner === "vitest" && staticVitest?.hasProjects ? helperProjects(source) : undefined;
     const discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range);
-    const projects = runner === "vitest" ? helperProjectDiscovery?.projects ?? inlineProjects(source) : undefined;
-    const includes = helperProjectDiscovery?.projects?.flatMap(project => project.includes) ?? extracted.includes;
+    const projects = runner === "vitest" && staticVitest?.hasProjects ? helperProjectDiscovery?.projects ?? inlineProjects(source) : undefined;
+    // A missing Vitest include is not an unknown suite: Vitest documents one default glob. Only use it
+    // for a statically plain configuration; projects have their own per-project universe.
+    const implicitVitestInclude = runner === "vitest" && projects === undefined && hasStaticVitestImplicitInclude(staticVitest);
+    const projectIncludes = Array.isArray(projects) && projects.length ? projects.flatMap(project => project.includes) : undefined;
+    const includes = projectIncludes ?? (extracted.includes.length ? extracted.includes : implicitVitestInclude ? [VITEST_DEFAULT_INCLUDE] : []);
+    const declaresTests = projectIncludes?.length ? true : extracted.declaresTests || implicitVitestInclude;
+    const projectsComplete = projects === undefined || projects !== null;
+    // An unreadable exclude or ignore can only remove tests from a fully known include/root set.
+    // Preserve that boundary, so an ambiguous named config blocks the tests it could run rather than
+    // unrelated packages or suites. Unknown includes, roots, projects and runner roots remain global.
+    const errorScopeIncludes = !discoveryError && projects === undefined && !helperProjectDiscovery?.errors.length
+      && extracted.includesComplete && extracted.rootsComplete && includes.length > 0 ? includes : undefined;
     configs.push({
       ...(discoveryError ? { discoveryError } : {}),
+      ...(errorScopeIncludes ? { discoveryErrorIncludes: errorScopeIncludes } : {}),
       ...(helperProjectDiscovery?.errors.length ? { projectDiscoveryErrors: helperProjectDiscovery.errors } : {}),
       ...(runner === "vitest" ? { projects } : {}),
       ...(runner === "vitest" && runtimeIsolationUnsafe(source, helperProjectDiscovery?.range) ? { runtimeSelectionUnsafe: true } : {}),
@@ -775,9 +948,9 @@ export function discoverTestRunnerConfigs(repoPath: string, scripts: Record<stri
       excludeGlobs: extracted.excludeGlobs,
       ignoreRegexSources: extracted.ignoreRegexSources,
       roots: extracted.roots,
-      declaresTests: helperProjectDiscovery?.projects?.length ? true : extracted.declaresTests,
+      declaresTests,
       isDefault,
-      authoritative: !discoveryError && !helperProjectDiscovery?.errors.length && extracted.declaresTests && extracted.complete && includes.length > 0,
+      authoritative: !discoveryError && !helperProjectDiscovery?.errors.length && projectsComplete && declaresTests && extracted.complete && includes.length > 0,
     });
   }
 
@@ -786,8 +959,8 @@ export function discoverTestRunnerConfigs(repoPath: string, scripts: Record<stri
   // can safely replace it. Partial declarations have the same missing-suite risk.
   if (configs.length > 1) {
     for (const config of configs) {
-      if (!config.authoritative && !config.discoveryError) {
-        config.discoveryError = "Multiple runner configurations require completely understood explicit test includes; full validation required";
+      if (!config.authoritative && !config.discoveryError && !config.projectDiscoveryErrors?.length) {
+        config.discoveryError = "Multiple runner configurations require completely understood test includes; full validation required";
       }
     }
   }

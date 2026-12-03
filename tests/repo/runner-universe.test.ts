@@ -25,7 +25,7 @@ import { describe, it } from "node:test";
 
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { extractTestPatterns } from "../../src/repo/runner-universe.js";
-import { discoverTestRunnerConfigs, testFileMatcherForProfile } from "../../src/repo/test-discovery.js";
+import { discoverTestRunnerConfigs, testDiscoveryErrors, testFileMatcherForProfile } from "../../src/repo/test-discovery.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { DefaultCIPlanner } from "../../src/planner/planner.js";
@@ -140,6 +140,16 @@ describe("defect 17 - narrowing requires COMPLETE understanding", () => {
       assert.equal(extractTestPatterns(source).complete, false, `${label} must not be treated as understood`);
     });
   }
+
+  it("does not let a nested literal shadow a dynamic top-level config constant", () => {
+    const patterns = extractTestPatterns(`
+const FUZZ = process.env.FUZZ ? "**/*.fuzz.test.ts" : [];
+function helper() { const FUZZ = "**/*.fuzz.test.ts"; return FUZZ; }
+export default { test: { include: ["src/**/*.test.ts"], exclude: [FUZZ] } };
+`);
+    assert.equal(patterns.complete, false, "the exported config reads the dynamic top-level binding");
+    assert.deepEqual(patterns.excludeGlobs, []);
+  });
 
   it("a half-understood config does NOT drop the conventional defaults", () => {
     const root = tmpRepo();
@@ -314,21 +324,203 @@ describe("complete runner declarations preserve every executable suite", () => {
   }
 
   for (const implicitDefault of [true, false]) {
-    it(`falls back when the ${implicitDefault ? 'default' : 'named'} config has an implicit suite`, async () => {
+    it(`keeps a selective plan when the ${implicitDefault ? 'default' : 'named'} Vitest config uses its documented implicit suite`, async () => {
       const root = tmpRepo();
       try {
-        write(root, "package.json", JSON.stringify({ type: "module", devDependencies: { vitest: "1" } }));
+        write(root, "package.json", JSON.stringify({ type: "module", scripts: { test: "vitest run", "test:browser": "vitest run --config vitest.browser.config.ts" }, devDependencies: { vitest: "1" } }));
         write(root, "vitest.config.ts", implicitDefault ? "export default {};" : "export default { test: { include: ['src/**/*.test.js'] } };");
         write(root, "vitest.browser.config.ts", implicitDefault ? "export default { test: { include: ['test/**/*.test.js'] } };" : "export default {};");
         write(root, "src/value.js", "export const value = 1;");
         write(root, "src/other.test.js", "export const unrelated = true;");
         write(root, "test/affected.test.js", "import { value } from '../src/value.js'; export const checked = value;");
         const { plan } = await sourcePlan(root);
-        assert.equal(plan.mode, "FULL");
-        assert.ok(plan.fallbackReasons.some(reason => reason.includes("explicit test includes")));
+        assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("\n"));
+        assert.deepEqual(plan.selectedTests, ["test/affected.test.js"]);
       } finally { rmSync(root, { recursive: true, force: true }); }
     });
   }
+
+  it("keeps a multiple-config Vitest suite selective with configDefaults.exclude and a same-file literal", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", scripts: {
+        test: "vitest run", "test:integration": "vitest run --config vitest.integration.config.ts", "test:fuzz": "vitest run --config vitest.fuzz.config.ts",
+      }, devDependencies: { vitest: "1" } }));
+      write(root, "vitest.config.ts", `
+import { configDefaults, defineConfig } from "vitest/config";
+const FUZZ_TESTS = "**/*.fuzz.test.js";
+export default defineConfig({ test: { exclude: [...configDefaults.exclude, "**/*.integration.test.js", FUZZ_TESTS] } });
+`);
+      write(root, "vitest.integration.config.ts", "export default { test: { include: ['**/*.integration.test.js'] } };\n");
+      write(root, "vitest.fuzz.config.ts", "export default { test: { include: ['**/*.fuzz.test.js'] } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "src/unit.test.js", "import { value } from './value.js'; export const checked = value;\n");
+      write(root, "test/value.integration.test.js", "import { value } from '../src/value.js'; export const checked = value;\n");
+      write(root, "test/value.fuzz.test.js", "import { value } from '../src/value.js'; export const checked = value;\n");
+
+      const discovery = discoverTestRunnerConfigs(root, { test: "vitest run" });
+      const defaultConfig = discovery.configs.find(config => config.file === "vitest.config.ts")!;
+      assert.equal(defaultConfig.authoritative, true);
+      assert.deepEqual(defaultConfig.includes, ["**/*.{test,spec}.?(c|m)[jt]s?(x)"]);
+      assert.deepEqual(defaultConfig.excludeGlobs, ["**/*.integration.test.js", "**/*.fuzz.test.js"]);
+
+      const { plan } = await sourcePlan(root);
+      assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("\n"));
+      assert.deepEqual(plan.selectedTests, ["src/unit.test.js", "test/value.fuzz.test.js", "test/value.integration.test.js"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps a dynamic Vitest config conservative even when it omits include", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", devDependencies: { vitest: "1" } }));
+      write(root, "vitest.config.ts", "export default defineConfig(() => ({ test: {} }));\n");
+      write(root, "vitest.browser.config.ts", "export default { test: { include: ['test/**/*.test.js'] } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "test/affected.test.js", "import { value } from '../src/value.js'; export const checked = value;\n");
+      const { plan } = await sourcePlan(root);
+      assert.equal(plan.mode, "FULL");
+      assert.ok(plan.fallbackReasons.some(reason => reason.includes("test includes")));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps an arbitrary imported Vitest config wrapper conservative when it omits include", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", devDependencies: { vitest: "1" } }));
+      write(root, "custom.ts", "export const defineConfig = <T>(config: T): T => config;\n");
+      write(root, "vitest.config.ts", "import { defineConfig } from './custom';\nexport default defineConfig({ test: {} });\n");
+      write(root, "vitest.browser.config.ts", "export default { test: { include: ['test/**/*.test.js'] } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "test/affected.test.js", "import { value } from '../src/value.js'; export const checked = value;\n");
+      const { plan } = await sourcePlan(root);
+      assert.equal(plan.mode, "FULL");
+      assert.ok(plan.fallbackReasons.some(reason => reason.includes("test includes")));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  for (const [kind, source] of [
+    ["plugin", `import { defineConfig } from "vitest/config";
+const unknownPlugin = () => ({ name: "unknown" });
+export default defineConfig({ plugins: [unknownPlugin()], test: {} });`],
+    ["extends", `import { defineConfig } from "vitest/config";
+export default defineConfig({ extends: "./base.ts", test: {} });`],
+  ] as const) {
+    it(`keeps an implicit Vitest config with ${kind} conservative`, async () => {
+      const root = tmpRepo();
+      try {
+        write(root, "package.json", JSON.stringify({ type: "module", devDependencies: { vitest: "1" } }));
+        write(root, "vitest.config.ts", source);
+        write(root, "vitest.browser.config.ts", "export default { test: { include: ['test/**/*.test.js'] } };\n");
+        write(root, "src/value.js", "export const value = 1;\n");
+        write(root, "test/affected.test.js", "import { value } from '../src/value.js'; export const checked = value;\n");
+        const { plan } = await sourcePlan(root);
+        assert.equal(plan.mode, "FULL");
+        assert.ok(plan.fallbackReasons.some(reason => reason.includes("test includes")));
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  it("ignores an unrelated plugin option exclude when reading an implicit Vitest suite", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", scripts: {
+        test: "vitest run", "test:browser": "vitest run --config vitest.browser.config.ts",
+      }, devDependencies: { vitest: "1" } }));
+      write(root, "vitest.config.ts", `import { defineConfig } from "vitest/config";
+const pluginOptions = { exclude: ["**/*.test.js"] };
+export default defineConfig({ test: {} });`);
+      write(root, "vitest.browser.config.ts", "export default { test: { include: ['test/browser/**/*.test.js'] } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "src/value.test.js", "import { value } from './value.js'; export const checked = value;\n");
+      const discovery = discoverTestRunnerConfigs(root, { test: "vitest run" });
+      assert.deepEqual(discovery.configs.find(config => config.file === "vitest.config.ts")!.excludeGlobs, []);
+      const { graph, plan } = await sourcePlan(root);
+      assert.ok(graph.profile.testFilePaths.includes("src/value.test.js"));
+      assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("\n"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  for (const [kind, source] of [
+    ["callback", `import { defineConfig } from "vitest/config";
+export default defineConfig(() => ({ test: { include: process.env.CI ? ["src/**/*.test.js"] : ["test/**/*.test.js"] } }));`],
+    ["custom wrapper", `import { defineConfig } from "./custom";
+export default defineConfig({ test: { include: ["src/**/*.test.js"] } });`],
+    ["mutated config identifier", `const config = { test: { include: ["src/**/*.test.js"] } };
+config.test.include = ["test/**/*.test.js"];
+export default config;`],
+    ["mutable glob array", `import { defineConfig } from "vitest/config";
+const patterns = ["src/**/*.test.js"];
+patterns.push("test/**/*.test.js");
+export default defineConfig({ test: { include: patterns } });`],
+    ["mutable inline-project glob array", `const patterns = ["src/**/*.test.js"];
+patterns.push("test/**/*.test.js");
+export default { test: { projects: [
+  { extends: true, test: { name: "unit", include: patterns } },
+] } };`],
+  ] as const) {
+    it(`keeps a ${kind} Vitest include declaration conservative`, async () => {
+      const root = tmpRepo();
+      try {
+        write(root, "package.json", JSON.stringify({ type: "module", devDependencies: { vitest: "1" } }));
+        write(root, "custom.ts", "export const defineConfig = <T>(config: T): T => config;\n");
+        write(root, "vitest.config.ts", source);
+        write(root, "vitest.browser.config.ts", "export default { test: { include: ['test/**/*.test.js'] } };\n");
+        write(root, "src/value.js", "export const value = 1;\n");
+        write(root, "src/value.test.js", "import { value } from './value.js'; export const checked = value;\n");
+        write(root, "test/affected.test.js", "import { value } from '../src/value.js'; export const checked = value;\n");
+        const { plan } = await sourcePlan(root);
+        assert.equal(plan.mode, "FULL");
+        assert.ok(plan.fallbackReasons.some(reason => reason.includes("test includes")));
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  it("scopes an unreadable named Vitest config to the tests its known include can run", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", scripts: {
+        test: "vitest run", "test:integration": "vitest run --config vitest.integration.config.ts",
+      }, devDependencies: { vitest: "1" } }));
+      write(root, "vitest.config.ts", "export default { test: { include: ['src/**/*.test.js'] } };\n");
+      write(root, "vitest.integration.config.ts", "export default { test: { include: ['test/integration/**/*.test.js'], exclude: dynamicExcludes } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "src/unit.test.js", "import { value } from './value.js'; export const checked = value;\n");
+      write(root, "test/integration/other.test.js", "export const checked = true;\n");
+
+      const { graph, plan } = await sourcePlan(root);
+      assert.deepEqual(testDiscoveryErrors(graph.profile, ["src/unit.test.js"]), []);
+      assert.match(testDiscoveryErrors(graph.profile, ["test/integration/other.test.js"]).join("\n"), /vitest\.integration\.config\.ts/);
+      assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("\n"));
+      assert.ok(plan.commandSpecs.every(command => !command.args.includes("vitest.integration.config.ts")));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("runs inline Vitest projects alongside a named mutation configuration", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", scripts: {
+        test: "vitest run", "test:mutation": "vitest run --config vitest.mutation.config.ts",
+      }, devDependencies: { vitest: "1" } }));
+      write(root, "vitest.config.ts", `export default { test: { projects: [
+  { extends: true, test: { name: 'unit', include: ['**/*.{test,spec}.?(c|m)[jt]s?(x)'] } },
+  { extends: true, test: { name: 'types', include: ['src/**/*.test-d.ts'] } },
+] } };`);
+      write(root, "vitest.mutation.config.ts", "export default { test: { include: ['src/**/*.mutation.test.js'] } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "src/unit.test.js", "import { value } from './value.js'; export const checked = value;\n");
+      write(root, "src/value.mutation.test.js", "import { value } from './value.js'; export const checked = value;\n");
+
+      const { plan } = await sourcePlan(root);
+      assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("\n"));
+      assert.deepEqual([...plan.selectedTests].sort(), ["src/unit.test.js", "src/value.mutation.test.js"]);
+      const project = plan.commandSpecs.find(command => command.args.includes("--project") && command.args.includes("unit"))!;
+      assert.ok(project.args.includes("src/unit.test.js"));
+      assert.ok(project.args.includes("src/value.mutation.test.js"));
+      const mutation = plan.commandSpecs.find(command => command.args.includes("vitest.mutation.config.ts"))!;
+      assert.ok(mutation.args.includes("src/value.mutation.test.js"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 
   it("keeps explicitly declared repository roots supported", () => {
     const root = tmpRepo();

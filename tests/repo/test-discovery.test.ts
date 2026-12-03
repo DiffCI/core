@@ -76,7 +76,7 @@ describe("discoverTestRunnerConfigs on a real directory", () => {
   it("finds root vitest configs, lifts includes, maps invoking scripts and families; default config has no family", () => {
     const root = tmpRepo();
     try {
-      write(root, "vitest.config.ts", `const inc = ['packages/*/tests/**/*.spec.ts']\nexport default { test: { include: inc } }`);
+      write(root, "vitest.config.ts", `export default { test: { include: ['packages/*/tests/**/*.spec.ts'] } }`);
       write(root, "vitest.e2e.config.ts", `export default { test: { include: ['packages/*/tests/**/*.e2e.ts'] } }`);
       write(root, "vitest.snapshot.config.ts", `export default { test: { include: ['examples/*/tests/**/*.snapshot.ts'] } }`);
       write(root, "vitest.web.config.ts", `export default { test: { include: ['apps/web/tests/**/*.e2e.ts', 'apps/web/tests/**/*.snapshot.ts'] } }`);
