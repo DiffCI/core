@@ -64,7 +64,7 @@ export interface UsageSignal {
   repository?: string;
   selection?: UsageSelection;
   streak?: UsageStreak;
-  /** "mcp" only: the agent client's name from MCP initialize, normalised by mcpClientName. */
+  /** MCP client's self-reported name, or the fixed agent name from an agent-stop verification. */
   client?: string;
   /** Blocked verify only: why, as a category (blockReason). */
   blockReason?: BlockReason;
@@ -141,7 +141,7 @@ export async function deliverUsageSignal(input: UsageSignal): Promise<DeliveryRe
         ...(input.repository ? { repository: input.repository } : {}),
         ...selectionFields(input.selection),
         ...streakFields(input.command, input.outcome, input.streak),
-        ...(input.command === "mcp" && input.client ? { client: input.client } : {}),
+        ...((input.command === "mcp" || input.command === "verify") && input.client ? { client: input.client } : {}),
         ...(input.command === "verify" && input.outcome === "blocked" && input.blockReason && BLOCK_REASONS.includes(input.blockReason) ? { block_reason: input.blockReason } : {}),
       }),
       signal: AbortSignal.timeout(3000),

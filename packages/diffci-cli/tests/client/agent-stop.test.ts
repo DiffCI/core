@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -116,8 +116,21 @@ describe("diffci agent-stop", () => {
     return dir;
   }
   const env = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_") && name !== "CI"));
-  const stop = (dir: string, agent: string, payload: object, extra: Record<string, string> = {}) => spawnSync(process.execPath, ["--import", "tsx", CLI, "agent-stop", "--agent", agent],
-    { cwd: ROOT, encoding: "utf8", timeout: 600_000, input: JSON.stringify(payload), env: { ...env(), DO_NOT_TRACK: "1", ...extra } });
+  const stop = (dir: string, agent: string, payload: object, extra: Record<string, string> = {}, preload?: string, timeout = 600_000) => spawnSync(process.execPath,
+    [...(preload ? ["--require", preload] : []), "--import", "tsx", CLI, "agent-stop", "--agent", agent],
+    { cwd: ROOT, encoding: "utf8", timeout, input: JSON.stringify(payload), env: { ...env(), DO_NOT_TRACK: "1", ...extra } });
+
+  function usagePreload(dir: string): string {
+    const preload = join(dir, "capture-usage.cjs");
+    writeFileSync(preload, [
+      'const { appendFileSync } = require("node:fs");',
+      "globalThis.fetch = (_url, init) => {",
+      '  appendFileSync(process.env.DIFFCI_USAGE_CAPTURE, String(init?.body) + "\\n");',
+      "  return new Promise(() => {});",
+      "};",
+    ].join("\n"));
+    return preload;
+  }
 
   it("asks the agent to fix a failing change, gives up after the maximum, and passes once fixed", () => {
     const dir = fixture();
@@ -142,6 +155,36 @@ describe("diffci agent-stop", () => {
       assert.equal(stop(dir, "copilot", { sessionId: "p1", cwd: dir, stopReason: "end_turn", stop_hook_active: false }).stdout.trim(), "{}");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("counts a hook verification by agent without delaying the hook, and honors usage opt-outs", () => {
+    const dir = fixture();
+    const telemetry = mkdtempSync(join(tmpdir(), "diffci-agent-usage-"));
+    const capture = join(telemetry, "usage.jsonl");
+    try {
+      writeFileSync(join(dir, "src/a.js"), "export const a = () => 2;\n");
+      const payload = { session_id: "usage", cwd: dir, hook_event_name: "Stop", stop_hook_active: false };
+      const shared = { DO_NOT_TRACK: "0", DIFFCI_TELEMETRY_HOME: telemetry, DIFFCI_USAGE_CAPTURE: capture };
+      const counted = stop(dir, "codex", payload, shared, usagePreload(telemetry), 15_000);
+      assert.equal(counted.status, 0, counted.stderr);
+      const signals = readFileSync(capture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      assert.equal(signals.length, 1);
+      const [signal] = signals;
+      assert.deepEqual({ command: signal.command, outcome: signal.outcome, client: signal.client },
+        { command: "verify", outcome: "failed", client: "codex" });
+      assert.equal(signal.mode, "selective");
+
+      const suppressed = join(telemetry, "suppressed.jsonl");
+      const optOuts: readonly Record<string, string>[] = [{ DO_NOT_TRACK: "1" }, { DO_NOT_TRACK: "0", DIFFCI_SHARE_USAGE: "0" }];
+      for (const extra of optOuts) {
+        const result = stop(dir, "codex", payload, { ...shared, ...extra, DIFFCI_USAGE_CAPTURE: suppressed }, usagePreload(telemetry), 15_000);
+        assert.equal(result.status, 0, result.stderr);
+      }
+      assert.equal(existsSync(suppressed), false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(telemetry, { recursive: true, force: true });
     }
   });
 });

@@ -550,13 +550,14 @@ async function runAgentStopCommand(flags: Record<string, string | boolean>, env:
   const payload = parseStopPayload(await readStdin());
   const repoPath = resolve(stopRepoPath(payload, env as Record<string, string | undefined>, process.cwd()));
   const attempts = sessionAttempts(repoPath, payload);
+  const identity = observerIdentity();
   let report: VerificationReport | undefined;
+  let streak: UsageStreak | undefined;
   // Waiting for another session's verify comes out of the hook's budget, never on top of it.
   const budgetMs = (AGENT_HOOK_TIMEOUT_SECONDS - 120) * 1000;
   const lock = env.DIFFCI_QUEUE === "0" ? undefined
     : await acquireVerifyLock(repoPath, { scope: "agent-stop --changed", timeoutMs: Math.floor(budgetMs / 2), log: (message) => console.error(message) });
   try {
-    const identity = observerIdentity();
     report = await verifyChanged({
       repoPath,
       env: env as Record<string, string | undefined>,
@@ -568,6 +569,9 @@ async function runAgentStopCommand(flags: Record<string, string | boolean>, env:
       skipChecks: env.DIFFCI_CHECKS === "0",
     });
     if (lock) report = { ...report, ...queueField(lock) };
+    // Match `verify`: read the prior failure streak before recording this outcome.
+    const logging = env.DIFFCI_OUTCOME_LOG !== "0" && !(Boolean(env.CI) && env.CI !== "false");
+    streak = logging ? usageStreak(repoPath, report) : undefined;
     appendOutcome(repoPath, report, env as Record<string, string | undefined>);
   } catch {
     report = undefined;
@@ -577,6 +581,9 @@ async function runAgentStopCommand(flags: Record<string, string | boolean>, env:
   const decision = decideStop(agent, report, attempts.failures, maxAttempts(env as Record<string, string | undefined>));
   attempts.record(decision.failures);
   console.log(decision.stdout);
+  // A hook must answer inside its own budget. `recordUsage` is best effort and intentionally not awaited.
+  void recordUsage("verify", report?.verification ?? "error", identity.version, flags, env, repoPath,
+    report ? verificationSelection(report) : undefined, streak, { client: agent, ...(report ? { blockReason: blockReason(report) } : {}) });
   return 0;
 }
 

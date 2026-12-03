@@ -76,7 +76,7 @@ test("verify streaks send counts only, and only where they mean something", asyn
   ]);
 });
 
-test("MCP starts send the agent client's normalised name, and only on mcp", async () => {
+test("MCP starts and hook verifies send their agent name, and other commands omit it", async () => {
   assert.equal(mcpClientName("claude-code"), "claude-code");
   assert.equal(mcpClientName("Claude Code"), "claude code");
   assert.equal(mcpClientName("Visual Studio Code / Copilot"), "visual studio code - copilot");
@@ -89,9 +89,11 @@ test("MCP starts send the agent client's normalised name, and only on mcp", asyn
     return new Response(null, { status: 200 });
   }) as typeof fetch;
   await sendUsageSignal({ command: "mcp", outcome: "started", version: "0.3.65", surface: "local-mcp", client: "cursor", fetchImpl });
-  await sendUsageSignal({ command: "plan", outcome: "full", version: "0.3.65", client: "cursor", fetchImpl });
+  await sendUsageSignal({ command: "verify", outcome: "passed", version: "0.3.77", client: "codex", fetchImpl });
+  await sendUsageSignal({ command: "plan", outcome: "full", version: "0.3.77", client: "cursor", fetchImpl });
   assert.deepEqual(bodies[0], { schema: "diffci.usage.v1", command: "mcp", outcome: "started", version: "0.3.65", surface: "local-mcp", client: "cursor" });
-  assert.equal(bodies[1]?.client, undefined);
+  assert.deepEqual(bodies[1], { schema: "diffci.usage.v1", command: "verify", outcome: "passed", version: "0.3.77", client: "codex" });
+  assert.equal(bodies[2]?.client, undefined);
 });
 
 test("a blocked verify sends why as a fixed category, never the reason text", async () => {
