@@ -1,0 +1,68 @@
+# Compare DiffCI with focused test and task tools
+
+[DiffCI](using-diffci.md) maps a change to test files and gate checks, gives
+evidence for the decision, and keeps a full validation where it cannot safely
+narrow it. Its documented full-fallback cases include runner and tool
+configuration, package and workspace manifests, lockfiles, and CI workflows.
+
+This is not a ranking. Use a native runner or task tool when its smaller scope
+is all you need; combine it with DiffCI when package or job selection and
+test-file selection belong at separate layers of the same CI pipeline.
+
+## Jest: `--changedSince` and `--onlyChanged`
+
+- **Selects:** [Jest's flags](https://jestjs.io/docs/cli#--changedsince) run
+  test suites related to changed files; `--changedSince` scopes changes to a
+  ref, while [`--onlyChanged`](https://jestjs.io/docs/cli#--onlychanged) uses
+  the working tree.
+- **Config, `package.json`, and lockfiles:** [Jest documents](https://jestjs.io/docs/cli#--onlychanged)
+  static-dependency selection (and no dynamic `require` support), not a
+  dedicated policy for these changes. Keep a normal-suite policy for them where
+  they can affect all tests.
+- **Use it:** it is the simplest choice for a Jest-only repository with a
+  static graph. Pair it with DiffCI when a broader repository needs one
+  selection policy across runners and gate checks.
+
+## Vitest: `--changed` and `related`
+
+- **Selects:** [`--changed`](https://vitest.dev/guide/recipes/affected-tests)
+  finds tests that import changed files directly or transitively;
+  [`vitest related`](https://vitest.dev/guide/recipes/affected-tests) targets
+  tests related to explicitly named source files.
+- **Config, `package.json`, and lockfiles:** [Vitest reruns broadly](https://vitest.dev/config/changed)
+  for config, setup, environment-wide inputs, and `package.json` by default.
+  Add a lockfile to [`forceRerunTriggers`](https://vitest.dev/config/forcereruntriggers)
+  when it should force the whole suite in your repository.
+- **Use it:** prefer it for a Vitest project that wants runner-native behavior;
+  pair it with DiffCI for repository-wide gates or another supported runner.
+
+## Nx: `affected`
+
+- **Selects:** [`nx affected`](https://nx.dev/docs/features/ci-features/affected)
+  runs affected tasks (usually a project's test task), not individual test
+  files, from changed files and declared task inputs.
+- **Config, `package.json`, and lockfiles:** [Nx task inputs](https://nx.dev/docs/features/ci-features/affected)
+  decide whether config or manifest changes affect a task. Nx treats a lockfile
+  change as affecting every task by default; `projectsAffectedByDependencyUpdates: "auto"`
+  can narrow that behavior.
+- **Use it:** prefer Nx when accurate task inputs, project orchestration, and
+  caching are the main goal. Pair it with DiffCI inside a selected test task.
+
+## Turborepo: `run --affected` and `--filter`
+
+- **Selects:** [`turbo run --affected`](https://turborepo.dev/docs/reference/run)
+  or [`--filter=...[main...HEAD]`](https://turborepo.dev/docs/reference/run)
+  selects affected packages and their named tasks, not individual test files.
+- **Config, `package.json`, and lockfiles:** [Turborepo's task hashes](https://turborepo.dev/docs/reference/configuration)
+  always account for `package.json`, `turbo.json`, and lockfiles; root metadata
+  is global, and `globalDependencies` covers shared config. That is cache
+  invalidation, so keep it distinct from `--affected` package selection.
+- **Use it:** prefer Turbo for package-task orchestration and caching; pair it
+  with DiffCI inside a selected test task when test-file selection is useful.
+
+## Predictive test selection services
+
+This is a separate, model-driven category, so this page makes no product
+claims. Evaluate each service's published false-negative policy, training data,
+and fallback behavior. Use one where that risk model is acceptable; combine it
+with DiffCI only when CI policy permits an additional model-driven filter.
