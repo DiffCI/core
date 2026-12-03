@@ -520,6 +520,20 @@ The same works for pytest. A test that opens `tests/data/prices.csv` by name has
 }
 ```
 
+### Code your tests reach without an import
+
+A dependency-injection container or shared test setup can load code without a static import for DiffCI to follow. If tests in other packages resolve services from `packages/db/` at runtime, declare that truthful edge on the tests that depend on it:
+
+```json
+{
+  "inputs": [
+    { "files": ["packages/db/**"], "tests": ["packages/api/**/*.test.ts", "packages/web/**/*.test.ts"] }
+  ]
+}
+```
+
+A change under `packages/db/` then selects those dependent tests with `DECLARED_INPUT`, in addition to any tests the graph already finds. Use this only for a real runtime or setup edge. It does not relax the type-adjacent `UNSAFE` rule: a change behind an unchanged type can still reach consumers DiffCI cannot prove, so that rule keeps its full validation.
+
 When a changed file matches `files`, every test matching `tests` is selected, with the reason `DECLARED_INPUT`. Declared tests are always added to what the dependency graph selects. For an unknown file, an unread asset or fixture, code under `ops/` outside the graph, a deleted file, and a database or infrastructure definition, a declaration that selects at least one test also replaces the full-suite fallback.
 
 Some changes still run the full suite whatever `inputs` says, because they change how every test runs: test-runner and tool configuration, `package.json` and workspace manifests, lockfiles and CI workflows. So does a declaration whose `tests` match no test file, and so does any edit to `diffci.json` itself, so a change cannot narrow its own selection.
