@@ -711,6 +711,9 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | Reason | Example change | Narrow |
 | --- | --- | --- |
 | `Dependency graph confidence is UNSAFE; full validation required` | Any change in a repository that uses `require(name)` with a computed `name` | No |
+| `No source files were analysed; full validation required` | A repository analysis that finds no supported source file | No |
+| `Dependency graph integrity problem: …; full validation required` | A graph construction consistency check fails | No |
+| `Unresolved import … from … is reached by the change; full validation required` | Change code that reaches `src/loader.ts`, where `import "./generated"` cannot resolve | Fix: correct or generate the imported path, or make the dependency statically resolvable |
 | `Computed module load in … is outside the dependency graph; full validation required` | `import(\`./locales/${lang}.js\`)` in a changed file's importer | No |
 | `Astro content glob in … could not be resolved statically; full validation required` | Call an Astro content loader `glob()` with a non-literal pattern or directory | No |
 | `Repository declares … but no test files were discovered; full validation required` | `jest` is a dependency but every test lives under a directory DiffCI does not search | No |

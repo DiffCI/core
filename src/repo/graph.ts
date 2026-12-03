@@ -2312,6 +2312,42 @@ export function refineConfidenceForDelta(result: DependencyGraphResult, changedF
   return refineUnscopedConfidence(result, changedFiles);
 }
 
+/**
+ * Names the condition that leaves a particular delta's graph confidence UNSAFE. This follows the same
+ * priority order as refineConfidenceForDelta(): global and reached scoped blockers win before the raw
+ * graph checks, and a critical integrity finding wins before an unresolved import that happens to coexist
+ * with it. The final generic reason is only for an old or internally inconsistent cached result whose
+ * UNSAFE confidence has no matching raw condition.
+ */
+export function explainUnsafeConfidenceForDelta(result: DependencyGraphResult, changedFiles: string[]): string[] {
+  if (result.adapterBlockers?.length) return [...new Set(result.adapterBlockers)];
+  const reachedScopedBlockers = relevantScopedAdapterBlockers(result, changedFiles);
+  if (reachedScopedBlockers.length) return [...new Set(reachedScopedBlockers.map((blocker) => blocker.reason))];
+
+  const unscoped = result.scopedAdapterBlockers?.length
+    ? { ...result, confidence: result.confidenceWithoutScopedBlockers ?? "UNSAFE" }
+    : result;
+  if (refineUnscopedConfidence(unscoped, changedFiles) !== "UNSAFE") return [];
+  if (unscoped.graph.nodes.every((node) => !node.isSource)) {
+    const message = "No source files were analysed; full validation required";
+    return [message];
+  }
+  const criticalFindings = unscoped.integrity.findings.filter((finding) => finding.level === "critical");
+  if (unscoped.integrity.criticalCount > 0) {
+    const message = (detail: string) => `Dependency graph integrity problem: ${detail}; full validation required`;
+    return criticalFindings.length
+      ? [...new Set(criticalFindings.map((finding: GraphIntegrityFinding) => message(finding.message)))]
+      : [message(`${unscoped.integrity.criticalCount} critical finding(s) without details`)];
+  }
+  const unresolved = relevantUnresolvedImportsForDelta(unscoped, changedFiles);
+  if (unresolved.length) {
+    const message = (ref: UnresolvedDependency) => `Unresolved import ${ref.specifier} from ${ref.importer} is reached by the change; full validation required`;
+    return [...new Set(unresolved.map(message))].sort();
+  }
+  const message = "Dependency graph confidence is UNSAFE; full validation required";
+  return [message];
+}
+
 /** The scoped blockers a delta reaches: a changed file, or a file the changed files depend on or that
  * depends on them, lies inside one of the blocker's package directories. A missing edge starts at a file
  * inside that directory, so this is stricter than the per-importer narrowing of unresolved imports. */
@@ -2358,6 +2394,17 @@ function refineUnscopedConfidence(result: DependencyGraphResult, changedFiles: s
   if (result.integrity.criticalCount > 0) return "UNSAFE";
   if (result.unresolved.length === 0) return result.confidence;
 
+  if (relevantUnresolvedImportsForDelta(result, changedFiles).length) return "UNSAFE";
+
+  // None of the unresolved imports are reachable from this delta's changed files - narrow to what
+  // confidence would have been without the unresolved-import trigger (still respecting the
+  // project-references cap, exactly as computeConfidence()'s own final two branches do).
+  return result.resolvedViaProjectReferences ? "PARTIAL" : "COMPLETE";
+}
+
+/** Static unresolved imports that can still add a test beyond this delta's selected dependents. */
+export function relevantUnresolvedImportsForDelta(result: DependencyGraphResult, changedFiles: string[]): UnresolvedDependency[] {
+  if (result.unresolved.length === 0) return [];
   const reachableFromChanged = new Set<string>();
   const dependents = new Set<string>();
   const runtimeDependents = new Set<string>();
@@ -2375,13 +2422,7 @@ function refineUnscopedConfidence(result: DependencyGraphResult, changedFiles: s
   // "Already depends" means through the edges that select tests: runtime edges when type-only ones do
   // not select (runtimeTestSelection), unless the missing edge is itself type-only.
   const alreadyAffected = (u: UnresolvedDependency) => (runtimeOnly && !u.typeOnly ? runtimeDependents : dependents).has(u.importer);
-  const relevantUnresolved = result.unresolved.some((u) => !u.computed && !alreadyAffected(u) && (changedSet.has(u.importer) || reachableFromChanged.has(u.importer)));
-  if (relevantUnresolved) return "UNSAFE";
-
-  // None of the unresolved imports are reachable from this delta's changed files - narrow to what
-  // confidence would have been without the unresolved-import trigger (still respecting the
-  // project-references cap, exactly as computeConfidence()'s own final two branches do).
-  return result.resolvedViaProjectReferences ? "PARTIAL" : "COMPLETE";
+  return result.unresolved.filter((u) => !u.computed && !alreadyAffected(u) && (changedSet.has(u.importer) || reachableFromChanged.has(u.importer)));
 }
 
 /** The package specifier a relative import into a node_modules directory inside the repository names

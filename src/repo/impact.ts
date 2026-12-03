@@ -4,7 +4,7 @@ import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import type { ChangedImpact, EntryPointImpact, ImpactEvidence, ImpactEvidencePath, ImpactReason, ImpactResult, ImpactRiskSignal, TestImpact } from "./impact-types.js";
-import { refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph.js";
+import { explainUnsafeConfidenceForDelta, refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
@@ -977,9 +977,10 @@ export class ImpactAnalyzer {
     const effectiveGraphConfidence = refineConfidenceForDelta(graphResult, changedPaths);
 
     if (effectiveGraphConfidence === "UNSAFE") {
-      const message = "Dependency graph confidence is UNSAFE; full validation required";
+      const messages = explainUnsafeConfidenceForDelta(graphResult, changedPaths);
+      const message = messages.join("; ");
       riskSignals.push({ level: "critical", reason: "GRAPH_CONFIDENCE_UNSAFE", message });
-      fallbackReasons.push(message);
+      for (const reason of messages) if (!fallbackReasons.includes(reason)) fallbackReasons.push(reason);
     }
 
     // Phase 01 F1 (2026-08-26): a repository that declares a test framework and in which discovery

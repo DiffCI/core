@@ -190,13 +190,61 @@ describe("ImpactAnalyzer synthetic cases", () => {
     assert.ok(result.riskSignals.some((s) => s.reason === "DELETED_FILE_UNKNOWABLE_GRAPH"));
   });
 
-  it("G: graph confidence UNSAFE falls back", () => {
+  it("G: an unsafe graph without source files names the cause", () => {
     const graph = makeGraph([], []);
     const profile = makeProfile();
     const delta = makeDelta("base", "head", [{ path: "src/lib/util.ts", changeType: "modified" }], {}, { modified: 1 });
     const result = analyzer.analyze(delta, makeDependencyGraphResult(graph, "UNSAFE"), profile);
     assert.strictEqual(result.fallbackRequired, true);
-    assert.ok(result.riskSignals.some((s) => s.reason === "GRAPH_CONFIDENCE_UNSAFE"));
+    assert.ok(result.riskSignals.some((s) => s.reason === "GRAPH_CONFIDENCE_UNSAFE" && s.message === "No source files were analysed; full validation required"));
+  });
+
+  it("G2: a reached unresolved import names its importer and specifier", () => {
+    const graph = makeGraph(
+      ["src/changed.ts", "src/broken.ts", "src/changed.test.ts"],
+      [["src/changed.ts", "src/broken.ts"], ["src/changed.test.ts", "src/changed.ts"]],
+    );
+    const graphResult = makeDependencyGraphResult(graph, "UNSAFE");
+    graphResult.unresolved = [{ importer: "src/broken.ts", specifier: "./generated", reason: "missing", dynamic: false, typeOnly: false }];
+    graphResult.counts.unresolved = 1;
+    const delta = makeDelta("base", "head", [{ path: "src/changed.ts", changeType: "modified" }], {}, { modified: 1 });
+    const result = analyzer.analyze(delta, graphResult, makeProfile());
+    const message = "Unresolved import ./generated from src/broken.ts is reached by the change; full validation required";
+    assert.strictEqual(result.fallbackRequired, true);
+    assert.ok(result.fallbackReasons.includes(message));
+    assert.ok(result.riskSignals.some((signal) => signal.reason === "GRAPH_CONFIDENCE_UNSAFE" && signal.message === message));
+    assert.ok(!result.fallbackReasons.includes("Dependency graph confidence is UNSAFE; full validation required"));
+  });
+
+  it("G3: an unrelated unresolved import does not force a fallback", () => {
+    const graph = makeGraph(
+      ["src/changed.ts", "src/broken.ts", "src/changed.test.ts"],
+      [["src/changed.test.ts", "src/changed.ts"]],
+    );
+    const graphResult = makeDependencyGraphResult(graph, "UNSAFE");
+    graphResult.unresolved = [{ importer: "src/broken.ts", specifier: "./generated", reason: "missing", dynamic: false, typeOnly: false }];
+    graphResult.counts.unresolved = 1;
+    const delta = makeDelta("base", "head", [{ path: "src/changed.ts", changeType: "modified" }], {}, { modified: 1 });
+    const result = analyzer.analyze(delta, graphResult, makeProfile());
+    assert.strictEqual(result.fallbackRequired, false);
+    assert.ok(!result.riskSignals.some((signal) => signal.reason === "GRAPH_CONFIDENCE_UNSAFE"));
+  });
+
+  it("G4: a critical integrity finding takes precedence over a reached unresolved import", () => {
+    const graph = makeGraph(
+      ["src/changed.ts", "src/broken.ts", "src/changed.test.ts"],
+      [["src/changed.ts", "src/broken.ts"], ["src/changed.test.ts", "src/changed.ts"]],
+    );
+    const graphResult = makeDependencyGraphResult(graph, "UNSAFE");
+    graphResult.unresolved = [{ importer: "src/broken.ts", specifier: "./generated", reason: "missing", dynamic: false, typeOnly: false }];
+    graphResult.counts.unresolved = 1;
+    graphResult.integrity = { findings: [{ level: "critical", message: "reverse edge is missing" }], criticalCount: 1, warningCount: 0, stats: graphResult.integrity.stats };
+    const delta = makeDelta("base", "head", [{ path: "src/changed.ts", changeType: "modified" }], {}, { modified: 1 });
+    const result = analyzer.analyze(delta, graphResult, makeProfile());
+    const message = "Dependency graph integrity problem: reverse edge is missing; full validation required";
+    assert.strictEqual(result.fallbackRequired, true);
+    assert.ok(result.fallbackReasons.includes(message));
+    assert.ok(!result.fallbackReasons.some((reason) => reason.includes("./generated")));
   });
 
   it("H: empty delta is safe with no affected files", () => {
