@@ -80,7 +80,13 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: ".husky/pre-commit", before: "#!/usr/bin/env sh\nnpm test\n", after: "#!/usr/bin/env sh\nnpm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".lintstagedrc", before: "{}\n", after: "{\"*.ts\": \"eslint --fix\"}\n", reason: "Tool configuration changed: Git hook settings" },
   { file: "commitlint.config.js", before: "module.exports = {};\n", after: "module.exports = { extends: ['@commitlint/config-conventional'] };\n", reason: "Tool configuration changed: Git hook settings" },
-  // Tool versions (issue #321): the Node, Python and Bun versions the suite runs on.
+  // Tool versions (issues #321 and #335): the language, Node, Python and Bun versions the suite runs on.
+  { file: ".ruby-version", before: "3.3.0\n", after: "3.4.0\n", reason: "Tool configuration changed: tool versions" },
+  { file: ".java-version", before: "21\n", after: "25\n", reason: "Tool configuration changed: tool versions" },
+  { file: ".go-version", before: "1.23.0\n", after: "1.24.0\n", reason: "Tool configuration changed: tool versions" },
+  { file: "rust-toolchain", before: "1.82.0\n", after: "1.83.0\n", reason: "Tool configuration changed: tool versions" },
+  { file: "rust-toolchain.toml", before: "[toolchain]\nchannel = \"1.82.0\"\n", after: "[toolchain]\nchannel = \"1.83.0\"\n", reason: "Tool configuration changed: tool versions" },
+  { file: ".python-version", before: "3.12.0\n", after: "3.13.0\n", reason: "Tool configuration changed: tool versions" },
   { file: ".tool-versions", before: "nodejs 22.5.0\n", after: "nodejs 24.1.0\n", reason: "Tool configuration changed: tool versions" },
   { file: "mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
   { file: ".mise.toml", before: '[tools]\nnode = "22.5.0"\n', after: '[tools]\nnode = "24.1.0"\n', reason: "Tool configuration changed: tool versions" },
