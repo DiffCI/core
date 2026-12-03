@@ -25,7 +25,7 @@ server), and one when an agent client starts and initializes the local MCP serve
 | `tests_total` | `40` | number of test files the full test command runs |
 | `baseline_tests_selected` | `12` | `observe` and `check` only: number of test files a simple path-rule CI would have run, the comparator DiffCI's savings are measured against |
 | `failed_before` | `2` | local `verify` only, outside CI: how many earlier `verify` runs on the same base commit failed since it last passed (within a day), read from the outcome log in `.git/diffci/`; sent on a failed run, and on a passed run that followed failures |
-| `client` | `claude-code` | `mcp` only: the agent application's self-reported MCP client name (`clientInfo.name`), lower-cased and at most 48 characters; it names the application, not a person or machine |
+| `client` | `claude-code` | `mcp`: the agent application's self-reported MCP client name (`clientInfo.name`), lower-cased and at most 48 characters. `verify`: the fixed agent name (`claude`, `codex`, `cursor` or `copilot`) when its `agent-stop` hook ran it. It names the application, not a person or machine. |
 | `fix_seconds` | `420` | local `verify` only, on a pass that followed failures: seconds from the first of those failures to the pass (at most one day) |
 | `block_reason` | `snapshot_changed` | blocked `verify` only (CLI 0.3.76+): why it could not give a verdict, as one fixed category: `snapshot_changed` (HEAD or files changed during the run), `snapshot_unreadable`, `path_capture` (a `--paths` entry git could not read), `omitted_deletion`, `dirty_checkout`, `tests_not_run`, `out_of_time`, `no_command`, `analysis` or `other`; the reason text itself names files and stays in the local outcome log |
 
