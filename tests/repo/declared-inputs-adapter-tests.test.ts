@@ -18,22 +18,23 @@ function write(dir: string, files: Record<string, string>) {
   for (const [path, content] of Object.entries(files)) { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), content); }
 }
 
-async function change(files: Record<string, string>, tests: string[]) {
+async function change(files: Record<string, string>, tests: string[], inputFiles = ["data/model.bin"], changedPath = "data/model.bin") {
   const dir = join(tmpdir(), `diffci-declared-${randomUUID()}`);
   mkdirSync(dir, { recursive: true });
   try {
     execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
-    write(dir, { ...files, "data/model.bin": "a\n", "diffci.json": JSON.stringify({ inputs: [{ files: ["data/model.bin"], tests }] }) });
+    write(dir, { ...files, [changedPath]: "a\n", "diffci.json": JSON.stringify({ inputs: [{ files: inputFiles, tests }] }) });
     execSync("git add -A && git commit --quiet -m base", { cwd: dir });
     const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
-    write(dir, { "data/model.bin": "b\n" });
+    write(dir, { [changedPath]: "b\n" });
     execSync("git add -A && git commit --quiet -m head", { cwd: dir });
     const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
     const impact = new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(dir) });
-    return { tests: impact.affectedTests.map((t) => t.path).sort(), fallback: impact.fallbackReasons };
+    const affectedTests = impact.affectedTests.map((test) => ({ path: test.path, reasons: test.reasons })).sort((left, right) => left.path.localeCompare(right.path));
+    return { tests: affectedTests.map((test) => test.path), fallback: impact.fallbackReasons, affectedTests };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
@@ -44,7 +45,7 @@ test("a declared input selects pytest tests", async () => {
     "tests/test_model.py": "def test_model():\n    pass\n",
     "tests/test_other.py": "def test_other():\n    pass\n",
   }, ["tests/test_model.py"]);
-  assert.deepEqual(result, { tests: ["tests/test_model.py"], fallback: [] });
+  assert.deepEqual({ tests: result.tests, fallback: result.fallback }, { tests: ["tests/test_model.py"], fallback: [] });
 });
 
 test("a declared input selects Maven tests", async () => {
@@ -53,7 +54,18 @@ test("a declared input selects Maven tests", async () => {
     "src/main/java/a/A.java": "package a;\npublic class A {}\n",
     "src/test/java/a/ATest.java": "package a;\npublic class ATest {}\n",
   }, ["src/test/java/**"]);
-  assert.deepEqual(result, { tests: ["src/test/java/a/ATest.java"], fallback: [] });
+  assert.deepEqual({ tests: result.tests, fallback: result.fallback }, { tests: ["src/test/java/a/ATest.java"], fallback: [] });
+});
+
+test("a declared DI-style package input selects dependent tests without an import", async () => {
+  const result = await change({
+    "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", workspaces: ["packages/*"], scripts: { test: "node --test" } }),
+    "packages/api/package.json": JSON.stringify({ name: "@fixture/api", type: "module", scripts: { test: "node --test" } }),
+    "packages/api/src/service.js": "export const service = () => true;\n",
+    "packages/api/src/service.test.js": "import test from 'node:test';\nimport { service } from './service.js';\ntest('service', () => service());\n",
+  }, ["packages/api/src/**/*.test.js"], ["packages/db/**"], "packages/db/src/container.js");
+  assert.deepEqual({ tests: result.tests, fallback: result.fallback }, { tests: ["packages/api/src/service.test.js"], fallback: [] });
+  assert.deepEqual(result.affectedTests, [{ path: "packages/api/src/service.test.js", reasons: ["DECLARED_INPUT"] }]);
 });
 
 test("a declaration matching no test still falls back", async () => {
