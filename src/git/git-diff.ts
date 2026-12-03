@@ -10,7 +10,7 @@ import {
   type GitDeltaSummary,
   type RepositoryInventory,
 } from "./types.js";
-import { infrastructureRole, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
+import { infrastructureRole, isComposeConfigFile, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
 import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../repo/pnpm-lockfile.js";
@@ -593,11 +593,11 @@ export function computeAnalysis(files: ChangedFile[], isCiConfig: (path: string)
 
   const matching = (test: (p: string) => boolean) => [...new Set(paths.filter(test))].sort();
   const signalPaths: NonNullable<GitDeltaAnalysis["signalPaths"]> = {
-    config: matching((p) => CONFIG_PATTERNS.some((pattern) => pattern.test(p)) || isNestedTestConfig(p)),
+    config: matching((p) => CONFIG_PATTERNS.some((pattern) => pattern.test(p)) || isNestedTestConfig(p) || isComposeConfigFile(p)),
     dependencyManifest: matching((p) => p === "package.json"),
     lockfile: matching((p) => LOCKFILE.test(p)),
     workflow: matching(isCiConfig),
-    infrastructure: matching((p) => infrastructureRole(p) === "definition"),
+    infrastructure: matching((p) => infrastructureRole(p) === "definition" && !isComposeConfigFile(p)),
     database: matching((p) => p.startsWith("database/")),
   };
 

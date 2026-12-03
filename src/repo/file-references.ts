@@ -94,6 +94,11 @@ export function isEnvironmentSettingsFile(filePath: string): boolean {
   return base === ".env" || (base.startsWith(".env.") && !ENV_TEMPLATE_SUFFIX.test(base));
 }
 
+/** Docker Compose's four conventional project-file names, at the root or in a subdirectory. */
+export function isComposeConfigFile(filePath: string): boolean {
+  return /^(?:docker-)?compose\.ya?ml$/i.test(posix.basename(filePath));
+}
+
 /**
  * Coding-agent configuration (2026-11-07): MCP server lists, agent hooks, rules and skills. Only coding
  * agents read these; no build, test runner or CI job does, so a change to one, or a package it names,

@@ -111,6 +111,15 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: ".gitattributes", before: "*.txt text\n", after: "*.txt text eol=lf\n", reason: "Tool configuration changed: text and line-ending settings" },
   { file: "turbo.json", before: '{"tasks":{"test":{"dependsOn":[]}}}\n', after: '{"tasks":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
   { file: "nx.json", before: '{"targetDefaults":{"test":{"dependsOn":[]}}}\n', after: '{"targetDefaults":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
+  // Docker Compose loads all four conventional names from the project directory (issue #340).
+  { file: "compose.yaml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "compose.yml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "docker-compose.yaml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "docker-compose.yml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "deploy/compose.yaml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "deploy/compose.yml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "deploy/docker-compose.yaml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
+  { file: "deploy/docker-compose.yml", before: "services: {}\n", after: "services:\n  app: {}\n", reason: "Configuration file(s) changed" },
   // Yarn Berry's binary and plugins (2026-11-23): `.yarnrc.yml` loads them by path, and nothing imports
   // them, so a change to only one of them used to select no tests and be marked safe.
   { file: ".yarn/releases/yarn-4.5.0.cjs", before: "// yarn 4.5.0\n", after: "// rewritten\n", reason: "Tool configuration changed: package manager" },

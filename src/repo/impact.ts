@@ -8,7 +8,7 @@ import { explainUnsafeConfidenceForDelta, refineConfidenceForDelta, relevantScop
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
+import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
 import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
@@ -148,6 +148,7 @@ function isConfigFile(filePath: string): boolean {
   if (base.startsWith(".prettierrc")) return true;
   if (/^\.github\/(?:workflows|actions)\//.test(filePath)) return true;
   if (filePath.includes("/Dockerfile")) return true;
+  if (isComposeConfigFile(filePath)) return true;
   if (filePath.startsWith("docker")) return true;
   return false;
 }
@@ -1469,6 +1470,12 @@ export class ImpactAnalyzer {
       }
     }
     const category = changedImpact.category;
+    // Compose parses these names as project configuration wherever they live. They may have a YAML
+    // extension, but must not take the generic asset route and acquire a second unknown-file reason.
+    if (category === "config" && isComposeConfigFile(changedPath)) {
+      evidence.push(makeEvidence("CONFIG_GLOBAL", changedPath, `Global ${category} change at ${changedPath}`));
+      return;
+    }
     if (changedPath === this.dependencyLockfile) {
       // Dependency selection does not cover a test that reads the lockfile's bytes. Unlike general
       // data, no reader is acceptable here because the package-manager effect was modeled already.
