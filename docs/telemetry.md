@@ -7,12 +7,12 @@ sends nothing.
 ## What is sent
 
 One small HTTPS request to `https://app.diffci.com/v1/usage-events` after each `plan`, `check`,
-`observe` and `verify` run (including runs from the GitHub Action, the GitLab component, the Azure DevOps task and the MCP
+`observe`, `verify` and `gate` run (including runs from the GitHub Action, the GitLab component, the Azure DevOps task and the MCP
 server), and one when an agent client starts and initializes the local MCP server (CLI 0.3.65+). It contains:
 
 | Field | Example | Notes |
 | --- | --- | --- |
-| `command` | `plan` | `plan`, `check`, `observe`, `verify`, or `mcp` for an MCP server start |
+| `command` | `plan` | `plan`, `check`, `observe`, `verify`, `gate`, or `mcp` for an MCP server start |
 | `outcome` | `selective` | for example `selective`, `full`, `passed`, `failed`, `observed`, `error`; `started` for `mcp` |
 | `version` | `0.3.30` | CLI version |
 | `surface` | `github-action` | `cli`, `local-mcp`, `github-action`, `gitlab-component` or `azure-devops-task` |

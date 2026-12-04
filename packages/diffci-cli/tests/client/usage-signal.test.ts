@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { blockReason, mcpClientName, observationSelection, planSelection, sendUsageSignal, verificationSelection } from "../../src/client/usage-signal.js";
+import { blockReason, gateSelection, mcpClientName, observationSelection, planSelection, sendUsageSignal, verificationSelection } from "../../src/client/usage-signal.js";
 
 test("opt-in usage sends only the documented aggregate fields", async () => {
   let body = "";
@@ -129,4 +129,11 @@ test("a blocked verify sends why as a fixed category, never the reason text", as
   await sendUsageSignal({ command: "plan", outcome: "error", version: "0.3.76", fetchImpl, blockReason: "analysis" });
   await sendUsageSignal({ command: "verify", outcome: "blocked", version: "0.3.76", fetchImpl, blockReason: "HEAD moved" as never });
   assert.deepEqual(bodies.map((body) => body.block_reason), ["snapshot_changed", undefined, undefined, undefined]);
+});
+
+test("a gate run counts its tests stage selection, and nothing for a checks stage or unavailable tests", () => {
+  assert.deepEqual(gateSelection({ tests: { selection: "selected", tests_selected: 4, tests_available: 40 } }), { mode: "selective", testsSelected: 4, testsTotal: 40 });
+  assert.deepEqual(gateSelection({ tests: { selection: "full", tests_selected: 0, tests_available: 40 } }), { mode: "full", testsSelected: 40, testsTotal: 40 });
+  assert.equal(gateSelection({}), undefined);
+  assert.equal(gateSelection({ tests: { selection: "unavailable", tests_selected: 0, tests_available: 0 } }), undefined);
 });

@@ -1,6 +1,6 @@
 /** Best-effort usage signal. Carries a repository name only when given one; never content, paths or machine details. */
 /** "mcp": the local MCP server was initialized by an agent client (outcome "started"). */
-export type UsageCommand = "check" | "observe" | "verify" | "plan" | "mcp";
+export type UsageCommand = "check" | "observe" | "verify" | "plan" | "mcp" | "gate";
 export type UsageOutcome = "observed" | "refused" | "error" | "passed" | "failed" | "blocked" | "selective" | "full" | "started";
 export type UsageSurface = "cli" | "local-mcp" | "github-action" | "gitlab-component" | "azure-devops-task";
 /**
@@ -117,6 +117,15 @@ export function verificationSelection(report: { selection: "none" | "selected" |
   return { mode: report.selection === "full" ? "full" : "selective",
     testsSelected: report.selection === "none" ? 0 : report.selection === "full" ? report.tests_available : report.tests_selected,
     testsTotal: report.tests_available };
+}
+
+/** From a gate report (diffci gate): the tests stage's selection. A checks-only stage, or tests unavailable: nothing to count. */
+export function gateSelection(report: { tests?: { selection: "selected" | "full" | "unavailable"; tests_selected: number; tests_available: number } }): UsageSelection | undefined {
+  const tests = report.tests;
+  if (!tests || tests.selection === "unavailable" || !(tests.tests_available > 0)) return undefined;
+  return { mode: tests.selection === "selected" ? "selective" : "full",
+    testsSelected: tests.selection === "selected" ? tests.tests_selected : tests.tests_available,
+    testsTotal: tests.tests_available };
 }
 
 /** From an advisory plan (diffci plan). */

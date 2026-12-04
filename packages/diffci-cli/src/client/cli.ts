@@ -56,7 +56,7 @@ import { GraphCache } from "@diffci.com/core/cache/graph-cache";
 import { githubDeliveryWarning } from "./delivery-warning.js";
 import { formatJobSummary } from "./job-summary.js";
 import { configureTelemetry, readTelemetryPreference, recordUsage, telemetryNotice } from "./telemetry.js";
-import { blockReason, observationSelection, planSelection, verificationSelection, type UsageStreak } from "./usage-signal.js";
+import { blockReason, gateSelection, observationSelection, planSelection, verificationSelection, type UsageStreak } from "./usage-signal.js";
 import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowStarPrompt } from "./feedback-prompt.js";
 import { detectSpecificationConflicts, readSpecificationFile } from "./spec-conflicts.js";
 import { formatVerificationSummary, verificationExitCode, verifyChanged, verifyRange, verifyScoped, type VerificationReport } from "./verify.js";
@@ -520,7 +520,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   if (!includeWorkflow) console.log("  skipped .github/workflows/diffci.yml (pass --workflow to add it)");
   if (!includeVerificationWorkflow) console.log("  skipped .github/workflows/diffci-verify.yml (pass --verification-workflow to add it)");
   console.log(`\nDefault agent command: ${agentCommand}`);
-  console.log("\nDiffCI counts plan, check, observe and verify runs with the repository name (host/owner/repo), never its content. diffci telemetry --mode count-only drops the name; DO_NOT_TRACK=1 stops counting.");
+  console.log("\nDiffCI counts plan, check, observe, verify and gate runs with the repository name (host/owner/repo), never its content. diffci telemetry --mode count-only drops the name; DO_NOT_TRACK=1 stops counting.");
   return 0;
 }
 
@@ -922,6 +922,8 @@ async function runGateCommand(flags: Record<string, string | boolean>, env: Node
     mkdirSync(dirname(reportPath), { recursive: true });
     writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
+  // Counts the run like plan/verify do (command, outcome, tests chosen); never affects the gate result.
+  await recordUsage("gate", report.gate.status, identity.version, flags, env, repoPath, gateSelection(report));
   if (flags.json === true) console.log(JSON.stringify(report, null, 2));
   else {
     console.log(formatGateSummary(report));
@@ -1708,7 +1710,7 @@ either way. Plain http is refused; the token is never printed.
 directory outside the checkout. --shared-graph-cache (or DIFFCI_SHARED_GRAPH_CACHE=1) also shares them via
 DiffCI Cloud (Team/Business) using the api-url and api-token; DIFFCI_GRAPH_CACHE_SECRET encrypts them
 client-side. Graphs hold paths and import edges, never file contents; a cache failure only means a local build.
-Usage counting is on: plan, check, observe and verify send command, outcome, version, surface, CI or local,
+Usage counting is on: plan, check, observe, verify and gate send command, outcome, version, surface, CI or local,
 activity, a random local installation ID and the repository name (host/owner/repo from GITHUB_REPOSITORY,
 GitLab CI or the origin remote). diffci telemetry --mode count-only drops the name and the ID; --mode repo
 restores them. --internal-usage labels tests/internal activity. Runs that choose tests also send how many:
