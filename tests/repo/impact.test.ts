@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+import { computeAnalysis } from "../../src/git/git-diff.js";
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -809,3 +810,32 @@ describe("lockfiles in impact analysis (issue #97)", () => {
     assert.notStrictEqual(result.changedFiles[0]?.category, "config");
   });
 });
+
+describe("nested database definitions (issue #402)", () => {
+  const graph = makeGraph(["src/a.ts", "src/a.test.ts", "packages/db/src/schema/user.ts"], [["src/a.test.ts", "src/a.ts"]]);
+  const plan = (path: string) => {
+    const files = [{ path, changeType: "modified" as const }];
+    return analyzer.analyze(makeDelta("b", "h", files, computeAnalysis(files), { modified: 1 }), makeDependencyGraphResult(graph), makeProfile());
+  };
+
+  it("falls back, naming the database definition, for schemas under a workspace package", () => {
+    for (const path of ["packages/prisma/schema.prisma", "internal-packages/database/prisma/migrations/1/migration.sql", "packages/db/drizzle.config.ts", "apps/web/supabase/config.toml", "packages/db/migrations/0001.sql", "packages/db/schema/tables.sql"]) {
+      const result = plan(path);
+      assert.strictEqual(result.fallbackRequired, true, path);
+      assert.deepStrictEqual(result.fallbackReasons, [`Database definition(s) changed; full validation required: ${path}`], path);
+    }
+  });
+
+  it("falls back for top-level prisma/, migrations/ and database/ the same way", () => {
+    for (const path of ["prisma/schema.prisma", "migrations/1.sql", "database/x.sql"]) {
+      assert.deepStrictEqual(plan(path).fallbackReasons, [`Database definition(s) changed; full validation required: ${path}`], path);
+    }
+  });
+
+  it("does not treat nested source code under schema/ or database/ as a database definition", () => {
+    for (const path of ["packages/db/src/schema/user.ts", "apps/web/lib/database/client.ts", "node_modules/pkg/prisma/x.js"]) {
+      assert.ok(!plan(path).fallbackReasons.some((reason) => reason.startsWith("Database definition")), path);
+    }
+  });
+});
+

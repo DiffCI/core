@@ -8,7 +8,7 @@ import { explainUnsafeConfidenceForDelta, refineConfidenceForDelta, relevantScop
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
+import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
 import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
@@ -156,7 +156,7 @@ function isConfigFile(filePath: string): boolean {
 // infrastructureRole). Code, documentation and data under ops/ and its siblings are classified like
 // the same files anywhere else (2026-10-21).
 function isInfrastructureFile(filePath: string): boolean { return infrastructureRole(filePath) === "definition"; }
-function isDatabaseFile(filePath: string): boolean { const DATABASE_DIRS = new Set(["database","migrations","prisma","drizzle","supabase","schema"]); const first = filePath.split("/")[0]; return first ? DATABASE_DIRS.has(first) : false; }
+function isDatabaseFile(filePath: string): boolean { return isDatabaseDefinitionPath(filePath); }
 /**
  * Next.js file-name conventions, applied ONLY to repositories that are Next.js applications.
  *

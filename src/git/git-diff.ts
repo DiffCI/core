@@ -10,7 +10,7 @@ import {
   type GitDeltaSummary,
   type RepositoryInventory,
 } from "./types.js";
-import { infrastructureRole, isComposeConfigFile, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
+import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
 import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../repo/pnpm-lockfile.js";
@@ -598,7 +598,9 @@ export function computeAnalysis(files: ChangedFile[], isCiConfig: (path: string)
     lockfile: matching((p) => LOCKFILE.test(p)),
     workflow: matching(isCiConfig),
     infrastructure: matching((p) => infrastructureRole(p) === "definition" && !isComposeConfigFile(p)),
-    database: matching((p) => p.startsWith("database/")),
+    // The same predicate the impact classifier uses, so a file it calls a database definition also falls back
+    // (it used to fall back for `database/` only; a nested schema was an unknown file, a top-level prisma/ none).
+    database: matching(isDatabaseDefinitionPath),
   };
 
   return {

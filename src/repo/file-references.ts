@@ -144,6 +144,35 @@ const DOCUMENT_EXTENSIONS = /\.(?:md|mdx)$/i;
  * convention is global; code goes through the dependency graph, Markdown is documentation, and other
  * files are data whose readers are resolved by reference. `undefined` outside infrastructure trees.
  */
+const DATABASE_DIRECTORY_NAMES = new Set(["database", "migrations", "prisma", "drizzle", "supabase", "schema"]);
+/** Directory names that only ever hold database definitions, at any depth. */
+const DATABASE_ONLY_DIRECTORIES = new Set(["prisma", "drizzle", "supabase"]);
+/** Definition files that stay database definitions under a generic `database/`, `schema/` or `migrations/` folder. */
+const DATABASE_DEFINITION_EXTENSIONS = new Set([".sql", ".prisma", ".dbml"]);
+
+/**
+ * Whether `filePath` is a database schema or migration definition (issue #402).
+ *
+ * A first segment naming one of the conventional folders always counts. Deeper in a monorepo, the
+ * schema usually lives under a workspace package (`packages/prisma/schema.prisma`,
+ * `internal-packages/database/prisma/`), so there a `prisma`, `drizzle` or `supabase` folder, a
+ * `schema.prisma` or `drizzle.config.*` file, or a `.sql`/`.prisma`/`.dbml` file under a `database`,
+ * `schema` or `migrations` folder counts. Source code under a nested `schema/` or `database/` folder
+ * (zod schemas, query modules) does not: it is code, and the dependency graph resolves its tests.
+ */
+export function isDatabaseDefinitionPath(filePath: string): boolean {
+  const segments = filePath.split("/");
+  if (segments.length > 1 && DATABASE_DIRECTORY_NAMES.has(segments[0]!)) return true;
+  if (segments.length === 1) return false;
+  const directories = segments.slice(0, -1);
+  const base = segments[segments.length - 1]!.toLowerCase();
+  if (directories.includes("node_modules")) return false;
+  if (directories.some((name) => DATABASE_ONLY_DIRECTORIES.has(name))) return true;
+  if (base === "schema.prisma" || /^drizzle\.config\./.test(base)) return true;
+  const dot = base.lastIndexOf(".");
+  return dot > 0 && DATABASE_DEFINITION_EXTENSIONS.has(base.slice(dot)) && directories.some((name) => DATABASE_DIRECTORY_NAMES.has(name));
+}
+
 export function infrastructureRole(filePath: string): "definition" | "code" | "documentation" | "data" | undefined {
   const base = posix.basename(filePath);
   if (/dockerfile/i.test(base)) return "definition";
