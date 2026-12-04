@@ -69,6 +69,7 @@ import { formatStepPlan, githubOutput, planSteps, STEP_PLAN_SCHEMA, type StepPla
 import { formatGrowthPrompt, formatVerifySavingsSummary, measureCommand, runVerifySavings, writeVerifySavingsReport, type VerifySavingsOptions } from "./verify-savings.js";
 import { auditEnforceWorkflows, auditWorkflows, isNonInterfering } from "./workflow-guard.js";
 import { renderPilotPacket } from "./pilot-packet.js";
+import { runDeployPlanCommand } from "./deploy-plan-command.js";
 import { observerIdentity } from "./package-identity.js";
 import { buildPilotWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
@@ -1598,6 +1599,8 @@ Usage:
   diffci plan --base <sha> [--head <sha>] [--repo <path>]
   diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
               [--base <sha> [--head <sha>]] [--repo <path>] [--out <file>]
+  diffci deploy-plan [--repo <path>] [--base <sha> [--head <sha>]] [--environment production|preview]
+                     [--previous-key <config-path>=<key> ...] [--format text|json] [--out <file>]
   diffci check-plan --plan <plan.json> --results <junit.xml>
   diffci red-builds <owner/repo> [--runs <n>] [--workflow <id|file>] [--json <file>] [--check-jobs <regex>] [--ci-only-jobs <regex>]
   diffci pilot --full <command> [--selected <command>] [--repo <path>] [--out-dir <dir>] [--label <name>]
@@ -1748,6 +1751,10 @@ async function main(): Promise<void> {
   }
   if (process.argv[2] === "plan") {
     process.exitCode = await runPlanCommand(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === "deploy-plan") {
+    process.exitCode = await runDeployPlanCommand(process.argv.slice(3));
     return;
   }
   // Stateless and read-only like check-plan: no shared flags, telemetry or feedback prompt.

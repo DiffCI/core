@@ -178,6 +178,15 @@ Where: the deploy step of the workflow or the Cloudflare build command.
 - Multi-Worker repositories deploy only the affected Workers.
 - The build key is published with each artifact so the next run can compare without rebuilding.
 
+**Planning implemented 2026-12-04 for Wrangler targets** (`packages/diffci-cli/src/client/deploy-plan.ts`, #347).
+The build closure lives in the CLI for now, not in `src/repo/build-closure.ts` (#346): the Worker entry and its
+static imports in the dependency graph, the assets and D1 migrations directories, the config, and the manifests,
+TypeScript settings and lockfiles along those paths. The build key hashes their blob ids. Unchanged key: `reuse`
+(production) or `skip` (`--environment preview`). `--previous-key <config>=<key>` reuses an artifact whose published
+key equals the current one. A Dockerfile, a custom `build` command, module `rules`, an entry that is not a tracked
+file, and any unresolved or computed import in the closure always `deploy`. Not built yet: a registry label or tag
+convention for publishing the key, Dockerfile build inputs, and the build-hours measurement.
+
 Measure: build-hours on DentalPresence staging and production before and after, from the Workers
 Builds API, as in §5d of the evidence document.
 

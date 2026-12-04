@@ -550,6 +550,18 @@ A file no test reads at all, whose only readers DiffCI cannot map to tests (a wo
 
 A matching change then selects nothing on its own account, and the plan shows the reason. A declared file also stops counting as a way a changed dependency reaches the tests: a CLI dependency that only a declared bump script names no longer runs the full suite when it changes. It covers the same gaps as `inputs` and nothing more: a source file still selects the tests that import it, the full-suite rules above still apply, and an `inputs` entry for the same path wins. Use it only when the claim is true; a file a workflow uses to decide how tests run (`.nvmrc`, a test matrix) does affect them.
 
+## Deploy plan
+
+`diffci deploy-plan` says, for each deploy target in the repository, whether the change calls for `deploy`, `reuse` or `skip`. It only plans; it never builds or deploys anything.
+
+```sh
+npx @diffci.com/diffci@latest deploy-plan --base origin/main --environment production
+```
+
+A Wrangler target's build key hashes what its build reads: the Worker entry and everything it imports, its assets and D1 migrations directories, the config, and the manifests and lockfiles along those paths. With an unchanged key the previous artifact can be promoted (`reuse`), and on a preview (`--environment preview`) there is nothing to deploy (`skip`). The production path is never skipped, only reused. `--previous-key <config-path>=<key>` (repeatable) names the key published with the last artifact; an equal key reuses it even when files changed. `--format json` carries each target's `build_key` for publishing next to the artifact.
+
+A target DiffCI does not model always deploys: a Dockerfile, a custom `build` command, module `rules`, per-environment overrides of the entry or assets, an entry that is not a tracked file (it may be build output), and an unresolved or computed import inside the closure. So does every target when the change could not be analysed or DiffCI fell back to the full suite.
+
 ## Companion checks
 
 `diffci verify` also warns when a change lacks the file it normally needs, because tests can pass and the push then fail CI or a teammate's install:
