@@ -28,6 +28,20 @@ export interface RunCost {
   actual_wall_ms?: number;
   /** True when the run cost at least as much as the full suite, by summed file time or by wall time. */
   exceeds_full: boolean;
+  /** The whole verify's own time: analysis, gate checks and tests (DiffCI/core#403). Checks run either way,
+   * but the agent should see when this total exceeds just running the full test command. */
+  verify_wall_ms?: number;
+  verify_analysis_ms?: number;
+  verify_checks_ms?: number;
+  /** True when verify_wall_ms is at least the median full test run: selection saved nothing overall. */
+  verify_exceeds_full?: boolean;
+}
+
+/** The parts of one verify's own time. Each may be absent (no analysis timing, checks skipped). */
+export interface VerifyTime {
+  analysisMs?: number;
+  checksMs?: number;
+  testsMs: number;
 }
 
 const FULL_RUNS = 5;
@@ -62,6 +76,7 @@ export function estimateRunCost(
   outsideTests: readonly string[],
   actualWallMs?: number,
   suiteSize?: number,
+  verifyTime?: VerifyTime,
 ): RunCost | undefined {
   const timings = timingsFromOutcomes(records).files;
   const sum = (files: readonly string[]) => files.reduce((total, file) => total + (timings[file] ?? 0), 0);
@@ -76,6 +91,7 @@ export function estimateRunCost(
   const selectedFileMs = sum(executed);
   const exceeds = (fullFileMs !== undefined && untimed < executed.length && selectedFileMs >= fullFileMs)
     || (fullWallMs !== undefined && actualWallMs !== undefined && actualWallMs >= fullWallMs);
+  const verifyWallMs = verifyTime ? (verifyTime.analysisMs ?? 0) + (verifyTime.checksMs ?? 0) + verifyTime.testsMs : undefined;
   return {
     selected_file_ms: selectedFileMs,
     outside_suite_file_ms: sum(outsideTests.filter((file) => !selectedTests.includes(file))),
@@ -84,6 +100,12 @@ export function estimateRunCost(
     ...(fullWallMs !== undefined ? { full_wall_ms: fullWallMs } : {}),
     ...(actualWallMs !== undefined ? { actual_wall_ms: actualWallMs } : {}),
     exceeds_full: exceeds,
+    ...(verifyTime && verifyWallMs !== undefined ? {
+      verify_wall_ms: verifyWallMs,
+      ...(verifyTime.analysisMs !== undefined ? { verify_analysis_ms: verifyTime.analysisMs } : {}),
+      ...(verifyTime.checksMs !== undefined ? { verify_checks_ms: verifyTime.checksMs } : {}),
+      ...(fullWallMs !== undefined ? { verify_exceeds_full: verifyWallMs >= fullWallMs } : {}),
+    } : {}),
   };
 }
 
@@ -94,11 +116,22 @@ export function formatRunCost(cost: RunCost, outsideCount: number): string | und
   if (cost.full_file_ms !== undefined && cost.untimed_files === 0) parts.push(`test time ${s(cost.selected_file_ms)} vs ${s(cost.full_file_ms)} for the full suite`);
   else if (cost.full_file_ms !== undefined) parts.push(`test time at least ${s(cost.selected_file_ms)} (${cost.untimed_files} file(s) untimed) vs ${s(cost.full_file_ms)} for the full suite`);
   if (cost.actual_wall_ms !== undefined && cost.full_wall_ms !== undefined) parts.push(`this run ${s(cost.actual_wall_ms)} vs ${s(cost.full_wall_ms)} median full run`);
+  if (cost.verify_wall_ms !== undefined && cost.full_wall_ms !== undefined) {
+    const detail = [
+      cost.verify_analysis_ms !== undefined ? `analysis ${s(cost.verify_analysis_ms)}` : undefined,
+      cost.verify_checks_ms !== undefined ? `checks ${s(cost.verify_checks_ms)}` : undefined,
+      cost.actual_wall_ms !== undefined ? `tests ${s(cost.actual_wall_ms)}` : undefined,
+    ].filter(Boolean).join(", ");
+    parts.push(`verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""} vs ${s(cost.full_wall_ms)} for the full test command alone`);
+  }
   if (!parts.length) return undefined;
   const outside = outsideCount ? `; ${outsideCount} file(s) outside the full test command ran in addition to it (${s(cost.outside_suite_file_ms)})` : "";
-  return cost.exceeds_full
-    ? `  cost: this selection cost MORE than the full suite: ${parts.join("; ")}${outside}`
-    : `  cost: ${parts.join("; ")}${outside}`;
+  const note = cost.exceeds_full
+    ? "this selection cost MORE than the full suite: "
+    : cost.verify_exceeds_full
+      ? "selection saved nothing overall, verify took at least as long as the full test command (checks still run: they catch what tests don't): "
+      : "";
+  return `  cost: ${note}${parts.join("; ")}${outside}`;
 }
 
 function median(values: readonly number[]): number | undefined {

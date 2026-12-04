@@ -19,7 +19,7 @@ import { createIsolatedWorktree } from "./isolated-worktree.js";
 import { selectedNodeTests, traceNodeTestFiles, unmatchedNodeTests, unstartedNodeTests } from "./selected-coverage.js";
 import { outcomeLogPath, readOutcomes, reusablePass } from "./outcome-log.js";
 import { likelyFailures, rankTests, testHistory } from "./test-ranking.js";
-import { estimateRunCost, formatRunCost, type RunCost } from "./run-cost.js";
+import { estimateRunCost, formatRunCost, type RunCost, type VerifyTime } from "./run-cost.js";
 import type { VerifyQueueOutcome } from "./verify-queue.js";
 import { assignShards, type ShardSpec, type TimingsFile } from "./test-shards.js";
 import { mergeTestFileResults } from "./test-results.js";
@@ -631,7 +631,7 @@ async function executeWithPolicy(
   const baselineSha = scope === "commit-range" ? range?.baseSha : before.baseSha;
   // A selection can cost more than the full suite (DiffCI/core#355); the count alone reads as a saving.
   const cost = selection === "selected" && result && !checkRun?.failure && !testsOutOfTime
-    ? selectionCost(options.repoPath, result.selectedTests, outsideTests, execution.wallMs, counts.testsAvailable) : undefined;
+    ? selectionCost(options.repoPath, result.selectedTests, outsideTests, execution.wallMs, counts.testsAvailable, { analysisMs: analysis.duration_ms, checksMs: checkRun?.wallMs, testsMs: execution.wallMs }) : undefined;
   let failureBaseline: FailureBaseline | undefined;
   if (verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha) {
     const baselineCommands = stoppedInFirstPass ? firstPass.parts : commands;
@@ -727,9 +727,9 @@ async function executeWithPolicy(
   };
 }
 
-function selectionCost(repoPath: string, selected: readonly string[], outside: readonly string[], wallMs: number, suiteSize: number | undefined): RunCost | undefined {
+function selectionCost(repoPath: string, selected: readonly string[], outside: readonly string[], wallMs: number, suiteSize: number | undefined, verifyTime: VerifyTime): RunCost | undefined {
   const path = outcomeLogPath(repoPath);
-  return path ? estimateRunCost(readOutcomes(path), selected, outside, wallMs, suiteSize) : undefined;
+  return path ? estimateRunCost(readOutcomes(path), selected, outside, wallMs, suiteSize, verifyTime) : undefined;
 }
 
 function stamped(report: VerificationReport, version: string, redactPaths: boolean | undefined): VerificationReport {

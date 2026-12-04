@@ -69,4 +69,24 @@ describe("estimateRunCost", () => {
     const records = [record({ verification: "failed", tests_ms: 5 }), record({ reused_from: "x", tests_ms: 5 }), heavy];
     assert.equal(estimateRunCost(records, ["src/a.test.ts"], [], 10), undefined);
   });
+
+  // GitBook, 2026-12-03 (DiffCI/core#403): gate checks took ~55s, the whole full suite ~30s.
+  it("says when analysis plus checks plus tests cost more than the full test command", () => {
+    const quick = record({ tests_ms: 30_000, test_results: [{ file: "src/a.test.ts", status: "passed", ms: 5_000 }, { file: "src/b.test.ts", status: "passed", ms: 25_000 }] });
+    const cost = estimateRunCost([quick], ["src/a.test.ts"], [], 5_000, undefined, { analysisMs: 1_000, checksMs: 55_000, testsMs: 5_000 })!;
+    assert.equal(cost.exceeds_full, false);
+    assert.equal(cost.verify_wall_ms, 61_000);
+    assert.equal(cost.verify_exceeds_full, true);
+    const line = formatRunCost(cost, 0)!;
+    assert.match(line, /selection saved nothing overall/);
+    assert.match(line, /verify total 61\.0s \(analysis 1\.0s, checks 55\.0s, tests 5\.0s\) vs 30\.0s for the full test command alone/);
+  });
+
+  it("reports verify's own time without a warning when it still beats the full command", () => {
+    const slow = record({ tests_ms: 217_000, test_results: [{ file: "src/a.test.ts", status: "passed", ms: 100_000 }] });
+    const cost = estimateRunCost([slow], ["src/a.test.ts"], [], 20_000, undefined, { checksMs: 10_000, testsMs: 20_000 })!;
+    assert.equal(cost.verify_exceeds_full, false);
+    assert.doesNotMatch(formatRunCost(cost, 0)!, /saved nothing/);
+    assert.match(formatRunCost(cost, 0)!, /verify total 30\.0s \(checks 10\.0s, tests 20\.0s\) vs 217\.0s/);
+  });
 });
