@@ -87,7 +87,8 @@ export function estimateRunCost(
   const newestTimed = [...fullRuns].reverse().find((record) => record.verification === "passed" && record.test_results?.some((result) => result.ms !== undefined));
   const fullFileMs = newestTimed?.test_results?.reduce((total, result) => total + (result.ms ?? 0), 0);
   const fullWallMs = median(fullRuns.slice(-FULL_RUNS).map((record) => record.tests_ms!));
-  if (untimed === executed.length && fullWallMs === undefined) return undefined;
+  // With verify's own time to report, a run still gets a cost block when no full run is on record (#403).
+  if (untimed === executed.length && fullWallMs === undefined && !verifyTime) return undefined;
   const selectedFileMs = sum(executed);
   const exceeds = (fullFileMs !== undefined && untimed < executed.length && selectedFileMs >= fullFileMs)
     || (fullWallMs !== undefined && actualWallMs !== undefined && actualWallMs >= fullWallMs);
@@ -116,13 +117,15 @@ export function formatRunCost(cost: RunCost, outsideCount: number): string | und
   if (cost.full_file_ms !== undefined && cost.untimed_files === 0) parts.push(`test time ${s(cost.selected_file_ms)} vs ${s(cost.full_file_ms)} for the full suite`);
   else if (cost.full_file_ms !== undefined) parts.push(`test time at least ${s(cost.selected_file_ms)} (${cost.untimed_files} file(s) untimed) vs ${s(cost.full_file_ms)} for the full suite`);
   if (cost.actual_wall_ms !== undefined && cost.full_wall_ms !== undefined) parts.push(`this run ${s(cost.actual_wall_ms)} vs ${s(cost.full_wall_ms)} median full run`);
-  if (cost.verify_wall_ms !== undefined && cost.full_wall_ms !== undefined) {
+  if (cost.verify_wall_ms !== undefined) {
     const detail = [
       cost.verify_analysis_ms !== undefined ? `analysis ${s(cost.verify_analysis_ms)}` : undefined,
       cost.verify_checks_ms !== undefined ? `checks ${s(cost.verify_checks_ms)}` : undefined,
       cost.actual_wall_ms !== undefined ? `tests ${s(cost.actual_wall_ms)}` : undefined,
     ].filter(Boolean).join(", ");
-    parts.push(`verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""} vs ${s(cost.full_wall_ms)} for the full test command alone`);
+    parts.push(cost.full_wall_ms !== undefined
+      ? `verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""} vs ${s(cost.full_wall_ms)} for the full test command alone`
+      : `verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""}; the full test command's time is unknown (no comparable full run in the outcome log), so whether selection saved time cannot be told. Time the repository's own full test command once to compare`);
   }
   if (!parts.length) return undefined;
   const outside = outsideCount ? `; ${outsideCount} file(s) outside the full test command ran in addition to it (${s(cost.outside_suite_file_ms)})` : "";

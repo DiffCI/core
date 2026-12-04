@@ -89,4 +89,17 @@ describe("estimateRunCost", () => {
     assert.doesNotMatch(formatRunCost(cost, 0)!, /saved nothing/);
     assert.match(formatRunCost(cost, 0)!, /verify total 30\.0s \(checks 10\.0s, tests 20\.0s\) vs 217\.0s/);
   });
+
+  // GitBook had no full run in its log: verify's own time must still be reported, with the baseline marked unknown.
+  it("reports verify's own time when no full run is on record, and says the baseline is unknown", () => {
+    const cost = estimateRunCost([], ["src/a.test.ts"], [], 5_000, 10, { analysisMs: 1_000, checksMs: 55_000, testsMs: 5_000 })!;
+    assert.equal(cost.verify_wall_ms, 61_000);
+    assert.equal(cost.full_wall_ms, undefined);
+    assert.equal(cost.verify_exceeds_full, undefined);
+    assert.equal(cost.exceeds_full, false);
+    const line = formatRunCost(cost, 0)!;
+    assert.match(line, /verify total 61\.0s \(analysis 1\.0s, checks 55\.0s, tests 5\.0s\)/);
+    assert.match(line, /full test command's time is unknown/);
+    assert.doesNotMatch(line, /MORE than|saved nothing/);
+  });
 });
