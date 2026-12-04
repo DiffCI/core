@@ -125,7 +125,20 @@ export function decideStop(agent: HookAgent, report: VerificationReport | undefi
     failures: 0,
   });
   if (!report) return allow("DiffCI could not verify this turn's changes.");
-  if (report.verification === "passed") return { ...allow(), failures: 0 };
+  if (report.verification === "passed") {
+    const companions = report.companion_findings ?? [];
+    if (!companions.length) return { ...allow(), failures: 0 };
+    // A change that lacks a file it needs (a lockfile, a schema dump) sends the agent back once with the fix, as
+    // a failing test does (issue #393). The count stays up while the findings persist, so an agent that
+    // leaves them is not asked twice; the next clean pass resets it.
+    if (failuresSoFar > 0) return { ...allow(`DiffCI companion check still reports: ${companions.map((finding) => finding.message).join("; ")}`), failures: failuresSoFar };
+    const summary = companions.map((finding) => `${finding.message}. ${finding.fix}`).join("\n");
+    const reason = `DiffCI verified your uncommitted changes and the tests pass, but the change looks incomplete:\n${summary}\nAdd the missing file, then finish. \`diffci verify --changed\` checks again.`;
+    return {
+      stdout: JSON.stringify(agent === "cursor" ? { followup_message: reason } : { decision: "block", reason }),
+      failures: 1,
+    };
+  }
   if (report.verification === "blocked") {
     return { ...allow(`DiffCI could not verify this turn's changes: ${report.reason}`), failures: failuresSoFar };
   }

@@ -550,6 +550,21 @@ A file no test reads at all, whose only readers DiffCI cannot map to tests (a wo
 
 A matching change then selects nothing on its own account, and the plan shows the reason. A declared file also stops counting as a way a changed dependency reaches the tests: a CLI dependency that only a declared bump script names no longer runs the full suite when it changes. It covers the same gaps as `inputs` and nothing more: a source file still selects the tests that import it, the full-suite rules above still apply, and an `inputs` entry for the same path wins. Use it only when the claim is true; a file a workflow uses to decide how tests run (`.nvmrc`, a test matrix) does affect them.
 
+## Companion checks
+
+`diffci verify` also warns when a change lacks the file it normally needs, because tests can pass and the push then fail CI or a teammate's install:
+
+- `STALE_LOCKFILE`: `dependencies`, `devDependencies` or `optionalDependencies` changed in a `package.json` (or `gem` lines in a `Gemfile`) and the lockfile that governs it did not. In a workspace the root lockfile governs every member the workspace globs include, even beside a stray nested lockfile. `peerDependencies`, scripts, formatting and `require:` options do not count.
+- `SCHEMA_DUMP_NOT_UPDATED`: a Rails migration was added under `db/migrate/` or `db/post_migrate/` and `db/schema.rb` or `db/structure.sql` exists but did not change.
+
+The receipt carries them as `companion_findings`, each with the files, a message and the fix, and the summary prints a `companion:` line. They never change `safe_to_continue`. The agent stop hook sends the agent back once with the fix. To turn them off or silence one code, in `diffci.json`:
+
+```json
+{ "companions": { "mode": "warn", "ignore": ["STALE_LOCKFILE"] } }
+```
+
+`"mode": "off"` skips the checks.
+
 ## More commands
 
 `diffci --help` lists every command. This section covers four that aren't explained elsewhere: [`verify-workflow`](#verify-workflow-check-how-the-diffci-job-could-affect-ci), [`pilot-packet`](#pilot-packet-a-shareable-compatibility-packet), [`validate-specs`](#validate-specs-block-specifications-that-change-the-same-target) and [`telemetry`](#telemetry-choose-what-usage-counting-sends).

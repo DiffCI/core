@@ -22,6 +22,16 @@ function write(root: string, rel: string, content: string): void {
 }
 
 describe("repository DiffCI configuration", () => {
+  it("reads companions, defaulting the mode to warn, and rejects a bad one", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "diffci.json", JSON.stringify({ companions: { ignore: ["STALE_LOCKFILE"] } }));
+      assert.deepEqual(readRepositoryConfig(root).companions, { mode: "warn", ignore: ["STALE_LOCKFILE"] });
+      write(root, "diffci.json", JSON.stringify({ companions: { mode: "block" } }));
+      assert.match(readRepositoryConfig(root).configurationError ?? "", /Invalid companions/);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("reads alwaysRunTests from package.json", () => {
     const root = tmpRepo();
     try {

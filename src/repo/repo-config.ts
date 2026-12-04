@@ -69,6 +69,9 @@ export interface DiffCiRepositoryConfig {
    * handler only through the registry is selected when its own code names one of that handler's
    * operations (2026-11-29, DentalPresence's D1 gateway `gatewayOperations`). */
   dispatchRegistries?: { module: string; export: string }[];
+  /** Companion checks (src/planner/companion-checks.ts): "warn" (the default) reports a change that lacks the file
+   * it normally needs; "off" does not look. `ignore` lists finding codes to leave out (issue #393). */
+  companions?: { mode: "warn" | "off"; ignore: string[] };
   configurationError?: string;
 }
 
@@ -116,7 +119,13 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
   const validRegistries = Array.isArray(registries) && registries.length > 0 && registries.every((entry: unknown) => entry !== null && typeof entry === "object"
     && safePath((entry as Record<string, unknown>).module) && typeof (entry as Record<string, unknown>).export === "string"
     && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test((entry as Record<string, unknown>).export as string));
+  const companions = record.companions as Record<string, unknown> | undefined;
+  const validCompanions = companions !== null && typeof companions === "object" && !Array.isArray(companions)
+    && (companions.mode === undefined || companions.mode === "warn" || companions.mode === "off")
+    && (companions.ignore === undefined || Array.isArray(companions.ignore) && companions.ignore.every((code: unknown) => typeof code === "string"));
   return {
+    ...(validCompanions && companions ? { companions: { mode: (companions.mode ?? "warn") as "warn" | "off", ignore: (companions.ignore as string[] | undefined) ?? [] } }
+      : record.companions !== undefined ? { configurationError: 'Invalid companions: expected { "mode": "warn" | "off", "ignore": ["STALE_LOCKFILE"] }' } : {}),
     ...(validNoTests ? { selectsNoTests: (noTests as DeclaredNoTestInput[]).map(({ files, because }) => ({ files: [...files], because: because.trim() })) }
       : noTests !== undefined ? { configurationError: "Invalid selectsNoTests: each entry needs a non-empty files glob list and a because reason" } : {}),
     ...(validRegistries ? { dispatchRegistries: (registries as { module: string; export: string }[]).map((entry) => ({ module: entry.module, export: entry.export })) }
@@ -141,7 +150,7 @@ export function readRepositoryConfig(repoPath: string, packageJson?: Record<stri
   const dedicated = readJsonFile(join(repoPath, "diffci.json"));
   if (dedicated) {
     const parsed = parseConfig(dedicated);
-    if (parsed.alwaysRunTests || parsed.inputs || parsed.go || parsed.vue || parsed.maven || parsed.computedImports || parsed.dispatchRegistries || parsed.selectsNoTests || parsed.configurationError) return parsed;
+    if (parsed.alwaysRunTests || parsed.inputs || parsed.go || parsed.vue || parsed.maven || parsed.computedImports || parsed.dispatchRegistries || parsed.selectsNoTests || parsed.companions || parsed.configurationError) return parsed;
   }
   const pkg = packageJson ?? readJsonFile(join(repoPath, "package.json"));
   return parseConfig(pkg?.diffci);

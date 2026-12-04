@@ -8,6 +8,7 @@ import { parse } from "yaml";
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 
 import { appendToCommand, batchCommand, measureCommands, orderCommand, splitCommand, subsetCommand } from "./command-batches.js";
+import { collectCompanionFindings, formatCompanionFinding, type CompanionFinding } from "./companion-findings.js";
 import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
 import { checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
 import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecision } from "./enforce-policy.js";
@@ -144,6 +145,9 @@ export interface VerificationReport {
   queue?: VerifyQueueOutcome;
   /** Present for `--staged` and `--paths`: the verified files and the excluded dirty ones. */
   scoped?: ScopedVerification;
+  /** A change that lacks the file it normally needs: a dependency change without its lockfile, a Rails migration
+   * without its schema dump (companion-findings.ts, issue #393). Advisory: `safe_to_continue` ignores it. */
+  companion_findings?: CompanionFinding[];
 }
 
 interface VerifyOptions {
@@ -475,6 +479,11 @@ async function executeWithPolicy(
   // these are the failures agents met only after push (docs/design/pipeline-impact.md).
   const checkBase = scope === "commit-range" ? range?.baseSha : before.baseSha;
   const checkHead = scope === "commit-range" ? range?.headSha : before.commitSha;
+  const companionBase = scope === "commit-range" ? range?.baseSha : before.baseSha;
+  const companions = result && companionBase && !enforcedFull
+    ? await collectCompanionFindings({ repoPath: options.repoPath, baseSha: companionBase, head: scope === "commit-range" && range ? { commit: range.headSha } : "worktree", changedPaths: result.changedFiles })
+    : [];
+  const companionField = companions.length ? { companion_findings: companions } : {};
   const planned = options.skipChecks ? [] : plannedChecks(
     options.repoPath,
     checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
@@ -512,6 +521,7 @@ async function executeWithPolicy(
       reused_from,
       ...shardField,
       ...coverageField,
+      ...companionField,
     };
   }
   const checkBaseline = options.baselineOnFailure && checkBase && checkHead
@@ -724,6 +734,7 @@ async function executeWithPolicy(
     ...(cost ? { cost } : {}),
     ...shardField,
     ...coverageField,
+    ...companionField,
   };
 }
 
@@ -1094,6 +1105,7 @@ function redactReceipt(report: VerificationReport, result: ObservationReport["re
     ...(report.failed_gate_check ? { failed_gate_check: { ...report.failed_gate_check, execution: redactMeasurement(report.failed_gate_check.execution, scrub) } } : {}),
     // Gate checks name the changed files in their reasons, and a NARROWED check's command lists them.
     ...(report.checks ? { checks: report.checks.map((check) => ({ ...check, command: scrub(check.command), reason: scrub(check.reason) })) } : {}),
+    ...(report.companion_findings ? { companion_findings: report.companion_findings.map((finding) => ({ ...finding, files: finding.files.map(digest), message: scrub(finding.message), fix: scrub(finding.fix) })) } : {}),
     ...(report.failure_baseline ? {
       failure_baseline: {
         ...report.failure_baseline,
@@ -1197,6 +1209,7 @@ export function formatVerificationSummary(report: VerificationReport): string {
   }
   const cost = report.cost ? formatRunCost(report.cost, report.outside_suite_tests?.length ?? 0) : undefined;
   if (cost) lines.push(cost);
+  for (const finding of report.companion_findings ?? []) lines.push(formatCompanionFinding(finding));
   if (report.queue) {
     const holder = report.queue.waited_for;
     lines.push(`  queued: ${(report.queue.queued_ms / 1000).toFixed(1)}s behind ${holder ? `pid ${holder.pid} (${holder.scope})` : "another verify"}${report.queue.timed_out ? ", then ran in parallel after the queue timeout" : ""}`);
