@@ -115,8 +115,11 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
     ].includes(base)) {
       subject = "coverage settings";
     } else if ([
-      "biome.json", "biome.jsonc", ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yml",
-      "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "ruff.toml", ".ruff.toml", ".flake8",
+      "biome.json", "biome.jsonc",
+      ".stylelintrc", ".stylelintrc.json", ".stylelintrc.yml", ".stylelintrc.yaml",
+      ".stylelintrc.js", ".stylelintrc.mjs", ".stylelintrc.cjs", ".stylelintrc.ts",
+      "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "stylelint.config.ts",
+      "ruff.toml", ".ruff.toml", ".flake8",
     ].includes(base)) {
       subject = "lint settings";
     } else if (base === "mypy.ini") {
