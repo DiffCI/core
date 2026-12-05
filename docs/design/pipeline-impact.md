@@ -162,7 +162,12 @@ Where: the GitHub Action (`action.yml`) and a CLI command for other CI systems.
   leaf and the full test command (`--tests`) as the build would, exits with their result, and reports
   DiffCI's decision per step, the would-have-saved time (estimated, or measured with
   `--measure-selected`) and misses. Leaves run one after another, so `full_ms` can exceed a gate that
-  runs some of them in parallel. Enforce mode is not built yet.
+  runs some of them in parallel. **Enforce mode implemented 2026-12-05** (`--mode enforce`): RUN checks
+  as written, NARROWED checks with their narrowed command, no SKIP checks, the selected tests only when the
+  plan says `selected`, following the consumer rules in `docs/change-plan.md`. An unusable plan, an analysis
+  that did not finish or `selection: unavailable` runs the full gate, and so does about one commit in
+  `--full-every` (default 10, chosen from the commit id) so misses keep being measured. The receipt's
+  `enforcement` section lists every skipped or narrowed step with its reason.
 - Starts as observe: every job still runs, and the report records what DiffCI would have skipped and
   whether that job then failed. Enforce is opt-in per repository once the miss rate is measured.
 

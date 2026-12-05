@@ -42,6 +42,8 @@ export interface GateCheckReport {
   kind: PlannedCheck["kind"];
   /** What DiffCI would have done; UNPLANNED when the change could not be analysed. */
   decision: PlannedCheck["decision"] | "UNPLANNED";
+  /** Enforce mode only: what actually ran for this check. */
+  executed?: "full" | "narrowed" | "skipped";
   reason: string;
   command: string;
   narrowed_command?: string;
@@ -61,6 +63,19 @@ export interface GateTestReport {
   selected_commands?: string[];
   selected?: StepRun;
   missed?: boolean;
+  /** Enforce mode only: what actually ran. */
+  executed?: "full" | "selected";
+}
+
+/** Enforce mode: whether the plan was applied, and every step it skipped or narrowed, with the reason. */
+export interface GateEnforcement {
+  applied: boolean;
+  /** Why the full gate ran instead (unknown means run, or the periodic full run). */
+  reason: string;
+  full_run_every?: number;
+  skipped: { id: string; reason: string }[];
+  narrowed: { id: string; reason: string; command: string }[];
+  tests?: { selection: "selected" | "full" | "unavailable"; reason: string; commands?: string[] };
 }
 
 export interface GateReport {
@@ -68,7 +83,9 @@ export interface GateReport {
   schema_version: "1";
   produced_at: string;
   diffci_version: string;
-  mode: "observe";
+  mode: "observe" | "enforce";
+  /** Present in enforce mode. */
+  enforcement?: GateEnforcement;
   /** Present when the build runs its checks and tests as separate stages (`--only`). */
   only?: "checks" | "tests";
   /** Present when a plan was supplied (`--plan`): whether it was used. Analysis time then belongs to the
@@ -104,6 +121,11 @@ export interface GateOptions {
   /** The build's gate scripts beyond `check`; replaces the scripts CI workflows add. */
   scripts?: readonly string[];
   measureSelected?: boolean;
+  /** `enforce` runs the plan instead of observing it; the default observes. */
+  mode?: "observe" | "enforce";
+  /** Enforce mode: run the full gate on about one commit in this many (chosen from the commit id, so every
+   * stage of a build agrees), so misses keep being measured. 0 turns it off. Default 10. */
+  fullEvery?: number;
   /** Run one half of the gate, for builds that run checks and tests as separate stages (DentalPresence
    * runs `npm run check` on the host and its tests in a container, because together they exhausted the
    * builder's memory). */
@@ -117,6 +139,15 @@ export interface GateOptions {
   /** Injected for tests. */
   run?: (command: string, options: { cwd: string; timeoutMs: number; tailBytes: number }) => CommandMeasurement;
   analyse?: (options: Parameters<typeof observe>[0]) => Promise<ObservationReport>;
+}
+
+export const DEFAULT_FULL_EVERY = 10;
+
+/** True for about one commit in `every`; derived from the commit id so a re-run of the build agrees. */
+export function periodicFullRun(headSha: string | undefined, every: number): boolean {
+  if (!headSha || every <= 0) return false;
+  const value = Number.parseInt(headSha.slice(0, 8), 16);
+  return Number.isFinite(value) && value % every === 0;
 }
 
 function stepRun(measurement: CommandMeasurement): StepRun {
@@ -230,6 +261,17 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
   const unplanned = analysis.reason ?? "the change could not be analysed";
   const analysisMs = supplied?.plan ? 0 : plan?.analysis.duration_ms ?? 0;
 
+  // Enforce applies the plan only when it can be trusted; anything unknown runs the full gate.
+  const enforceMode = options.mode === "enforce";
+  const fullEvery = options.fullEvery ?? DEFAULT_FULL_EVERY;
+  let notApplied: string | undefined;
+  if (enforceMode) {
+    if (!plan) notApplied = `the gate plan is not usable (${supplied?.reason ?? unplanned}), so the full gate ran`;
+    else if (plan.analysis.status !== "OBSERVED") notApplied = `the change was not analysed (${unplanned}), so the full gate ran`;
+    else if (periodicFullRun(plan.range?.head_sha, fullEvery)) notApplied = `periodic full run (about one commit in ${fullEvery}), so misses keep being measured`;
+  }
+  const enforcing = enforceMode && notApplied === undefined;
+
   const runChecks = options.only !== "tests";
   const full = runChecks ? plannedChecks(repoPath, undefined, { extraRoots: options.scripts ?? [] }) : [];
   const decisionOf = new Map((plan?.checks ?? []).map((check) => [check.id, check]));
@@ -237,8 +279,16 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
   // 2. The full gate, every leaf, continuing past failures so each one is attributed.
   const checks: GateCheckReport[] = full.map((check) => {
     const decided = decisionOf.get(check.id);
+    if (enforcing && decided?.decision === "SKIP") {
+      return { id: check.id, kind: check.kind, decision: "SKIP" as const, executed: "skipped" as const, reason: decided.reason, command: check.command, full: { status: "not_run" as const } };
+    }
+    if (enforcing && decided?.decision === "NARROWED" && decided.command) {
+      const narrowed = step(execute(decided.command));
+      return { id: check.id, kind: check.kind, decision: "NARROWED" as const, executed: "narrowed" as const, reason: decided.reason, command: check.command, narrowed_command: decided.command, full: { status: "not_run" as const }, narrowed };
+    }
     const measured = step(execute(check.command));
     return {
+      ...(enforcing ? { executed: "full" as const } : {}),
       id: check.id, kind: check.kind,
       decision: decided?.decision ?? "UNPLANNED",
       reason: decided?.reason ?? unplanned,
@@ -250,11 +300,30 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
 
   const testCommand = options.only === "checks" ? undefined : options.tests ?? inferFullCommand(repoPath).command;
   let tests: GateTestReport | undefined;
-  if (testCommand) {
+  if (testCommand && enforcing && plan?.tests.selection === "selected" && plan.tests.selected_commands?.length) {
+    // Selected tests replace the full suite only when the plan says `selected`, run in order.
+    let last: CommandMeasurement | undefined;
+    let wall = 0;
+    let status: StepStatus = "passed";
+    for (const command of plan.tests.selected_commands) {
+      last = execute(command);
+      const result = step(last);
+      wall += result.wall_ms ?? 0;
+      if (result.status !== "passed") { status = result.status; break; }
+    }
+    tests = {
+      command: testCommand, executed: "selected", full: { status: "not_run" },
+      selection: "selected", reason: plan.tests.reason,
+      tests_selected: plan.tests.tests_selected, tests_available: plan.tests.tests_available,
+      selected_commands: plan.tests.selected_commands,
+      selected: { status, wall_ms: wall, exit_code: last?.exitCode ?? null },
+    };
+  } else if (testCommand) {
     const measurement = execute(testCommand);
     const fullRun = { ...step(measurement), ...(measurement?.failingTests?.length ? { failing_tests: measurement.failingTests } : {}) };
     tests = {
       command: testCommand, full: fullRun,
+      ...(enforcing ? { executed: "full" as const } : {}),
       selection: plan?.tests.selection ?? "unavailable",
       reason: plan?.tests.reason ?? unplanned,
       tests_selected: plan?.tests.tests_selected ?? 0,
@@ -266,6 +335,7 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
   // 3. Misses, and optional timing of DiffCI's own versions of the steps. Reruns happen only on failure
   //    unless --measure-selected asks for timings on a passing build.
   for (const check of checks) {
+    if (enforcing) break;
     if (check.full.status === "passed" && !options.measureSelected) continue;
     // A step the time limit left unrun has no result, so it cannot be a miss.
     if (check.full.status === "not_run") continue;
@@ -274,7 +344,7 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
     check.narrowed = step(execute(check.narrowed_command));
     if (check.full.status !== "passed") check.missed = check.narrowed.status === "passed";
   }
-  if (tests?.selected_commands && (tests.full.status !== "passed" || options.measureSelected)) {
+  if (!enforcing && tests?.selected_commands && (tests.full.status !== "passed" || options.measureSelected)) {
     const runs = tests.selected_commands.map((command) => execute(command));
     const failed = runs.findIndex((measurement) => step(measurement).status !== "passed");
     tests.selected = { ...step(runs[failed >= 0 ? failed : runs.length - 1]), wall_ms: runs.reduce((sum, measurement) => sum + (measurement?.wallMs ?? 0), 0) };
@@ -282,12 +352,17 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
   }
 
   // 4. Summary. The build's result is the full gate's, never DiffCI's.
-  const failedSteps = [...checks.filter((check) => check.full.status !== "passed").map((check) => check.id), ...(tests && tests.full.status !== "passed" ? ["tests"] : [])];
-  const fullMs = checks.reduce((sum, check) => sum + (check.full.wall_ms ?? 0), 0) + (tests?.full.wall_ms ?? 0);
+  // What ran decides the outcome; a step the plan skipped did not fail, and a narrowed or selected one is judged
+  // by its own run.
+  const ranStatus = (check: GateCheckReport): StepStatus => check.executed === "skipped" ? "passed" : check.executed === "narrowed" ? check.narrowed?.status ?? "not_run" : check.full.status;
+  const testsStatus = (t: GateTestReport): StepStatus => t.executed === "selected" ? t.selected?.status ?? "not_run" : t.full.status;
+  const failedSteps = [...checks.filter((check) => ranStatus(check) !== "passed").map((check) => check.id), ...(tests && testsStatus(tests) !== "passed" ? ["tests"] : [])];
+  const ranMs = checks.reduce((sum, check) => sum + (check.narrowed?.wall_ms ?? check.full.wall_ms ?? 0), 0) + (tests?.executed === "selected" ? tests.selected?.wall_ms ?? 0 : tests?.full.wall_ms ?? 0);
+  const fullMs = enforcing ? ranMs : checks.reduce((sum, check) => sum + (check.full.wall_ms ?? 0), 0) + (tests?.full.wall_ms ?? 0);
   // A step the time limit left unrun has no time in either total, so the comparison is not fully measured.
-  let estimated = checks.some((check) => check.full.status === "not_run") || tests?.full.status === "not_run";
+  let estimated = !enforcing && (checks.some((check) => check.full.status === "not_run") || tests?.full.status === "not_run");
   let diffciMs = analysisMs;
-  for (const check of checks) {
+  for (const check of enforcing ? [] : checks) {
     if (check.decision === "SKIP") continue;
     if (check.decision === "NARROWED" && check.narrowed?.wall_ms !== undefined) diffciMs += check.narrowed.wall_ms;
     else {
@@ -295,7 +370,8 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
       diffciMs += check.full.wall_ms ?? 0;
     }
   }
-  if (tests) {
+  if (enforcing) diffciMs += ranMs;
+  else if (tests) {
     if (tests.selection !== "selected") diffciMs += tests.full.wall_ms ?? 0;
     else if (tests.selected?.wall_ms !== undefined) diffciMs += tests.selected.wall_ms;
     else {
@@ -303,10 +379,18 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
       diffciMs += Math.round((tests.full.wall_ms ?? 0) * (tests.tests_available ? tests.tests_selected / tests.tests_available : 1));
     }
   }
-  const misses = [...checks.filter((check) => check.missed).map((check) => check.id), ...(tests?.missed ? ["tests"] : [])];
+  const misses = enforcing ? [] : [...checks.filter((check) => check.missed).map((check) => check.id), ...(tests?.missed ? ["tests"] : [])];
 
   return {
-    schema: GATE_SCHEMA, schema_version: "1", produced_at: new Date().toISOString(), diffci_version: options.version, mode: "observe",
+    schema: GATE_SCHEMA, schema_version: "1", produced_at: new Date().toISOString(), diffci_version: options.version, mode: enforceMode ? "enforce" : "observe",
+    ...(enforceMode ? { enforcement: {
+      applied: enforcing,
+      reason: enforcing ? "the plan was applied" : notApplied!,
+      full_run_every: fullEvery,
+      skipped: checks.filter((check) => check.executed === "skipped").map((check) => ({ id: check.id, reason: check.reason })),
+      narrowed: checks.filter((check) => check.executed === "narrowed").map((check) => ({ id: check.id, reason: check.reason, command: check.narrowed_command! })),
+      ...(tests ? { tests: { selection: tests.selection, reason: tests.reason, ...(tests.executed === "selected" ? { commands: tests.selected_commands } : {}) } } : {}),
+    } } : {}),
     ...(options.only ? { only: options.only } : {}),
     ...(plan?.range ? { range: plan.range } : {}),
     ...(supplied ? { plan: supplied.plan ? "supplied" as const : "unusable" as const } : {}),
@@ -336,7 +420,8 @@ const notRun = (status: StepStatus): string => status === "not_run" ? " (not run
 
 export function formatGateSummary(report: GateReport): string {
   const lines = [
-    `DiffCI gate (observe): ${report.gate.status.toUpperCase()} - ${report.gate.reason}`,
+    `DiffCI gate (${report.mode}): ${report.gate.status.toUpperCase()} - ${report.gate.reason}`,
+    ...(report.enforcement ? [`  enforcement: ${report.enforcement.applied ? "plan applied" : "full gate"} - ${report.enforcement.reason}`] : []),
     ...(report.range ? [`  range: ${report.range.base_sha.slice(0, 12)}..${report.range.head_sha.slice(0, 12)}`] : []),
     `  analysis: ${report.analysis.status}${report.analysis.mode ? ` (${report.analysis.mode})` : ""}${report.analysis.reason ? ` - ${report.analysis.reason}` : ""}`,
   ];
@@ -345,14 +430,21 @@ export function formatGateSummary(report: GateReport): string {
     if (finding.dispatch_command) lines.push(`    proof run: ${finding.dispatch_command}`);
   }
   for (const check of report.checks) {
+    if (check.executed === "skipped") { lines.push(`  skip ${check.id} - ${check.reason}`); continue; }
+    if (check.executed === "narrowed" && check.narrowed) { lines.push(`  ${stepLabel(check.narrowed.status)} ${check.id} ${seconds(check.narrowed.wall_ms ?? 0)} (narrowed) - ${check.reason}`); continue; }
     lines.push(`  ${stepLabel(check.full.status)} ${check.id} ${seconds(check.full.wall_ms ?? 0)}${notRun(check.full.status)} - DiffCI: ${check.decision}${check.missed ? " (MISSED)" : ""}`);
   }
   if (report.tests) {
     const t = report.tests;
-    const scope = t.selection === "selected" ? `${t.tests_selected}/${t.tests_available} test files` : t.selection;
-    lines.push(`  ${stepLabel(t.full.status)} tests ${seconds(t.full.wall_ms ?? 0)}${notRun(t.full.status)} - DiffCI: ${scope}${t.missed ? " (MISSED)" : ""}`);
+    if (t.executed === "selected" && t.selected) {
+      lines.push(`  ${stepLabel(t.selected.status)} tests ${seconds(t.selected.wall_ms ?? 0)} - ${t.tests_selected}/${t.tests_available} test files (selected) - ${t.reason}`);
+    } else {
+      const scope = t.selection === "selected" ? `${t.tests_selected}/${t.tests_available} test files` : t.selection;
+      lines.push(`  ${stepLabel(t.full.status)} tests ${seconds(t.full.wall_ms ?? 0)}${notRun(t.full.status)} - DiffCI: ${scope}${t.missed ? " (MISSED)" : ""}`);
+    }
   }
   const s = report.summary;
+  if (report.mode === "enforce") { lines.push(`  ran ${seconds(s.diffci_ms)}${report.enforcement?.applied ? "" : " (full gate)"}`); return lines.join("\n"); }
   lines.push(`  full gate ${seconds(s.full_ms)}, DiffCI ${seconds(s.diffci_ms)} (${s.basis}), would save ${seconds(s.saved_ms)}`);
   lines.push(s.misses.length ? `  MISSES: ${s.misses.join(", ")}` : "  misses: none");
   return lines.join("\n");

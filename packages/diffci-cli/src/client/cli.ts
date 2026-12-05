@@ -859,8 +859,13 @@ function runOutcomesCommand(flags: Record<string, string | boolean>, env: NodeJS
 
 async function runGateCommand(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<number> {
   const mode = stringFlag(flags, "mode") ?? "observe";
-  if (mode !== "observe") {
-    console.error(`diffci gate supports only --mode observe for now, got ${JSON.stringify(mode)}`);
+  if (mode !== "observe" && mode !== "enforce") {
+    console.error(`diffci gate --mode accepts "observe" or "enforce", got ${JSON.stringify(mode)}`);
+    return 2;
+  }
+  const fullEvery = numberFlag(flags, "full-every");
+  if (fullEvery !== undefined && (!Number.isInteger(fullEvery) || fullEvery < 0)) {
+    console.error("diffci gate --full-every needs a whole number, 0 or more");
     return 2;
   }
   const only = stringFlag(flags, "only");
@@ -914,6 +919,8 @@ async function runGateCommand(flags: Record<string, string | boolean>, env: Node
     ...common,
     tests: stringFlag(flags, "tests"),
     measureSelected: flags["measure-selected"] === true,
+    mode: mode as "observe" | "enforce",
+    ...(fullEvery !== undefined ? { fullEvery } : {}),
     only: only as "checks" | "tests" | undefined,
     ...(planFile ? { plan, expectHead: stringFlag(flags, "expect-head") } : {}),
     timeoutMs: numberFlag(flags, "timeout-ms") ?? 60 * 60 * 1000,
@@ -1618,7 +1625,7 @@ Usage:
   diffci validate-specs --file <json> [--json]
   diffci verify-workflow [--repo <path>]
   diffci verify-workflow --enforce [--repo <path>] [--default-branch main] [--full-command "<cmd>"]
-  diffci gate [--base <sha> --head <sha>] [--tests <command>] [--script <name,...>] [--measure-selected]
+  diffci gate [--mode observe|enforce] [--full-every <n>] [--base <sha> --head <sha>] [--tests <command>] [--script <name,...>] [--measure-selected]
               [--only checks|tests] [--plan <file> [--expect-head <sha>]] [--repo <path>] [--out <file>]
               [--json] [--timeout-ms <ms>]
   diffci gate --plan-out <file> [--base <sha> --head <sha>] [--script <name,...>] [--repo <path>]
@@ -1673,8 +1680,13 @@ validate-specs checks an explicit list of specification IDs and logical targets 
 verify-workflow checks that the job running DiffCI cannot affect any other job, and exits 1 if it can.
 With --enforce it instead checks that an enforcing job exists, is gated by vars.DIFFCI_ENFORCE, and
 that the full suite still runs on every push to the default branch; it exits 1 if any of that fails.
-gate replaces a build's gate script (for example "npm run check && npm test"). In observe mode, the only
-mode so far, it runs every gate check and the full test command (--tests, default the repository's test
+gate replaces a build's gate script (for example "npm run check && npm test"). With --mode enforce it runs
+the plan instead: RUN checks as written, NARROWED checks with their narrowed command, no SKIP checks, and the
+selected tests when the plan says selected. Anything unknown (an unusable plan, a change that was not
+analysed, selection unavailable) runs the full gate, and so does about one commit in --full-every (default
+10, 0 turns it off; chosen from the commit id) so misses keep being measured. The report lists every skipped
+or narrowed step with its reason, and the exit code reflects every step that ran. Opt in per repository only
+after observe mode has measured its misses. In observe mode, the default, it runs every gate check and the full test command (--tests, default the repository's test
 script) exactly as the build would and exits with their result. It records what DiffCI would have run,
 narrowed or skipped for the range, the time that would have saved, and any miss: a failing step DiffCI
 would have skipped. Narrowed checks and selected tests run again only when their full step failed, unless

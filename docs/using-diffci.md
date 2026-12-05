@@ -550,6 +550,16 @@ A file no test reads at all, whose only readers DiffCI cannot map to tests (a wo
 
 A matching change then selects nothing on its own account, and the plan shows the reason. A declared file also stops counting as a way a changed dependency reaches the tests: a CLI dependency that only a declared bump script names no longer runs the full suite when it changes. It covers the same gaps as `inputs` and nothing more: a source file still selects the tests that import it, the full-suite rules above still apply, and an `inputs` entry for the same path wins. Use it only when the claim is true; a file a workflow uses to decide how tests run (`.nvmrc`, a test matrix) does affect them.
 
+## Gate enforce mode
+
+`diffci gate` replaces a build's gate script. By default it observes: it runs every check and the full test command and records what DiffCI would have skipped or narrowed. Once observe mode has measured a repository's miss rate (see `enforce-misses`), `--mode enforce` runs the plan instead:
+
+```sh
+npx @diffci.com/diffci@latest gate --mode enforce --full-every 10 --out ../gate.json
+```
+
+`RUN` checks run as written, `NARROWED` checks run their narrowed command, `SKIP` checks do not run, and the selected tests replace the full suite only when the plan says `selected`. Unknown means run: an unusable plan (`--plan`), a change that was not analysed, or `selection: unavailable` runs the full gate. About one commit in `--full-every` (default 10, `0` turns it off; chosen from the commit id so every stage of a build agrees) also runs the full gate, so misses keep being measured. The report's `enforcement` section records whether the plan was applied and, for every skipped or narrowed step, its reason. The exit code reflects every step that ran.
+
 ## Deploy plan
 
 `diffci deploy-plan` says, for each deploy target in the repository, whether the change calls for `deploy`, `reuse` or `skip`. It only plans; it never builds or deploys anything.

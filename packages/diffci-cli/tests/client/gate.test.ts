@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { formatGateSummary, gateExitCode, planGate, runGate, type GateOptions } from "../../src/client/gate.js";
+import { formatGateSummary, gateExitCode, periodicFullRun, planGate, runGate, type GateOptions } from "../../src/client/gate.js";
 import type { ObservationReport } from "../../src/client/report.js";
 import type { CommandMeasurement } from "../../src/client/verify-savings.js";
 
@@ -120,6 +120,68 @@ test("--only runs one half of the gate, for builds with separate check and test 
     assert.equal(tests.gate.reason, "failed: tests");
     assert.equal(gateExitCode(tests), 1);
   } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("enforce mode runs the plan: narrowed lint, no skipped check, selected tests, and records why", async () => {
+  const repo = fixture();
+  try {
+    const { opts, ran } = options(repo, () => false, { mode: "enforce", fullEvery: 0 });
+    const report = await runGate(opts);
+    assert.deepEqual(ran, ["npx --no-install eslint src/a.ts", "node --test src/a.test.js"]);
+    assert.equal(report.mode, "enforce");
+    assert.equal(report.enforcement?.applied, true);
+    assert.deepEqual(report.enforcement?.skipped.map((entry) => entry.id), ["check[2]"]);
+    assert.ok(report.enforcement?.skipped[0]!.reason);
+    assert.deepEqual(report.enforcement?.narrowed.map((entry) => [entry.id, entry.command]), [["lint", "npx --no-install eslint src/a.ts"]]);
+    assert.equal(report.tests?.executed, "selected");
+    assert.equal(gateExitCode(report), 0);
+    assert.match(formatGateSummary(report), /skip check\[2\] - /);
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("enforce mode fails the build on a failing narrowed check or selected test", async () => {
+  const repo = fixture();
+  try {
+    const narrowed = await runGate(options(repo, (command) => command.includes("eslint"), { mode: "enforce", fullEvery: 0 }).opts);
+    assert.equal(gateExitCode(narrowed), 1);
+    assert.equal(narrowed.gate.reason, "failed: lint");
+    const selected = await runGate(options(repo, (command) => command.includes("--test"), { mode: "enforce", fullEvery: 0 }).opts);
+    assert.equal(gateExitCode(selected), 1);
+    assert.equal(selected.gate.reason, "failed: tests");
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("enforce mode runs the full gate when anything is unknown, and on the periodic full run", async () => {
+  const repo = fixture();
+  try {
+    const full = ["npm run lint", "node scripts/docs.mjs", "npm test"];
+    const unanalysed = options(repo, () => false, {
+      mode: "enforce", fullEvery: 0,
+      analyse: async () => ({ status: "ERROR", reason: "no history" }) as unknown as ObservationReport,
+    });
+    const first = await runGate(unanalysed.opts);
+    assert.deepEqual(unanalysed.ran, full);
+    assert.equal(first.enforcement?.applied, false);
+    assert.match(first.enforcement?.reason ?? "", /not analysed/);
+
+    const unusable = options(repo, () => false, { mode: "enforce", fullEvery: 0, plan: { schema: "x" }, expectHead: repo.head });
+    const second = await runGate(unusable.opts);
+    assert.deepEqual(unusable.ran, full);
+    assert.match(second.enforcement?.reason ?? "", /not usable/);
+
+    const periodic = options(repo, () => false, { mode: "enforce", fullEvery: 1 });
+    const third = await runGate(periodic.opts);
+    assert.deepEqual(periodic.ran, full);
+    assert.match(third.enforcement?.reason ?? "", /periodic full run/);
+    assert.equal(third.enforcement?.skipped.length, 0);
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("the periodic full run is decided by the commit id, so every stage agrees", () => {
+  assert.equal(periodicFullRun("0000000a" + "0".repeat(32), 10), true);
+  assert.equal(periodicFullRun("00000001" + "0".repeat(32), 10), false);
+  assert.equal(periodicFullRun("00000001" + "0".repeat(32), 0), false);
+  assert.equal(periodicFullRun(undefined, 10), false);
 });
 
 test("a plan made where git history exists drives a gate that runs without it", async () => {
