@@ -1683,7 +1683,7 @@ that the full suite still runs on every push to the default branch; it exits 1 i
 gate replaces a build's gate script (for example "npm run check && npm test"). With --mode enforce it runs
 the plan instead: RUN checks as written, NARROWED checks with their narrowed command, no SKIP checks, and the
 selected tests when the plan says selected. It applies only where the repository's enforce policy allows it:
-DIFFCI_ENFORCE=on, an approved `enforce` block in diffci.config.json at the range base, no open unsafe miss, a
+DIFFCI_ENFORCE=on, an approved "enforce" block in diffci.config.json at the range base, no open unsafe miss, a
 trusted range (the same checks as verify --policy enforce); --plan-out --mode enforce records that decision in
 the plan. Anything unknown (an unusable plan, a change that was not analysed, selection unavailable) runs the
 full gate, and so does about one commit in --full-every (default
