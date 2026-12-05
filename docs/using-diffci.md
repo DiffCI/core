@@ -555,10 +555,12 @@ A matching change then selects nothing on its own account, and the plan shows th
 `diffci gate` replaces a build's gate script. By default it observes: it runs every check and the full test command and records what DiffCI would have skipped or narrowed. Once observe mode has measured a repository's miss rate (see `enforce-misses`), `--mode enforce` runs the plan instead:
 
 ```sh
-npx @diffci.com/diffci@latest gate --mode enforce --full-every 10 --out ../gate.json
+DIFFCI_ENFORCE=on npx @diffci.com/diffci@latest gate --mode enforce --full-every 10 --out ../gate.json
 ```
 
-`RUN` checks run as written, `NARROWED` checks run their narrowed command, `SKIP` checks do not run, and the selected tests replace the full suite only when the plan says `selected`. Unknown means run: an unusable plan (`--plan`), a change that was not analysed, or `selection: unavailable` runs the full gate. About one commit in `--full-every` (default 10, `0` turns it off; chosen from the commit id so every stage of a build agrees) also runs the full gate, so misses keep being measured. The report's `enforcement` section records whether the plan was applied and, for every skipped or narrowed step, its reason. The exit code reflects every step that ran.
+Enforcement is opt-in per repository through the same policy as `verify --policy enforce`: `DIFFCI_ENFORCE` must be `on`, `diffci.config.json` at the range base must carry an approved `enforce` block (`policyVersion`, `level`, `approvedBy`, `approvedAt`), no unsafe miss may be open in `enforce.openUnsafeMisses`, and the range must be trusted (not shallow, not a head-parent range). Otherwise the full gate runs and the report says which check stopped it (`enforcement.kind: "not-opted-in"`, `fired_fallback`). A build that plans where git history exists and gates elsewhere runs `gate --plan-out --mode enforce`, which records that decision in the plan (`enforcement.allowed`); a plan without it is never enforced.
+
+`RUN` checks run as written, `NARROWED` checks run their narrowed command, `SKIP` checks do not run, and the selected tests replace the full suite only when the plan says `selected`. Unknown means run: an unusable plan (`--plan`), a change that was not analysed, or `selection: unavailable` runs the full gate. About one commit in `--full-every` (default 10, `0` turns it off; chosen from the commit id so every stage of a build agrees) also runs the full gate, so misses keep being measured. On the periodic full run (`enforcement.kind: "periodic"`) the gate reports its misses, the steps the plan would have skipped or narrowed that failed in full, in `enforcement.misses` and `summary.misses`, exactly as observe mode does. The report's `enforcement` section records whether the plan was applied and, for every skipped or narrowed step, its reason. The exit code reflects every step that ran.
 
 ## Deploy plan
 

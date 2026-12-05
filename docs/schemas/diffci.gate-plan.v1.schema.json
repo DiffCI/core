@@ -20,6 +20,17 @@
         "source": { "type": "string", "description": "How the range was chosen: explicit-flags, pull-request-event, push-event or head-parent." }
       }
     },
+    "enforcement": {
+      "type": "object",
+      "description": "Written by `diffci gate --plan-out --mode enforce`: whether the repository's `enforce` policy allows this plan to replace the full gate. A plan without it is never enforced.",
+      "required": ["allowed", "fired_fallback", "detail"],
+      "additionalProperties": true,
+      "properties": {
+        "allowed": { "type": "boolean" },
+        "fired_fallback": { "type": ["string", "null"], "description": "The enforce policy check that stopped enforcement, or null." },
+        "detail": { "type": "string" }
+      }
+    },
     "analysis": {
       "type": "object",
       "required": ["status", "fallback_reasons"],

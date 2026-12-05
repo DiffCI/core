@@ -2,9 +2,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { collectEnforcementContext, evaluateEnforcement, ENFORCE_VARIABLE, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand } from "./full-command.js";
 import { globalGateRiskSignals, plannedChecks, type PlannedCheck } from "./gate-checks.js";
-import { observe } from "./observe.js";
+import { makeGitRunner, observe } from "./observe.js";
 import type { CiConfigFinding, ObservationReport, SelectionReason } from "./report.js";
 import { executableSelection } from "./verify.js";
 import { measureCommand, type CommandMeasurement } from "./verify-savings.js";
@@ -70,8 +71,16 @@ export interface GateTestReport {
 /** Enforce mode: whether the plan was applied, and every step it skipped or narrowed, with the reason. */
 export interface GateEnforcement {
   applied: boolean;
-  /** Why the full gate ran instead (unknown means run, or the periodic full run). */
+  /** `applied`: the plan ran. `periodic`: the planned full run, whose misses are reported. `not-opted-in`: the
+   * repository's `enforce` policy does not allow it (kill switch, not approved, open miss, untrusted range...).
+   * `unknown`: no usable plan or analysis. */
+  kind: "applied" | "periodic" | "not-opted-in" | "unknown";
+  /** Why the full gate ran instead. */
   reason: string;
+  /** The `enforce` policy check that stopped enforcement (see enforce-policy.ts), when `kind` is `not-opted-in`. */
+  fired_fallback?: string;
+  /** Periodic full run: the steps DiffCI's plan would have skipped or narrowed that failed in full. */
+  misses?: string[];
   full_run_every?: number;
   skipped: { id: string; reason: string }[];
   narrowed: { id: string; reason: string; command: string }[];
@@ -136,6 +145,8 @@ export interface GateOptions {
   plan?: unknown;
   /** The commit being gated; a plan for another commit is not used. */
   expectHead?: string;
+  /** Injected for tests: the repository's `enforce` policy decision for a plan made here. */
+  decideEnforcement?: (observation: ObservationReport) => EnforcementDecision;
   /** Injected for tests. */
   run?: (command: string, options: { cwd: string; timeoutMs: number; tailBytes: number }) => CommandMeasurement;
   analyse?: (options: Parameters<typeof observe>[0]) => Promise<ObservationReport>;
@@ -168,6 +179,10 @@ export interface GatePlan {
   range?: { base_sha: string; head_sha: string; source: string };
   analysis: GateReport["analysis"];
   checks: PlannedCheck[];
+  /** Written when the plan is made for enforce mode (`--mode enforce`): whether the repository's `enforce`
+   * policy (read at the range base, see enforce-policy.ts) allows the plan to replace the full gate. A plan
+   * without it is never enforced. */
+  enforcement?: { allowed: boolean; fired_fallback: string | null; detail: string };
   tests: {
     selection: "selected" | "full" | "unavailable";
     reason: string;
@@ -202,6 +217,20 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
   const checks = range ? plannedChecks(repoPath, { baseSha: range.baseSha, headSha: range.headSha }, { extraRoots: options.scripts ?? [], globalRiskSignals }) : [];
   const selected = result ? executableSelection(repoPath, result) : undefined;
   const selection = !selected || !selected.command ? "unavailable" : selected.selection;
+  let enforcement: GatePlan["enforcement"];
+  if (options.mode === "enforce") {
+    if (!observation) enforcement = { allowed: false, fired_fallback: "analysis-failure", detail: unanalysed };
+    else {
+      try {
+        const decision = options.decideEnforcement
+          ? options.decideEnforcement(observation)
+          : evaluateEnforcement(collectEnforcementContext(makeGitRunner(repoPath), options.env, observation), observation);
+        enforcement = { allowed: decision.fired_fallback === null, fired_fallback: decision.fired_fallback, detail: decision.detail };
+      } catch (error) {
+        enforcement = { allowed: false, fired_fallback: "analysis-failure", detail: error instanceof Error ? error.message : String(error) };
+      }
+    }
+  }
   return {
     schema: GATE_PLAN_SCHEMA,
     diffci_version: options.version,
@@ -216,6 +245,7 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       ...(observation?.timings?.totalMs !== undefined ? { duration_ms: observation.timings.totalMs } : {}),
     },
     checks,
+    ...(enforcement ? { enforcement } : {}),
     tests: {
       selection,
       reason: selected?.reason ?? unanalysed,
@@ -265,10 +295,24 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
   const enforceMode = options.mode === "enforce";
   const fullEvery = options.fullEvery ?? DEFAULT_FULL_EVERY;
   let notApplied: string | undefined;
+  let notAppliedKind: GateEnforcement["kind"] = "unknown";
+  let firedFallback: string | undefined;
   if (enforceMode) {
-    if (!plan) notApplied = `the gate plan is not usable (${supplied?.reason ?? unplanned}), so the full gate ran`;
+    if (options.env[ENFORCE_VARIABLE] !== "on") {
+      notApplied = `${ENFORCE_VARIABLE} is not "on", so the full gate ran`;
+      notAppliedKind = "not-opted-in";
+      firedFallback = "kill-switch";
+    } else if (!plan) notApplied = `the gate plan is not usable (${supplied?.reason ?? unplanned}), so the full gate ran`;
     else if (plan.analysis.status !== "OBSERVED") notApplied = `the change was not analysed (${unplanned}), so the full gate ran`;
-    else if (periodicFullRun(plan.range?.head_sha, fullEvery)) notApplied = `periodic full run (about one commit in ${fullEvery}), so misses keep being measured`;
+    else if (!plan.enforcement) notApplied = "the gate plan was not made for enforce mode (no enforcement decision), so the full gate ran";
+    else if (!plan.enforcement.allowed) {
+      notApplied = `the repository's enforce policy does not allow it (${plan.enforcement.fired_fallback}: ${plan.enforcement.detail}), so the full gate ran`;
+      notAppliedKind = "not-opted-in";
+      firedFallback = plan.enforcement.fired_fallback ?? undefined;
+    } else if (periodicFullRun(plan.range?.head_sha, fullEvery)) {
+      notApplied = `periodic full run (about one commit in ${fullEvery}), so misses keep being measured`;
+      notAppliedKind = "periodic";
+    }
   }
   const enforcing = enforceMode && notApplied === undefined;
 
@@ -385,7 +429,10 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
     schema: GATE_SCHEMA, schema_version: "1", produced_at: new Date().toISOString(), diffci_version: options.version, mode: enforceMode ? "enforce" : "observe",
     ...(enforceMode ? { enforcement: {
       applied: enforcing,
+      kind: enforcing ? "applied" as const : notAppliedKind,
       reason: enforcing ? "the plan was applied" : notApplied!,
+      ...(firedFallback ? { fired_fallback: firedFallback } : {}),
+      ...(notAppliedKind === "periodic" ? { misses } : {}),
       full_run_every: fullEvery,
       skipped: checks.filter((check) => check.executed === "skipped").map((check) => ({ id: check.id, reason: check.reason })),
       narrowed: checks.filter((check) => check.executed === "narrowed").map((check) => ({ id: check.id, reason: check.reason, command: check.narrowed_command! })),
@@ -444,7 +491,7 @@ export function formatGateSummary(report: GateReport): string {
     }
   }
   const s = report.summary;
-  if (report.mode === "enforce") { lines.push(`  ran ${seconds(s.diffci_ms)}${report.enforcement?.applied ? "" : " (full gate)"}`); return lines.join("\n"); }
+  if (report.enforcement?.applied) { lines.push(`  ran ${seconds(s.diffci_ms)}`); return lines.join("\n"); }
   lines.push(`  full gate ${seconds(s.full_ms)}, DiffCI ${seconds(s.diffci_ms)} (${s.basis}), would save ${seconds(s.saved_ms)}`);
   lines.push(s.misses.length ? `  MISSES: ${s.misses.join(", ")}` : "  misses: none");
   return lines.join("\n");

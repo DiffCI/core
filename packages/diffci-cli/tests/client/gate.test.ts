@@ -122,10 +122,16 @@ test("--only runs one half of the gate, for builds with separate check and test 
   } finally { rmSync(repo.dir, { recursive: true, force: true }); }
 });
 
+const enforceOn = {
+  mode: "enforce" as const,
+  env: { DIFFCI_ENFORCE: "on" },
+  decideEnforcement: () => ({ policy: "enforce" as const, policy_version: 1 as const, fired_fallback: null, detail: "every enforce check passed" }),
+};
+
 test("enforce mode runs the plan: narrowed lint, no skipped check, selected tests, and records why", async () => {
   const repo = fixture();
   try {
-    const { opts, ran } = options(repo, () => false, { mode: "enforce", fullEvery: 0 });
+    const { opts, ran } = options(repo, () => false, { ...enforceOn, fullEvery: 0 });
     const report = await runGate(opts);
     assert.deepEqual(ran, ["npx --no-install eslint src/a.ts", "node --test src/a.test.js"]);
     assert.equal(report.mode, "enforce");
@@ -142,10 +148,10 @@ test("enforce mode runs the plan: narrowed lint, no skipped check, selected test
 test("enforce mode fails the build on a failing narrowed check or selected test", async () => {
   const repo = fixture();
   try {
-    const narrowed = await runGate(options(repo, (command) => command.includes("eslint"), { mode: "enforce", fullEvery: 0 }).opts);
+    const narrowed = await runGate(options(repo, (command) => command.includes("eslint"), { ...enforceOn, fullEvery: 0 }).opts);
     assert.equal(gateExitCode(narrowed), 1);
     assert.equal(narrowed.gate.reason, "failed: lint");
-    const selected = await runGate(options(repo, (command) => command.includes("--test"), { mode: "enforce", fullEvery: 0 }).opts);
+    const selected = await runGate(options(repo, (command) => command.includes("--test"), { ...enforceOn, fullEvery: 0 }).opts);
     assert.equal(gateExitCode(selected), 1);
     assert.equal(selected.gate.reason, "failed: tests");
   } finally { rmSync(repo.dir, { recursive: true, force: true }); }
@@ -156,7 +162,7 @@ test("enforce mode runs the full gate when anything is unknown, and on the perio
   try {
     const full = ["npm run lint", "node scripts/docs.mjs", "npm test"];
     const unanalysed = options(repo, () => false, {
-      mode: "enforce", fullEvery: 0,
+      ...enforceOn, fullEvery: 0,
       analyse: async () => ({ status: "ERROR", reason: "no history" }) as unknown as ObservationReport,
     });
     const first = await runGate(unanalysed.opts);
@@ -164,16 +170,71 @@ test("enforce mode runs the full gate when anything is unknown, and on the perio
     assert.equal(first.enforcement?.applied, false);
     assert.match(first.enforcement?.reason ?? "", /not analysed/);
 
-    const unusable = options(repo, () => false, { mode: "enforce", fullEvery: 0, plan: { schema: "x" }, expectHead: repo.head });
+    const unusable = options(repo, () => false, { ...enforceOn, fullEvery: 0, plan: { schema: "x" }, expectHead: repo.head });
     const second = await runGate(unusable.opts);
     assert.deepEqual(unusable.ran, full);
     assert.match(second.enforcement?.reason ?? "", /not usable/);
 
-    const periodic = options(repo, () => false, { mode: "enforce", fullEvery: 1 });
+    const periodic = options(repo, () => false, { ...enforceOn, fullEvery: 1 });
     const third = await runGate(periodic.opts);
     assert.deepEqual(periodic.ran, full);
     assert.match(third.enforcement?.reason ?? "", /periodic full run/);
     assert.equal(third.enforcement?.skipped.length, 0);
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("enforce mode applies only where the repository's enforce policy allows it", async () => {
+  const repo = fixture();
+  try {
+    const full = ["npm run lint", "node scripts/docs.mjs", "npm test"];
+    // The kill switch is off.
+    const off = options(repo, () => false, { ...enforceOn, env: {}, fullEvery: 0 });
+    const killed = await runGate(off.opts);
+    assert.deepEqual(off.ran, full);
+    assert.equal(killed.enforcement?.kind, "not-opted-in");
+    assert.equal(killed.enforcement?.fired_fallback, "kill-switch");
+
+    // The policy refuses (not approved, an open miss, an untrusted range...): the decision is written into the plan.
+    const refused = options(repo, () => false, {
+      ...enforceOn, fullEvery: 0,
+      decideEnforcement: () => ({ policy: "enforce" as const, policy_version: 1 as const, fired_fallback: "policy-not-approved" as const, detail: "no enforce block" }),
+    });
+    const plan = await planGate(refused.opts);
+    assert.deepEqual(plan.enforcement, { allowed: false, fired_fallback: "policy-not-approved", detail: "no enforce block" });
+    const gated = options(repo, () => false, { ...enforceOn, fullEvery: 0, plan: JSON.parse(JSON.stringify(plan)), expectHead: repo.head });
+    const report = await runGate(gated.opts);
+    assert.deepEqual(gated.ran, full);
+    assert.equal(report.enforcement?.kind, "not-opted-in");
+    assert.match(report.enforcement?.reason ?? "", /policy-not-approved: no enforce block/);
+
+    // A plan made without --mode enforce carries no decision and is never enforced.
+    const observed = await planGate(options(repo, () => false).opts);
+    assert.equal(observed.enforcement, undefined);
+    const unapproved = options(repo, () => false, { ...enforceOn, fullEvery: 0, plan: JSON.parse(JSON.stringify(observed)), expectHead: repo.head });
+    const third = await runGate(unapproved.opts);
+    assert.deepEqual(unapproved.ran, full);
+    assert.match(third.enforcement?.reason ?? "", /no enforcement decision/);
+
+    // An allowed plan made elsewhere is enforced.
+    const allowed = await planGate(options(repo, () => false, enforceOn).opts);
+    assert.equal(allowed.enforcement?.allowed, true);
+    const enforced = options(repo, () => false, { ...enforceOn, fullEvery: 0, plan: JSON.parse(JSON.stringify(allowed)), expectHead: repo.head });
+    const fourth = await runGate(enforced.opts);
+    assert.deepEqual(enforced.ran, ["npx --no-install eslint src/a.ts", "node --test src/a.test.js"]);
+    assert.equal(fourth.enforcement?.kind, "applied");
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("the periodic full run reports the misses the plan would have made", async () => {
+  const repo = fixture();
+  try {
+    const { opts } = options(repo, (command) => command === "node scripts/docs.mjs", { ...enforceOn, fullEvery: 1 });
+    const report = await runGate(opts);
+    assert.equal(report.enforcement?.kind, "periodic");
+    assert.deepEqual(report.enforcement?.misses, ["check[2]"]);
+    assert.deepEqual(report.summary.misses, ["check[2]"]);
+    assert.equal(gateExitCode(report), 1);
+    assert.match(formatGateSummary(report), /MISSES: check\[2\]/);
   } finally { rmSync(repo.dir, { recursive: true, force: true }); }
 });
 
