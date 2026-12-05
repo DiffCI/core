@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, it } from "node:test";
 
-import { companionFindings } from "../../../../src/planner/companion-checks.js";
+import { companionFindings } from "@diffci.com/core/planner/companion-checks";
 import { decideStop } from "../../src/client/agent-stop.js";
 import { collectCompanionFindings, formatCompanionFinding, readCompanionSettings } from "../../src/client/companion-findings.js";
 import { formatVerificationSummary, type VerificationReport } from "../../src/client/verify.js";

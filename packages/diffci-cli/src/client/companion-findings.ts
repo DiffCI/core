@@ -48,8 +48,6 @@ export function readCompanionSettings(repoPath: string): CompanionSettings {
 /** Engines pinned before the companion rules existed do not have them; the check then reports nothing. */
 async function loadEngine(): Promise<CompanionEngine | undefined> {
   try {
-    // The pinned Core may predate the module, so its types may not have it either; the guard below covers that.
-    // @ts-ignore TS2307 until the pin includes planner/companion-checks
     const engine = await import("@diffci.com/core/planner/companion-checks") as Partial<CompanionEngine>;
     return typeof engine.companionFindings === "function" ? engine as CompanionEngine : undefined;
   } catch {
