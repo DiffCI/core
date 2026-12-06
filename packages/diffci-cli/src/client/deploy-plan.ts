@@ -16,10 +16,20 @@ import { posix } from "node:path";
  *     still happens and is cheaper. This is the default for the production path;
  *   - `skip`: no input changed on a non-production preview (`--environment preview`).
  *
+ * DOCKERFILES (2026-12-06, DentalPresence: 28 of 136 staging deploys changed nothing the image build reads). A
+ * Dockerfile's inputs are the Dockerfile, its ignore file, and every file of the build context a `COPY` or `ADD`
+ * source names, after `.dockerignore`. The key is computed at the base and at the head, so a deleted or newly
+ * included file changes it. It does not need the dependency graph, so a full-suite fallback does not force a deploy.
+ * The base image tags and the RUN commands are in the Dockerfile's text; what they fetch (a moving tag, `apk add`)
+ * is taken as unchanged, as Docker's own layer cache takes it.
+ *
  * GROUND RULES (#347). The production path is never skipped, only reused. A target DiffCI does not model always
- * deploys: a Dockerfile, a custom `build` command, extra module `rules`, an entry that is not a tracked file
- * (it is probably build output), an entry outside the dependency graph, or an unresolved or computed import
- * inside the closure. When the change cannot be analysed, or DiffCI fell back to the full suite, every target
+ * deploys: a custom `build` command, extra module `rules`, an entry that is not a tracked file (it is probably
+ * build output), an entry outside the dependency graph, or an unresolved or computed import inside the closure; for
+ * a Dockerfile, a build argument (its value comes from the build command) that `diffci.json` `deployTargets` does
+ * not declare, `ADD` from a URL or Git, a variable in a source, a bind mount of the context, `ONBUILD`, a heredoc
+ * or a custom escape character, and a Dockerfile outside the repository root whose build context is not declared.
+ * When the change cannot be analysed, or (for Wrangler targets) DiffCI fell back to the full suite, the target
  * deploys. This command only plans: it never deploys, builds or skips anything itself.
  */
 
@@ -267,8 +277,194 @@ export function buildKey(files: readonly string[], blobOf: (path: string) => str
   return hash.digest("hex");
 }
 
+/** What a Dockerfile's build reads from its context, or why DiffCI cannot tell. */
+export interface DockerBuild {
+  /** `COPY`/`ADD` sources taken from the build context, relative to it. */
+  sources: string[];
+  /** Build arguments the Dockerfile declares, other than the platform ones BuildKit sets. */
+  args: string[];
+  unmodelled?: string;
+}
+
+const PLATFORM_ARGS = new Set(["TARGETPLATFORM", "TARGETOS", "TARGETARCH", "TARGETVARIANT", "BUILDPLATFORM", "BUILDOS", "BUILDARCH", "BUILDVARIANT"]);
+
+function parseMountOptions(spec: string): Record<string, string> {
+  const options: Record<string, string> = {};
+  for (const part of spec.split(",")) {
+    const at = part.indexOf("=");
+    options[(at < 0 ? part : part.slice(0, at)).toLowerCase()] = at < 0 ? "" : part.slice(at + 1);
+  }
+  return options;
+}
+
+export function parseDockerfile(text: string): DockerBuild {
+  const out: DockerBuild = { sources: [], args: [] };
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const directive = /^#\s*([A-Za-z]+)\s*=\s*(\S+)\s*$/.exec(line);
+    if (!directive) break;
+    if (directive[1]!.toLowerCase() === "escape" && directive[2] !== "\\") return { ...out, unmodelled: "a custom escape character" };
+  }
+  const instructions: string[] = [];
+  let current = "";
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, "");
+    if (/^\s*#/.test(line) || (!current && !line.trim())) continue;
+    if (line.endsWith("\\")) { current += `${line.slice(0, -1)} `; continue; }
+    instructions.push(`${current}${line}`.trim());
+    current = "";
+  }
+  if (current.trim()) instructions.push(current.trim());
+  for (const instruction of instructions) {
+    const keyword = (/^\S+/.exec(instruction)?.[0] ?? "").toUpperCase();
+    const body = instruction.slice(keyword.length).trim();
+    if (keyword === "ONBUILD") return { ...out, unmodelled: "ONBUILD instructions" };
+    if ((keyword === "RUN" || keyword === "COPY" || keyword === "ADD") && /<<-?["']?[A-Za-z_]/.test(body)) return { ...out, unmodelled: `a heredoc in ${keyword}` };
+    if (keyword === "ARG") {
+      for (const word of body.split(/\s+/)) {
+        const name = word.split("=")[0]!;
+        if (name && !PLATFORM_ARGS.has(name) && !out.args.includes(name)) out.args.push(name);
+      }
+      continue;
+    }
+    if (keyword === "RUN") {
+      for (const mount of body.matchAll(/--mount=(\S+)/g)) {
+        const options = parseMountOptions(mount[1]!);
+        if ((options.type ?? "bind") === "bind" && !options.from) return { ...out, unmodelled: "RUN --mount=type=bind reads the build context" };
+      }
+      continue;
+    }
+    if (keyword !== "COPY" && keyword !== "ADD") continue;
+    let rest = body;
+    let fromStage = false;
+    for (let flag = /^--([a-z-]+)(?:=(\S*))?\s+/.exec(rest); flag; flag = /^--([a-z-]+)(?:=(\S*))?\s+/.exec(rest)) {
+      if (flag[1] === "from") fromStage = true;
+      rest = rest.slice(flag[0].length);
+    }
+    if (fromStage) continue;
+    let words: string[];
+    if (rest.startsWith("[")) {
+      try { words = (JSON.parse(rest) as unknown[]).map(String); } catch { return { ...out, unmodelled: `${keyword} ${rest} could not be read` }; }
+    } else words = rest.split(/\s+/).filter(Boolean);
+    if (words.length < 2) return { ...out, unmodelled: `${keyword} ${rest} names no source` };
+    for (const source of words.slice(0, -1)) {
+      if (keyword === "ADD" && (/^[a-z][a-z0-9+.-]*:\/\//i.test(source) || /^git@/.test(source))) return { ...out, unmodelled: `ADD ${source} fetches from outside the repository` };
+      if (source.includes("$")) return { ...out, unmodelled: `a variable in the ${keyword} source ${source}` };
+      out.sources.push(source);
+    }
+  }
+  return out;
+}
+
+/** A Go filepath.Match pattern with `**`, as `.dockerignore` and COPY sources use them. */
+function dockerPattern(pattern: string): RegExp {
+  let source = "";
+  for (let index = 0; index < pattern.length; index++) {
+    const char = pattern[index]!;
+    if (char === "*" && pattern[index + 1] === "*") { if (pattern[index + 2] === "/") { source += "(?:.*/)?"; index += 2; } else { source += ".*"; index++; } }
+    else if (char === "*") source += "[^/]*";
+    else if (char === "?") source += "[^/]";
+    else if (char === "[") { const end = pattern.indexOf("]", index + 1); if (end > index) { source += `[${pattern.slice(index + 1, end).replace(/^!/, "^")}]`; index = end; } else source += "\\["; }
+    else source += /[.+^${}()|\\]/.test(char) ? `\\${char}` : char;
+  }
+  return new RegExp(`^${source}$`);
+}
+
+const cleanDockerPath = (path: string): string => posix.normalize(path.replace(/^\/+/, "")).replace(/\/+$/, "").replace(/^\.$/, "");
+
+/** `.dockerignore`: a path is excluded when the last rule matching it or one of its parents excludes it. */
+export function dockerignoreExcludes(text: string | undefined): (path: string) => boolean {
+  const rules = (text ?? "").split(/\r?\n/).map((line) => line.trim()).filter((line) => line && !line.startsWith("#")).map((line) => {
+    const negated = line.startsWith("!");
+    return { negated, pattern: dockerPattern(cleanDockerPath(negated ? line.slice(1).trim() : line)) };
+  });
+  return (path) => {
+    const parts = path.split("/");
+    let excluded = false;
+    for (const rule of rules) {
+      for (let depth = 1; depth <= parts.length; depth++) {
+        if (rule.pattern.test(parts.slice(0, depth).join("/"))) { excluded = !rule.negated; break; }
+      }
+    }
+    return excluded;
+  };
+}
+
+/** `diffci.json` `deployTargets`: [{ "target": "Dockerfile", "context": ".", "ignoreArgs": ["RELEASE_COMMIT"], "because": "…" }]. */
+export interface DeployTargetDeclaration { context?: string; ignoreArgs: string[] }
+
+export function deployTargetDeclarations(text: string | undefined): Map<string, DeployTargetDeclaration> {
+  const result = new Map<string, DeployTargetDeclaration>();
+  try {
+    const config = JSON.parse(text ?? "") as { deployTargets?: unknown };
+    for (const entry of Array.isArray(config.deployTargets) ? config.deployTargets : []) {
+      const { target, context, ignoreArgs, because } = (entry ?? {}) as Record<string, unknown>;
+      if (typeof target !== "string" || typeof because !== "string" || !because.trim()) continue;
+      if (context !== undefined && typeof context !== "string") continue;
+      const args = Array.isArray(ignoreArgs) ? ignoreArgs.filter((arg): arg is string => typeof arg === "string") : [];
+      result.set(target, { ...(context !== undefined ? { context: cleanDockerPath(context) } : {}), ignoreArgs: args });
+    }
+  } catch { /* no diffci.json, or not JSON: nothing declared */ }
+  return result;
+}
+
+export interface Tree {
+  files: readonly string[];
+  read: (path: string) => string | undefined;
+}
+
+/** Every file a Dockerfile build reads at one revision (the Dockerfile and ignore file first), or why DiffCI cannot tell. */
+export function dockerInputs(tree: Tree, dockerfile: string, declaration?: DeployTargetDeclaration): Closure {
+  const directory = posix.dirname(dockerfile) === "." ? "" : posix.dirname(dockerfile);
+  const context = declaration?.context ?? (directory === "" ? "" : undefined);
+  if (context === undefined) return { files: [], unmodelled: `its build context is not known: declare it in diffci.json deployTargets (target "${dockerfile}", context)` };
+  const text = tree.read(dockerfile);
+  if (text === undefined) return { files: [], unmodelled: `${dockerfile} could not be read` };
+  const build = parseDockerfile(text);
+  if (build.unmodelled) return { files: [], unmodelled: build.unmodelled };
+  const undeclared = build.args.filter((arg) => !declaration?.ignoreArgs.includes(arg));
+  if (undeclared.length) return { files: [], unmodelled: `build argument ${undeclared[0]} comes from the build command (declare it in diffci.json deployTargets ignoreArgs if it does not change what the image does)` };
+  const tracked = new Set(tree.files);
+  const prefix = context ? `${context}/` : "";
+  const ignoreFile = [`${dockerfile}.dockerignore`, `${prefix}.dockerignore`].find((file) => tracked.has(file));
+  const excluded = dockerignoreExcludes(ignoreFile ? tree.read(ignoreFile) : undefined);
+  const contextFiles = tree.files.filter((file) => file.startsWith(prefix)).map((file) => file.slice(prefix.length)).filter((file) => !excluded(file));
+  const sources = build.sources.map(cleanDockerPath);
+  const inputs = sources.includes("")
+    ? contextFiles
+    : contextFiles.filter((file) => {
+      const parts = file.split("/");
+      return sources.some((source) => { const pattern = dockerPattern(source); return parts.some((_, depth) => pattern.test(parts.slice(0, depth + 1).join("/"))); });
+    });
+  return { files: [dockerfile, ...(ignoreFile ? [ignoreFile] : []), ...inputs.map((file) => `${prefix}${file}`).filter((file) => file !== dockerfile && file !== ignoreFile).sort()] };
+}
+
+function planDockerfile(input: DeployPlanInput, base: { id: string; kind: "dockerfile"; config: string }, previous: string | undefined): DeployTargetPlan {
+  const previousField = previous ? { previous_key: previous } : {};
+  if (!input.base) return { ...base, decision: "deploy", reason: input.blanket ?? "the change was not analysed", evidence: [], ...previousField };
+  const declaration = deployTargetDeclarations(input.readHead("diffci.json")).get(base.id);
+  const head = dockerInputs({ files: input.files, read: input.readHead }, base.config, declaration);
+  if (head.unmodelled) return { ...base, decision: "deploy", reason: `DiffCI cannot say what this image build reads: ${head.unmodelled}`, evidence: [head.unmodelled], ...previousField };
+  const before = dockerInputs(input.base, base.config, declaration);
+  const key = buildKey(head.files, input.blobAtHead);
+  const common = { ...base, build_key: key, input_files: head.files.length, ...previousField };
+  if (previous && previous === key) return { ...common, decision: "reuse", reason: "the build key equals the published key: promote that image instead of rebuilding", evidence: [] };
+  const changed = [...new Set([...head.files, ...before.files])].filter((file) => input.blobAtBase(file) !== input.blobAtHead(file)
+    || head.files.includes(file) !== before.files.includes(file)).sort();
+  if (before.unmodelled || buildKey(before.files, input.blobAtBase) !== key) {
+    return { ...common, decision: "deploy", reason: before.unmodelled
+      ? `the base's image build could not be modelled (${before.unmodelled})`
+      : `${changed.length} file(s) the image build reads changed, such as ${changed[0] ?? base.config}`, evidence: changed.slice(0, 5) };
+  }
+  return input.environment === "preview"
+    ? { ...common, decision: "skip", reason: "no file the image build reads changed and this is a preview: nothing to deploy", evidence: [] }
+    : { ...common, decision: "reuse", reason: "no file the image build reads changed: promote the previous image instead of rebuilding (production is never skipped)", evidence: [] };
+}
+
 export interface DeployPlanInput {
   files: readonly string[];
+  /** The base revision's files and contents; undefined when there is no analysed range. */
+  base?: Tree;
   readHead: (path: string) => string | undefined;
   blobAtHead: (path: string) => string | undefined;
   blobAtBase: (path: string) => string | undefined;
@@ -286,8 +482,8 @@ export function planDeployTargets(input: DeployPlanInput): DeployTargetPlan[] {
   return discoverDeployTargets(input.files).map((target): DeployTargetPlan => {
     const base = { id: target.id, kind: target.kind, config: target.config };
     const previous = input.previousKeys?.[target.id];
+    if (target.kind === "dockerfile") return planDockerfile(input, { ...base, kind: "dockerfile" }, previous);
     if (input.blanket) return { ...base, decision: "deploy", reason: input.blanket, evidence: [], ...(previous ? { previous_key: previous } : {}) };
-    if (target.kind === "dockerfile") return { ...base, decision: "deploy", reason: "Dockerfile builds are not modelled yet, so the image always deploys", evidence: [] };
 
     const build = parseWranglerBuild(target.config, input.readHead(target.config) ?? "");
     const named = build.name ? { name: build.name } : {};

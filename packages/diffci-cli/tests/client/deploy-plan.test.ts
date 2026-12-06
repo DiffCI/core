@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { buildKey, discoverDeployTargets, parseWranglerBuild, planDeployTargets, type DeployPlanInput } from "../../src/client/deploy-plan.js";
+import {
+  buildKey, deployTargetDeclarations, discoverDeployTargets, dockerignoreExcludes, dockerInputs, parseDockerfile, parseWranglerBuild, planDeployTargets,
+  type DeployPlanInput,
+} from "../../src/client/deploy-plan.js";
 import { parseDeployPlanArgs, runDeployPlanCommand } from "../../src/client/deploy-plan-command.js";
 
 const wranglerJson = (fields: Record<string, unknown>) => JSON.stringify({ name: "w", ...fields });
@@ -112,8 +115,7 @@ describe("planDeployTargets", () => {
 
   it("always deploys what it cannot model", () => {
     const docker = planDeployTargets({ ...repo(), files: ["Dockerfile", "docs/readme.md"] });
-    assert.equal(docker[0]!.decision, "deploy");
-    assert.match(docker[0]!.reason, /Dockerfile builds are not modelled/);
+    assert.equal(docker[0]!.decision, "deploy", "no base revision: the image deploys");
     const unresolved = byId(planDeployTargets(repo({ unresolved: [{ importer: "shared/util.ts", specifier: "./gone", computed: false }] })));
     assert.equal(unresolved["api/wrangler.jsonc"]!.decision, "deploy");
     assert.match(unresolved["api/wrangler.jsonc"]!.reason, /unresolved import \.\/gone in shared\/util\.ts/);
@@ -136,6 +138,106 @@ describe("planDeployTargets", () => {
   it("never skips or reuses on a missing graph, and a skip needs an explicit preview", () => {
     const decisions = planDeployTargets(repo({ changed: [] })).map((target) => target.decision);
     assert.ok(!decisions.includes("skip"), "production never skips");
+  });
+});
+
+// DentalPresence (2026-12-06): the staging deploy builds the root Dockerfile (COPY . . after .dockerignore) and
+// passes RELEASE_COMMIT as a build argument; 28 of 136 deploys changed nothing the image build reads.
+const DOCKERFILE = `# syntax=docker/dockerfile:1
+FROM node:24-alpine AS dependencies
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm \\
+  npm ci
+FROM node:24-alpine AS builder
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY . .
+RUN npm run build
+FROM node:24-alpine
+ARG RELEASE_COMMIT
+ENV RELEASE_COMMIT=$RELEASE_COMMIT
+COPY --from=builder /app/.next ./.next
+`;
+const IGNORE = "docs\n**/*.test.*\nops/*\n!ops/release/\n.github\n";
+
+function dockerRepo(changes: { head?: Record<string, string>; base?: Record<string, string>; text?: Record<string, string> } = {}): DeployPlanInput {
+  const baseBlobs: Record<string, string> = {
+    "Dockerfile": "df", ".dockerignore": "di", "package.json": "p", "package-lock.json": "l", "src/app.ts": "a", "src/app.test.ts": "t",
+    "docs/guide.md": "d", "ops/deploy/x.json": "o", "ops/release/r.json": "r", ".github/workflows/ci.yml": "c", ...changes.base,
+  };
+  const headBlobs: Record<string, string> = { ...baseBlobs, ...changes.head };
+  for (const [path, blob] of Object.entries(headBlobs)) if (blob === "") delete headBlobs[path];
+  const text: Record<string, string> = { "Dockerfile": DOCKERFILE, ".dockerignore": IGNORE, "diffci.json": JSON.stringify({ deployTargets: [{ target: "Dockerfile", ignoreArgs: ["RELEASE_COMMIT"], because: "labels the image" }] }), ...changes.text };
+  return {
+    files: Object.keys(headBlobs), readHead: (path) => text[path], blobAtHead: (path) => headBlobs[path], blobAtBase: (path) => baseBlobs[path],
+    base: { files: Object.keys(baseBlobs), read: (path) => text[path] }, unresolved: [], environment: "production",
+  };
+}
+const dockerTarget = (input: DeployPlanInput) => planDeployTargets(input).find((target) => target.kind === "dockerfile")!;
+
+describe("Dockerfile targets", () => {
+  it("parses context sources, build arguments and stage copies", () => {
+    const build = parseDockerfile(DOCKERFILE);
+    assert.deepEqual(build, { sources: ["package.json", "package-lock.json", "."], args: ["RELEASE_COMMIT"] });
+    assert.deepEqual(parseDockerfile('FROM x\nCOPY --chown=1:1 ["a b.txt", "c/", "/dst/"]\nARG TARGETARCH\n').sources, ["a b.txt", "c/"]);
+  });
+
+  it("marks what it cannot see as not modelled", () => {
+    const cases: Array<[string, RegExp]> = [
+      ["FROM x\nADD https://example.test/a.tgz /a\n", /fetches from outside/],
+      ["FROM x\nCOPY $DIR /a\n", /variable/],
+      ["FROM x\nRUN --mount=type=bind,source=.,target=/src make\n", /bind/],
+      ["FROM x\nRUN --mount=target=/src make\n", /bind/],
+      ["FROM x\nONBUILD COPY . .\n", /ONBUILD/],
+      ["FROM x\nCOPY <<EOF /a\nhi\nEOF\n", /heredoc/],
+      ["# escape=`\nFROM x\n", /escape/],
+    ];
+    for (const [text, why] of cases) assert.match(parseDockerfile(text).unmodelled ?? "", why, text);
+    assert.equal(parseDockerfile("FROM x\nRUN --mount=type=cache,target=/c --mount=type=secret,id=npm --mount=type=bind,from=deps,target=/d make\n").unmodelled, undefined);
+  });
+
+  it("follows .dockerignore: last match wins, parents count, exceptions re-include", () => {
+    const excluded = dockerignoreExcludes(IGNORE);
+    assert.deepEqual(["docs/guide.md", "src/app.test.ts", "src/app.ts", "ops/deploy/x.json", "ops/release/r.json", ".github/workflows/ci.yml", "package.json"].map(excluded),
+      [true, true, false, true, false, true, false]);
+  });
+
+  it("reuses on production and skips a preview when only ignored files changed", () => {
+    const input = dockerRepo({ head: { "docs/guide.md": "d2", "src/app.test.ts": "t2", "ops/deploy/x.json": "o2", ".github/workflows/ci.yml": "c2" } });
+    const target = dockerTarget(input);
+    assert.equal(target.decision, "reuse");
+    assert.match(target.reason, /promote the previous image/);
+    assert.equal(target.input_files, 6, "Dockerfile, .dockerignore, package.json, package-lock.json, src/app.ts, ops/release/r.json");
+    assert.equal(dockerTarget({ ...input, environment: "preview" }).decision, "skip");
+  });
+
+  it("deploys when a context file changes, is added or is deleted", () => {
+    for (const [head, file] of [[{ "src/app.ts": "a2" }, "src/app.ts"], [{ "src/new.ts": "n" }, "src/new.ts"], [{ "ops/release/r.json": "" }, "ops/release/r.json"], [{ ".dockerignore": "di2" }, ".dockerignore"]] as const) {
+      const target = dockerTarget(dockerRepo({ head }));
+      assert.equal(target.decision, "deploy", file);
+      assert.ok(target.evidence.includes(file), `${file} in ${target.evidence.join(",")}`);
+    }
+  });
+
+  it("is planned without the dependency graph, even when the tests fell back to the full suite", () => {
+    const target = dockerTarget({ ...dockerRepo({ head: { "docs/guide.md": "d2" } }), blanket: "DiffCI fell back to the full suite (x), so every target deploys" });
+    assert.equal(target.decision, "reuse");
+  });
+
+  it("deploys on an undeclared build argument or a nested Dockerfile without a declared context", () => {
+    const undeclared = dockerTarget(dockerRepo({ head: { "docs/guide.md": "d2" }, text: { "diffci.json": "{}" } }));
+    assert.equal(undeclared.decision, "deploy");
+    assert.match(undeclared.reason, /build argument RELEASE_COMMIT comes from the build command/);
+    const nested = dockerInputs({ files: ["svc/Dockerfile", "svc/a.ts"], read: () => "FROM x\nCOPY . .\n" }, "svc/Dockerfile");
+    assert.match(nested.unmodelled ?? "", /build context is not known/);
+    const declared = dockerInputs({ files: ["svc/Dockerfile", "svc/a.ts", "other/b.ts"], read: () => "FROM x\nCOPY . .\n" }, "svc/Dockerfile", { context: "svc", ignoreArgs: [] });
+    assert.deepEqual(declared.files, ["svc/Dockerfile", "svc/a.ts"]);
+    assert.equal(deployTargetDeclarations(JSON.stringify({ deployTargets: [{ target: "Dockerfile", ignoreArgs: ["A"] }] })).size, 0, "a declaration needs a reason");
+  });
+
+  it("reads only the COPY sources it names when the context is not copied whole", () => {
+    const input = dockerInputs({ files: ["Dockerfile", "app/main.py", "app/sub/x.py", "tests/t.py", "README.md"], read: () => "FROM x\nCOPY app/ /srv/app/\nCOPY *.md /srv/\n" }, "Dockerfile");
+    assert.deepEqual(input.files, ["Dockerfile", "README.md", "app/main.py", "app/sub/x.py"]);
   });
 });
 
@@ -186,6 +288,7 @@ describe("diffci deploy-plan on a real repository", () => {
         "web/wrangler.toml": 'name = "web"\nmain = "src/worker.ts"\n[assets]\ndirectory = "./public"\n', "web/src/worker.ts": worker, "web/public/index.html": "<h1>1</h1>\n",
         "shared/util.ts": 'export const u = () => "x";\n', "shared/util.test.ts": 'import { test } from "node:test";\nimport { u } from "./util";\ntest("u", () => { u(); });\n',
         "docs/readme.md": "one\n",
+        "Dockerfile": "FROM node:24-alpine\nWORKDIR /app\nCOPY . .\n", ".dockerignore": "docs\n",
       });
       git("add", "-A");
       git("commit", "-q", "-m", "base");
@@ -204,9 +307,9 @@ describe("diffci deploy-plan on a real repository", () => {
         rmSync(written, { force: true });
         return { status: parsed.analysis.status, decisions: Object.fromEntries(parsed.targets.map((target) => [target.id, target.decision])) };
       };
-      assert.deepEqual(await plan("HEAD~2", "HEAD~1", "preview"), { status: "OBSERVED", decisions: { "api/wrangler.jsonc": "skip", "web/wrangler.toml": "skip" } });
-      assert.deepEqual(await plan("HEAD~2", "HEAD~1", "production"), { status: "OBSERVED", decisions: { "api/wrangler.jsonc": "reuse", "web/wrangler.toml": "reuse" } });
-      assert.deepEqual(await plan("HEAD~1", "HEAD", "preview"), { status: "OBSERVED", decisions: { "api/wrangler.jsonc": "skip", "web/wrangler.toml": "deploy" } });
+      assert.deepEqual(await plan("HEAD~2", "HEAD~1", "preview"), { status: "OBSERVED", decisions: { "Dockerfile": "skip", "api/wrangler.jsonc": "skip", "web/wrangler.toml": "skip" } });
+      assert.deepEqual(await plan("HEAD~2", "HEAD~1", "production"), { status: "OBSERVED", decisions: { "Dockerfile": "reuse", "api/wrangler.jsonc": "reuse", "web/wrangler.toml": "reuse" } });
+      assert.deepEqual(await plan("HEAD~1", "HEAD", "preview"), { status: "OBSERVED", decisions: { "Dockerfile": "deploy", "api/wrangler.jsonc": "skip", "web/wrangler.toml": "deploy" } });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

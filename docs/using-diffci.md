@@ -577,7 +577,13 @@ npx @diffci.com/diffci@latest deploy-plan --base origin/main --environment produ
 
 A Wrangler target's build key hashes what its build reads: the Worker entry and everything it imports, its assets and D1 migrations directories, the config, and the manifests and lockfiles along those paths. With an unchanged key the previous artifact can be promoted (`reuse`), and on a preview (`--environment preview`) there is nothing to deploy (`skip`). The production path is never skipped, only reused. `--previous-key <config-path>=<key>` (repeatable) names the key published with the last artifact; an equal key reuses it even when files changed. `--format json` carries each target's `build_key` for publishing next to the artifact.
 
-A target DiffCI does not model always deploys: a Dockerfile, a custom `build` command, module `rules`, per-environment overrides of the entry or assets, an entry that is not a tracked file (it may be build output), and an unresolved or computed import inside the closure. So does every target when the change could not be analysed or DiffCI fell back to the full suite.
+A Dockerfile's build key (from 0.3.79) hashes the Dockerfile, its ignore file (`<Dockerfile>.dockerignore` or the context's `.dockerignore`), and every file of the build context a `COPY` or `ADD` source names, after `.dockerignore`; `COPY --from` a stage reads no context. It is compared at the base and the head, so it does not need the dependency graph. The base image tags and `RUN` commands are in the Dockerfile's text; what they fetch is taken as unchanged, as Docker's layer cache takes it. A Dockerfile outside the repository root needs its build context declared, and every build argument (its value comes from the build command) must be declared as not changing what the image does, or the image always deploys:
+
+```json
+{ "deployTargets": [{ "target": "Dockerfile", "ignoreArgs": ["RELEASE_COMMIT"], "because": "only labels the image with its commit" }] }
+```
+
+A target DiffCI does not model always deploys: a custom `build` command, module `rules`, per-environment overrides of the entry or assets, an entry that is not a tracked file (it may be build output), an unresolved or computed import inside the closure, and for a Dockerfile `ADD` from a URL or Git, a variable in a source, `RUN --mount=type=bind` of the context, `ONBUILD`, heredocs and a custom escape character. So does every target when the change could not be analysed, and every Wrangler target when DiffCI fell back to the full suite.
 
 ## Companion checks
 

@@ -15,11 +15,13 @@ export const DEPLOY_PLAN_USAGE = `Usage: diffci deploy-plan [--repo <path>] [--b
                          [--previous-key <config-path>=<key> ...] [--format text|json] [--out <file>]
 
 Lists the deploy targets (Wrangler configs and Dockerfiles) and, for each, whether the change calls for deploy,
-reuse or skip. A target's build key hashes everything its build reads; with an unchanged key the previous artifact
-can be promoted (reuse), and on a preview (--environment preview) there is nothing to deploy (skip). The production
-path is never skipped, only reused. A target DiffCI does not model (a Dockerfile, a custom build command, an entry
-that is build output, an unresolved import in the closure) always deploys, and so does every target when the change
-cannot be analysed or DiffCI fell back to the full suite. --previous-key names the key published with the last
+reuse or skip. A target's build key hashes everything its build reads (for a Dockerfile: the Dockerfile, its ignore
+file and the context files its COPY and ADD sources name); with an unchanged key the previous artifact can be promoted
+(reuse), and on a preview (--environment preview) there is nothing to deploy (skip). The production path is never
+skipped, only reused. A target DiffCI does not model (a custom build command, an entry that is build output, an
+unresolved import in the closure, an undeclared Docker build argument, ADD from a URL) always deploys, and so does
+every target when the change cannot be analysed (Wrangler targets also when DiffCI fell back to the full suite).
+diffci.json "deployTargets" declares a Dockerfile's build context and the build arguments that do not change it. --previous-key names the key published with the last
 artifact; an equal key reuses it even when files changed. The build key is in the JSON output for publishing.
 The command only plans; it never deploys, builds or changes anything.`;
 
@@ -114,6 +116,7 @@ export async function runDeployPlanCommand(args: readonly string[]): Promise<num
       analysis: { status: observation.status, ...(observation.reason ? { reason: observation.reason } : {}), ...(result?.mode ? { mode: result.mode } : {}), fallback_reasons: fallbackReasons },
       targets: planDeployTargets({
         files: [...head.keys()],
+        ...(range ? { base: { files: [...base.keys()], read: (path: string) => showAt(repoPath, range.baseSha, path) } } : {}),
         readHead: (path) => (range ? showAt(repoPath, range.headSha, path) : undefined),
         blobAtHead: (path) => head.get(path),
         blobAtBase: (path) => base.get(path),

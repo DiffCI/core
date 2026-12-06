@@ -190,7 +190,12 @@ TypeScript settings and lockfiles along those paths. The build key hashes their 
 (production) or `skip` (`--environment preview`). `--previous-key <config>=<key>` reuses an artifact whose published
 key equals the current one. A Dockerfile, a custom `build` command, module `rules`, an entry that is not a tracked
 file, and any unresolved or computed import in the closure always `deploy`. Not built yet: a registry label or tag
-convention for publishing the key, Dockerfile build inputs, and the build-hours measurement.
+convention for publishing the key and the build-hours measurement.
+
+**Dockerfile targets planned 2026-12-06.** The key hashes the Dockerfile, its ignore file and the context files its
+`COPY`/`ADD` sources name after `.dockerignore`, computed at base and head. Build arguments must be declared in
+`diffci.json` `deployTargets` (with the context of a Dockerfile outside the root). On DentalPresence staging, 28 of
+136 successful deploys (4.8 of 22.8 deploy-step hours) changed nothing in the image's context.
 
 Measure: build-hours on DentalPresence staging and production before and after, from the Workers
 Builds API, as in §5d of the evidence document.
