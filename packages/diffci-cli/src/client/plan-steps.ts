@@ -1,5 +1,7 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { matchesGlob } from "@diffci.com/core/repo/test-discovery";
 import { parse } from "yaml";
 
 import type { PlannedCheck } from "./gate-checks.js";
@@ -17,6 +19,12 @@ import type { GatePlan } from "./gate.js";
  * (`npm run lint`: RUN, NARROWED or SKIP, gate-checks.ts) or the test command (selected or full). A job is
  * `skip` when every step that does work is a check or test DiffCI would skip, `narrowed` when none runs in
  * full and at least one is narrowed, and `run` otherwise.
+ *
+ * DECLARED AND NODE TEST SCRIPTS (2026-12-06, DentalPresence `dpj1`: 0 of 80 jobs skippable). A script the
+ * repository declares in `diffci.json` `testScripts` runs its test command through a wrapper (`npm run
+ * ci:evidence`): it is planned like `npm test`, arguments after `--` included. A script that is a single
+ * `node --test` / `tsx --test` call over test-file globs (`test:d1`) is skipped when no affected test matches
+ * its globs and narrowed to the affected ones otherwise. Anything it cannot read runs, as before.
  *
  * GROUND RULES (#349). A step DiffCI does not recognise makes its job run. Security jobs always run. A job
  * another running job needs always runs, because GitHub skips the jobs that need a skipped job. When the
@@ -75,6 +83,13 @@ const SETUP_LINE = /^(?:set\s+-[euxo]+(?:\s+pipefail)?|(?:npm|pnpm|yarn|bun)\s+(
 /** The step a wired workflow adds to run DiffCI's narrowed command (examples/github-actions-step-plan.yml). */
 const NARROWED_STEP = /^\$\{\{\s*needs\.[\w-]+\.outputs\.\w+_step_\d+\s*\}\}$/;
 const SCRIPT_LINE = /^(?:npm\s+run(?:-script)?|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+([\w:.@/-]+)$/;
+/** `npm run <script> -- <arguments>`: only a declared test script may carry arguments. */
+const SCRIPT_ARGS_LINE = /^(?:npm\s+run(?:-script)?|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+([\w:.@/-]+)\s+--(?:\s+\S.*)?$/;
+/** A test-file path or glob, as node's test runner takes them. */
+const NODE_TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+/** Runner flags whose value is the next word; any other flag must be boolean or written `--flag=value`. */
+const VALUE_FLAGS = new Set(["--import", "--require", "-r", "--conditions", "-C", "--loader", "--experimental-loader", "--env-file",
+  "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-timeout", "--test-name-pattern", "--test-skip-pattern"]);
 const TEST_LINE = /^(?:npm\s+(?:test|t|run\s+test)|pnpm(?:\s+run)?\s+test|yarn(?:\s+run)?\s+test|bun\s+run\s+test)$/;
 /** Jobs that always run, whatever changed (#349 ground rule). */
 const SECURITY_ACTION = /^(?:github\/codeql-action|ossf\/scorecard-action|actions\/dependency-review-action|aquasecurity\/trivy-action|snyk\/actions|step-security\/harden-runner)\//;
@@ -142,23 +157,49 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     return { decision: "run", reason: `${label}: ${running.id} runs as written (${running.reason})` };
   };
 
-  const testLine = (line: string): LineDecision => {
+  const testLine = (line: string, label = line): LineDecision => {
     const tests = plan.tests;
-    if (tests.selection === "selected" && tests.tests_selected === 0) return { decision: "skip", reason: `${line}: no test is affected by this change` };
+    if (tests.selection === "selected" && tests.tests_selected === 0) return { decision: "skip", reason: `${label}: no test is affected by this change` };
     if (tests.selection === "selected" && tests.selected_commands?.length) {
-      return { decision: "narrowed", reason: `${line}: ${tests.tests_selected}/${tests.tests_available} test files selected`, command: tests.selected_commands.join(" && ") };
+      return { decision: "narrowed", reason: `${label}: ${tests.tests_selected}/${tests.tests_available} test files selected`, command: tests.selected_commands.join(" && ") };
     }
-    return { decision: "run", reason: `${line}: ${tests.reason}` };
+    return { decision: "run", reason: `${label}: ${tests.reason}` };
+  };
+
+  const declared = declaredTestScripts(options.repoPath);
+  const scripts = packageScripts(options.repoPath);
+
+  /** A single `node --test` / `tsx --test` script: run only the affected tests its globs match (#349). */
+  const nodeTestLine = (line: string, script: string): LineDecision | undefined => {
+    const affected = plan.analysis.mode === "SELECTIVE" ? plan.tests.affected_tests : undefined;
+    const runner = affected ? nodeTestRunner(scripts[script]) : undefined;
+    if (!affected || !runner) return undefined;
+    const matched = [...new Set(runner.patterns.flatMap((pattern) => filesMatching(options.repoPath, pattern)))].sort();
+    if (matched.length === 0) return undefined;
+    const wanted = new Set(affected);
+    const chosen = matched.filter((path) => wanted.has(path));
+    const globs = runner.patterns.join(" ");
+    if (chosen.length === 0) return { decision: "skip", reason: `${line}: none of the ${matched.length} test files ${globs} matches is affected by this change` };
+    return {
+      decision: "narrowed",
+      reason: `${line}: ${chosen.length}/${matched.length} test files ${globs} matches are affected`,
+      command: [runner.program === "node" ? "node" : "npx --no-install tsx", ...[...runner.options, ...chosen].map(shellWord)].join(" "),
+    };
   };
 
   const classify = (line: string): LineDecision | "setup" | undefined => {
     if (SETUP_LINE.test(line)) return "setup";
     if (!analysed) return undefined;
     if (TEST_LINE.test(line)) return testLine(line);
+    const withArguments = SCRIPT_ARGS_LINE.exec(line)?.[1];
+    if (withArguments) return declared.has(withArguments) ? testLine(line, `${line} (declared test command: ${declared.get(withArguments)})`) : undefined;
     const exact = all.filter((check) => check.command === line);
     if (exact.length) return checkLine(exact, line);
     const script = SCRIPT_LINE.exec(line)?.[1];
     if (script === "test") return testLine(line);
+    if (script && declared.has(script)) return testLine(line, `${line} (declared test command: ${declared.get(script)})`);
+    const nodeTests = script ? nodeTestLine(line, script) : undefined;
+    if (nodeTests) return nodeTests;
     const leaves = script ? leavesOf(script) : undefined;
     return leaves ? checkLine(leaves, line) : undefined;
   };
@@ -246,6 +287,83 @@ export function planSteps(options: StepPlanOptions): StepPlan {
   }
   for (const job of jobs) job.should_run = options.mode === "observe" || job.decision !== "skip";
   return { schema: STEP_PLAN_SCHEMA, mode: options.mode, ...(plan.range ? { range: plan.range } : {}), analysis: plan.analysis, jobs };
+}
+
+function packageScripts(repoPath: string): Record<string, string> {
+  try {
+    const scripts = (JSON.parse(readFileSync(join(repoPath, "package.json"), "utf8")) as { scripts?: Record<string, unknown> }).scripts ?? {};
+    return Object.fromEntries(Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+  } catch { return {}; }
+}
+
+/**
+ * `diffci.json` `testScripts`: [{ "script": "ci:evidence", "because": "…" }]. The repository states that the
+ * script runs its test command (and only work that may be dropped when tests are skipped or narrowed), so a
+ * step running it is planned like `npm test`. An entry without a script name or a reason is ignored: its step runs.
+ */
+export function declaredTestScripts(repoPath: string): Map<string, string> {
+  const result = new Map<string, string>();
+  try {
+    const config = JSON.parse(readFileSync(join(repoPath, "diffci.json"), "utf8")) as { testScripts?: unknown };
+    for (const entry of Array.isArray(config.testScripts) ? config.testScripts : []) {
+      const { script, because } = (entry ?? {}) as { script?: unknown; because?: unknown };
+      if (typeof script === "string" && /^[\w:.@/-]+$/.test(script) && typeof because === "string" && because.trim()) result.set(script, because.trim());
+    }
+  } catch { /* no file or not JSON: nothing declared */ }
+  return result;
+}
+
+/**
+ * Reads `node --test …` or `tsx … --test …` over test-file globs with no shell syntax. Undefined for anything
+ * else, including a word it cannot place (an unknown flag's value would otherwise be dropped or taken for a file).
+ */
+export function nodeTestRunner(body: string | undefined): { program: "node" | "tsx"; options: string[]; patterns: string[] } | undefined {
+  if (!body || /[;&|<>`$\\]/.test(body)) return undefined;
+  const words: string[] = [];
+  for (const match of body.trim().matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)) words.push(match[1] ?? match[2] ?? match[3]!);
+  const program = words[0];
+  if ((program !== "node" && program !== "tsx") || !words.includes("--test")) return undefined;
+  const options: string[] = [];
+  const patterns: string[] = [];
+  for (let i = 1; i < words.length; i++) {
+    const word = words[i]!;
+    if (word.startsWith("-")) {
+      options.push(word);
+      if (!word.includes("=") && VALUE_FLAGS.has(word)) {
+        if (i + 1 >= words.length) return undefined;
+        options.push(words[++i]!);
+      }
+      continue;
+    }
+    if (!NODE_TEST_FILE.test(word)) return undefined;
+    patterns.push(word.replace(/^\.\//, ""));
+  }
+  return patterns.length ? { program, options, patterns } : undefined;
+}
+
+/** Repository files a glob matches, searched under its literal leading directories (node_modules left out). */
+function filesMatching(repoPath: string, pattern: string): string[] {
+  const parts = pattern.split("/");
+  const firstGlob = parts.slice(0, -1).findIndex((part) => /[*?[{]/.test(part));
+  const start = (firstGlob === -1 ? parts.slice(0, -1) : parts.slice(0, firstGlob)).join("/");
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    let entries: Dirent[];
+    try { entries = readdirSync(join(repoPath, dir), { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (entry.name === "node_modules" || entry.name === ".git" || found.length > 50_000) continue;
+      const path = dir ? `${dir}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) walk(path);
+      else if (matchesGlob(path, pattern)) found.push(path);
+    }
+  };
+  walk(start);
+  return found;
+}
+
+/** A word as a POSIX shell reads it back: bare when safe, single-quoted otherwise. */
+function shellWord(word: string): string {
+  return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`;
 }
 
 function isGateRoot(repoPath: string, script: string): boolean {

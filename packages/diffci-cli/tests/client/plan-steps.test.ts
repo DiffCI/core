@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import type { PlannedCheck } from "../../src/client/gate-checks.js";
 import { GATE_PLAN_SCHEMA, type GatePlan } from "../../src/client/gate.js";
-import { formatStepPlan, githubOutput, outputKey, planSteps, type StepPlan } from "../../src/client/plan-steps.js";
+import { declaredTestScripts, formatStepPlan, githubOutput, nodeTestRunner, outputKey, planSteps, type StepPlan } from "../../src/client/plan-steps.js";
 
 function write(root: string, path: string, contents: string): void {
   mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -209,6 +209,92 @@ describe("planSteps", () => {
 
   it("names outputs GitHub can read", () => {
     assert.equal(outputKey("unit-tests (node 22)"), "unit_tests__node_22_");
+  });
+
+  // DentalPresence dpj1 (2026-12-06): the full suite ran as `npm run ci:evidence -- --out …` and the D1 suites as a
+  // `tsx --test` glob script, so 0 of 80 job decisions could skip or narrow.
+  const WRAPPED = `jobs:
+  full:
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm ci
+      - name: Full test suite with evidence
+        run: npm run ci:evidence -- --out "$RUNNER_TEMP/full.json"
+  d1:
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm run test:d1
+`;
+
+  function wrappedRepo(declare: boolean): string {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-plan-steps-wrapped-"));
+    write(dir, "package.json", JSON.stringify({ scripts: {
+      test: "node --test test/*.test.js",
+      "ci:evidence": "node scripts/full-evidence.mjs",
+      "test:d1": "tsx --conditions react-server --import ./scripts/d1-preload.mjs --test \"scripts/d1-*.test.ts\"",
+    } }));
+    if (declare) write(dir, "diffci.json", JSON.stringify({ testScripts: [{ script: "ci:evidence", because: "runs npm test and records evidence" }] }));
+    write(dir, ".github/workflows/ci.yml", WRAPPED);
+    write(dir, "scripts/d1-preload.mjs", "");
+    write(dir, "scripts/d1-a.test.ts", "");
+    write(dir, "scripts/d1-b.test.ts", "");
+    write(dir, "scripts/other.test.ts", "");
+    return dir;
+  }
+
+  it("plans a declared test-command wrapper like npm test, arguments included", () => {
+    const dir = wrappedRepo(true);
+    try {
+      const none = plan(dir, { checks: [], workflow: "ci.yml", gate: gatePlan({ tests: { selection: "selected", reason: "dependency impact", tests_selected: 0, tests_available: 10, affected_tests: [] } }) });
+      assert.equal(job(none, "full").decision, "skip");
+      assert.match(job(none, "full").steps.at(-1)!.reason, /declared test command: runs npm test and records evidence\): no test is affected/);
+      const some = plan(dir, { checks: [], workflow: "ci.yml", mode: "enforce", gate: gatePlan({ tests: { selection: "selected", reason: "dependency impact", tests_selected: 2, tests_available: 10, selected_commands: ["node --test test/a.test.js"], affected_tests: ["test/a.test.js"] } }) });
+      assert.equal(job(some, "full").decision, "narrowed");
+      assert.equal(job(some, "full").steps.at(-1)!.narrowed_command, "node --test test/a.test.js");
+      const full = plan(dir, { checks: [], workflow: "ci.yml", gate: gatePlan({ analysis: { status: "OBSERVED", mode: "FULL", fallback_reasons: ["x"] }, tests: { selection: "full", reason: "lockfile changed", tests_selected: 10, tests_available: 10 } }) });
+      assert.equal(job(full, "full").decision, "run");
+      assert.match(job(full, "full").reason, /lockfile changed/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("runs an undeclared wrapper, and ignores a declaration without a reason", () => {
+    const dir = wrappedRepo(false);
+    try {
+      const result = plan(dir, { checks: [], workflow: "ci.yml", gate: gatePlan({ tests: { selection: "selected", reason: "dependency impact", tests_selected: 0, tests_available: 10, affected_tests: [] } }) });
+      assert.equal(job(result, "full").decision, "run");
+      assert.match(job(result, "full").reason, /npm run ci:evidence -- --out .*, which DiffCI does not plan/);
+      write(dir, "diffci.json", JSON.stringify({ testScripts: [{ script: "ci:evidence" }, "test", { script: "a b", because: "x" }] }));
+      assert.equal(declaredTestScripts(dir).size, 0);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("narrows a node/tsx --test glob script to the affected tests it matches, and skips it when none is", () => {
+    const dir = wrappedRepo(true);
+    try {
+      const selected = (affected: string[]) => gatePlan({ tests: { selection: "selected", reason: "dependency impact", tests_selected: 0, tests_available: 10, affected_tests: affected } });
+      const one = plan(dir, { checks: [], workflow: "ci.yml", mode: "enforce", gate: selected(["scripts/d1-b.test.ts", "scripts/other.test.ts"]) });
+      assert.equal(job(one, "d1").decision, "narrowed");
+      assert.match(job(one, "d1").reason, /1\/2 test files scripts\/d1-\*\.test\.ts matches are affected/);
+      assert.equal(job(one, "d1").steps.at(-1)!.narrowed_command,
+        "npx --no-install tsx --conditions react-server --import ./scripts/d1-preload.mjs --test scripts/d1-b.test.ts");
+      const none = plan(dir, { checks: [], workflow: "ci.yml", gate: selected(["scripts/other.test.ts"]) });
+      assert.equal(job(none, "d1").decision, "skip");
+      assert.match(job(none, "d1").steps.at(-1)!.reason, /none of the 2 test files scripts\/d1-\*\.test\.ts matches is affected/);
+      // A FULL analysis, or a plan from an engine without affected_tests, leaves the script to run.
+      const full = plan(dir, { checks: [], workflow: "ci.yml", gate: gatePlan({ analysis: { status: "OBSERVED", mode: "FULL", fallback_reasons: ["x"] }, tests: { selection: "full", reason: "x", tests_selected: 10, tests_available: 10 } }) });
+      assert.equal(job(full, "d1").decision, "run");
+      const old = plan(dir, { checks: [], workflow: "ci.yml", gate: gatePlan() });
+      assert.equal(job(old, "d1").decision, "run");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("reads only plain node/tsx --test calls over test-file globs", () => {
+    assert.deepEqual(nodeTestRunner("node --test --test-reporter spec 'test/**/*.test.mjs'"), { program: "node", options: ["--test", "--test-reporter", "spec"], patterns: ["test/**/*.test.mjs"] });
+    assert.equal(nodeTestRunner("node --test test/"), undefined, "a directory is not a test-file glob");
+    assert.equal(nodeTestRunner("node --test a.test.js && node b.js"), undefined, "shell syntax");
+    assert.equal(nodeTestRunner("tsx --unknown value --test a.test.ts"), undefined, "an unknown flag's value is not placed");
+    assert.equal(nodeTestRunner("vitest run a.test.ts"), undefined);
+    assert.equal(nodeTestRunner("node a.test.js"), undefined, "not the test runner");
   });
 });
 

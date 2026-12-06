@@ -99,6 +99,11 @@ Without `--timings`, files are split by count. With it, they are split by time: 
 - a job that another running job `needs`, because GitHub skips every job that needs a skipped one;
 - every job, when the change cannot be analysed.
 
+Two kinds of test script are planned like the test command (from 0.3.78):
+
+- **A declared wrapper.** When CI runs the suite through a script of its own (`npm run ci:evidence -- --out …`), declare it in `diffci.json`: `"testScripts": [{ "script": "ci:evidence", "because": "runs npm test and records evidence" }]`. A step running it, arguments included, is skipped, narrowed to DiffCI's selected test command, or run, exactly like `npm test`. Declare only scripts whose other work may be dropped when the tests are; an entry without a `because` is ignored.
+- **A `node --test` or `tsx --test` glob script** (`"test:d1": "tsx --test \"scripts/d1-*.test.ts\""`). When the analysis is selective, the step runs only the affected tests its globs match, and is skipped when none is. A script with shell syntax, a directory argument or a flag DiffCI cannot read runs as written.
+
 `--format github-output` writes `<job>=run|narrowed|skip` and `<job>_should_run` to `$GITHUB_OUTPUT`. Job ids become output names with every character other than letters, digits and `_` replaced by `_`. `--mode observe`, the default, keeps every `_should_run` output `true`, so the workflow still runs everything while the plan step's log records what would have been skipped. `--mode enforce` sets it to `false` for skipped jobs and also writes `<job>_step_<n>`, the narrowed command for step `n` of that job. `--workflow` limits the plan to one workflow file, and inside Actions it defaults to the running workflow. The command never fails the build: an error prints the reason and plans every job as run.
 
 [`examples/github-actions-step-plan.yml`](../examples/github-actions-step-plan.yml) shows the wiring. Jobs run unless their output is exactly `'false'`, so a failed plan runs everything. A narrowable step keeps its original `run:` line and is followed by one that runs DiffCI's narrowed command. Measure in observe mode before turning on enforce.

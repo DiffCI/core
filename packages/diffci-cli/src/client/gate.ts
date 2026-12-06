@@ -191,6 +191,10 @@ export interface GatePlan {
     selected_commands?: string[];
     /** Why each selected test was selected (ObservationResult.selectionReasons). */
     selection_reasons?: Record<string, SelectionReason>;
+    /** Every test file the change affects when the analysis is SELECTIVE: the selected tests plus affected tests
+     * the full test command does not run (ObservationResult.testsOutsideFullSuite). `plan --steps` narrows a
+     * separate `node --test` / `tsx --test` script to the ones it runs, or skips it (DiffCI/core#349). */
+    affected_tests?: string[];
   };
 }
 
@@ -253,6 +257,7 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       tests_available: result?.totalTestCount ?? 0,
       ...(selection === "selected" ? { selected_commands: selected!.commands } : {}),
       ...(selection === "selected" && result?.selectionReasons ? { selection_reasons: result.selectionReasons } : {}),
+      ...(result?.mode === "SELECTIVE" ? { affected_tests: [...new Set([...result.selectedTests, ...(result.testsOutsideFullSuite ?? [])])] } : {}),
     },
   };
 }
