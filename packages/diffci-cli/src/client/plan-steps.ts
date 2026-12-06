@@ -180,6 +180,7 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     const chosen = matched.filter((path) => wanted.has(path));
     const globs = runner.patterns.join(" ");
     if (chosen.length === 0) return { decision: "skip", reason: `${line}: none of the ${matched.length} test files ${globs} matches is affected by this change` };
+    if (chosen.length === matched.length) return { decision: "run", reason: `${line}: all ${matched.length} test files ${globs} matches are affected` };
     return {
       decision: "narrowed",
       reason: `${line}: ${chosen.length}/${matched.length} test files ${globs} matches are affected`,

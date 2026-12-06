@@ -280,6 +280,9 @@ describe("planSteps", () => {
       const none = plan(dir, { checks: [], workflow: "ci.yml", gate: selected(["scripts/other.test.ts"]) });
       assert.equal(job(none, "d1").decision, "skip");
       assert.match(job(none, "d1").steps.at(-1)!.reason, /none of the 2 test files scripts\/d1-\*\.test\.ts matches is affected/);
+      const all = plan(dir, { checks: [], workflow: "ci.yml", mode: "enforce", gate: selected(["scripts/d1-a.test.ts", "scripts/d1-b.test.ts"]) });
+      assert.equal(job(all, "d1").decision, "run", "every matched file affected: the script runs as written");
+      assert.match(job(all, "d1").steps.at(-1)!.reason, /all 2 test files scripts\/d1-\*\.test\.ts matches are affected/);
       // A FULL analysis, or a plan from an engine without affected_tests, leaves the script to run.
       const full = plan(dir, { checks: [], workflow: "ci.yml", gate: gatePlan({ analysis: { status: "OBSERVED", mode: "FULL", fallback_reasons: ["x"] }, tests: { selection: "full", reason: "x", tests_selected: 10, tests_available: 10 } }) });
       assert.equal(job(full, "d1").decision, "run");
