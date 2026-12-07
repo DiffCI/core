@@ -194,6 +194,16 @@ describe("planSteps", () => {
       assert.ok(result.jobs.length > 0);
       assert.ok(result.jobs.every((entry) => entry.decision === "run" && entry.should_run));
       assert.match(job(result, "test").reason, /DEPENDENCY_MANIFEST/);
+
+      // Steps DiffCI would otherwise narrow run in full too: enforce mode gets no narrowed command for them.
+      const narrowable = gatePlan({
+        analysis: { status: "OBSERVED", mode: "SELECTIVE", fallback_reasons: [], global_risk_signals: ["DEPENDENCY_MANIFEST"] },
+        tests: { selection: "selected", reason: "dependency impact", tests_selected: 1, tests_available: 10, selected_commands: ["node --test test/a.test.js"] },
+      });
+      const forced = plan(dir, { gate: narrowable, checks: [check("lint", "NARROWED", "npx --no-install eslint src/a.ts")], mode: "enforce" });
+      assert.ok(forced.jobs.every((entry) => entry.steps.every((step) => step.narrowed_command === undefined)));
+      assert.equal(job(forced, "lint").steps.find((step) => step.index === 4)?.decision, "run");
+      assert.doesNotMatch(githubOutput(forced), /_step_\d+<</);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

@@ -279,6 +279,15 @@ export function planSteps(options: StepPlanOptions): StepPlan {
       if (security) force("security jobs always run");
       if (work === 0 && (decision as StepDecision) !== "run") force("no step does work DiffCI plans");
       if (!reason) reason = "every check and test step is skipped for this change";
+      // A global risk runs everything in full: a narrowed step command would let enforce narrow it anyway.
+      if (globalRiskSignals.length) {
+        for (const step of steps) {
+          if (step.narrowed_command === undefined) continue;
+          delete step.narrowed_command;
+          step.decision = "run";
+          step.reason = `global risk signal ${globalRiskSignals.join(", ")} requires the full step (${step.reason})`;
+        }
+      }
       fileJobs.push({ workflow: file.path, job: id, key: outputKey(id), decision, reason, should_run: true, steps });
     }
     // GitHub skips every job that needs a skipped job, so a job a running job needs must run (to a fixpoint).
