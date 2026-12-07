@@ -1,0 +1,44 @@
+name: DCO
+
+# Checks that every commit in a pull request carries a Signed-off-by trailer for its author, as CONTRIBUTING.md
+# asks. Runs on pull_request with a read-only token, so a fork's pull request gets no write access. Commits by
+# bots (Dependabot, GitHub Actions) and merge commits are exempt.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commit sign-offs
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for sha in $(git rev-list --no-merges "$BASE_SHA..$HEAD_SHA"); do
+            name=$(git show -s --format='%an' "$sha")
+            email=$(git show -s --format='%ae' "$sha")
+            case "$name" in *'[bot]') continue ;; esac
+            if git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$sha" \
+                | grep -qiF "<$email>"; then
+              continue
+            fi
+            echo "::error::Commit ${sha:0:12} by $name <$email> has no matching Signed-off-by line."
+            missing=1
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "Sign off with 'git commit -s'. To fix existing commits: git rebase --signoff $BASE_SHA && git push --force-with-lease"
+            echo "See https://developercertificate.org/ and CONTRIBUTING.md."
+            exit 1
+          fi
+          echo "Every commit is signed off."

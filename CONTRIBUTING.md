@@ -14,7 +14,7 @@ Use Node.js 22.5+ and run `npm ci`, `npm run typecheck`, `npm test`, `npm run bu
 
 Contributions to this repository are made under the MIT License. Submit only work you are entitled to contribute and preserve third-party notices.
 
-Sign off every commit to certify the [Developer Certificate of Origin](https://developercertificate.org/), using `git commit -s`. This adds a `Signed-off-by: Your Name <you@example.com>` line stating that you wrote the change or otherwise have the right to submit it under the MIT License.
+Sign off every commit to certify the [Developer Certificate of Origin](https://developercertificate.org/), using `git commit -s`. This adds a `Signed-off-by: Your Name <you@example.com>` line stating that you wrote the change or otherwise have the right to submit it under the MIT License. A DCO check on every pull request fails when a commit lacks a sign-off matching its author email; `git rebase --signoff main` adds the missing lines.
 
 ## Credit
 
