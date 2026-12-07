@@ -757,11 +757,20 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
         const base = input.module ? posix.join(dirname(source), ...input.module) : dirname(source);
         const path = repositoryPath(root, resolve(root, base, input.path), known);
-        // Code (`include!`, `#[path]`) from outside the crate compiles as this crate's own source, so it
-        // stays a blocker. Data (`include_str!`, `include_bytes!`) of a tracked file anywhere in the
-        // repository is an asset of the including source: Cargo rebuilds the crate when it changes,
-        // and so does selection. Storytold embeds shared `assets/icons` and `assets/fonts` this way (#412).
-        if (!path || ((input.code || input.module || input.doctest) && owner(path)?.pkg.id !== sourceOwner.pkg.id)) {
+        // Rust code (`include!`, `#[path]`) from another workspace crate compiles into this crate too,
+        // with whatever modules it declares below its own directory. This crate then depends on that
+        // whole crate, so a change anywhere in it runs both (#413: Storytold shares CLI helpers, test
+        // support and conformance checks this way). From a doctest, or from outside every crate, it stays a blocker.
+        const pathOwner = path ? owner(path) : undefined;
+        if (path?.endsWith(".rs") && pathOwner && pathOwner.pkg.id !== sourceOwner.pkg.id && (input.code || input.module) && !input.doctest) {
+          result.edges.push({ from: sourceOwner.manifest, to: pathOwner.manifest, kind: "import" });
+          result.edges.push({ from: source, to: path, kind: "import" });
+          continue;
+        }
+        // Data (`include_str!`, `include_bytes!`) of a tracked file anywhere in the repository is an
+        // asset of the including source: Cargo rebuilds the crate when it changes, and so does
+        // selection. Storytold embeds shared `assets/icons` and `assets/fonts` this way (#412).
+        if (!path || ((input.code || input.module || input.doctest) && pathOwner?.pkg.id !== sourceOwner.pkg.id)) {
           result.blockers.push(`Rust include outside its crate or unavailable requires full validation: ${source}`);
           continue;
         }

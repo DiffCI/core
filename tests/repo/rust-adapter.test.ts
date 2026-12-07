@@ -255,7 +255,7 @@ test("Rust includes model literal crate-local inputs and reject external or comp
   const files = { "Cargo.toml": '[workspace]\nmembers = ["app", "other"]\n', "app/Cargo.toml": manifest("app"),
     "app/src/lib.rs": 'const A: &str = include_str /* nested /* comment */ comment */ ! (r#"../data.txt"#);',
     "app/data.txt": "hello", "other/Cargo.toml": manifest("other"), "other/src/lib.rs": "", "other/data.txt": "outside",
-    "other/gen.rs": "pub fn f() {}", "assets/icons/save.svg": "<svg/>" };
+    "other/gen.rs": "pub fn f() {}", "other/src/shared.rs": "pub fn shared() {}","assets/icons/save.svg": "<svg/>" };
   const root = fixture(files);
   try {
     const context = { repoPath: root, files: Object.keys(files), profile: analyzeRepository({ repoPath: root }) };
@@ -271,8 +271,16 @@ test("Rust includes model literal crate-local inputs and reject external or comp
     assert.deepEqual(shared.blockers, []);
     assert.deepEqual(shared.assetPaths, ["assets/icons/save.svg", "other/data.txt"]);
     for (const asset of ["assets/icons/save.svg", "other/data.txt"]) assert.ok(shared.edges.some(edge => edge.from === "app/src/lib.rs" && edge.to === asset && edge.kind === "asset"), asset);
-    // Code from outside the crate still blocks: it compiles as this crate's source.
-    for (const source of ['include!("../../other/gen.rs");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../other/src/lib.rs"] mod external;', 'use std::include_str as renamed; const A: &str = renamed!("../../other/data.txt");', 'const A: &str = include_str!("missing.txt");',
+    // Rust code shared from another workspace crate makes this crate depend on that crate (#413).
+    for (const source of ['#[path = "../../other/src/shared.rs"] mod shared;', 'include!("../../other/gen.rs");']) {
+      writeFileSync(join(root, "app/src/lib.rs"), source);
+      const result = analyzeRustMetadata(context, output);
+      assert.deepEqual(result.blockers, [], source);
+      assert.ok(result.edges.some(edge => edge.from === "app/Cargo.toml" && edge.to === "other/Cargo.toml"), source);
+    }
+    // Code from outside every crate, missing, or shared from a doctest still blocks.
+    for (const source of ['include!("../../tools/gen.rs");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../tools/gen.rs"] mod external;',
+      '/// ```\n/// include!("../../other/gen.rs");\n/// ```\npub fn f() {}\n', 'use std::include_str as renamed; const A: &str = renamed!("../../other/data.txt");', 'const A: &str = include_str!("missing.txt");',
       'use std::{include, include_bytes as bytes};', 'use core::include_str;']) {
       writeFileSync(join(root, "app/src/lib.rs"), source);
       assert.ok(analyzeRustMetadata(context, output).blockers.some(reason => /Rust (?:computed includes|include outside)/.test(reason)), source);
@@ -296,7 +304,7 @@ test("byte and C raw strings cannot hide an include or path attribute", () => {
     // keeps the quote count even, as an editor or rustfmt would leave it.
     for (const prefix of ["br", "cr", "br#", "cr#"]) {
       const close = prefix.endsWith("#") ? '"#' : '"';
-      for (const hidden of ['include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../other/src/lib.rs"] mod external;']) {
+      for (const hidden of ['include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../missing/lib.rs"] mod external;']) {
         writeFileSync(join(root, "app/src/lib.rs"), `pub const P: &[u8] = ${prefix}"\\${close};\n${hidden}\n// "\n`);
         assert.ok(analyzeRustMetadata(context, output).blockers.some(reason => /Rust (?:computed includes|include outside)/.test(reason)), `${prefix}: ${hidden}`);
       }
@@ -752,7 +760,7 @@ test("literal #[path] modules inside their crate narrow; other path attributes s
     assert.ok(analyzeRustMetadata(context, output).blockers.some(reason => reason.includes("Incomplete Rust source inventory")));
     rmSync(join(root, "app/shared/untracked.rs"));
     for (const [file, source] of [
-      ["app/src/lib.rs", '#[path = "../../other/src/lib.rs"] mod external;'], ["app/src/lib.rs", '#[path = "missing.rs"] mod missing;'],
+      ["app/src/lib.rs", '#[path = "../../missing/lib.rs"] mod external;'], ["app/src/lib.rs", '#[path = "missing.rs"] mod missing;'],
       ["app/src/lib.rs", '#[path = "sys"] mod sys { mod unix; }'], ["app/src/lib.rs", '#![path = "sys/unix.rs"]'],
       ["app/src/lib.rs", '#[path = concat!("sys/", "unix.rs")] mod sys;'], ["app/src/lib.rs", '#[doc(path = "sys/unix.rs")] mod sys;'],
       // Inside an inline module of a file that is not a crate root or mod.rs, the base depends on how it was loaded.

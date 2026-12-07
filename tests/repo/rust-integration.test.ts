@@ -44,6 +44,44 @@ test("Cargo target build output is excluded without hiding JavaScript target dir
     try { assert.equal(adapterFiles(root).includes("target/a.test.js"), !rust); }
     finally { rmSync(root, { recursive: true, force: true }); }
   }
+  // Cargo never writes `build/`: beside a Cargo.toml it is source; elsewhere it stays build output.
+  const root = fixture({ "Cargo.toml": "[workspace]", "crates/text/Cargo.toml": "", "crates/text/build/web_fonts.rs": "", "web/build/bundle.js": "", "build/out.rs": "" });
+  try {
+    const files = adapterFiles(root);
+    assert.ok(files.includes("crates/text/build/web_fonts.rs"));
+    assert.ok(!files.includes("web/build/bundle.js"));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Rust shared from another workspace crate with #[path] reaches both crates' tests (#413)", async t => {
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["cli", "app", "other"]\n', ".github/workflows/test.yml": workflow() };
+  for (const name of ["cli", "app", "other"]) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+    files[`${name}/tests/api.rs`] = "#[test] fn api() {}";
+  }
+  files["app/src/prefs.rs"] = "pub fn dir() {}\nmod nested;";
+  files["app/src/prefs/nested.rs"] = "";
+  files["cli/src/lib.rs"] += '\n#[path = "../../app/src/prefs.rs"]\nmod prefs;';
+  const root = fixture(files);
+  const packages = ["cli", "app", "other"].map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+    { name: "api", kind: ["test"], src_path: join(root, name, "tests/api.rs"), test: true, doctest: false },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root, resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    // The shared file, a module it declares, or anything else in `app` reaches `cli`, which compiles it too.
+    for (const path of ["app/src/prefs.rs", "app/src/prefs/nested.rs", "app/src/lib.rs"]) {
+      const impact = new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
+      assert.deepEqual(impact.affectedTests.map(test => test.path).sort(), ["app/src/lib.rs", "app/tests/api.rs", "cli/src/lib.rs", "cli/tests/api.rs"], path);
+    }
+    const independent = new ImpactAnalyzer().analyze(delta("other/src/lib.rs"), graph, graph.profile);
+    assert.deepEqual(independent.affectedTests.map(test => test.path).sort(), ["other/src/lib.rs", "other/tests/api.rs"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test("Rust invocation evidence accepts only reproducible plain commands", () => {
