@@ -353,8 +353,8 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
   return { inputs, paths, compiles, navigates, documentation: documentation || navigates, runsPrograms, names };
 }
 
-/** Python and C files that some Rust string names: by file name or stem, by its folder path
- * (`packaging/macos`), or by its top-level folder as a whole segment (`.join("scripts")`). Rust that runs
+/** Python and C files that some Rust string names: by file name or stem, or by a folder holding it
+ * when a path in the string ends at that folder (`"packaging/macos"`, `.join("scripts")`). Rust that runs
  * programs can run a named script, so a named file stays global; an unnamed one is confined to its
  * folder (#415, decided with the maintainer 2026-12-07). Accepted gap: Rust that builds a script's
  * path entirely at run time (from environment or arguments) no longer forces a full run when the
@@ -362,15 +362,23 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
 export function rustNamedFiles(files: readonly string[], texts: readonly string[]): string[] {
   const candidates = files.filter(file => /\.(?:py|c|h|cc|cpp|cxx)$/.test(file));
   if (!candidates.length) return [];
-  const normalized = [...new Set(texts.map(text => text.replace(/\\/g, "/")))];
-  const segments = new Set(normalized.flatMap(text => text.split("/")).filter(Boolean));
+  // A one-word string is a candidate path; in a longer string (a command line, a message) only the
+  // path-like words are ("python3 scripts/gen.py" names scripts/gen.py, "scripts are not supported"
+  // names nothing). A folder is named only when a token ends at it ("packaging", "../packaging/",
+  // "/repo/tools/gen"), not when a token passes through it to some other file
+  // ("../packaging/linux/app.desktop" names no folder).
+  const tokens = new Set(texts.flatMap(text => {
+    const words = text.replace(/\\/g, "/").split(/[\s"'`]+/).filter(Boolean);
+    return words.length === 1 ? words : words.filter(word => !word.startsWith("-") && /[/._-]/.test(word));
+  }).map(token => token.replace(/^(?:\.{1,2}\/)+/, "").replace(/[/.,;:)]+$/, "")).filter(Boolean));
+  const segments = new Set([...tokens].flatMap(token => token.split("/")).filter(Boolean));
+  const folderNamed = (folder: string) => [...tokens].some(token => token === folder || token.endsWith(`/${folder}`));
   return candidates.filter(file => {
     const base = file.slice(file.lastIndexOf("/") + 1);
     const stem = base.replace(/\.[^.]+$/, "");
-    const parent = file.includes("/") ? file.slice(0, file.lastIndexOf("/")) : "";
-    const top = file.includes("/") ? file.slice(0, file.indexOf("/")) : "";
-    return segments.has(base) || (stem.length >= 3 && segments.has(stem)) || (top !== "" && segments.has(top))
-      || (parent.includes("/") && normalized.some(text => text.includes(parent)));
+    if (segments.has(base) || (stem.length >= 3 && segments.has(stem))) return true;
+    for (let end = file.indexOf("/"); end !== -1; end = file.indexOf("/", end + 1)) if (folderNamed(file.slice(0, end))) return true;
+    return false;
   }).sort();
 }
 

@@ -1015,11 +1015,14 @@ test("a required-feature target keeps its package whole, so the selected command
   }
 });
 
-test("rustNamedFiles keeps the Python and C files a Rust string names, by file name, stem, folder path or top-level folder (#415)", () => {
+test("rustNamedFiles keeps the Python and C files a Rust string names, by file name, stem, or a path ending at a folder holding it (#415)", () => {
   const files = ["scripts/gen_icons.py", "packaging/win/sign.py", "tools/a/b/fmt.c", "native/x.h", "build.py", "src/io.py", "crates/app/src/lib.rs"];
   assert.deepEqual(rustNamedFiles(files, []), []);
   assert.deepEqual(rustNamedFiles(files, ["gen_icons.py"]), ["scripts/gen_icons.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["run gen_icons now"]), []);
+  assert.deepEqual(rustNamedFiles(files, ["regen_icons.py"]), []);
+  assert.deepEqual(rustNamedFiles(files, ["scripts and packaging are not supported", "the build failed"]), [], "prose words name no folder");
+  assert.deepEqual(rustNamedFiles(files, ["see scripts/gen_icons.py."]), ["scripts/gen_icons.py"]);
+  assert.deepEqual(rustNamedFiles(files, ["python3 scripts/gen_icons.py --check"]), ["scripts/gen_icons.py"]);
   assert.deepEqual(rustNamedFiles(files, ["gen_icons"]), ["scripts/gen_icons.py"]);
   assert.deepEqual(rustNamedFiles(files, ["io"]), [], "stems under three characters match nothing");
   assert.deepEqual(rustNamedFiles(files, ["../packaging"]), ["packaging/win/sign.py"]);
@@ -1027,4 +1030,7 @@ test("rustNamedFiles keeps the Python and C files a Rust string names, by file n
   assert.deepEqual(rustNamedFiles(files, ["build"]), ["build.py"]);
   assert.deepEqual(rustNamedFiles(files, ["native", "src"]), ["native/x.h", "src/io.py"]);
   assert.deepEqual(rustNamedFiles(files, ["crates/app"]), []);
+  // A path that only passes through a folder to another file names that file, not the folder (Storytold).
+  assert.deepEqual(rustNamedFiles(files, ["../../../packaging/linux/app.desktop", "packaging/web/package.sh builds it"]), []);
+  assert.deepEqual(rustNamedFiles(files, ["run `packaging/win` first", "tools/a/"]), ["packaging/win/sign.py", "tools/a/b/fmt.c"]);
 });

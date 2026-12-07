@@ -283,7 +283,7 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
     graph = await buildDependencyGraph({ repoPath: root });
     assert.ok(graph.adapterBlockers?.includes(mixed));
     // Rust that runs programs (a shell, a computed name) but names no script leaves the scripts confined
-    // (#415, Storytold); a script named by file name, stem, folder path or top-level folder stays global.
+    // (#415, Storytold); a script named by file name, stem, or a path ending at its folder stays global.
     writeFileSync(join(root, "app/src/lib.rs"), 'pub fn open(cmd: &str) { std::process::Command::new("sh").arg("-c").arg(cmd).status().unwrap(); std::process::Command::new(cmd); }');
     graph = await buildDependencyGraph({ repoPath: root });
     assert.deepEqual(graph.adapterBlockers, []);
