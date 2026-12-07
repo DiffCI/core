@@ -34,6 +34,9 @@ export interface AdapterContribution {
   /** Python and C files some workspace Rust string names (file name, stem, or a path ending at a folder
    * holding the file). When Rust runs programs, only these stay global; the rest are confined to their folder (#415). */
   rustNamedFiles?: string[];
+  /** For each of `rustNamedFiles`, the directories of the crates whose Rust strings name it ("" for a root
+   * package). A named file is confined to its own folder and these (#415, decided with the maintainer). */
+  rustNamingDirectories?: Record<string, string[]>;
   /** Cargo's default workspace members cover every member (so `--workspace`/`--all` is equivalent to
    * plain `cargo test`). Missing evidence is deliberately false. */
   rustAllMembersTested?: boolean;

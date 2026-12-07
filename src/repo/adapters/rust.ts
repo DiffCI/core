@@ -491,8 +491,13 @@ function pathLike(value: string): boolean {
 
 export function analyzeRustMetadata(context: AdapterContext, output: string, resolveFeatures?: CargoFeatureResolver, host?: RustHost): AdapterContribution {
   const result = contribution(rustAdapter);
-  // Strings in every scanned Rust file, members and local bridges alike (#415).
-  const nameTexts: string[] = [];
+  // Strings in every scanned Rust file, members and local bridges alike, by crate directory (#415).
+  const nameTexts = new Map<string, string[]>();
+  const addNames = (directory: string, names: readonly string[]) => {
+    const list = nameTexts.get(directory) ?? [];
+    for (const name of names) list.push(name);
+    nameTexts.set(directory, list);
+  };
   if (context.files.some(file => /(?:^|\/)\.cargo\/config(?:\.toml)?$/.test(file) && changesBuild(resolve(context.repoPath, file), host))) {
     result.blockers.push("Custom Cargo configuration requires full validation");
   }
@@ -666,7 +671,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
           result.rustRunsPrograms = true;
           continue;
         }
-        for (const name of scanned.names) nameTexts.push(name);
+        addNames(directory, scanned.names);
         if (scanned.documentation) (result.rustDocumentationReaders ??= []).push(file);
         if (scanned.runsPrograms) result.rustRunsPrograms = true;
         // `#[path]` is relative to the file's directory, and inside inline modules to their names as
@@ -744,7 +749,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       const sourceOwner = owner(source);
       if (!sourceOwner) continue;
       const scanned = rustSourceInputs(readFileSync(resolve(root, source), "utf8"));
-      if (scanned) for (const name of scanned.names) nameTexts.push(name);
+      if (scanned) addNames(sourceOwner.directory, scanned.names);
       if (scanned === undefined) {
         result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
         continue;
@@ -829,7 +834,11 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
     result.rustRunsPrograms ??= false;
-    result.rustNamedFiles = rustNamedFiles(context.files, nameTexts);
+    result.rustNamedFiles = rustNamedFiles(context.files, [...nameTexts.values()].flat());
+    // The crates whose own strings name each file: a named script is confined to its folder and these.
+    result.rustNamingDirectories = {};
+    for (const [directory, texts] of nameTexts) for (const file of rustNamedFiles(result.rustNamedFiles, texts)) (result.rustNamingDirectories[file] ??= []).push(directory);
+    for (const directories of Object.values(result.rustNamingDirectories)) directories.sort();
     // Selective commands must give every package the features the full invocation gives it. Cargo
     // resolves each tested crate alone and with its dependents (what a change to it selects); the
     // planner checks each selected set against those units.

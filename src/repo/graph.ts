@@ -776,7 +776,7 @@ export async function buildDependencyGraph(
   if (mixedRustFiles.length) {
     const reason = "Mixed Rust/language repositories require explicit cross-language dependencies; full validation required";
     adapterBlockers.push(reason);
-    for (const file of mixedRustFiles) addScope(reason, rustScope(file));
+    for (const file of mixedRustFiles) for (const directory of rustScope(file)) addScope(reason, directory);
   }
   const pythonModeled = contributions.some((item) => item.id === "python");
   const unmodeledLanguageFiles = contributions.length ? files.filter((file) => (!pythonModeled && /\.py$/.test(file)) || (!rustModeled && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) : [];
@@ -790,7 +790,10 @@ export async function buildDependencyGraph(
     // suite when that file changes. Before this, one root package.json made every script in the repository
     // global (an outside Maven/TypeScript/Python adopter planned in full on every run). Root-level files and
     // .github/ (CI can run them against anything) stay global.
-    for (const file of unmodeledLanguageFiles) addScope(reason, packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "") || rustScope(file));
+    for (const file of unmodeledLanguageFiles) {
+      const directory = packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "");
+      for (const scope of directory ? [directory] : rustScope(file)) addScope(reason, scope);
+    }
   }
   profile.adapters = contributions.map(({ id, version, blockers }) => ({ id, version, blockers }));
   // Rust test targets are not Go packages; other adapters keep their existing routing here.
@@ -2080,20 +2083,24 @@ function confinedConfigScope(repoPath: string, configRel: string, config: unknow
  * adapter is active, when Rust code starts external programs that could run the file from anywhere, for
  * languages another engine could test (JavaScript, Go, Java and so on), for files that look like
  * Python tests, and inside a root package. */
-function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (file: string) => string {
+function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (file: string) => string[] {
   const rust = contributions.length === 1 && contributions[0]!.id === "rust" ? contributions[0]! : undefined;
   const crates = rust?.rustCrateDirectories;
-  // Rust that runs programs could run any script it names, so a named file stays global; an unnamed one
-  // is confined like the rest (#415). Without the list (an older contribution), every file stays global.
-  if (!rust || !crates || (rust.rustRunsPrograms !== false && !rust.rustNamedFiles)) return () => "";
-  const named = new Set(rust.rustRunsPrograms === false ? [] : rust.rustNamedFiles);
+  // Rust that runs programs could run a script it names. A named script is confined to its own folder and
+  // the crates whose strings name it, so changing it, or a change reaching a crate that runs it, still
+  // falls back; an unnamed one is confined like the rest (#415, decided with the maintainer 2026-12-07).
+  // Accepted gap: a named script that reads files outside those folders (a generator parsing another
+  // crate's sources) no longer forces the full suite when those files change. Without the lists (an
+  // older contribution), every file stays global.
+  const namers = rust?.rustRunsPrograms === false ? {} : rust?.rustNamingDirectories;
+  if (!rust || !crates || !namers) return () => [""];
   return (file: string) => {
-    if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file) || named.has(file)) return "";
+    if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file)) return [""];
     const name = file.slice(file.lastIndexOf("/") + 1);
-    if (/^(?:test_.*|.*_test|conftest)\.py$/.test(name)) return "";
+    if (/^(?:test_.*|.*_test|conftest)\.py$/.test(name)) return [""];
     const crate = crates.filter(directory => directory === "" || file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0];
-    if (crate !== undefined) return crate;
-    return file.includes("/") ? file.slice(0, file.indexOf("/")) : "";
+    const own = crate ?? (file.includes("/") ? file.slice(0, file.indexOf("/")) : "");
+    return [...new Set([own, ...(namers[file] ?? [])])];
   };
 }
 
