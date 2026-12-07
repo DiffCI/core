@@ -5,11 +5,15 @@
 #
 # How the wiring works:
 # - Every job `needs: diffci` and runs unless DiffCI's output for it is exactly 'false', so a failed or missing
-#   plan runs everything (`always()` keeps a failed plan job from skipping the rest).
+#   plan runs everything (`!cancelled()` keeps a failed plan job from skipping the rest).
 # - A narrowable step keeps its original `run:` line, used when DiffCI gives no narrowed command, and is
 #   followed by a step that runs `${{ needs.diffci.outputs.<job>_step_<n> }}`, where n is the original
 #   step's position in its job. Keep the original line as written: it is what DiffCI recognises.
 # - A step DiffCI does not recognise, a security job, and a job another running job needs always run.
+# - The last job, diffci-report, runs whatever happened and lists every job DiffCI would have skipped or narrowed
+#   that then failed (the misses observe mode measures).
+#
+# `diffci verify-workflow --wire-steps --workflow ci.yml` writes this wiring into an existing workflow.
 name: CI
 
 on:
@@ -26,9 +30,12 @@ jobs:
       DIFFCI_CLI_VERSION: "0.3.79"
     outputs:
       lint: ${{ steps.plan.outputs.lint_should_run }}
+      lint_decision: ${{ steps.plan.outputs.lint }}
       lint_step_4: ${{ steps.plan.outputs.lint_step_4 }}
       test: ${{ steps.plan.outputs.test_should_run }}
+      test_decision: ${{ steps.plan.outputs.test }}
       test_step_4: ${{ steps.plan.outputs.test_step_4 }}
+      diffci_mode: ${{ steps.plan.outputs.diffci_mode }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -48,7 +55,7 @@ jobs:
 
   lint:
     needs: diffci
-    if: ${{ always() && needs.diffci.outputs.lint != 'false' }}
+    if: ${{ !cancelled() && needs.diffci.outputs.lint != 'false' }}
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,7 +72,7 @@ jobs:
 
   test:
     needs: diffci
-    if: ${{ always() && needs.diffci.outputs.test != 'false' }}
+    if: ${{ !cancelled() && needs.diffci.outputs.test != 'false' }}
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -89,3 +96,16 @@ jobs:
           persist-credentials: false
       - run: npm ci
       - run: npm run build
+
+  diffci-report:
+    needs: [diffci, lint, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-26.04
+    env:
+      DIFFCI_CLI_VERSION: "0.3.79"
+    steps:
+      - name: Compare the plan with how the jobs ended
+        continue-on-error: true
+        env:
+          DIFFCI_NEEDS: ${{ toJSON(needs) }}
+        run: npx --yes "@diffci.com/diffci@$DIFFCI_CLI_VERSION" plan --steps --report

@@ -153,9 +153,11 @@ Where: the GitHub Action (`action.yml`) and a CLI command for other CI systems.
   **Planning implemented 2026-11-28** (`packages/diffci-cli/src/client/plan-steps.ts`, #349): job decisions
   from gate checks and the test selection, observe and enforce modes, and `examples/github-actions-step-plan.yml`.
   The mapping lives in the CLI rather than `src/ci-inference/jobs.ts`, because the gate checks it maps to are
-  planned there. Not built yet: generated wiring in `verify-workflow`, and recording whether a job DiffCI would
-  have skipped then failed. On DentalPresence's 17 jobs it plans every job to run today: the gate's typecheck and
-  `lint:wordpress` do not narrow, `test:d1` is not narrowed, and the deploy jobs run scripts DiffCI does not plan.
+  planned there. **Wiring and the observe report implemented 2026-12-07** (`wire-steps.ts`): `verify-workflow
+  --wire-steps` rewrites a workflow to the example's shape and adds a `diffci-report` job (`if: always()`) that
+  runs `plan --steps --report` on `toJSON(needs)`, so every job planned skip or narrowed that then failed is
+  recorded as a miss or possible miss. Declared test wrappers and `node --test` glob scripts (2026-12-06) took
+  DentalPresence from 0 to 26 of 52 job decisions narrowed or skipped; checks and deploy jobs still run.
 - `diffci gate` runs the selected steps in one command, for builders that run a script instead of
   workflow jobs (the Cloudflare Sandbox runs `npm run check` and the full test suite on every build).
   **Observe mode implemented 2026-10-30** (`packages/diffci-cli/src/client/gate.ts`): it runs every gate
@@ -167,7 +169,10 @@ Where: the GitHub Action (`action.yml`) and a CLI command for other CI systems.
   plan says `selected`, following the consumer rules in `docs/change-plan.md`. An unusable plan, an analysis
   that did not finish or `selection: unavailable` runs the full gate, and so does about one commit in
   `--full-every` (default 10, chosen from the commit id) so misses keep being measured. The receipt's
-  `enforcement` section lists every skipped or narrowed step with its reason.
+  `enforcement` section lists every skipped or narrowed step with its reason. **2026-12-07:** the real
+  policy path (`enforce-policy.ts`, no stub) is tested end to end in one stage and across `--plan-out` /
+  `--plan`, and a periodic run's misses come with their `enforce.openUnsafeMisses` entries for a person to
+  add (`enforcement.open_unsafe_misses`; never written automatically, the policy is read at the range base).
 - Starts as observe: every job still runs, and the report records what DiffCI would have skipped and
   whether that job then failed. Enforce is opt-in per repository once the miss rate is measured.
 

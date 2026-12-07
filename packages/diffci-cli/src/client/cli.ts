@@ -65,7 +65,8 @@ import { captureWorkingTreeSnapshot } from "./working-tree.js";
 import { decideStop, HOOK_AGENTS, maxAttempts, parseStopPayload, sessionAttempts, stopRepoPath, type HookAgent } from "./agent-stop.js";
 import { formatGateSummary, gateExitCode, planGate, runGate } from "./gate.js";
 import { plannedChecks } from "./gate-checks.js";
-import { formatStepPlan, githubOutput, planSteps, STEP_PLAN_SCHEMA, type StepPlan } from "./plan-steps.js";
+import { formatStepPlan, formatStepReport, githubOutput, planSteps, STEP_PLAN_SCHEMA, stepReport, type StepPlan } from "./plan-steps.js";
+import { wireWorkflow } from "./wire-steps.js";
 import { formatGrowthPrompt, formatVerifySavingsSummary, measureCommand, runVerifySavings, writeVerifySavingsReport, type VerifySavingsOptions } from "./verify-savings.js";
 import { auditEnforceWorkflows, auditWorkflows, isNonInterfering } from "./workflow-guard.js";
 import { renderPilotPacket } from "./pilot-packet.js";
@@ -167,14 +168,39 @@ cannot analyse runs every job. --mode observe (the default) keeps every <job>_sh
 workflow still runs everything while the plan records what would have been skipped. github-output writes
 <job>=run|narrowed|skip, <job>_should_run and, in enforce mode, <job>_step_<n> narrowed commands to
 $GITHUB_OUTPUT (or --out). --workflow defaults to the running workflow (GITHUB_WORKFLOW_REF). Never fails the build:
-an error prints the reason and plans every job as run.`;
+an error prints the reason and plans every job as run.
+--report (in a last job with if: always()) reads toJSON(needs) from DIFFCI_NEEDS or --needs <file> and says,
+per job, whether a job DiffCI would have skipped or narrowed then failed; it writes the job summary, and
+--format json prints it as JSON. It never fails the build. verify-workflow --wire-steps adds that job.`;
+
+function runStepReport(flags: Record<string, string | boolean>): number {
+  try {
+    const file = stringFlag(flags, "needs");
+    const raw = file ? readFileSync(resolve(file), "utf8") : process.env.DIFFCI_NEEDS;
+    if (!raw) throw new Error("no needs to read: set DIFFCI_NEEDS to the job's toJSON(needs) or pass --needs <file>");
+    const report = stepReport(JSON.parse(raw) as Parameters<typeof stepReport>[0]);
+    const markdown = formatStepReport(report);
+    if (stringFlag(flags, "format") === "json") process.stdout.write(`${JSON.stringify(report, null, 2)}\n`); else process.stdout.write(markdown);
+    if (process.env.GITHUB_STEP_SUMMARY) writeFileSync(process.env.GITHUB_STEP_SUMMARY, markdown, { encoding: "utf8", flag: "a" });
+    // An annotation, so a miss shows on the run page without opening the summary.
+    for (const job of report.jobs) {
+      if (process.env.GITHUB_ACTIONS && (job.outcome === "miss" || job.outcome === "possible_miss")) {
+        console.log(`::warning title=DiffCI ${job.outcome.replace("_", " ")}::${job.job}: ${job.note}`);
+      }
+    }
+  } catch (error) {
+    console.error(`diffci plan --steps --report: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return 0;
+}
 
 async function runStepPlanCommand(args: readonly string[]): Promise<number> {
   const { flags } = parseArgs(["node", "diffci", ...args]);
   if (flags.help === true || flags.h === true) { console.log(STEP_PLAN_USAGE); return 0; }
-  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out"]);
+  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out", "report", "needs"]);
   const unknown = Object.keys(flags).find((name) => !known.has(name));
   if (unknown) { console.error(`Unsupported plan --steps argument: --${unknown}\n${STEP_PLAN_USAGE}`); return 2; }
+  if (flags.report === true) return runStepReport(flags);
   const format = stringFlag(flags, "format") ?? "text";
   const mode = stringFlag(flags, "mode") ?? "observe";
   if (!["text", "json", "github-output"].includes(format) || !["observe", "enforce"].includes(mode)) {
@@ -220,6 +246,52 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
   }
   await recordUsage("plan", plan.jobs.some((job) => job.decision !== "run") ? "selective" : "full", identity.version, {}, process.env, repoPath);
   return 0;
+}
+
+const WIRE_USAGE = `Usage: diffci verify-workflow --wire-steps --workflow <file> [--base <sha>] [--head <sha>] [--repo <path>] [--write]
+Rewrites one workflow so each job DiffCI can decide skips or narrows from "diffci plan --steps" (DiffCI/core#349):
+adds a "diffci" plan job (observe mode), makes those jobs need it, and adds a narrowed-command step after each
+step DiffCI plans. Jobs it cannot decide are left as written and always run. Prints the workflow, or replaces the
+file with --write; the summary goes to stderr. Plans --base (default HEAD~1) to read the steps, so that commit
+range must be analysable.`;
+
+async function runWireStepsCommand(flags: Record<string, string | boolean>): Promise<number> {
+  const known = new Set(["wire-steps", "workflow", "base", "head", "repo", "write"]);
+  const unknown = Object.keys(flags).find((name) => !known.has(name));
+  const workflowFlag = stringFlag(flags, "workflow");
+  if (unknown || !workflowFlag) { console.error(`${unknown ? `Unsupported argument: --${unknown}\n` : ""}${WIRE_USAGE}`); return 2; }
+  const repoPath = resolve(stringFlag(flags, "repo") ?? process.cwd());
+  const workflow = workflowFlag.replace(/\\/g, "/").replace(/^\.\//, "");
+  const path = join(repoPath, workflow.includes("/") ? workflow : join(".github", "workflows", workflow));
+  if (!existsSync(path)) { console.error(`No workflow at ${path}`); return 2; }
+  const git = (...argv: string[]) => execFileSync("git", argv, { cwd: repoPath, encoding: "utf8" }).trim();
+  const identity = observerIdentity();
+  try {
+    const gatePlan = await planGate({
+      repoPath, env: process.env as Record<string, string | undefined>, version: identity.version, engineSha: identity.sha,
+      baseOverride: git("rev-parse", stringFlag(flags, "base") ?? "HEAD~1"), headOverride: git("rev-parse", stringFlag(flags, "head") ?? "HEAD"),
+    });
+    if (gatePlan.analysis.status !== "OBSERVED") throw new Error(`the range could not be analysed (${gatePlan.analysis.reason ?? gatePlan.analysis.status}); pass --base with an analysable commit`);
+    const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
+    const plan = planSteps({
+      repoPath, plan: gatePlan, mode: "observe", workflow,
+      checksFor: (extraRoots) => plannedChecks(repoPath, range, extraRoots ? { extraRoots } : {}),
+    });
+    const result = wireWorkflow(readFileSync(path, "utf8"), plan.jobs, { cliVersion: identity.version });
+    if (result.wired.length === 0) {
+      console.error("diffci verify-workflow --wire-steps: no job in this workflow can be wired; every job always runs:");
+      for (const entry of result.left) console.error(`  ${entry.job} - ${entry.reason}`);
+      return 1;
+    }
+    if (flags.write === true) writeFileSync(path, result.text, "utf8"); else process.stdout.write(result.text);
+    console.error(`Wired ${result.wired.length} job(s): ${result.wired.join(", ")}`);
+    for (const entry of result.left) console.error(`  left as written (always runs): ${entry.job} - ${entry.reason}`);
+    if (flags.write === true) console.error(`Wrote ${path}. Review the diff, then run it in observe mode before adding --mode enforce.`);
+    return 0;
+  } catch (error) {
+    console.error(`diffci verify-workflow --wire-steps: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
 }
 
 function runCheckPlanCommand(args: readonly string[]): number {
@@ -1625,6 +1697,7 @@ Usage:
   diffci validate-specs --file <json> [--json]
   diffci verify-workflow [--repo <path>]
   diffci verify-workflow --enforce [--repo <path>] [--default-branch main] [--full-command "<cmd>"]
+  diffci verify-workflow --wire-steps --workflow <file> [--base <sha>] [--head <sha>] [--repo <path>] [--write]
   diffci gate [--mode observe|enforce] [--full-every <n>] [--base <sha> --head <sha>] [--tests <command>] [--script <name,...>] [--measure-selected]
               [--only checks|tests] [--plan <file> [--expect-head <sha>]] [--repo <path>] [--out <file>]
               [--json] [--timeout-ms <ms>]
@@ -1680,6 +1753,7 @@ validate-specs checks an explicit list of specification IDs and logical targets 
 verify-workflow checks that the job running DiffCI cannot affect any other job, and exits 1 if it can.
 With --enforce it instead checks that an enforcing job exists, is gated by vars.DIFFCI_ENFORCE, and
 that the full suite still runs on every push to the default branch; it exits 1 if any of that fails.
+With --wire-steps it rewrites one workflow so plan --steps can skip or narrow its jobs (see verify-workflow --wire-steps --help).
 gate replaces a build's gate script (for example "npm run check && npm test"). With --mode enforce it runs
 the plan instead: RUN checks as written, NARROWED checks with their narrowed command, no SKIP checks, and the
 selected tests when the plan says selected. It applies only where the repository's enforce policy allows it:
@@ -1688,7 +1762,7 @@ trusted range (the same checks as verify --policy enforce); --plan-out --mode en
 the plan. Anything unknown (an unusable plan, a change that was not analysed, selection unavailable) runs the
 full gate, and so does about one commit in --full-every (default
 10, 0 turns it off; chosen from the commit id) so misses keep being measured, and that run reports its misses
-like observe mode does. The report lists every skipped
+like observe mode does, with the enforce.openUnsafeMisses entries to add for them. The report lists every skipped
 or narrowed step with its reason, and the exit code reflects every step that ran. Opt in per repository only
 after observe mode has measured its misses. In observe mode, the default, it runs every gate check and the full test command (--tests, default the repository's test
 script) exactly as the build would and exits with their result. It records what DiffCI would have run,
@@ -1833,7 +1907,8 @@ async function main(): Promise<void> {
       process.exitCode = runValidateSpecs(flags);
       return;
     case "verify-workflow":
-      process.exitCode = flags.enforce === true ? runVerifyEnforceWorkflow(flags, env) : runVerifyWorkflow(flags, env);
+      process.exitCode = flags["wire-steps"] === true ? await runWireStepsCommand(flags)
+        : flags.enforce === true ? runVerifyEnforceWorkflow(flags, env) : runVerifyWorkflow(flags, env);
       return;
     case "gate":
       process.exitCode = await runGateCommand(flags, env);

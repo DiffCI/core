@@ -81,10 +81,24 @@ export interface GateEnforcement {
   fired_fallback?: string;
   /** Periodic full run: the steps DiffCI's plan would have skipped or narrowed that failed in full. */
   misses?: string[];
+  /** Periodic full run with misses: the entries to add to `enforce.openUnsafeMisses` in diffci.config.json, which
+   * then keeps the full gate running until a person clears them. Never written to the file automatically: the
+   * policy is read at the range base so a change cannot approve (or clear) itself, and CI has nowhere to commit. */
+  open_unsafe_misses?: GateUnsafeMiss[];
   full_run_every?: number;
   skipped: { id: string; reason: string }[];
   narrowed: { id: string; reason: string; command: string }[];
   tests?: { selection: "selected" | "full" | "unavailable"; reason: string; commands?: string[] };
+}
+
+/** An `enforce.openUnsafeMisses` entry from the gate's periodic full run. The policy only counts entries, so the
+ * shape differs from enforce-misses' test-level entries: here the unit is a gate step. */
+export interface GateUnsafeMiss {
+  source: "gate-periodic";
+  step: string;
+  mainSha: string | null;
+  detectedAt: string;
+  run?: string;
 }
 
 export interface GateReport {
@@ -438,6 +452,7 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
       reason: enforcing ? "the plan was applied" : notApplied!,
       ...(firedFallback ? { fired_fallback: firedFallback } : {}),
       ...(notAppliedKind === "periodic" ? { misses } : {}),
+      ...(notAppliedKind === "periodic" && misses.length ? { open_unsafe_misses: gateUnsafeMisses(misses, plan?.range?.head_sha, options.env) } : {}),
       full_run_every: fullEvery,
       skipped: checks.filter((check) => check.executed === "skipped").map((check) => ({ id: check.id, reason: check.reason })),
       narrowed: checks.filter((check) => check.executed === "narrowed").map((check) => ({ id: check.id, reason: check.reason, command: check.narrowed_command! })),
@@ -459,6 +474,13 @@ export async function runGate(options: GateOptions): Promise<GateReport> {
     ...(tests ? { tests } : {}),
     summary: { full_ms: fullMs, diffci_ms: diffciMs, saved_ms: fullMs - diffciMs, basis: estimated ? "estimated" : "measured", misses },
   };
+}
+
+function gateUnsafeMisses(misses: readonly string[], headSha: string | undefined, env: Record<string, string | undefined>): GateUnsafeMiss[] {
+  const run = env.GITHUB_SERVER_URL && env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID
+    ? `${env.GITHUB_SERVER_URL}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : undefined;
+  const detectedAt = new Date().toISOString();
+  return misses.map((step) => ({ source: "gate-periodic", step, mainSha: headSha ?? null, detectedAt, ...(run ? { run } : {}) }));
 }
 
 export function gateExitCode(report: GateReport): number {
@@ -499,5 +521,10 @@ export function formatGateSummary(report: GateReport): string {
   if (report.enforcement?.applied) { lines.push(`  ran ${seconds(s.diffci_ms)}`); return lines.join("\n"); }
   lines.push(`  full gate ${seconds(s.full_ms)}, DiffCI ${seconds(s.diffci_ms)} (${s.basis}), would save ${seconds(s.saved_ms)}`);
   lines.push(s.misses.length ? `  MISSES: ${s.misses.join(", ")}` : "  misses: none");
+  const entries = report.enforcement?.open_unsafe_misses;
+  if (entries?.length) {
+    lines.push("  Enforcement is unsafe until these are recorded. Add to enforce.openUnsafeMisses in diffci.config.json (not done automatically):");
+    lines.push(...JSON.stringify(entries, null, 2).split("\n").map((line) => `    ${line}`));
+  }
   return lines.join("\n");
 }

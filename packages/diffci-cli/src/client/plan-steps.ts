@@ -95,6 +95,11 @@ const TEST_LINE = /^(?:npm\s+(?:test|t|run\s+test)|pnpm(?:\s+run)?\s+test|yarn(?
 const SECURITY_ACTION = /^(?:github\/codeql-action|ossf\/scorecard-action|actions\/dependency-review-action|aquasecurity\/trivy-action|snyk\/actions|step-security\/harden-runner)\//;
 const SECURITY_NAME = /codeql|security|scorecard|dependency-review|audit|secret|trivy|snyk|sast/i;
 
+/** A job that always runs because of what it is (its id or name says security), whatever changed. */
+export function isSecurityJob(id: string, name?: unknown): boolean {
+  return SECURITY_NAME.test(id) || (typeof name === "string" && SECURITY_NAME.test(name));
+}
+
 const rank: Record<StepDecision, number> = { skip: 0, narrowed: 1, run: 2 };
 
 export function outputKey(job: string): string {
@@ -213,8 +218,13 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     const fileJobs: PlannedJob[] = [];
     const needs = new Map<string, string[]>();
     for (const [id, value] of Object.entries(declared)) {
-      const job = (value && typeof value === "object" ? value : {}) as { name?: unknown; uses?: unknown; steps?: unknown; needs?: unknown };
-      needs.set(id, typeof job.needs === "string" ? [job.needs] : Array.isArray(job.needs) ? job.needs.filter((n): n is string => typeof n === "string") : []);
+      const job = (value && typeof value === "object" ? value : {}) as { name?: unknown; uses?: unknown; steps?: unknown; needs?: unknown; if?: unknown };
+      const own = typeof job.needs === "string" ? [job.needs] : Array.isArray(job.needs) ? job.needs.filter((n): n is string => typeof n === "string") : [];
+      // A job whose if: holds always() or !cancelled() still runs when a job it needs is skipped, unless the
+      // condition itself reads that job's result (a wired job checks needs.<job>.result == 'success').
+      const condition = typeof job.if === "string" ? job.if : "";
+      const runsAnyway = /\balways\(\)|!\s*cancelled\(\)/.test(condition);
+      needs.set(id, own.filter((need) => !runsAnyway || condition.includes(`needs.${need}.result`)));
       const steps: PlannedStep[] = [];
       let decision: StepDecision = "skip";
       let reason = "";
@@ -224,7 +234,7 @@ export function planSteps(options: StepPlanOptions): StepPlan {
       if (typeof job.uses === "string") force(`calls the reusable workflow ${job.uses}, which DiffCI does not read`);
       const rawSteps = Array.isArray(job.steps) ? job.steps : [];
       if (rawSteps.length === 0 && typeof job.uses !== "string") force("declares no steps DiffCI can read");
-      const security = SECURITY_NAME.test(id) || (typeof job.name === "string" && SECURITY_NAME.test(job.name));
+      const security = isSecurityJob(id, job.name);
       let work = 0;
       rawSteps.forEach((raw, i) => {
         const step = (raw && typeof raw === "object" ? raw : {}) as { name?: unknown; id?: unknown; uses?: unknown; run?: unknown };
@@ -406,4 +416,59 @@ export function formatStepPlan(plan: StepPlan): string {
   }
   if (plan.jobs.length === 0) lines.push("  no GitHub Actions jobs found");
   return lines.join("\n");
+}
+
+export const STEP_REPORT_SCHEMA = "diffci.step-report.v1" as const;
+
+export type StepOutcome = "miss" | "possible_miss" | "would_have_saved" | "skipped" | "ran" | "unplanned";
+
+export interface StepReport {
+  schema: typeof STEP_REPORT_SCHEMA;
+  mode: string;
+  jobs: Array<{ job: string; decision?: string; result: string; outcome: StepOutcome; note: string }>;
+  misses: number;
+  possible_misses: number;
+}
+
+/**
+ * The observe report (#349): how each job DiffCI planned ended, from a final `if: always()` job's
+ * `toJSON(needs)`. The plan job exposes the plan's `<key>` output as `<key>_decision`, and `diffci_mode`;
+ * every other job in `needs` gives its result. In observe mode every job ran, so a job planned `skip` that failed is a miss, and
+ * a job planned `narrowed` that failed in full is a possible miss (the narrowed command may not have caught it).
+ */
+export function stepReport(needs: Record<string, { result?: unknown; outputs?: Record<string, unknown> }>, planJob = "diffci"): StepReport {
+  const outputs = needs[planJob]?.outputs ?? {};
+  const mode = typeof outputs.diffci_mode === "string" && outputs.diffci_mode ? outputs.diffci_mode : "unknown";
+  const jobs: StepReport["jobs"] = [];
+  for (const [job, entry] of Object.entries(needs)) {
+    if (job === planJob) continue;
+    const result = typeof entry?.result === "string" ? entry.result : "unknown";
+    const raw = outputs[`${outputKey(job)}_decision`];
+    const decision = typeof raw === "string" && raw ? raw : undefined;
+    const add = (outcome: StepOutcome, note: string) => jobs.push({ job, ...(decision ? { decision } : {}), result, outcome, note });
+    if (!decision) add("unplanned", "the plan gave no decision for this job (a failed plan runs every job)");
+    else if (decision === "skip" && result === "failure") add("miss", "DiffCI would have skipped this job, and it failed");
+    else if (decision === "narrowed" && result === "failure" && mode !== "enforce") add("possible_miss", "DiffCI would have narrowed this job, and it failed in full; check whether the narrowed command fails too");
+    else if (decision === "skip" && result === "success") add("would_have_saved", "DiffCI would have skipped this job, and it passed");
+    else if (result === "skipped") add("skipped", decision === "skip" ? "skipped by the plan" : "skipped by GitHub (its own condition or a needed job)");
+    else add("ran", decision === "narrowed" && mode === "enforce" ? "ran the narrowed command" : `planned ${decision}`);
+  }
+  return {
+    schema: STEP_REPORT_SCHEMA, mode, jobs,
+    misses: jobs.filter((job) => job.outcome === "miss").length,
+    possible_misses: jobs.filter((job) => job.outcome === "possible_miss").length,
+  };
+}
+
+/** Markdown for the job summary. */
+export function formatStepReport(report: StepReport): string {
+  const lines = [
+    `### DiffCI step plan (${report.mode}): ${report.misses} miss${report.misses === 1 ? "" : "es"}, ${report.possible_misses} possible`,
+    "",
+    "| Job | Plan | Result | Outcome |",
+    "| --- | --- | --- | --- |",
+    ...report.jobs.map((job) => `| ${job.job} | ${job.decision ?? "-"} | ${job.result} | ${job.outcome.replace(/_/g, " ")}: ${job.note} |`),
+  ];
+  if (report.jobs.length === 0) lines.push("| - | - | - | no planned jobs in needs |");
+  return `${lines.join("\n")}\n`;
 }

@@ -370,3 +370,92 @@ test("steps that would start after the time limit is used up are not run", async
     rmSync(repo.dir, { recursive: true, force: true });
   }
 });
+
+test("a periodic full run turns its misses into enforce.openUnsafeMisses entries for a person to add", async () => {
+  const repo = fixture();
+  try {
+    const env = { ...enforceOn.env, GITHUB_SERVER_URL: "https://github.com", GITHUB_REPOSITORY: "o/r", GITHUB_RUN_ID: "7" };
+    const report = await runGate(options(repo, (command) => command.includes("docs.mjs"), { ...enforceOn, env, fullEvery: 1 }).opts);
+    assert.equal(report.enforcement?.kind, "periodic");
+    assert.deepEqual(report.enforcement?.misses, ["check[2]"]);
+    const entries = report.enforcement?.open_unsafe_misses ?? [];
+    assert.equal(entries.length, 1);
+    assert.deepEqual({ ...entries[0], detectedAt: "" }, { source: "gate-periodic", step: "check[2]", mainSha: repo.head, detectedAt: "", run: "https://github.com/o/r/actions/runs/7" });
+    assert.match(formatGateSummary(report), /Add to enforce\.openUnsafeMisses[\s\S]*"step": "check\[2\]"/);
+    // A periodic run with no miss records none.
+    const clean = await runGate(options(repo, () => false, { ...enforceOn, fullEvery: 1 }).opts);
+    assert.equal(clean.enforcement?.open_unsafe_misses, undefined);
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+/** The fixture with diffci.config.json committed before the range, then one more source change. */
+function policyFixture(enforce: unknown, where: "base" | "head" = "base") {
+  const repo = fixture();
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: repo.dir, encoding: "utf8" }).trim();
+  const config = JSON.stringify(enforce === undefined ? {} : { enforce });
+  if (where === "base") { writeFileSync(join(repo.dir, "diffci.config.json"), config); git("add", "-A"); git("commit", "-qm", "policy"); }
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(repo.dir, "src", "a.ts"), "export const a = 3;\n");
+  if (where === "head") writeFileSync(join(repo.dir, "diffci.config.json"), config);
+  git("add", "-A");
+  git("commit", "-qm", "code");
+  return { dir: repo.dir, base, head: git("rev-parse", "HEAD") };
+}
+
+const APPROVED = { policyVersion: 1, level: 1, approvedBy: "maintainer", approvedAt: "2026-12-01T00:00:00Z" };
+
+/** No decideEnforcement stub: the real policy path (enforce-policy.ts) reads git, the config and the env. */
+function realPolicy(repo: { dir: string; base: string; head: string }, extra: Partial<GateOptions> = {}) {
+  return options({ ...repo } as ReturnType<typeof fixture>, () => false, {
+    mode: "enforce", env: { DIFFCI_ENFORCE: "on" }, fullEvery: 0,
+    analyse: async () => ({
+      status: "OBSERVED",
+      commitRange: { baseSha: repo.base, headSha: repo.head, source: "explicit" },
+      payload: {},
+      timings: { totalMs: 500 },
+      result: {
+        mode: "SELECTIVE", selectedTests: ["src/a.test.js"], totalTestCount: 4, fallbackReasons: [], proposedCommands: ["node --test src/a.test.js"],
+        graph: { confidence: "COMPLETE" }, riskSignals: [], changedFiles: ["src/a.ts"],
+      },
+    }) as unknown as ObservationReport,
+    ...extra,
+  });
+}
+
+test("enforce policy, end to end: an approved enforce block at the range base applies the plan, in one stage and across --plan-out/--plan", async () => {
+  const repo = policyFixture(APPROVED);
+  try {
+    const oneStage = realPolicy(repo);
+    const report = await runGate(oneStage.opts);
+    assert.equal(report.enforcement?.kind, "applied", report.enforcement?.reason);
+    assert.deepEqual(oneStage.ran, ["npx --no-install eslint src/a.ts", "node --test src/a.test.js"]);
+
+    const plan = await planGate(realPolicy(repo).opts);
+    assert.deepEqual(plan.enforcement, { allowed: true, fired_fallback: null, detail: "every enforce check passed" });
+    const second = realPolicy(repo, { plan: JSON.parse(JSON.stringify(plan)), expectHead: repo.head });
+    const staged = await runGate(second.opts);
+    assert.equal(staged.enforcement?.kind, "applied");
+    assert.deepEqual(second.ran, oneStage.ran);
+  } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+});
+
+test("enforce policy, end to end: no block, a block added by the change itself, or an open miss runs the full gate", async () => {
+  const full = ["npm run lint", "node scripts/docs.mjs", "npm test"];
+  const cases: Array<[string, ReturnType<typeof policyFixture>, RegExp]> = [
+    ["no enforce block", policyFixture(undefined), /policy-not-approved: diffci\.config\.json at the range base has no `enforce` block/],
+    ["block only in the change", policyFixture(APPROVED, "head"), /policy-not-approved/],
+    ["open unsafe miss", policyFixture({ ...APPROVED, openUnsafeMisses: [{ source: "gate-periodic", step: "lint" }] }), /open-unsafe-miss/],
+  ];
+  for (const [label, repo, reason] of cases) {
+    try {
+      for (const staged of [false, true]) {
+        const extra = staged ? { plan: JSON.parse(JSON.stringify(await planGate(realPolicy(repo).opts))), expectHead: repo.head } : {};
+        const run = realPolicy(repo, extra);
+        const report = await runGate(run.opts);
+        assert.equal(report.enforcement?.kind, "not-opted-in", `${label}${staged ? " (staged)" : ""}`);
+        assert.match(report.enforcement?.reason ?? "", reason, label);
+        assert.deepEqual(run.ran, full, label);
+      }
+    } finally { rmSync(repo.dir, { recursive: true, force: true }); }
+  }
+});
