@@ -272,11 +272,15 @@ test("Rust includes model literal crate-local inputs and reject external or comp
     assert.deepEqual(shared.assetPaths, ["assets/icons/save.svg", "other/data.txt"]);
     for (const asset of ["assets/icons/save.svg", "other/data.txt"]) assert.ok(shared.edges.some(edge => edge.from === "app/src/lib.rs" && edge.to === asset && edge.kind === "asset"), asset);
     // Code from outside the crate still blocks: it compiles as this crate's source.
-    for (const source of ['include!("../../other/gen.rs");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../other/src/lib.rs"] mod external;', 'use std::include_str as renamed; const A: &str = renamed!("../../other/data.txt");', 'const A: &str = include_str!("missing.txt");']) {
+    for (const source of ['include!("../../other/gen.rs");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../other/src/lib.rs"] mod external;', 'use std::include_str as renamed; const A: &str = renamed!("../../other/data.txt");', 'const A: &str = include_str!("missing.txt");',
+      'use std::{include, include_bytes as bytes};', 'use core::include_str;']) {
       writeFileSync(join(root, "app/src/lib.rs"), source);
       assert.ok(analyzeRustMetadata(context, output).blockers.some(reason => /Rust (?:computed includes|include outside)/.test(reason)), source);
     }
     writeFileSync(join(root, "app/src/lib.rs"), '// include!("outside.rs");\nconst TEXT: &str = r###"include_str!(\"missing\")"###;\n');
+    assert.deepEqual(analyzeRustMetadata(context, output).blockers, []);
+    // A module that happens to be named `include` is a path segment, not the macro (VectorCraft's `script::include`).
+    writeFileSync(join(root, "app/src/lib.rs"), "use crate::script::include::uri_forms;\nuse self::include_bytes::Reader;\n");
     assert.deepEqual(analyzeRustMetadata(context, output).blockers, []);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -294,8 +294,10 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     }
     if (tokens[i]!.value === "use") {
       // A renamed or re-exported include macro could be called under a name we cannot recognize.
+      // A segment followed by `::` is a module path (`use crate::script::include::uri_forms;`), not the macro.
       for (let j = i + 1; j < tokens.length && tokens[j]!.value !== ";"; j++) {
-        if (["include", "include_str", "include_bytes"].includes(tokens[j]!.value)) return undefined;
+        if (["include", "include_str", "include_bytes"].includes(tokens[j]!.value)
+          && !(tokens[j + 1]?.value === ":" && tokens[j + 2]?.value === ":")) return undefined;
       }
       continue;
     }
