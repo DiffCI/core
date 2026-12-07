@@ -254,7 +254,8 @@ test("feature requests need Cargo's own feature resolution, not a repository-wid
 test("Rust includes model literal crate-local inputs and reject external or computed paths", () => {
   const files = { "Cargo.toml": '[workspace]\nmembers = ["app", "other"]\n', "app/Cargo.toml": manifest("app"),
     "app/src/lib.rs": 'const A: &str = include_str /* nested /* comment */ comment */ ! (r#"../data.txt"#);',
-    "app/data.txt": "hello", "other/Cargo.toml": manifest("other"), "other/src/lib.rs": "", "other/data.txt": "outside" };
+    "app/data.txt": "hello", "other/Cargo.toml": manifest("other"), "other/src/lib.rs": "", "other/data.txt": "outside",
+    "other/gen.rs": "pub fn f() {}", "assets/icons/save.svg": "<svg/>" };
   const root = fixture(files);
   try {
     const context = { repoPath: root, files: Object.keys(files), profile: analyzeRepository({ repoPath: root }) };
@@ -263,7 +264,15 @@ test("Rust includes model literal crate-local inputs and reject external or comp
     assert.deepEqual(literal.blockers, []);
     assert.deepEqual(literal.assetPaths, ["app/data.txt"]);
     assert.ok(literal.edges.some(edge => edge.from === "app/src/lib.rs" && edge.to === "app/data.txt"));
-    for (const source of ['const A: &str = include_str!("../../other/data.txt");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../other/src/lib.rs"] mod external;', 'use std::include_str as renamed; const A: &str = renamed!("../../other/data.txt");', 'const A: &str = include_str!("missing.txt");']) {
+    // Data embedded from a tracked file outside the crate (a shared assets folder, another crate's
+    // fixture) is an asset of the including source, as Cargo rebuilds the crate when it changes (#412).
+    writeFileSync(join(root, "app/src/lib.rs"), 'const I: &[u8] = include_bytes!("../../assets/icons/save.svg");\nconst T: &str = include_str!("../../other/data.txt");\n');
+    const shared = analyzeRustMetadata(context, output);
+    assert.deepEqual(shared.blockers, []);
+    assert.deepEqual(shared.assetPaths, ["assets/icons/save.svg", "other/data.txt"]);
+    for (const asset of ["assets/icons/save.svg", "other/data.txt"]) assert.ok(shared.edges.some(edge => edge.from === "app/src/lib.rs" && edge.to === asset && edge.kind === "asset"), asset);
+    // Code from outside the crate still blocks: it compiles as this crate's source.
+    for (const source of ['include!("../../other/gen.rs");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../other/src/lib.rs"] mod external;', 'use std::include_str as renamed; const A: &str = renamed!("../../other/data.txt");', 'const A: &str = include_str!("missing.txt");']) {
       writeFileSync(join(root, "app/src/lib.rs"), source);
       assert.ok(analyzeRustMetadata(context, output).blockers.some(reason => /Rust (?:computed includes|include outside)/.test(reason)), source);
     }

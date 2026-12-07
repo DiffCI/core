@@ -199,7 +199,7 @@ function completeRustInventory(root: string, files: ReadonlySet<string>, trees: 
 
 /** A small lexer, not a Rust parser: ignore comments/strings, but never guess
  * a computed include. Nested comments and raw strings must not hide an input. */
-function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[] }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; runsPrograms: boolean } | undefined {
+function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; runsPrograms: boolean } | undefined {
   const tokens: Array<{ value: string; literal?: string }> = [];
   for (let i = 0; i < source.length;) {
     if (/\s/.test(source[i]!)) { i++; continue; }
@@ -425,7 +425,8 @@ function rustSourceInputs(source: string): ReturnType<typeof rustInputs> {
   const code = rustInputs(source);
   const docs = code && rustInputs(doctestCode(source));
   if (!code || !docs) return undefined;
-  const merged: Record<string, unknown> = { ...code, inputs: [...code.inputs, ...docs.inputs], paths: [...code.paths, ...docs.paths] };
+  // Doctest inputs are marked: rustdoc compiles them from a generated file, so only crate-local ones are modelled.
+  const merged: Record<string, unknown> = { ...code, inputs: [...code.inputs, ...docs.inputs.map(input => ({ ...input, doctest: true }))], paths: [...code.paths, ...docs.paths] };
   // Each flag is set when either scan sets it. Combining them by key keeps that true for a flag
   // rustInputs gains later (such as one #250 adds), instead of silently dropping the doctests' value.
   for (const [key, value] of Object.entries(docs)) if (typeof value === "boolean") merged[key] = merged[key] === true || value;
@@ -732,7 +733,11 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
         const base = input.module ? posix.join(dirname(source), ...input.module) : dirname(source);
         const path = repositoryPath(root, resolve(root, base, input.path), known);
-        if (!path || owner(path)?.pkg.id !== sourceOwner.pkg.id) {
+        // Code (`include!`, `#[path]`) from outside the crate compiles as this crate's own source, so it
+        // stays a blocker. Data (`include_str!`, `include_bytes!`) of a tracked file anywhere in the
+        // repository is an asset of the including source: Cargo rebuilds the crate when it changes,
+        // and so does selection. Storytold embeds shared `assets/icons` and `assets/fonts` this way (#412).
+        if (!path || ((input.code || input.module || input.doctest) && owner(path)?.pkg.id !== sourceOwner.pkg.id)) {
           result.blockers.push(`Rust include outside its crate or unavailable requires full validation: ${source}`);
           continue;
         }

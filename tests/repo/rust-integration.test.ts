@@ -159,8 +159,10 @@ test("registered Rust graph propagates crate roots and manifests and fails close
     files[`${name}/src/helper.rs`] = "";
     files[`${name}/tests/api.rs`] = "#[test] fn api() {}";
   }
-  files["core/src/lib.rs"] += ' const TEXT: &str = include_str!("../data.txt");';
+  files["core/src/lib.rs"] += ' const TEXT: &str = include_str!("../data.txt"); const ICON: &[u8] = include_bytes!("../../assets/icons/save.svg");';
   files["core/data.txt"] = "fixture";
+  // A shared asset outside every crate, embedded by `core` (Storytold's assets/icons, #412).
+  files["assets/icons/save.svg"] = "<svg/>";
   const root = fixture(files);
   const packages = ["core", "app", "other"].map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
     { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
@@ -177,7 +179,7 @@ test("registered Rust graph propagates crate roots and manifests and fails close
     assert.deepEqual(restored.nodes.filter(n => n.isTest).map(n => n.path), graph.graph.nodes.filter(n => n.isTest).map(n => n.path));
     assert.equal(graph.profile.rustTestInvocation, "cargo test");
     assert.equal(graph.profile.rustTestPackages?.["core/src/lib.rs"], "core");
-    for (const path of ["core/src/lib.rs", "core/src/helper.rs", "core/Cargo.toml", "core/data.txt"]) {
+    for (const path of ["core/src/lib.rs", "core/src/helper.rs", "core/Cargo.toml", "core/data.txt", "assets/icons/save.svg"]) {
       const impact = new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
       assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
       assert.deepEqual(impact.affectedTests.map(test => test.path).sort(), ["app/src/lib.rs", "app/tests/api.rs", "core/src/lib.rs", "core/tests/api.rs"]);
