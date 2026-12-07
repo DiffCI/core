@@ -262,18 +262,19 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
     let graph = await buildDependencyGraph({ repoPath: root });
     assert.deepEqual(graph.adapterBlockers, []);
     assert.deepEqual(graph.scopedAdapterBlockers, [
-      { reason: mixed, directories: ["core", "other", "tools"] },
-      { reason: unmodeled, directories: ["core", "tools"] },
+      { reason: mixed, directories: ["core", "other", "tools"], reach: "dependents" },
+      { reason: unmodeled, directories: ["core", "tools"], reach: "dependents" },
     ]);
     // solo reaches no crate that owns a script.
     const narrowed = new ImpactAnalyzer().analyze(delta("solo/src/lib.rs"), graph, graph.profile);
     assert.equal(narrowed.fallbackRequired, false, String(narrowed.fallbackReasons));
     assert.deepEqual(narrowed.affectedTests.map(test => test.path), ["solo/src/lib.rs"]);
-    // A change that reaches a crate owning a script (app depends on core), or the script itself, keeps
-    // the full suite.
-    for (const path of ["core/src/lib.rs", "app/src/lib.rs", "other/src/lib.rs", "core/src/make_table.py", "other/native/shim.c", "tools/release.py"]) {
+    // A change inside a crate owning a script, or to the script itself, keeps the full suite. A crate that
+    // only depends on one (app depends on core) does not reach the script (#415, Storytold).
+    for (const path of ["core/src/lib.rs", "other/src/lib.rs", "core/src/make_table.py", "other/native/shim.c", "tools/release.py"]) {
       assert.equal(new ImpactAnalyzer().analyze(delta(path), graph, graph.profile).fallbackRequired, true, path);
     }
+    assert.equal(new ImpactAnalyzer().analyze(delta("app/src/lib.rs"), graph, graph.profile).fallbackRequired, false);
     // Rust that runs programs, even one naming a script, leaves every script confined to its folder (#415,
     // Storytold): changing the script keeps the full suite, and the crate running it is selected through
     // the graph when it changes.
@@ -287,6 +288,15 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
       assert.equal(solo.fallbackRequired, false, runner);
       assert.ok(new ImpactAnalyzer().analyze(delta("tools/release.py"), graph, graph.profile).fallbackRequired, runner);
     }
+    // A Rust change that only depends on a file in a script's folder (an `include_str!` asset beside the
+    // script) does not reach the script (#415, Storytold); changing that asset does.
+    writeFileSync(join(root, "tools/notes.txt"), "notes\n");
+    writeFileSync(join(root, "solo/src/lib.rs"), 'pub const NOTES: &str = include_str!("../../tools/notes.txt");');
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.scopedAdapterBlockers?.map(item => item.reach), ["dependents", "dependents"]);
+    assert.equal(new ImpactAnalyzer().analyze(delta("solo/src/lib.rs"), graph, graph.profile).fallbackRequired, false);
+    assert.ok(new ImpactAnalyzer().analyze(delta("tools/notes.txt"), graph, graph.profile).fallbackRequired);
+    rmSync(join(root, "tools/notes.txt"));
     writeFileSync(join(root, "solo/src/lib.rs"), "pub fn value() {}");
     // A file named like a pytest test is confined like any script (#415, Storytold).
     mkdirSync(join(root, "core/tests"), { recursive: true });

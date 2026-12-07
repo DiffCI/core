@@ -267,6 +267,11 @@ export interface ScopedAdapterBlocker {
   reason: string;
   /** Repository-relative package directories, never the repository root. */
   directories: string[];
+  /** "dependents": only a changed file, or a file depending on one, inside the directories decides the
+   * delta; files the changed files depend on do not. For scripts in a Cargo-only repository (#415,
+   * Storytold, decided with the maintainer 2026-12-07): Cargo never runs them, and an unchanged file a
+   * Rust change depends on (an `include_str!` asset beside a script) cannot change what a script does. */
+  reach?: "dependents";
 }
 
 /**
