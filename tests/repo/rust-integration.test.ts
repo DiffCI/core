@@ -301,8 +301,16 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
     }
     writeFileSync(join(root, "solo/src/lib.rs"), "pub fn value() {}");
     writeFileSync(join(root, "app/src/lib.rs"), "pub fn value() {}");
-    // Python tests, JavaScript and files at the root stay repository-wide.
-    for (const extra of ["core/tests/test_table.py", "other/web/index.js", "setup.c"]) {
+    // A file named like a pytest test is confined like any script (#415, Storytold).
+    mkdirSync(join(root, "core/tests"), { recursive: true });
+    writeFileSync(join(root, "core/tests/test_table.py"), "");
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    assert.ok(new ImpactAnalyzer().analyze(delta("core/tests/test_table.py"), graph, graph.profile).fallbackRequired);
+    assert.equal(new ImpactAnalyzer().analyze(delta("solo/src/lib.rs"), graph, graph.profile).fallbackRequired, false);
+    rmSync(join(root, "core/tests/test_table.py"));
+    // JavaScript and files at the root stay repository-wide.
+    for (const extra of ["other/web/index.js", "setup.c"]) {
       mkdirSync(dirname(join(root, extra)), { recursive: true });
       writeFileSync(join(root, extra), "");
       graph = await buildDependencyGraph({ repoPath: root });

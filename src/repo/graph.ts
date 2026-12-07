@@ -2081,8 +2081,9 @@ function confinedConfigScope(repoPath: string, configRel: string, config: unknow
  * depends on every crate, or an `include!`, which falls back), and a change to the file itself keeps the
  * full suite, so only changes that reach the directory need full validation. "" (global) when another
  * adapter is active, when Rust code starts external programs that could run the file from anywhere, for
- * languages another engine could test (JavaScript, Go, Java and so on), for files that look like
- * Python tests, and inside a root package. */
+ * languages another engine could test (JavaScript, Go, Java and so on), and inside a root package.
+ * Files named like pytest tests are confined too (#415, decided with the maintainer 2026-12-07): Cargo
+ * never runs them, a change to one still falls back, and so does a change reaching its folder. */
 function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (file: string) => string[] {
   const rust = contributions.length === 1 && contributions[0]!.id === "rust" ? contributions[0]! : undefined;
   const crates = rust?.rustCrateDirectories;
@@ -2096,8 +2097,6 @@ function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (
   if (!rust || !crates || !namers) return () => [""];
   return (file: string) => {
     if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file)) return [""];
-    const name = file.slice(file.lastIndexOf("/") + 1);
-    if (/^(?:test_.*|.*_test|conftest)\.py$/.test(name)) return [""];
     const crate = crates.filter(directory => directory === "" || file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0];
     const own = crate ?? (file.includes("/") ? file.slice(0, file.indexOf("/")) : "");
     return [...new Set([own, ...(namers[file] ?? [])])];
