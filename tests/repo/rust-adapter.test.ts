@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { hydrateDependencyGraph } from "../../src/repo/graph.js";
 import type { DependencyGraph } from "../../src/repo/types.js";
-import { analyzeRustMetadata, parseCargoMetadata, rustAdapter, type CargoPackage } from "../../src/repo/adapters/rust.js";
+import { analyzeRustMetadata, cargoConfigChangesBuild, cfgMatches, compilerEnvironmentApplies, parseCargoMetadata, rustAdapter, type CargoPackage, type RustHost } from "../../src/repo/adapters/rust.js";
 
 function fixture(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "diffci-rust-"));
@@ -561,6 +561,7 @@ test("Cargo rejects symlink escapes and duplicate target source identities", (t)
 });
 
 const cargoAvailable = spawnSync("cargo", ["--version"], { encoding: "utf8", windowsHide: true }).status === 0;
+const hostTriple = /^host:\s*(\S+)/m.exec(spawnSync("rustc", ["-vV"], { encoding: "utf8", windowsHide: true }).stdout ?? "")?.[1] ?? "x86_64-unknown-linux-gnu";
 // Windows can hold the test executables Cargo just ran (or an antivirus scan of them) open for a moment
 // after they exit, so removing a built fixture fails with EPERM or EBUSY. Retry, as rimraf does.
 const BUILT_FIXTURE = { recursive: true, force: true, maxRetries: 10, retryDelay: 200 } as const;
@@ -761,7 +762,8 @@ test("Cargo configuration blocks only build-changing keys, wherever Cargo reads 
     assert.equal(blocked(), true);
     rmSync(join(home, "config.toml"));
     mkdirSync(join(outer, ".cargo"));
-    writeFileSync(join(outer, ".cargo/config.toml"), '[target.x86_64-unknown-linux-gnu]\nrunner = "qemu"\n');
+    // A stanza for the host's own triple applies (with no rustc the host is unknown, which also blocks).
+    writeFileSync(join(outer, ".cargo/config.toml"), `[target.${hostTriple}]\nrunner = "qemu"\n`);
     assert.equal(blocked(), true);
     rmSync(join(outer, ".cargo"), { recursive: true });
     for (const key of ["RUSTDOCFLAGS", "CARGO_BUILD_TARGET"] as const) {
@@ -771,7 +773,7 @@ test("Cargo configuration blocks only build-changing keys, wherever Cargo reads 
     }
     // TOML lets the same keys be quoted or written as an inline table; Cargo applies them all.
     for (const config of ['build = { rustflags = ["--cfg", "custom"] }\n', '"build".rustflags = ["--cfg", "custom"]\n',
-      "[build]\n'rustflags' = ['--cfg', 'custom']\n", '["target".x86_64-unknown-linux-gnu]\nrunner = "qemu"\n',
+      "[build]\n'rustflags' = ['--cfg', 'custom']\n", `["target".${hostTriple}]\nrunner = "qemu"\n`, `["target".'cfg(all())']\nrunner = "qemu"\n`,
       'unstable = { build-std = ["std"] }\n', 'patch = { crates-io = { serde = { path = "../serde" } } }\n']) {
       writeFileSync(join(home, "config.toml"), config);
       assert.equal(blocked(), true, config);
@@ -784,6 +786,77 @@ test("Cargo configuration blocks only build-changing keys, wherever Cargo reads 
   } finally {
     for (const [key, value] of Object.entries(saved)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; }
     rmSync(outer, { recursive: true, force: true });
+  }
+});
+
+// Storytold's configurations (#412), comments shortened: WASM-only SIMD flags and MSVC-only linker flags.
+const VECTORCRAFT_CONFIG = '[alias]\nxtask = "run --package xtask --"\n\n# WebAssembly SIMD for the web build. A RUSTFLAGS environment variable replaces\n# these flags.\n'
+  + '[target.wasm32-unknown-unknown]\nrustflags = ["-C", "target-feature=+simd128"]\n';
+const PHOTOCRAFT_CONFIG = '[alias]\nxtask = "run -p xtask --"\n# Archive and doctest jobs do not need the framework\'s lockfile checks.\nxtask-gate = "run --locked -p xtask --no-default-features -- ci"\n\n'
+  + "# Delay-load opengl32.dll. Cargo joins these with `CARGO_TARGET_<triple>_RUSTFLAGS`; the app's and CLI's build.rs keep theirs.\n"
+  + '[target.\'cfg(all(windows, target_env = "msvc"))\']\nrustflags = ["-Clink-arg=/DELAYLOAD:opengl32.dll", "-Clink-arg=delayimp.lib"]\n';
+const LINUX: RustHost = { triple: "x86_64-unknown-linux-gnu", cfg: new Set(['target_arch="x86_64"', 'target_env="gnu"', 'target_family="unix"', 'target_os="linux"', "unix", 'target_feature="sse2"']) };
+const MSVC: RustHost = { triple: "x86_64-pc-windows-msvc", cfg: new Set(['target_arch="x86_64"', 'target_env="msvc"', 'target_family="windows"', 'target_os="windows"', "windows"]) };
+
+test("Cargo cfg target specs evaluate against the host, and unreadable ones stay unknown", () => {
+  assert.equal(cfgMatches('cfg(all(windows, target_env = "msvc"))', LINUX), false);
+  assert.equal(cfgMatches('cfg(all(windows, target_env = "msvc"))', MSVC), true);
+  assert.equal(cfgMatches('cfg(any(unix, target_os = "macos"))', LINUX), true);
+  assert.equal(cfgMatches('cfg(not(target_arch = "wasm32"))', LINUX), true);
+  assert.equal(cfgMatches("cfg(all())", LINUX), true);
+  assert.equal(cfgMatches("cfg(any())", LINUX), false);
+  for (const spec of ["cfg(not(unix, windows))", "cfg(unix", "cfg(target_os = linux)", "cfg(unix) extra", "cfg(all(unix,,))", "unix"]) {
+    assert.equal(cfgMatches(spec, LINUX), undefined, spec);
+  }
+});
+
+test("target-specific Cargo configuration for another platform does not block the host (#412)", () => {
+  // The two Storytold configurations no longer block a Linux CI host; each still blocks where it applies.
+  assert.equal(cargoConfigChangesBuild(VECTORCRAFT_CONFIG, LINUX), false);
+  assert.equal(cargoConfigChangesBuild(PHOTOCRAFT_CONFIG, LINUX), false);
+  assert.equal(cargoConfigChangesBuild(PHOTOCRAFT_CONFIG, MSVC), true);
+  assert.equal(cargoConfigChangesBuild(VECTORCRAFT_CONFIG.replace("wasm32-unknown-unknown", LINUX.triple), LINUX), true);
+  // An unknown host (no rustc) keeps every target stanza.
+  assert.equal(cargoConfigChangesBuild(VECTORCRAFT_CONFIG, undefined), true);
+  assert.equal(cargoConfigChangesBuild(PHOTOCRAFT_CONFIG, undefined), true);
+  for (const config of [
+    // A spec this reader cannot evaluate, or a bare `[target]` table, may apply.
+    "[target.'cfg(target_os = linux)']\nrustflags = []\n", "[target]\n", 'target = { wasm32-unknown-unknown = { rustflags = [] } }\n',
+    // Host-wide build settings next to an inert stanza still block, before or after it.
+    VECTORCRAFT_CONFIG + '[build]\nrustflags = ["--cfg", "custom"]\n', '[build]\ntarget = "wasm32-unknown-unknown"\n' + VECTORCRAFT_CONFIG,
+    VECTORCRAFT_CONFIG + "[patch.crates-io]\nserde = { path = \"../serde\" }\n", 'paths = ["../local"]\n' + VECTORCRAFT_CONFIG,
+    // Dotted keys reach the same tables; multi-line strings are not followed.
+    `target.${LINUX.triple}.runner = "qemu"\n`, 'target.\'cfg(unix)\'.rustflags = ["--cfg", "x"]\n', '[alias]\nx = """\n[target.wasm32-unknown-unknown]\n"""\n',
+  ]) assert.equal(cargoConfigChangesBuild(config, LINUX), true, config);
+  for (const config of [
+    "target.wasm32-unknown-unknown.runner = \"wasm-bindgen-test-runner\"\n", "[target.aarch64-apple-darwin]\nlinker = \"clang\" # macOS 'only'\n",
+    // A multi-line array under an inert key cannot open a table.
+    '[target.wasm32-unknown-unknown]\nrustflags = [\n  "-C",\n  "target-feature=+simd128",\n]\n[alias]\nb = "build"\n',
+    '[build]\njobs = 4\ntarget-dir = "out"\n[net]\nretry = 3\n',
+  ]) assert.equal(cargoConfigChangesBuild(config, LINUX), false, config);
+});
+
+test("CARGO_TARGET_<TRIPLE> compiler variables for another triple do not block the host", () => {
+  assert.equal(compilerEnvironmentApplies("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", LINUX), false);
+  assert.equal(compilerEnvironmentApplies("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", LINUX), false);
+  assert.equal(compilerEnvironmentApplies("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS", LINUX), true);
+  assert.equal(compilerEnvironmentApplies("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", MSVC), true);
+  assert.equal(compilerEnvironmentApplies("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", undefined), true);
+  assert.equal(compilerEnvironmentApplies("RUSTFLAGS", LINUX), true);
+  assert.equal(compilerEnvironmentApplies("CARGO_TARGET_DIR", LINUX), false);
+});
+
+test("a rooted workspace with Storytold's target stanzas reaches metadata analysis on a Linux host (#412)", () => {
+  for (const config of [VECTORCRAFT_CONFIG, PHOTOCRAFT_CONFIG]) {
+    const files = { "Cargo.toml": '[workspace]\nmembers=["app", "other"]\n', ".cargo/config.toml": config,
+      "app/Cargo.toml": manifest("app"), "app/src/lib.rs": "", "other/Cargo.toml": manifest("other"), "other/src/lib.rs": "" };
+    const root = fixture(files);
+    try {
+      const context = { repoPath: root, files: Object.keys(files), profile: analyzeRepository({ repoPath: root }) };
+      const output = metadata(root, [pkg(root, "app", "app"), pkg(root, "other", "other")]);
+      assert.deepEqual(analyzeRustMetadata(context, output, undefined, LINUX).blockers, []);
+      assert.ok(analyzeRustMetadata(context, output).blockers.some(reason => reason.includes("Custom Cargo configuration")));
+    } finally { rmSync(root, { recursive: true, force: true }); }
   }
 });
 

@@ -439,9 +439,9 @@ function pathLike(value: string): boolean {
   return /[\\/]/.test(value) && !/\s/.test(value) || /(?:^|[\\/])(?:Cargo\.(?:toml|lock)|[^\\/\s]+\.rs)$/.test(value);
 }
 
-export function analyzeRustMetadata(context: AdapterContext, output: string, resolveFeatures?: CargoFeatureResolver): AdapterContribution {
+export function analyzeRustMetadata(context: AdapterContext, output: string, resolveFeatures?: CargoFeatureResolver, host?: RustHost): AdapterContribution {
   const result = contribution(rustAdapter);
-  if (context.files.some(file => /(?:^|\/)\.cargo\/config(?:\.toml)?$/.test(file) && changesBuild(resolve(context.repoPath, file)))) {
+  if (context.files.some(file => /(?:^|\/)\.cargo\/config(?:\.toml)?$/.test(file) && changesBuild(resolve(context.repoPath, file), host))) {
     result.blockers.push("Custom Cargo configuration requires full validation");
   }
   try {
@@ -805,15 +805,138 @@ function cargoFeatureResolver(repoPath: string): CargoFeatureResolver {
 /** Configuration keys that change how crates are compiled, which code is compiled or what runs the
  * tests. Aliases, registries, network, terminal, `[env]` and target-dir settings apply equally to
  * the selected and the full invocation, so they do not block. */
-const BUILD_CONFIG = /^\s*(?:build\s*\.\s*)?(?:rustflags|rustdocflags|target|rustc|rustdoc|rustc-wrapper|rustc-workspace-wrapper)\s*=|^\s*\[\s*(?:target|patch|unstable)\b|^\s*(?:target|patch|unstable)\s*\.|^\s*(?:paths|include)\s*=|^\s*(?:build|patch|unstable)\s*=/m;
+const BUILD_KEYS = new Set(["rustflags", "rustdocflags", "target", "rustc", "rustdoc", "rustc-wrapper", "rustc-workspace-wrapper"]);
 const COMPILER_ENVIRONMENT = /^(?:RUSTFLAGS|RUSTDOCFLAGS|CARGO_ENCODED_RUST(?:DOC)?FLAGS|CARGO_BUILD_RUST(?:DOC)?FLAGS|CARGO_BUILD_TARGET|RUSTC|RUSTDOC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_BUILD_RUSTC(?:_WRAPPER|_WORKSPACE_WRAPPER)?|CARGO_BUILD_RUSTDOC|CARGO_TARGET_.+_(?:RUNNER|RUSTFLAGS))$/;
 
-/** TOML spells the same key bare, quoted (`"build".rustflags`) or as an inline table
- * (`build = { rustflags = [...] }`); Cargo reads them all. Unquote simple keys before matching, and
- * treat a whole `build`, `patch` or `unstable` inline table as build-changing. */
-function changesBuild(path: string): boolean {
-  try { return BUILD_CONFIG.test(readFileSync(path, "utf8").replace(/(["'])([A-Za-z0-9_-]+)\1/g, "$2")); }
+/** The platform plain `cargo test` builds for: rustc's host triple and its `cfg` values. `build.target`
+ * and `CARGO_BUILD_TARGET` block on their own, so without them the host is the only target. */
+export interface RustHost { triple: string; cfg: ReadonlySet<string> }
+
+/** Ask the toolchain Cargo would use here (rustup honours rust-toolchain files in `repoPath`). */
+export function rustHost(repoPath: string): RustHost | undefined {
+  const rustc = (args: string[]) => execFileSync("rustc", args, {
+    cwd: repoPath, encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, RUSTUP_AUTO_INSTALL: "0" },
+  });
+  try {
+    const triple = /^host:\s*(\S+)\s*$/m.exec(rustc(["-vV"]))?.[1];
+    if (!triple) return undefined;
+    return { triple, cfg: new Set(rustc(["--print", "cfg"]).split(/\r?\n/).map(line => line.trim()).filter(Boolean)) };
+  } catch { return undefined; }
+}
+
+/** Evaluate a Cargo `cfg(...)` target spec against the host. `undefined` when the syntax is not the
+ * plain `all`/`any`/`not`/`name`/`name = "value"` grammar, so the caller keeps the stanza. */
+export function cfgMatches(spec: string, host: RustHost): boolean | undefined {
+  const tokens = spec.match(/[A-Za-z_][A-Za-z0-9_]*|"(?:[^"\\]|\\.)*"|[(),=]|\S/g) ?? [];
+  let i = 0;
+  const predicate = (): boolean | undefined => {
+    const name = tokens[i++];
+    if (!name || !/^[A-Za-z_]/.test(name)) return undefined;
+    if (tokens[i] === "(" && ["all", "any", "not"].includes(name)) {
+      i++;
+      const values: boolean[] = [];
+      while (tokens[i] !== ")") {
+        const value = predicate();
+        if (value === undefined) return undefined;
+        values.push(value);
+        if (tokens[i] === ",") i++;
+        else if (tokens[i] !== ")") return undefined;
+      }
+      i++;
+      if (name === "not") return values.length === 1 ? !values[0] : undefined;
+      return name === "all" ? values.every(Boolean) : values.some(Boolean);
+    }
+    if (tokens[i] === "=") {
+      const value = tokens[i + 1];
+      if (!value?.startsWith('"')) return undefined;
+      i += 2;
+      return host.cfg.has(`${name}=${value}`);
+    }
+    return host.cfg.has(name);
+  };
+  if (tokens[i++] !== "cfg" || tokens[i++] !== "(") return undefined;
+  const result = predicate();
+  return tokens[i] === ")" && i === tokens.length - 1 ? result : undefined;
+}
+
+/** Whether a `[target.<spec>]` stanza can apply to the host: a triple other than the host's, or a
+ * `cfg(...)` the host does not satisfy, cannot. An unknown host or unreadable spec can. */
+function targetApplies(spec: string, host: RustHost | undefined): boolean {
+  if (!host) return true;
+  return spec.startsWith("cfg(") ? cfgMatches(spec, host) !== false : spec === host.triple;
+}
+
+/** Split a TOML dotted key (`"build".rustflags`, `target.'cfg(windows)'`) into its parts. */
+function tomlKeyPath(key: string): string[] | undefined {
+  const parts: string[] = [];
+  const pattern = /\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*(\.|$)/y;
+  let match: RegExpExecArray | null;
+  while (pattern.lastIndex < key.length && (match = pattern.exec(key))) {
+    parts.push(match[1] ?? match[2] ?? match[3]!);
+    if (!match[4]) return pattern.lastIndex === key.length ? parts : undefined;
+  }
+  return pattern.lastIndex === key.length && parts.length ? parts : undefined;
+}
+
+/** Does this Cargo configuration change how the host builds or runs tests? Read as TOML tables and
+ * dotted keys, so the same key bare, quoted (`"build".rustflags`) or as an inline table
+ * (`build = { rustflags = [...] }`) is caught. A `[target.<spec>]` stanza for another platform
+ * (WASM SIMD flags, MSVC linker flags) cannot reach a host build and does not block (#412).
+ * Anything this reader cannot follow (multi-line strings, a malformed line) blocks. */
+export function cargoConfigChangesBuild(text: string, host: RustHost | undefined): boolean {
+  // A table header opens a table; only `[target...]`, `[patch...]` and `[unstable...]` change the build by existing.
+  const headerBlocks = ([head, second]: string[]): boolean =>
+    head === "target" ? second === undefined || targetApplies(second, host) : head === "patch" || head === "unstable";
+  // A key, with its table's path in front. `build = { ... }` is a whole inline table.
+  const blocks = (path: string[]): boolean => {
+    const [head, second] = path;
+    if (head === "target") return second === undefined || targetApplies(second, host);
+    if (head === "patch" || head === "unstable") return true;
+    if (head === "build") return second === undefined || BUILD_KEYS.has(second);
+    if (path.length === 1 && (head === "paths" || head === "include")) return true;
+    return BUILD_KEYS.has(path[path.length - 1]!);
+  };
+  let table: string[] = [];
+  let depth = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    if (/"""|'''/.test(raw)) return true;
+    // Strings may hold `#` and brackets; drop them before counting brackets or comments.
+    const line = raw.replace(/"(?:[^"\\]|\\.)*"|'[^']*'/g, '""').replace(/#.*$/, "").trim();
+    if (depth > 0) {
+      depth += (line.match(/[[{]/g)?.length ?? 0) - (line.match(/[\]}]/g)?.length ?? 0);
+      continue;
+    }
+    if (!line) continue;
+    // The line without a trailing comment outside quotes.
+    const bare = raw.replace(/^((?:[^"'#]|"(?:[^"\\]|\\.)*"|'[^']*')*)#.*$/, "$1").trim();
+    if (line.startsWith("[")) {
+      const header = /^\[\[?(.+?)\]\]?$/.exec(bare);
+      const path = header && tomlKeyPath(header[1]!);
+      if (!path || headerBlocks(path)) return true;
+      table = path;
+      continue;
+    }
+    const equals = bare.search(/=(?=(?:[^"']|"(?:[^"\\]|\\.)*"|'[^']*')*$)/);
+    if (equals < 0) return true;
+    const key = tomlKeyPath(bare.slice(0, equals));
+    if (!key || blocks([...table, ...key])) return true;
+    depth = (line.match(/[[{]/g)?.length ?? 0) - (line.match(/[\]}]/g)?.length ?? 0);
+  }
+  return false;
+}
+
+function changesBuild(path: string, host: RustHost | undefined): boolean {
+  try { return cargoConfigChangesBuild(readFileSync(path, "utf8"), host); }
   catch { return existsSync(path); }
+}
+
+/** Compiler environment Cargo applies to the host build. `CARGO_TARGET_<TRIPLE>_*` for another
+ * triple (set for a Windows or WASM job) cannot reach it. */
+export function compilerEnvironmentApplies(key: string, host: RustHost | undefined): boolean {
+  if (!COMPILER_ENVIRONMENT.test(key)) return false;
+  const triple = /^CARGO_TARGET_(.+)_(?:RUNNER|RUSTFLAGS)$/.exec(key)?.[1];
+  return !triple || !host || triple === host.triple.toUpperCase().replace(/[-.]/g, "_");
 }
 
 /** Every configuration file Cargo reads for a command run at the repository root: the root and each
@@ -843,8 +966,11 @@ export const rustAdapter: RepositoryAdapter = {
     }
     const configs = [...context.files.filter(file => /(?:^|\/)\.cargo\/config(?:\.toml)?$/.test(file)).map(file => resolve(context.repoPath, file)),
       ...cargoConfigLocations(context.repoPath)];
-    if (configs.some(changesBuild)
-      || Object.entries(process.env).some(([key, value]) => value && COMPILER_ENVIRONMENT.test(key))) {
+    const changed = (host: RustHost | undefined) => configs.some(path => changesBuild(path, host))
+      || Object.entries(process.env).some(([key, value]) => value && compilerEnvironmentApplies(key, host));
+    // Ask rustc for the host only when a target-specific stanza or variable could be another platform's.
+    let host: RustHost | undefined;
+    if (changed(undefined) && (!(host = rustHost(context.repoPath)) || changed(host))) {
       failure.blockers.push("Custom Cargo configuration or compiler environment requires full validation");
       return failure;
     }
@@ -857,7 +983,7 @@ export const rustAdapter: RepositoryAdapter = {
         windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
         env: { ...process.env, RUSTUP_AUTO_INSTALL: "0" },
       });
-      return analyzeRustMetadata(context, output, cargoFeatureResolver(context.repoPath));
+      return analyzeRustMetadata(context, output, cargoFeatureResolver(context.repoPath), host);
     } catch {
       failure.blockers.push("Cargo metadata unavailable: install Rust and repository dependencies; offline, locked metadata must succeed");
       return failure;
