@@ -199,7 +199,7 @@ function completeRustInventory(root: string, files: ReadonlySet<string>, trees: 
 
 /** A small lexer, not a Rust parser: ignore comments/strings, but never guess
  * a computed include. Nested comments and raw strings must not hide an input. */
-function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; runsPrograms: boolean } | undefined {
+function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; runsPrograms: boolean } | undefined {
   const tokens: Array<{ value: string; literal?: string }> = [];
   for (let i = 0; i < source.length;) {
     if (/\s/.test(source[i]!)) { i++; continue; }
@@ -242,7 +242,7 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
   // dependency edge cannot see is code that reaches another crate's modelled Rust inputs at run or
   // build time. Report literal paths (the caller checks which crates they reach) and Cargo/rustc
   // invocations; ordinary identifiers such as `fs`, `process`, `unsafe` or `metadata` are not inputs.
-  const inputs: Array<{ path: string; code: boolean; module?: string[] }> = [];
+  const inputs: Array<{ path: string; code: boolean; module?: string[]; outDir?: boolean }> = [];
   // Inline `mod name { ... }` blocks open around each token, for `#[path]` (null: any other brace).
   const blocks: Array<string | null> = [];
   const paths: string[] = [];
@@ -312,6 +312,21 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     if (["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER"].includes(tokens[i]!.literal ?? "")) compiles = true;
     if (!["include", "include_str", "include_bytes"].includes(tokens[i]!.value) || tokens[i + 1]?.value !== "!") continue;
     const close = new Map([["(", ")"], ["[", "]"], ["{", "}"]]).get(tokens[i + 2]?.value ?? "");
+    // `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`: the package's own build-script output.
+    // The caller accepts it only for a package with a build script (#414).
+    const generated = tokens.slice(i + 3, i + 13).map(token => token.literal === undefined ? token.value : `"${token.literal}"`);
+    if (close && generated.slice(0, 9).join(" ") === 'concat ! ( env ! ( "OUT_DIR" ) ,' && tokens[i + 12]?.literal !== undefined) {
+      const name = tokens[i + 12]!.literal!;
+      let tail = i + 13;
+      if (tokens[tail]?.value === ",") tail++;
+      if (tokens[tail]?.value !== ")") return undefined;
+      tail++;
+      if (tokens[tail]?.value === ",") tail++;
+      if (tokens[tail]?.value !== close || /[\0\r\n\\]/.test(name) || name.split(/[\\/]/).includes("..")) return undefined;
+      inputs.push({ path: name, code: tokens[i]!.value === "include", outDir: true });
+      includeArguments.add(i + 9).add(i + 12);
+      continue;
+    }
     const literal = tokens[i + 3]?.literal;
     let end = i + 4;
     if (tokens[end]?.value === ",") end++;
@@ -724,6 +739,13 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       reached.delete(sourceOwner.manifest);
       for (const manifest of reached) result.edges.push({ from: sourceOwner.manifest, to: manifest, kind: "import" });
       for (const input of scanned.inputs) {
+        // Only the package's own build script writes its OUT_DIR. Build-script crates already depend
+        // on every workspace crate and read no unmodelled file without a full run, so what they generate
+        // adds no edge. Without a build script, or in a doctest, the path stays unknown (#414).
+        if (input.outDir) {
+          if (input.doctest || !buildScriptCrates.has(sourceOwner.pkg.id)) result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
+          continue;
+        }
         // A `#[path]` is relative to the file's directory; inside inline modules, also to their
         // names, below the file's stem unless it is a crate root or mod.rs.
         const modRs = targetRoots.has(source) || /(?:^|\/)mod\.rs$/.test(source);

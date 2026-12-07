@@ -341,6 +341,35 @@ test("Rust runtime reads of another crate become dependencies; non-rs included c
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("OUT_DIR includes are accepted only from a package with its own build script (#414)", () => {
+  const generated = 'pub static FONTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fonts.bin"));\n'
+    + 'include!(concat!(env!("OUT_DIR"), "/i18n_catalogs.rs",));\nconst C: &str = include_str! { concat!(env!("OUT_DIR"), "/credits.txt") };\n';
+  const files = { "Cargo.toml": '[workspace]\nmembers=["text", "plain"]\n', "text/Cargo.toml": manifest("text"), "text/build.rs": "fn main() {}",
+    "text/src/lib.rs": generated, "plain/Cargo.toml": manifest("plain"), "plain/src/lib.rs": "" };
+  const root = fixture(files);
+  try {
+    const context = { repoPath: root, files: Object.keys(files), profile: analyzeRepository({ repoPath: root }) };
+    const text = pkg(root, "text", "text", [target(root, "text/src/lib.rs", "text"), target(root, "text/build.rs", "build-script-build", "custom-build", false)]);
+    const output = metadata(root, [text, pkg(root, "plain", "plain")]);
+    const accepted = analyzeRustMetadata(context, output);
+    assert.deepEqual(accepted.blockers, []);
+    // The generated name is neither an asset nor a literal path read; the build script's crate is already conservative.
+    assert.ok(!accepted.assetPaths.some(path => /fonts\.bin|i18n|credits/.test(path)));
+    assert.ok(accepted.edges.some(edge => edge.from === "text/Cargo.toml" && edge.to === "plain/Cargo.toml"));
+    const computed = (reason: string) => /Rust computed includes/.test(reason);
+    // The same include in a package without a build script, in a doctest, or in any other computed shape still blocks.
+    writeFileSync(join(root, "plain/src/lib.rs"), generated);
+    assert.ok(analyzeRustMetadata(context, output).blockers.some(computed));
+    writeFileSync(join(root, "plain/src/lib.rs"), "");
+    for (const source of ['/// ```\n/// include!(concat!(env!("OUT_DIR"), "/x.rs"));\n/// ```\npub fn f() {}\n',
+      'include!(concat!(env!("OUT_DIR"), "/", "x.rs"));', 'include!(concat!(env!("OUT_DIR"), "/../x.rs"));', 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.rs"));',
+      'include!(concat!(env!("OUT_DIR"), NAME));', 'include!(concat!(env!("OUT_DIR"), "/x.rs") ;']) {
+      writeFileSync(join(root, "text/src/lib.rs"), source);
+      assert.ok(analyzeRustMetadata(context, output).blockers.some(computed), source);
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("doctest code is scanned like other Rust code; prose and other languages are not", () => {
   const files = { "Cargo.toml": '[workspace]\nmembers=["app", "other"]\n', "app/Cargo.toml": manifest("app"), "app/src/lib.rs": "",
     "other/Cargo.toml": manifest("other"), "other/src/lib.rs": "" };
