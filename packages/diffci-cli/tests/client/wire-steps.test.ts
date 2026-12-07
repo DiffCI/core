@@ -64,6 +64,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: npm run lint
+  tidy:
+    if: \${{ always() && github.event_name == 'push' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm run lint
 `;
 
 function write(root: string, path: string, contents: string): void {
@@ -101,13 +107,13 @@ describe("wireWorkflow", () => {
     const dir = fixture();
     try {
       const result = wireWorkflow(CI, stepPlan(dir, NARROW, TESTS).jobs, { cliVersion: "9.9.9" });
-      assert.deepEqual(result.wired, ["lint", "test"]);
+      assert.deepEqual(result.wired, ["lint", "test", "docs"]);
       const left = Object.fromEntries(result.left.map((entry) => [entry.job, entry.reason]));
       assert.match(left.build!, /does not plan `npm run build`/);
       assert.match(left.e2e!, /does not plan `npm run e2e`/);
       assert.equal(left.codeql, "security jobs always run");
-      assert.match(left.docs!, /its own if: condition/);
-      assert.ok(!("lint" in left) && !("test" in left));
+      assert.match(left.tidy!, /uses a status function/, "always() drops the implicit success(), so it is not combined");
+      assert.ok(!("lint" in left) && !("test" in left) && !("docs" in left));
 
       const wired = parse(result.text) as { jobs: Record<string, any> };
       assert.deepEqual(Object.keys(wired.jobs)[0], "diffci", "the plan job comes first");
@@ -116,7 +122,9 @@ describe("wireWorkflow", () => {
       assert.deepEqual(wired.jobs.test.needs, ["lint", "diffci"]);
       assert.equal(wired.jobs.test.if, "${{ !cancelled() && needs.diffci.outputs.test != 'false' && needs.lint.result == 'success' }}",
         "an original need must still have succeeded");
-      for (const id of ["build", "e2e", "codeql", "docs"]) assert.equal(wired.jobs[id].needs === undefined || !String(wired.jobs[id].needs).includes("diffci"), true);
+      // A condition without a status function ran only after success(), so it is ANDed in unchanged.
+      assert.equal(wired.jobs.docs.if, "${{ !cancelled() && needs.diffci.outputs.docs != 'false' && (github.ref == 'refs/heads/main') }}");
+      for (const id of ["build", "e2e", "codeql", "tidy"]) assert.equal(wired.jobs[id].needs === undefined || !String(wired.jobs[id].needs).includes("diffci"), true);
       assert.match(result.text, /# Lint the sources\./, "comments are kept");
 
       // A narrowable step keeps its own condition and env, and is followed by the narrowed step.
@@ -166,9 +174,35 @@ describe("wireWorkflow", () => {
       const withDependent = CI.replace("  build:\n    runs-on", "  build:\n    needs: lint\n    runs-on");
       write(dir, ".github/workflows/ci.yml", withDependent);
       const result = wireWorkflow(withDependent, stepPlan(dir, NARROW, TESTS).jobs, { cliVersion: "9.9.9" });
-      assert.deepEqual(result.wired, ["test"]);
+      assert.deepEqual(result.wired, ["test", "docs"]);
       assert.match(result.left.find((entry) => entry.job === "lint")!.reason, /build needs it and is not wired/);
       assert.throws(() => wireWorkflow(result.text, stepPlan(dir, NARROW, TESTS).jobs, { cliVersion: "9.9.9" }), /already has a "diffci" job/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("gives the plan and report jobs a condition every wired job shares, and keeps its comment", () => {
+    const dir = fixture();
+    try {
+      const SWITCHED = `on: [push, pull_request]
+jobs:
+  lint:
+    # Off while GitHub minutes are exhausted.
+    if: \${{ vars.OVERFLOW != 'true' || github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm run lint
+`;
+      write(dir, ".github/workflows/ci.yml", SWITCHED);
+      const result = wireWorkflow(SWITCHED, stepPlan(dir, NARROW, TESTS).jobs, { cliVersion: "9.9.9" });
+      const wired = parse(result.text) as { jobs: Record<string, any> };
+      const condition = "vars.OVERFLOW != 'true' || github.event_name == 'pull_request'";
+      assert.equal(wired.jobs.diffci.if, `\${{ ${condition} }}`);
+      assert.equal(wired.jobs["diffci-report"].if, `\${{ always() && (${condition}) }}`);
+      assert.equal(wired.jobs.lint.if, `\${{ !cancelled() && needs.diffci.outputs.lint != 'false' && (${condition}) }}`);
+      assert.match(result.text, /# Off while GitHub minutes are exhausted\.\n\s+if: \$\{\{ !cancelled\(\)/);
+      // Different conditions are not shared: the plan job then always runs.
+      assert.equal((parse(wireWorkflow(CI, stepPlan(fixture(), NARROW, TESTS).jobs, { cliVersion: "9.9.9" }).text) as any).jobs.diffci.if, undefined);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
@@ -178,7 +212,7 @@ describe("wireWorkflow", () => {
       const result = wireWorkflow(CI, stepPlan(dir, NARROW, TESTS).jobs, { cliVersion: "9.9.9" });
       const wired = parse(result.text) as { jobs: Record<string, any> };
       const report = wired.jobs["diffci-report"];
-      assert.deepEqual(report.needs, ["diffci", "lint", "test"]);
+      assert.deepEqual(report.needs, ["diffci", "lint", "test", "docs"]);
       assert.equal(report.if, "${{ always() }}");
       assert.equal(report.steps[0].env.DIFFCI_NEEDS, "${{ toJSON(needs) }}");
       assert.match(report.steps[0].run, /plan --steps --report$/);

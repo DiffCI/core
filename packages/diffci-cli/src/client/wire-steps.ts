@@ -17,8 +17,10 @@ import { isSecurityJob, type PlannedJob } from "./plan-steps.js";
  * Comments and the layout of the rest of the file are kept.
  *
  * LEFT AS WRITTEN (always runs, no `needs: diffci`): a security job, a job calling a reusable workflow, a job
- * with a step DiffCI does not recognise or no step it plans, a job with its own `if:` (combining conditions by
- * machine could change when it runs), and a job an unwired job needs (GitHub would skip the unwired job).
+ * with a step DiffCI does not recognise or no step it plans, a job whose own `if:` calls a status function
+ * (success(), failure(), always(), cancelled(): GitHub then drops its implicit success(), so ANDing conditions
+ * could change when it runs), and a job an unwired job needs (GitHub would skip the unwired job). Any other
+ * own `if:` is kept and ANDed in: it already ran only after success(), which the wired condition restates.
  * The wired jobs keep their original `needs`: each must still have succeeded, as before.
  */
 
@@ -39,6 +41,8 @@ export interface WireResult {
 
 const WORK = new Set(["run", "narrowed", "skip"]);
 const CHECKOUT = /^actions\/checkout@/;
+/** GitHub drops its implicit success() from a condition that calls one of these, so it cannot be ANDed safely. */
+const STATUS_FUNCTION = /\b(?:success|failure|always|cancelled)\s*\(/;
 
 const unwrap = (condition: string): string => condition.trim().replace(/^\$\{\{\s*([\s\S]*?)\s*\}\}$/, "$1");
 const plain = (node: unknown): unknown => (node && typeof node === "object" && "toJSON" in node ? (node as { toJSON(): unknown }).toJSON() : node);
@@ -64,7 +68,8 @@ export function wireWorkflow(text: string, jobs: readonly PlannedJob[], options:
       : !job ? "is not in the step plan"
       : typeof value.uses === "string" ? `calls the reusable workflow ${value.uses}, which DiffCI does not read`
       : isSecurityJob(id, value.name) || job.steps.some((step) => step.reason.startsWith("security action")) ? "security jobs always run"
-      : value.if !== undefined ? "has its own if: condition; wire it by hand so the two conditions combine as you intend"
+      : value.if !== undefined && (typeof value.if !== "string" || STATUS_FUNCTION.test(value.if))
+        ? "its own if: uses a status function (success, failure, always, cancelled); wire it by hand so the two conditions combine as you intend"
       : job.steps.find((step) => step.decision === "unrecognised") ? `step ${job.steps.find((step) => step.decision === "unrecognised")!.index}: ${job.steps.find((step) => step.decision === "unrecognised")!.reason}`
       : !job.steps.some((step) => WORK.has(step.decision)) ? "has no step DiffCI plans"
       : undefined;
@@ -85,17 +90,34 @@ export function wireWorkflow(text: string, jobs: readonly PlannedJob[], options:
   // Nothing to wire: hand back the file unchanged, with why each job always runs.
   if (wired.length === 0) return { text, wired, left: [...left].map(([job, reason]) => ({ job, reason })) };
 
+  // When every wired job has the same own condition (an overflow or event switch), the plan and report jobs
+  // take it too: they exist only for those jobs, and must not run (and spend minutes) when all of them are off.
+  const conditions = wired.map((id) => plain((jobsNode.get(id, true) as unknown as YAMLMap).get("if", true)));
+  const shared = typeof conditions[0] === "string" && conditions.every((condition) => condition === conditions[0])
+    ? unwrap(conditions[0]) : undefined;
+
   const outputs: Array<[string, string]> = [];
   for (const id of wired) {
     const job = planned.get(id)!;
     const node = jobsNode.get(id, true) as unknown as YAMLMap;
     const own = needsOf.get(id)!;
     const succeeded = own.map((need) => ` && needs.${need}.result == 'success'`).join("");
+    // An own condition without a status function runs only after success() (GitHub adds it), which the
+    // needs checks above restate, so ANDing it in keeps when the job runs.
+    const ifPair = node.items.find((pair) => plain(pair.key) === "if");
+    const original = plain(ifPair?.value) as string | undefined;
+    const kept = typeof original === "string" ? ` && (${unwrap(original)})` : "";
+    // The comment explaining the original condition moves with it.
+    // (When `if` is the job's first key, the parser keeps that comment on the job map instead.)
+    let comment = isScalar(ifPair?.key) ? ifPair.key.commentBefore : undefined;
+    if (!comment && ifPair && node.items[0] === ifPair && node.commentBefore) { comment = node.commentBefore; node.commentBefore = undefined; }
+    node.delete("if");
     // needs and if first, where a reader looks for why a job ran.
     node.delete("needs");
+    const ifKey = Object.assign(new Scalar("if"), comment ? { commentBefore: comment } : {});
     node.items.unshift(
       doc.createPair("needs", own.length ? doc.createNode([...own, DIFFCI_JOB], { flow: true }) : DIFFCI_JOB),
-      doc.createPair("if", `\${{ !cancelled() && needs.${DIFFCI_JOB}.outputs.${job.key} != 'false'${succeeded} }}`),
+      doc.createPair(ifKey, `\${{ !cancelled() && needs.${DIFFCI_JOB}.outputs.${job.key} != 'false'${succeeded}${kept} }}`),
     );
     outputs.push([job.key, `\${{ steps.plan.outputs.${job.key}_should_run }}`], [`${job.key}_decision`, `\${{ steps.plan.outputs.${job.key} }}`]);
 
@@ -134,8 +156,13 @@ export function wireWorkflow(text: string, jobs: readonly PlannedJob[], options:
   // A comment above the first job belongs to that job, not to the plan job put in front of it.
   const first = jobsNode.items[0]?.key;
   if (jobsNode.commentBefore && isScalar(first)) { first.commentBefore = jobsNode.commentBefore; jobsNode.commentBefore = undefined; }
+  const report = reportJob(doc, wired, options);
+  if (shared !== undefined) {
+    diffci.items.unshift(doc.createPair("if", `\${{ ${shared} }}`));
+    report.set("if", `\${{ always() && (${shared}) }}`);
+  }
   jobsNode.items.unshift(doc.createPair(DIFFCI_JOB, diffci));
-  jobsNode.items.push(doc.createPair(REPORT_JOB, reportJob(doc, wired, options)));
+  jobsNode.items.push(doc.createPair(REPORT_JOB, report));
   return {
     text: doc.toString({ lineWidth: 0, flowCollectionPadding: false }),
     wired,
