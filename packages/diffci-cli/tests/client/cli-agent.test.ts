@@ -20,7 +20,7 @@ describe("agent-facing CLI commands", () => {
   it("prints check and init as first-class commands", () => {
     const result = runCli(["help"], ROOT);
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /diffci init \[--repo <path>\] \[--workflow\] \[--verification-workflow\] \[--install\] \[--no-hook\] \[--no-mcp\] \[--no-skill\]\s+\[--no-agent-hooks\] \[--force\]/);
+    assert.match(result.stdout, /diffci init \[--repo <path>\] \[--workflow\] \[--verification-workflow\] \[--install\] \[--claude-plugin\] \[--no-hook\] \[--no-mcp\]\s+\[--no-skill\] \[--no-agent-hooks\] \[--force\]/);
     assert.match(result.stdout, /diffci agent-stop --agent claude\|codex\|cursor/);
     assert.match(result.stdout, /diffci mcp/);
     assert.match(result.stdout, /diffci verify \[--changed \| --staged \| --paths <file\.\.\.> \| --paths-from <file\|-> \| --base <sha> --head <sha>\]/);

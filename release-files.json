@@ -67,6 +67,7 @@
     "integrations/agent-plugin/.mcp.json",
     "integrations/agent-plugin/README.md",
     "integrations/agent-plugin/assets/diffci-mark.svg",
+    "integrations/agent-plugin/assets/verify-run.svg",
     "integrations/agent-plugin/mcp.json",
     "integrations/agent-plugin/plugin.json",
     "integrations/agent-plugin/skills/diffci-verify/SKILL.md",

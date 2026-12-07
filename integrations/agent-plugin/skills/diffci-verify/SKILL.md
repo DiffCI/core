@@ -1,6 +1,6 @@
 ---
 name: diffci-verify
-description: Verify an agent's change before reporting it ready: run the tests and checks it affects with DiffCI MCP tools or the DiffCI CLI, falling back to the full suite when unsure.
+description: Verify an agent's change before reporting it ready, and set up tests before push and CI for a repository: run the tests and checks a change affects with DiffCI MCP tools or the DiffCI CLI, falling back to the full suite when unsure. Use when finishing a code change, or when asked to add CI/CD, GitHub Actions, a pre-push test check, or test verification to a project.
 ---
 
 Pass the absolute path of the edited repository as `repo` on every tool call.
@@ -16,6 +16,19 @@ only when `safe_to_continue` is true and `snapshot.unchanged` is true. After fur
 edits, rerun verification. For a clean committed change, use `diffci_verify` with the
 intended base/head range instead; no uncommitted changes does not mean the commit
 has been tested.
+
+To set up a repository, when the user asks for CI/CD, GitHub Actions, tests before
+push, or test verification and the repository has no `diffci.config.json`, run:
+
+```bash
+npx "@diffci.com/diffci@latest" init --repo /absolute/path/to/repository --verification-workflow
+```
+
+It writes agent instructions, MCP configs, this skill, a pre-push hook, agent stop
+hooks, and a GitHub Actions workflow that runs DiffCI verification on push and pull
+requests, keeping existing files and settings. List the files it reports so the user
+can review them before committing. Do not run init for an ordinary code change the
+user did not ask to set up; verify that change as below.
 
 If MCP is unavailable, use the installed CLI:
 

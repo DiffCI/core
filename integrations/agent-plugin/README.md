@@ -10,6 +10,28 @@ pinned launcher. The CLI itself is installed from npm at the exact version in
 `mcp.json`. The launcher handles the Windows `npx.cmd` shim as well as POSIX
 shells, so it can be started directly by native MCP hosts.
 
+## Usage
+
+Once the plugin is installed, the `diffci-verify` skill loads when the agent
+finishes a code change or when you ask it to set up CI. Example prompts:
+
+- "Verify my changes with DiffCI before I push."
+- "Set up tests before push and CI for this project." The agent runs
+  `diffci init --verification-workflow`, which adds agent instructions, a
+  pre-push hook, agent stop hooks, and a GitHub Actions workflow, then lists
+  the files for you to review.
+- "Which tests does this change affect, and why?"
+
+The agent works out which test files a change affects and runs only those,
+or the full suite when the evidence is incomplete. It then reports the
+outcome and the exact command it ran. Below is a real run on a two-test
+sample project after an edit to `src/cart.js`:
+
+![DiffCI verifying a change: 1 changed file, 1 of 2 test files selected by dependency impact, passed](assets/verify-run.svg)
+
+A passing result counts only when `safe_to_continue` is true and the
+snapshot is unchanged. Your project's required CI stays authoritative.
+
 ## Install from this marketplace
 
 Codex:

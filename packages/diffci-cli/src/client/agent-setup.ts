@@ -97,7 +97,7 @@ export function writeMcpConfig(repoPath: string, relativePath: string, version: 
 /** Kept identical to integrations/agent-plugin/skills/diffci-verify/SKILL.md (tested). */
 export const DIFFCI_VERIFY_SKILL = `---
 name: diffci-verify
-description: Verify an agent's change before reporting it ready: run the tests and checks it affects with DiffCI MCP tools or the DiffCI CLI, falling back to the full suite when unsure.
+description: Verify an agent's change before reporting it ready, and set up tests before push and CI for a repository: run the tests and checks a change affects with DiffCI MCP tools or the DiffCI CLI, falling back to the full suite when unsure. Use when finishing a code change, or when asked to add CI/CD, GitHub Actions, a pre-push test check, or test verification to a project.
 ---
 
 Pass the absolute path of the edited repository as \`repo\` on every tool call.
@@ -113,6 +113,19 @@ only when \`safe_to_continue\` is true and \`snapshot.unchanged\` is true. After
 edits, rerun verification. For a clean committed change, use \`diffci_verify\` with the
 intended base/head range instead; no uncommitted changes does not mean the commit
 has been tested.
+
+To set up a repository, when the user asks for CI/CD, GitHub Actions, tests before
+push, or test verification and the repository has no \`diffci.config.json\`, run:
+
+\`\`\`bash
+npx "@diffci.com/diffci@latest" init --repo /absolute/path/to/repository --verification-workflow
+\`\`\`
+
+It writes agent instructions, MCP configs, this skill, a pre-push hook, agent stop
+hooks, and a GitHub Actions workflow that runs DiffCI verification on push and pull
+requests, keeping existing files and settings. List the files it reports so the user
+can review them before committing. Do not run init for an ordinary code change the
+user did not ask to set up; verify that change as below.
 
 If MCP is unavailable, use the installed CLI:
 
@@ -152,6 +165,52 @@ export const AGENT_HOOK_PATHS: Record<SetupHookAgent, string> = {
 };
 /** Seconds the agent waits for the hook; verify's own timeout stays below it (cli.ts, agent-stop). */
 export const AGENT_HOOK_TIMEOUT_SECONDS = 1200;
+
+/**
+ * The DiffCI Claude Code plugin, recorded in the project's `.claude/settings.json` by
+ * `init --claude-plugin` (2026-12-07): `extraKnownMarketplaces` names the DiffCI/core marketplace and
+ * `enabledPlugins` turns the plugin on. Every other key is kept, and a plugin someone set to `false`
+ * stays off.
+ *
+ * WHY opt-in. Claude Code registers the marketplace only after a teammate trusts the folder and never
+ * downloads the plugin from project settings: each collaborator still runs `claude plugin install
+ * diffci@diffci-marketplace --scope project`, and until then sees an "isn't installed here" error line.
+ * The plugin also adds nothing init has not already written (its MCP server is skipped as a duplicate
+ * of the same command in .mcp.json; its skill loads beside the project one as /diffci:diffci-verify).
+ */
+export const CLAUDE_MARKETPLACE = "diffci-marketplace";
+export const CLAUDE_PLUGIN_ID = `diffci@${CLAUDE_MARKETPLACE}`;
+
+export function writeClaudePluginSettings(repoPath: string): string {
+  const relativePath = AGENT_HOOK_PATHS.claude;
+  const absolutePath = join(repoPath, relativePath);
+  let config: Record<string, unknown> = {};
+  let existing: string | undefined;
+  if (existsSync(absolutePath)) {
+    existing = readFileSync(absolutePath, "utf8");
+    try {
+      const parsed = JSON.parse(existing) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("not an object");
+      config = parsed as Record<string, unknown>;
+    } catch {
+      return `kept ${relativePath} (not a JSON object; add the DiffCI plugin by hand)`;
+    }
+  }
+  const asObject = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  const marketplaces = asObject(config.extraKnownMarketplaces);
+  const enabled = asObject(config.enabledPlugins);
+  config = {
+    ...config,
+    extraKnownMarketplaces: { ...marketplaces, [CLAUDE_MARKETPLACE]: marketplaces[CLAUDE_MARKETPLACE] ?? { source: { source: "github", repo: "DiffCI/core" } } },
+    enabledPlugins: { ...enabled, [CLAUDE_PLUGIN_ID]: enabled[CLAUDE_PLUGIN_ID] === false ? false : true },
+  };
+  const next = `${JSON.stringify(config, null, 2)}\n`;
+  if (next === existing) return `kept ${relativePath} (DiffCI Claude Code plugin current)`;
+  mkdirSync(dirname(absolutePath), { recursive: true });
+  writeFileSync(absolutePath, next, "utf8");
+  return `${existing === undefined ? "wrote" : "updated"} ${relativePath} (DiffCI Claude Code plugin)`;
+}
 
 function isDiffciHook(command: unknown): boolean {
   return typeof command === "string" && /\bagent-stop\b/.test(command) && /diffci/.test(command);

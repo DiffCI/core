@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { writeAgentStopHook } from "../../src/client/agent-setup.js";
+import { writeAgentStopHook, writeClaudePluginSettings } from "../../src/client/agent-setup.js";
 import { decideStop } from "../../src/client/agent-stop.js";
 import type { VerificationReport } from "../../src/client/verify.js";
 
@@ -50,6 +50,36 @@ describe("agent stop decisions (2026-11-06)", () => {
     const decision = decideStop("claude", failed, 3, 3);
     assert.equal(JSON.parse(decision.stdout).decision, undefined);
     assert.match(JSON.parse(decision.stdout).systemMessage, /still fails after 3 attempt/);
+  });
+});
+
+describe("Claude Code plugin settings (init --claude-plugin)", () => {
+  it("adds the marketplace and plugin beside other settings, keeps a disabled plugin off, and is idempotent", () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-claude-plugin-"));
+    try {
+      const marketplace = { source: { source: "github", repo: "DiffCI/core" } };
+      assert.match(writeClaudePluginSettings(dir), /wrote \.claude\/settings\.json \(DiffCI Claude Code plugin\)/);
+      assert.deepEqual(JSON.parse(readFileSync(join(dir, ".claude/settings.json"), "utf8")), {
+        extraKnownMarketplaces: { "diffci-marketplace": marketplace },
+        enabledPlugins: { "diffci@diffci-marketplace": true },
+      });
+      assert.match(writeClaudePluginSettings(dir), /kept .*current/);
+
+      writeFileSync(join(dir, ".claude/settings.json"), JSON.stringify({
+        permissions: { allow: ["Bash(ls)"] },
+        enabledPlugins: { "other@team": true, "diffci@diffci-marketplace": false },
+      }));
+      assert.match(writeClaudePluginSettings(dir), /updated \.claude\/settings\.json/);
+      const settings = JSON.parse(readFileSync(join(dir, ".claude/settings.json"), "utf8"));
+      assert.deepEqual(settings.permissions, { allow: ["Bash(ls)"] });
+      assert.deepEqual(settings.enabledPlugins, { "other@team": true, "diffci@diffci-marketplace": false });
+      assert.deepEqual(settings.extraKnownMarketplaces, { "diffci-marketplace": marketplace });
+
+      writeFileSync(join(dir, ".claude/settings.json"), "[]");
+      assert.match(writeClaudePluginSettings(dir), /kept .*not a JSON object/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

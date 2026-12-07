@@ -48,7 +48,7 @@ import { resolveObservationAgent } from "./agent-identity.js";
 import { inferFullCommand, inferComparableSelectedCommand, inferWorkspaceComparison } from "./full-command.js";
 import { addDiffciPackageScripts, detectPackageManager, installDiffci, type SupportedPackageManager } from "./install.js";
 import { clearGitLocationEnvironment, hookCommand, installPrePushHook, isGitRepository, refreshPrePushHook } from "./hook.js";
-import { AGENT_HOOK_TIMEOUT_SECONDS, ignoredWrites, MCP_CONFIG_PATHS, SKILL_PATHS, writeAgentStopHook, writeMcpConfig, writeSkill } from "./agent-setup.js";
+import { AGENT_HOOK_TIMEOUT_SECONDS, ignoredWrites, MCP_CONFIG_PATHS, SKILL_PATHS, writeAgentStopHook, writeClaudePluginSettings, writeMcpConfig, writeSkill } from "./agent-setup.js";
 import { worktreeChangeSuspected, type ObservationReport, type WorkflowFinding } from "./report.js";
 import { submitObservation } from "./submit.js";
 import { configureGraphCache } from "./shared-graph-cache.js";
@@ -575,6 +575,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   else for (const path of SKILL_PATHS) writes.push(writeSkill(repoPath, force, path));
   if (flags["no-agent-hooks"] === true) skipped.push("skipped the agent stop hooks (--no-agent-hooks)");
   else for (const agent of HOOK_AGENTS) writes.push(writeAgentStopHook(repoPath, agent, hookCommand(manager, identity.version)));
+  if (flags["claude-plugin"] === true) writes.push(writeClaudePluginSettings(repoPath));
   if (flags["no-hook"] === true) skipped.push("skipped the pre-push hook (--no-hook)");
   else if (!isGitRepository(repoPath)) skipped.push("skipped the pre-push hook (not a Git repository; rerun init after git init)");
   else writes.push(installPrePushHook(repoPath, hookCommand(manager, identity.version), force));
@@ -1662,8 +1663,8 @@ Open-source engine: https://github.com/DiffCI/core
 Pilot a repository: https://diffci.com/#pilot
 
 Usage:
-  diffci init [--repo <path>] [--workflow] [--verification-workflow] [--install] [--no-hook] [--no-mcp] [--no-skill]
-              [--no-agent-hooks] [--force]
+  diffci init [--repo <path>] [--workflow] [--verification-workflow] [--install] [--claude-plugin] [--no-hook] [--no-mcp]
+              [--no-skill] [--no-agent-hooks] [--force]
   diffci watch [--repo <path>] [--checks] [--debounce-ms <ms>] [--no-log]
   diffci agent-stop --agent claude|codex|cursor|copilot   (run by the agent stop hooks init installs; reads the hook JSON on stdin)
   diffci mcp
@@ -1720,6 +1721,9 @@ finishing, at most DIFFCI_AGENT_HOOK_MAX times a session (default 3; DIFFCI_AGEN
 or Bun, installs this DiffCI version as an exact dev dependency, updates the manager's lockfile,
 and adds diffci:verify, diffci:check, and diffci:observe package scripts without replacing existing scripts.
 --verification-workflow adds a blocking GitHub check that uploads a commit-bound verification receipt.
+--claude-plugin also enables the DiffCI Claude Code plugin in .claude/settings.json (extraKnownMarketplaces and
+enabledPlugins) so teammates are offered it; each still installs it once with
+claude plugin install diffci@diffci-marketplace --scope project. A plugin set to false stays off.
 The pre-push hook runs diffci verify on the commits being pushed and blocks the push
 when verification fails (git push --no-verify skips it; DIFFCI_HOOK_STRICT=1 also blocks when it cannot verify).
 verify --changed, --staged and --paths replace an outdated DiffCI-written hook with this version's, same
