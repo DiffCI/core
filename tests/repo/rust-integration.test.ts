@@ -282,6 +282,17 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
     writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn gen() { std::process::Command::new("python3").arg("../core/src/make_table.py").status().unwrap(); }');
     graph = await buildDependencyGraph({ repoPath: root });
     assert.ok(graph.adapterBlockers?.includes(mixed));
+    // Rust that runs programs (a shell, a computed name) but names no script leaves the scripts confined
+    // (#415, Storytold); a script named by file name, stem, folder path or top-level folder stays global.
+    writeFileSync(join(root, "app/src/lib.rs"), 'pub fn open(cmd: &str) { std::process::Command::new("sh").arg("-c").arg(cmd).status().unwrap(); std::process::Command::new(cmd); }');
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    assert.deepEqual(graph.scopedAdapterBlockers?.find(item => item.reason === mixed)?.directories, ["core", "other", "tools"]);
+    for (const named of ['let _ = std::path::Path::new("x").join("tools");', 'let _ = "make_table";', 'let _ = "core/src";', 'let _ = "other\\u{2f}native/shim.c";']) {
+      writeFileSync(join(root, "app/src/lib.rs"), `pub fn open(cmd: &str) { std::process::Command::new(cmd); ${named} }`);
+      graph = await buildDependencyGraph({ repoPath: root });
+      assert.ok(graph.adapterBlockers?.includes(mixed), named);
+    }
     writeFileSync(join(root, "app/src/lib.rs"), "pub fn value() {}");
     // Python tests, JavaScript and files at the root stay repository-wide.
     for (const extra of ["core/tests/test_table.py", "other/web/index.js", "setup.c"]) {

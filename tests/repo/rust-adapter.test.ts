@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { hydrateDependencyGraph } from "../../src/repo/graph.js";
 import type { DependencyGraph } from "../../src/repo/types.js";
-import { analyzeRustMetadata, cargoConfigChangesBuild, cfgMatches, compilerEnvironmentApplies, parseCargoMetadata, rustAdapter, type CargoPackage, type RustHost } from "../../src/repo/adapters/rust.js";
+import { analyzeRustMetadata, cargoConfigChangesBuild, cfgMatches, compilerEnvironmentApplies, parseCargoMetadata, rustAdapter, rustNamedFiles, type CargoPackage, type RustHost } from "../../src/repo/adapters/rust.js";
 
 function fixture(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "diffci-rust-"));
@@ -1013,4 +1013,18 @@ test("a required-feature target keeps its package whole, so the selected command
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
   }
+});
+
+test("rustNamedFiles keeps the Python and C files a Rust string names, by file name, stem, folder path or top-level folder (#415)", () => {
+  const files = ["scripts/gen_icons.py", "packaging/win/sign.py", "tools/a/b/fmt.c", "native/x.h", "build.py", "src/io.py", "crates/app/src/lib.rs"];
+  assert.deepEqual(rustNamedFiles(files, []), []);
+  assert.deepEqual(rustNamedFiles(files, ["gen_icons.py"]), ["scripts/gen_icons.py"]);
+  assert.deepEqual(rustNamedFiles(files, ["run gen_icons now"]), []);
+  assert.deepEqual(rustNamedFiles(files, ["gen_icons"]), ["scripts/gen_icons.py"]);
+  assert.deepEqual(rustNamedFiles(files, ["io"]), [], "stems under three characters match nothing");
+  assert.deepEqual(rustNamedFiles(files, ["../packaging"]), ["packaging/win/sign.py"]);
+  assert.deepEqual(rustNamedFiles(files, ["C:\\repo\\tools\\a\\b"]), ["tools/a/b/fmt.c"]);
+  assert.deepEqual(rustNamedFiles(files, ["build"]), ["build.py"]);
+  assert.deepEqual(rustNamedFiles(files, ["native", "src"]), ["native/x.h", "src/io.py"]);
+  assert.deepEqual(rustNamedFiles(files, ["crates/app"]), []);
 });

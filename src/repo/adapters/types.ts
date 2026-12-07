@@ -31,6 +31,9 @@ export interface AdapterContribution {
   /** Whether any workspace Rust source starts an external program other than Cargo, rustc or the
    * package's own binaries. Such a program could read any file, so nothing can be confined to a crate. */
   rustRunsPrograms?: boolean;
+  /** Python and C files some workspace Rust string names (file name, stem, folder path or top-level
+   * folder). When Rust runs programs, only these stay global; the rest are confined to their folder (#415). */
+  rustNamedFiles?: string[];
   /** Cargo's default workspace members cover every member (so `--workspace`/`--all` is equivalent to
    * plain `cargo test`). Missing evidence is deliberately false. */
   rustAllMembersTested?: boolean;

@@ -2083,9 +2083,12 @@ function confinedConfigScope(repoPath: string, configRel: string, config: unknow
 function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (file: string) => string {
   const rust = contributions.length === 1 && contributions[0]!.id === "rust" ? contributions[0]! : undefined;
   const crates = rust?.rustCrateDirectories;
-  if (!rust || !crates || rust.rustRunsPrograms !== false) return () => "";
+  // Rust that runs programs could run any script it names, so a named file stays global; an unnamed one
+  // is confined like the rest (#415). Without the list (an older contribution), every file stays global.
+  if (!rust || !crates || (rust.rustRunsPrograms !== false && !rust.rustNamedFiles)) return () => "";
+  const named = new Set(rust.rustRunsPrograms === false ? [] : rust.rustNamedFiles);
   return (file: string) => {
-    if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file)) return "";
+    if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file) || named.has(file)) return "";
     const name = file.slice(file.lastIndexOf("/") + 1);
     if (/^(?:test_.*|.*_test|conftest)\.py$/.test(name)) return "";
     const crate = crates.filter(directory => directory === "" || file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0];
