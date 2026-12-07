@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { hydrateDependencyGraph } from "../../src/repo/graph.js";
 import type { DependencyGraph } from "../../src/repo/types.js";
-import { analyzeRustMetadata, cargoConfigChangesBuild, cfgMatches, compilerEnvironmentApplies, parseCargoMetadata, rustAdapter, rustNamedFiles, type CargoPackage, type RustHost } from "../../src/repo/adapters/rust.js";
+import { analyzeRustMetadata, cargoConfigChangesBuild, cfgMatches, compilerEnvironmentApplies, parseCargoMetadata, rustAdapter, type CargoPackage, type RustHost } from "../../src/repo/adapters/rust.js";
 
 function fixture(files: Record<string, string>): string {
   const root = mkdtempSync(join(tmpdir(), "diffci-rust-"));
@@ -531,10 +531,10 @@ test("local path packages inside the repository are unmodelled boundaries; depen
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("local path packages inside the repository record their readers and program runs, reached or not", () => {
+test("local path packages inside the repository record their readers, reached or not", () => {
   // a -> vendor/bridge -> b, and vendor/loose is reached by no member. Before 2026-11-18 a bridge was
   // only scanned to decide whether it was opaque, so a docs change could select nothing even though
-  // a's tests call bridge code that reads the docs, and a bridge running `sh` kept crate scoping on.
+  // a's tests call bridge code that reads the docs.
   const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers = ["a", "b"]\nexclude = ["vendor"]\n',
     "vendor/bridge/Cargo.toml": manifest("bridge"), "vendor/bridge/src/lib.rs": "pub fn bridge() -> u8 { b::value() }",
     "vendor/bridge/build.rs": "fn main() {}",
@@ -557,17 +557,14 @@ test("local path packages inside the repository record their readers and program
     };
     const plain = analyze("pub fn bridge() -> u8 { b::value() }");
     assert.deepEqual(plain.rustDocumentationReaders ?? [], []);
-    assert.equal(plain.rustRunsPrograms, false);
     const docs = analyze('pub fn guide() -> String { std::fs::read_to_string("docs/guide.md").unwrap() }');
     assert.ok(docs.rustDocumentationReaders?.includes("vendor/bridge/src/lib.rs"), JSON.stringify(docs.rustDocumentationReaders));
     const build = analyze("pub fn bridge() {}", "pub fn loose() {}", [target(root, "vendor/bridge/build.rs", "build-script-build", "custom-build", false)]);
     assert.ok(build.rustDocumentationReaders?.includes("vendor/bridge/build.rs"), JSON.stringify(build.rustDocumentationReaders));
-    assert.equal(analyze('pub fn run() { std::process::Command::new("sh").arg("x.sh"); }').rustRunsPrograms, true);
     // The same holds for a local package no member reaches: a member could still reach it later
     // through a path no metadata shows, and the cost is only a full run for docs changes.
     const looseDocs = analyze("pub fn bridge() {}", 'pub fn guide() -> String { std::fs::read_to_string("docs/guide.md").unwrap() }');
     assert.ok(looseDocs.rustDocumentationReaders?.includes("vendor/loose/src/lib.rs"));
-    assert.equal(analyze("pub fn bridge() {}", 'pub fn run() { std::process::Command::new("python3"); }').rustRunsPrograms, true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1013,24 +1010,4 @@ test("a required-feature target keeps its package whole, so the selected command
       }
     } finally { rmSync(root, { recursive: true, force: true }); }
   }
-});
-
-test("rustNamedFiles keeps the Python and C files a Rust string names, by file name, stem, or a path ending at a folder holding it (#415)", () => {
-  const files = ["scripts/gen_icons.py", "packaging/win/sign.py", "tools/a/b/fmt.c", "native/x.h", "build.py", "src/io.py", "crates/app/src/lib.rs"];
-  assert.deepEqual(rustNamedFiles(files, []), []);
-  assert.deepEqual(rustNamedFiles(files, ["gen_icons.py"]), ["scripts/gen_icons.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["regen_icons.py"]), []);
-  assert.deepEqual(rustNamedFiles(files, ["scripts and packaging are not supported", "the build failed"]), [], "prose words name no folder");
-  assert.deepEqual(rustNamedFiles(files, ["see scripts/gen_icons.py."]), ["scripts/gen_icons.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["python3 scripts/gen_icons.py --check"]), ["scripts/gen_icons.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["gen_icons"]), ["scripts/gen_icons.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["io"]), [], "stems under three characters match nothing");
-  assert.deepEqual(rustNamedFiles(files, ["../packaging"]), ["packaging/win/sign.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["C:\\repo\\tools\\a\\b"]), ["tools/a/b/fmt.c"]);
-  assert.deepEqual(rustNamedFiles(files, ["build"]), ["build.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["native", "src"]), ["native/x.h", "src/io.py"]);
-  assert.deepEqual(rustNamedFiles(files, ["crates/app"]), []);
-  // A path that only passes through a folder to another file names that file, not the folder (Storytold).
-  assert.deepEqual(rustNamedFiles(files, ["../../../packaging/linux/app.desktop", "packaging/web/package.sh builds it"]), []);
-  assert.deepEqual(rustNamedFiles(files, ["run `packaging/win` first", "tools/a/"]), ["packaging/win/sign.py", "tools/a/b/fmt.c"]);
 });

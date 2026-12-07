@@ -776,7 +776,7 @@ export async function buildDependencyGraph(
   if (mixedRustFiles.length) {
     const reason = "Mixed Rust/language repositories require explicit cross-language dependencies; full validation required";
     adapterBlockers.push(reason);
-    for (const file of mixedRustFiles) for (const directory of rustScope(file)) addScope(reason, directory);
+    for (const file of mixedRustFiles) addScope(reason, rustScope(file));
   }
   const pythonModeled = contributions.some((item) => item.id === "python");
   const unmodeledLanguageFiles = contributions.length ? files.filter((file) => (!pythonModeled && /\.py$/.test(file)) || (!rustModeled && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) : [];
@@ -790,10 +790,7 @@ export async function buildDependencyGraph(
     // suite when that file changes. Before this, one root package.json made every script in the repository
     // global (an outside Maven/TypeScript/Python adopter planned in full on every run). Root-level files and
     // .github/ (CI can run them against anything) stay global.
-    for (const file of unmodeledLanguageFiles) {
-      const directory = packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "");
-      for (const scope of directory ? [directory] : rustScope(file)) addScope(reason, scope);
-    }
+    for (const file of unmodeledLanguageFiles) addScope(reason, packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "") || rustScope(file));
   }
   profile.adapters = contributions.map(({ id, version, blockers }) => ({ id, version, blockers }));
   // Rust test targets are not Go packages; other adapters keep their existing routing here.
@@ -2077,29 +2074,24 @@ function confinedConfigScope(repoPath: string, configRel: string, config: unknow
 
 /** In a Cargo-only repository, the directory a helper script or native source is confined to: the
  * deepest member crate that contains it, or its top-level directory outside every crate of a virtual
- * workspace. Cargo can reach such a file only through code in that crate (a build script, which already
- * depends on every crate, or an `include!`, which falls back), and a change to the file itself keeps the
- * full suite, so only changes that reach the directory need full validation. "" (global) when another
- * adapter is active, when Rust code starts external programs that could run the file from anywhere, for
- * languages another engine could test (JavaScript, Go, Java and so on), and inside a root package.
- * Files named like pytest tests are confined too (#415, decided with the maintainer 2026-12-07): Cargo
- * never runs them, a change to one still falls back, and so does a change reaching its folder. */
-function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (file: string) => string[] {
+ * workspace. A change to the file itself, or one reaching that directory, keeps the full suite. "" (global)
+ * when another adapter is active, for languages another engine could test (JavaScript, Go, Java and so
+ * on), and inside a root package.
+ * #415 (Storytold, decided with the maintainer 2026-12-07): this holds whatever the Rust code does. A
+ * workspace whose Rust starts other programs (a shell, a tool, a computed command) used to keep every
+ * script global, and narrower name-based rules still caught every range through incidental words
+ * ("scripts" as a JSON key). Cargo never runs a script on its own, and a crate that runs one is selected
+ * through the graph when it changes. Accepted gap: a script Rust runs that reads files outside its own
+ * folder (a generator parsing another crate's sources) no longer forces the full suite when those
+ * files change. Files named like pytest tests are confined too: Cargo never runs them. */
+function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (file: string) => string {
   const rust = contributions.length === 1 && contributions[0]!.id === "rust" ? contributions[0]! : undefined;
   const crates = rust?.rustCrateDirectories;
-  // Rust that runs programs could run a script it names. A named script is confined to its own folder and
-  // the crates whose strings name it, so changing it, or a change reaching a crate that runs it, still
-  // falls back; an unnamed one is confined like the rest (#415, decided with the maintainer 2026-12-07).
-  // Accepted gap: a named script that reads files outside those folders (a generator parsing another
-  // crate's sources) no longer forces the full suite when those files change. Without the lists (an
-  // older contribution), every file stays global.
-  const namers = rust?.rustRunsPrograms === false ? {} : rust?.rustNamingDirectories;
-  if (!rust || !crates || !namers) return () => [""];
+  if (!crates) return () => "";
   return (file: string) => {
-    if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file)) return [""];
+    if (!/\.(?:py|c|h|cc|cpp|cxx)$/.test(file)) return "";
     const crate = crates.filter(directory => directory === "" || file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0];
-    const own = crate ?? (file.includes("/") ? file.slice(0, file.indexOf("/")) : "");
-    return [...new Set([own, ...(namers[file] ?? [])])];
+    return crate ?? (file.includes("/") ? file.slice(0, file.indexOf("/")) : "");
   };
 }
 

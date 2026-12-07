@@ -274,33 +274,20 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
     for (const path of ["core/src/lib.rs", "app/src/lib.rs", "other/src/lib.rs", "core/src/make_table.py", "other/native/shim.c", "tools/release.py"]) {
       assert.equal(new ImpactAnalyzer().analyze(delta(path), graph, graph.profile).fallbackRequired, true, path);
     }
-    // Rust code that starts another program could run the script from anywhere; the package's own
-    // binaries and Cargo do not count.
-    writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn cli() { std::process::Command::new(env!("CARGO_BIN_EXE_app")).status().unwrap(); }');
-    graph = await buildDependencyGraph({ repoPath: root });
-    assert.deepEqual(graph.adapterBlockers, []);
-    // Rust that runs programs confines a script it names to the script's folder and the naming crate
-    // (#415, Storytold): changing the script, or anything that reaches app, keeps the full suite.
-    writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn gen() { std::process::Command::new("python3").arg("../core/src/make_table.py").status().unwrap(); }');
-    graph = await buildDependencyGraph({ repoPath: root });
-    assert.deepEqual(graph.adapterBlockers, []);
-    assert.deepEqual(graph.scopedAdapterBlockers?.find(item => item.reason === mixed)?.directories, ["app", "core", "other", "tools"]);
-    // A script is named by file name, stem, or a path ending at its folder; a shell or a computed
-    // command name with no script named adds nothing.
-    writeFileSync(join(root, "app/src/lib.rs"), 'pub fn open(cmd: &str) { std::process::Command::new("sh").arg("-c").arg(cmd).status().unwrap(); std::process::Command::new(cmd); }');
-    graph = await buildDependencyGraph({ repoPath: root });
-    assert.deepEqual(graph.adapterBlockers, []);
-    assert.deepEqual(graph.scopedAdapterBlockers?.find(item => item.reason === mixed)?.directories, ["core", "other", "tools"]);
-    writeFileSync(join(root, "app/src/lib.rs"), "pub fn value() {}");
-    for (const named of ['let _ = std::path::Path::new("x").join("tools");', 'let _ = "make_table";', 'let _ = "core/src";', 'let _ = "other\\u{2f}native/shim.c";']) {
-      writeFileSync(join(root, "solo/src/lib.rs"), `pub fn open(cmd: &str) { std::process::Command::new(cmd); ${named} }`);
+    // Rust that runs programs, even one naming a script, leaves every script confined to its folder (#415,
+    // Storytold): changing the script keeps the full suite, and the crate running it is selected through
+    // the graph when it changes.
+    for (const runner of ['#[test] fn gen() { std::process::Command::new("python3").arg("../tools/release.py").status().unwrap(); }',
+      'pub fn open(cmd: &str) { std::process::Command::new("sh").arg("-c").arg(cmd).status().unwrap(); std::process::Command::new(cmd); }']) {
+      writeFileSync(join(root, "solo/src/lib.rs"), runner);
       graph = await buildDependencyGraph({ repoPath: root });
-      assert.deepEqual(graph.adapterBlockers, [], named);
-      assert.ok(graph.scopedAdapterBlockers?.find(item => item.reason === mixed)?.directories.includes("solo"), named);
-      assert.equal(new ImpactAnalyzer().analyze(delta("solo/src/lib.rs"), graph, graph.profile).fallbackRequired, true, named);
+      assert.deepEqual(graph.adapterBlockers, [], runner);
+      assert.deepEqual(graph.scopedAdapterBlockers?.find(item => item.reason === mixed)?.directories, ["core", "other", "tools"], runner);
+      const solo = new ImpactAnalyzer().analyze(delta("solo/src/lib.rs"), graph, graph.profile);
+      assert.equal(solo.fallbackRequired, false, runner);
+      assert.ok(new ImpactAnalyzer().analyze(delta("tools/release.py"), graph, graph.profile).fallbackRequired, runner);
     }
     writeFileSync(join(root, "solo/src/lib.rs"), "pub fn value() {}");
-    writeFileSync(join(root, "app/src/lib.rs"), "pub fn value() {}");
     // A file named like a pytest test is confined like any script (#415, Storytold).
     mkdirSync(join(root, "core/tests"), { recursive: true });
     writeFileSync(join(root, "core/tests/test_table.py"), "");

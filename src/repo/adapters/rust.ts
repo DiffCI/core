@@ -199,8 +199,8 @@ function completeRustInventory(root: string, files: ReadonlySet<string>, trees: 
 
 /** A small lexer, not a Rust parser: ignore comments/strings, but never guess
  * a computed include. Nested comments and raw strings must not hide an input. */
-function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; runsPrograms: boolean; names: string[] } | undefined {
-  const tokens: Array<{ value: string; literal?: string; raw?: string }> = [];
+function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean } | undefined {
+  const tokens: Array<{ value: string; literal?: string }> = [];
   for (let i = 0; i < source.length;) {
     if (/\s/.test(source[i]!)) { i++; continue; }
     if (source.startsWith("//", i)) { const end = source.indexOf("\n", i); i = end < 0 ? source.length : end + 1; continue; }
@@ -229,8 +229,7 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
       i++;
       let literal: string | undefined;
       try { literal = JSON.parse(source.slice(start, i)) as string; } catch { /* non-JSON Rust escapes stay unknown */ }
-      // The raw text still names files for the name check (#415), even when its escapes are not JSON.
-      tokens.push({ value: "string", literal, raw: literal === undefined ? source.slice(start + 1, i - 1) : undefined }); continue;
+      tokens.push({ value: "string", literal }); continue;
     }
     const character = /^'(?:\\.|[^'\\\n])'/.exec(source.slice(i));
     if (character) { i += character[0].length; continue; }
@@ -248,7 +247,6 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
   const blocks: Array<string | null> = [];
   const paths: string[] = [];
   let compiles = false;
-  let runsPrograms = false;
   const includeArguments = new Set<number>();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.value === "mod" && tokens[i + 1]?.value === "target" && tokens[i + 2]?.value === ";") return undefined;
@@ -304,13 +302,6 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     }
     if (tokens[i]!.value === "Command" && tokens[i + 1]?.value === ":" && tokens[i + 2]?.value === ":" && tokens[i + 3]?.value === "new"
       && tokens[i + 4]?.value === "(" && /^(?:cargo|rustc|rustdoc)(?:\.exe)?$|^cargo-/.test(tokens[i + 5]?.literal ?? "")) compiles = true;
-    // Any other program (a script, a shell, a tool) could read files no Rust edge shows. Running the
-    // package's own binary (`env!("CARGO_BIN_EXE_name")`) is Rust code Cargo already models. This is a
-    // token heuristic: clap's `Command::new("app")` counts too, which only fails closed.
-    if (tokens[i]!.value === "Command" && tokens[i + 1]?.value === ":" && tokens[i + 2]?.value === ":" && tokens[i + 3]?.value === "new"
-      && tokens[i + 4]?.value === "(" && !/^(?:cargo|rustc|rustdoc)(?:\.exe)?$|^cargo-/.test(tokens[i + 5]?.literal ?? "")
-      && !(tokens[i + 5]?.value === "env" && tokens[i + 6]?.value === "!" && tokens[i + 7]?.value === "(" && /^CARGO_BIN_EXE_/.test(tokens[i + 8]?.literal ?? ""))) runsPrograms = true;
-    if (["duct", "xshell", "subprocess"].includes(tokens[i]!.value) || (tokens[i]!.value === "cmd" && tokens[i + 1]?.value === "!")) runsPrograms = true;
     // `env!("CARGO")`, `env::var("RUSTC")` and similar name the toolchain a test is about to run.
     if (["CARGO", "RUSTC", "RUSTDOC", "RUSTC_WRAPPER"].includes(tokens[i]!.literal ?? "")) compiles = true;
     if (!["include", "include_str", "include_bytes"].includes(tokens[i]!.value) || tokens[i + 1]?.value !== "!") continue;
@@ -347,39 +338,8 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     if (/(?:^|\.)mdx?$|(?:^|[\\/])(?:docs?|documentation)(?:[\\/]|$)/i.test(token.literal)) documentation = true;
   });
   const navigates = navigatesUpward(tokens);
-  // Every string the file holds, for deciding which non-Rust files Rust code names (#415).
-  const names = tokens.flatMap(token => token.literal ?? token.raw ?? []).filter(text => text.length <= 4096);
   // Code that climbs out of its crate can walk to README or docs without naming them.
-  return { inputs, paths, compiles, navigates, documentation: documentation || navigates, runsPrograms, names };
-}
-
-/** Python and C files that some Rust string names: by file name or stem, or by a folder holding it
- * when a path in the string ends at that folder (`"packaging/macos"`, `.join("scripts")`). Rust that runs
- * programs can run a named script, so a named file stays global; an unnamed one is confined to its
- * folder (#415, decided with the maintainer 2026-12-07). Accepted gap: Rust that builds a script's
- * path entirely at run time (from environment or arguments) no longer forces a full run when the
- * script changes. */
-export function rustNamedFiles(files: readonly string[], texts: readonly string[]): string[] {
-  const candidates = files.filter(file => /\.(?:py|c|h|cc|cpp|cxx)$/.test(file));
-  if (!candidates.length) return [];
-  // A one-word string is a candidate path; in a longer string (a command line, a message) only the
-  // path-like words are ("python3 scripts/gen.py" names scripts/gen.py, "scripts are not supported"
-  // names nothing). A folder is named only when a token ends at it ("packaging", "../packaging/",
-  // "/repo/tools/gen"), not when a token passes through it to some other file
-  // ("../packaging/linux/app.desktop" names no folder).
-  const tokens = new Set(texts.flatMap(text => {
-    const words = text.replace(/\\/g, "/").split(/[\s"'`]+/).filter(Boolean);
-    return words.length === 1 ? words : words.filter(word => !word.startsWith("-") && /[/._-]/.test(word));
-  }).map(token => token.replace(/^(?:\.{1,2}\/)+/, "").replace(/[/.,;:)]+$/, "")).filter(Boolean));
-  const segments = new Set([...tokens].flatMap(token => token.split("/")).filter(Boolean));
-  const folderNamed = (folder: string) => [...tokens].some(token => token === folder || token.endsWith(`/${folder}`));
-  return candidates.filter(file => {
-    const base = file.slice(file.lastIndexOf("/") + 1);
-    const stem = base.replace(/\.[^.]+$/, "");
-    if (segments.has(base) || (stem.length >= 3 && segments.has(stem))) return true;
-    for (let end = file.indexOf("/"); end !== -1; end = file.indexOf("/", end + 1)) if (folderNamed(file.slice(0, end))) return true;
-    return false;
-  }).sort();
+  return { inputs, paths, compiles, navigates, documentation: documentation || navigates };
 }
 
 /** Code that climbs out of its crate directory in code (`.parent()`, `.ancestors()`, `PathBuf::pop`,
@@ -475,7 +435,7 @@ function rustSourceInputs(source: string): ReturnType<typeof rustInputs> {
   const docs = code && rustInputs(doctestCode(source));
   if (!code || !docs) return undefined;
   // Doctest inputs are marked: rustdoc compiles them from a generated file, so only crate-local ones are modelled.
-  const merged: Record<string, unknown> = { ...code, inputs: [...code.inputs, ...docs.inputs.map(input => ({ ...input, doctest: true }))], paths: [...code.paths, ...docs.paths], names: [...code.names, ...docs.names] };
+  const merged: Record<string, unknown> = { ...code, inputs: [...code.inputs, ...docs.inputs.map(input => ({ ...input, doctest: true }))], paths: [...code.paths, ...docs.paths] };
   // Each flag is set when either scan sets it. Combining them by key keeps that true for a flag
   // rustInputs gains later (such as one #250 adds), instead of silently dropping the doctests' value.
   for (const [key, value] of Object.entries(docs)) if (typeof value === "boolean") merged[key] = merged[key] === true || value;
@@ -491,13 +451,6 @@ function pathLike(value: string): boolean {
 
 export function analyzeRustMetadata(context: AdapterContext, output: string, resolveFeatures?: CargoFeatureResolver, host?: RustHost): AdapterContribution {
   const result = contribution(rustAdapter);
-  // Strings in every scanned Rust file, members and local bridges alike, by crate directory (#415).
-  const nameTexts = new Map<string, string[]>();
-  const addNames = (directory: string, names: readonly string[]) => {
-    const list = nameTexts.get(directory) ?? [];
-    for (const name of names) list.push(name);
-    nameTexts.set(directory, list);
-  };
   if (context.files.some(file => /(?:^|\/)\.cargo\/config(?:\.toml)?$/.test(file) && changesBuild(resolve(context.repoPath, file), host))) {
     result.blockers.push("Custom Cargo configuration requires full validation");
   }
@@ -668,12 +621,9 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         if (!scanned) {
           isOpaque = true;
           (result.rustDocumentationReaders ??= []).push(file);
-          result.rustRunsPrograms = true;
           continue;
         }
-        addNames(directory, scanned.names);
         if (scanned.documentation) (result.rustDocumentationReaders ??= []).push(file);
-        if (scanned.runsPrograms) result.rustRunsPrograms = true;
         // `#[path]` is relative to the file's directory, and inside inline modules to their names as
         // well, which is only resolvable from a crate root or mod.rs (as for members, below).
         const modRs = bridgeRoots.has(file) || /(?:^|\/)mod\.rs$/.test(file);
@@ -749,7 +699,6 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       const sourceOwner = owner(source);
       if (!sourceOwner) continue;
       const scanned = rustSourceInputs(readFileSync(resolve(root, source), "utf8"));
-      if (scanned) addNames(sourceOwner.directory, scanned.names);
       if (scanned === undefined) {
         result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
         continue;
@@ -759,7 +708,6 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       // file). Code that climbs out of its crate in code can reach any crate, like code that compiles.
       // Model these as dependencies of this crate instead of blocking the repository.
       if (scanned.documentation) (result.rustDocumentationReaders ??= []).push(source);
-      if (scanned.runsPrograms) result.rustRunsPrograms = true;
       const reached = new Set<string>();
       if (scanned.compiles || scanned.navigates) for (const other of packages) reached.add(other.manifest);
       for (const literal of scanned.paths) {
@@ -833,12 +781,6 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     if (pathModuleTrees.length && !completeRustInventory(root, known, pathModuleTrees)) result.blockers.push("Incomplete Rust source inventory or symlinked inputs require full validation");
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
-    result.rustRunsPrograms ??= false;
-    result.rustNamedFiles = rustNamedFiles(context.files, [...nameTexts.values()].flat());
-    // The crates whose own strings name each file: a named script is confined to its folder and these.
-    result.rustNamingDirectories = {};
-    for (const [directory, texts] of nameTexts) for (const file of rustNamedFiles(result.rustNamedFiles, texts)) (result.rustNamingDirectories[file] ??= []).push(directory);
-    for (const directories of Object.values(result.rustNamingDirectories)) directories.sort();
     // Selective commands must give every package the features the full invocation gives it. Cargo
     // resolves each tested crate alone and with its dependents (what a change to it selects); the
     // planner checks each selected set against those units.
