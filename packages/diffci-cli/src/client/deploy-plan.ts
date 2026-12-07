@@ -221,9 +221,86 @@ export interface ClosureInput {
   /** Files the entry reaches through static imports in the dependency graph; undefined when it is not a graph node. */
   dependenciesOf: (file: string) => string[] | undefined;
   unresolved: ReadonlyArray<{ importer: string; specifier: string; computed?: boolean }>;
+  /** What an entry outside the dependency graph imports (walkEntryImports); undefined when it was not walked. */
+  entryImports?: (entry: string) => EntryImports | undefined;
 }
 
 const resolveFrom = (directory: string, path: string): string => posix.normalize(posix.join(directory, path.replace(/^\.\//, "")));
+
+/** The entry a Wrangler config's build starts from, or undefined when it names none. */
+export function wranglerEntry(config: string, build: WranglerBuild): string | undefined {
+  if (build.unmodelled || !build.main) return undefined;
+  return resolveFrom(posix.dirname(config) === "." ? "" : posix.dirname(config), build.main);
+}
+
+export type EntryImports = { files: string[] } | { unmodelled: string };
+
+/** One import of a file, as Core's import extraction reports it. */
+export interface EntryImportRef { specifier: string; computed?: boolean }
+
+export interface EntryWalkInput {
+  /** Tracked files at the head. */
+  files: readonly string[];
+  read: (path: string) => string | undefined;
+  /** A graph node's transitive dependencies; undefined for a file the graph does not hold. */
+  dependenciesOf: (file: string) => string[] | undefined;
+  importsOf: (file: string, text: string) => Promise<readonly EntryImportRef[]>;
+  /** Names of the repository's own packages (every tracked package.json): importing one is local code. */
+  localPackages: ReadonlySet<string>;
+}
+
+const WALKED_SOURCE = /\.[cm]?[jt]sx?$/;
+const RESOLVE_SUFFIXES = [".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts", ".jsx", ".json"];
+
+function resolveImport(importer: string, specifier: string, tracked: ReadonlySet<string>): string | undefined {
+  const path = posix.normalize(posix.join(posix.dirname(importer), specifier));
+  const typescript = /\.([cm]?)js$/.test(path) ? [path.replace(/\.([cm]?)js$/, ".$1ts"), path.replace(/\.js$/, ".tsx")] : [];
+  for (const candidate of [path, ...typescript, ...RESOLVE_SUFFIXES.map((suffix) => path + suffix), ...RESOLVE_SUFFIXES.map((suffix) => `${path}/index${suffix}`)]) {
+    if (tracked.has(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Everything a Worker entry the dependency graph does not hold reaches through its imports. Nothing imports a
+ * Worker entry, so a tsconfig that includes only TypeScript leaves a `.js` entry, and the files only it imports,
+ * outside the graph (DentalPresence: every Worker, 2026-12-07). The walk follows the entry's own imports until
+ * each lands on a graph node, whose closure the graph already knows. An installed package or a runtime module
+ * (`node:`, `cloudflare:`) adds nothing (the closure holds the manifests and lockfiles that decide it). A computed
+ * or unresolved import, an absolute or aliased path, or an import of one of the repository's own packages is
+ * unmodelled: the Worker deploys. Test selection is unaffected; this is only deploy-plan's view of the entry.
+ */
+export async function walkEntryImports(entry: string, input: EntryWalkInput): Promise<EntryImports> {
+  const tracked = new Set(input.files);
+  const reached = new Set<string>();
+  const seen = new Set<string>([entry]);
+  const pending = [entry];
+  while (pending.length) {
+    const file = pending.shift()!;
+    const text = input.read(file);
+    if (text === undefined) return { unmodelled: `${file} could not be read` };
+    for (const ref of await input.importsOf(file, text)) {
+      const specifier = ref.specifier;
+      if (ref.computed) return { unmodelled: `computed import in ${file}` };
+      if (/^(?:node|cloudflare|bun):/.test(specifier)) continue;
+      if (specifier.startsWith("/") || /^[@~#]\/|^#/.test(specifier)) return { unmodelled: `unresolved import ${specifier} in ${file}` };
+      if (!specifier.startsWith(".")) {
+        const name = specifier.startsWith("@") ? specifier.split("/").slice(0, 2).join("/") : specifier.split("/")[0]!;
+        if (input.localPackages.has(name)) return { unmodelled: `${file} imports the repository's own package ${name}` };
+        continue;
+      }
+      const target = resolveImport(file, specifier, tracked);
+      if (!target) return { unmodelled: `unresolved import ${specifier} in ${file}` };
+      if (seen.has(target)) continue;
+      seen.add(target);
+      reached.add(target);
+      const known = input.dependenciesOf(target);
+      if (known) for (const dependency of known) reached.add(dependency);
+      else if (WALKED_SOURCE.test(target)) pending.push(target);
+    }
+  }
+  return { files: [...reached].sort() };
+}
 
 /** Everything a Wrangler target's build reads, or why DiffCI cannot tell. Anything unclear is unmodelled. */
 export function wranglerClosure(input: ClosureInput): Closure {
@@ -237,8 +314,13 @@ export function wranglerClosure(input: ClosureInput): Closure {
   if (build.main) {
     const entry = resolveFrom(directory, build.main);
     if (!tracked.has(entry)) return { files: [], unmodelled: `entry ${entry} is not a tracked file (it may be build output)` };
-    const reached = input.dependenciesOf(entry);
-    if (!reached) return { files: [], unmodelled: `entry ${entry} is outside the dependency graph` };
+    let reached = input.dependenciesOf(entry);
+    if (!reached) {
+      const walked = input.entryImports?.(entry);
+      if (!walked) return { files: [], unmodelled: `entry ${entry} is outside the dependency graph` };
+      if ("unmodelled" in walked) return { files: [], unmodelled: `entry ${entry} is outside the dependency graph and ${walked.unmodelled}` };
+      reached = walked.files;
+    }
     closure.add(entry);
     for (const file of reached) closure.add(file);
   }
@@ -469,7 +551,7 @@ export interface DeployPlanInput {
   blobAtHead: (path: string) => string | undefined;
   blobAtBase: (path: string) => string | undefined;
   /** Undefined when the change was not analysed. */
-  graph?: { dependenciesOf: (file: string) => string[] | undefined };
+  graph?: { dependenciesOf: (file: string) => string[] | undefined; entryImports?: (entry: string) => EntryImports | undefined };
   unresolved: ReadonlyArray<{ importer: string; specifier: string; computed?: boolean }>;
   /** Why every target must deploy (the change could not be analysed, or DiffCI fell back to the full suite). */
   blanket?: string;
@@ -488,7 +570,10 @@ export function planDeployTargets(input: DeployPlanInput): DeployTargetPlan[] {
     const build = parseWranglerBuild(target.config, input.readHead(target.config) ?? "");
     const named = build.name ? { name: build.name } : {};
     const closure = input.graph
-      ? wranglerClosure({ config: target.config, build, files: input.files, dependenciesOf: input.graph.dependenciesOf, unresolved: input.unresolved })
+      ? wranglerClosure({
+        config: target.config, build, files: input.files, dependenciesOf: input.graph.dependenciesOf, unresolved: input.unresolved,
+        ...(input.graph.entryImports ? { entryImports: input.graph.entryImports } : {}),
+      })
       : { files: [], unmodelled: "the change was not analysed" };
     if (closure.unmodelled) return { ...base, ...named, decision: "deploy", reason: `DiffCI cannot say what this build reads: ${closure.unmodelled}`, evidence: [closure.unmodelled] };
 

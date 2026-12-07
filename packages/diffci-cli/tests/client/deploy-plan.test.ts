@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 
 import {
   buildKey, deployTargetDeclarations, discoverDeployTargets, dockerignoreExcludes, dockerInputs, parseDockerfile, parseWranglerBuild, planDeployTargets,
-  type DeployPlanInput,
+  walkEntryImports, wranglerEntry, type DeployPlanInput, type EntryImportRef, type EntryImports,
 } from "../../src/client/deploy-plan.js";
 import { parseDeployPlanArgs, runDeployPlanCommand } from "../../src/client/deploy-plan-command.js";
 
@@ -264,7 +264,96 @@ describe("parseDeployPlanArgs", () => {
   });
 });
 
+describe("Worker entries outside the dependency graph", () => {
+  // ops/w/src/index.js -> ./routing.js -> ../../../shared/util.ts (a graph node) and the cloudflare: runtime.
+  const files = ["ops/w/wrangler.jsonc", "ops/w/src/index.js", "ops/w/src/routing.js", "ops/w/src/data.json", "shared/util.ts", "shared/dep.ts", "packages/kit/package.json", "package.json"];
+  const imports: Record<string, EntryImportRef[]> = {
+    "ops/w/src/index.js": [{ specifier: "./routing.js" }, { specifier: "cloudflare:workers" }, { specifier: "@cloudflare/containers" }],
+    "ops/w/src/routing.js": [{ specifier: "../../../shared/util" }, { specifier: "./data.json" }, { specifier: "./index.js" }],
+  };
+  const walk = (overrides: Record<string, EntryImportRef[]> = {}) => walkEntryImports("ops/w/src/index.js", {
+    files, read: () => "", localPackages: new Set(["kit"]),
+    dependenciesOf: (file) => (file === "shared/util.ts" ? ["shared/dep.ts"] : undefined),
+    importsOf: async (file) => ({ ...imports, ...overrides })[file] ?? [],
+  });
+
+  it("follows the entry's own imports until they reach graph nodes", async () => {
+    assert.deepEqual(await walk(), { files: ["ops/w/src/data.json", "ops/w/src/routing.js", "shared/dep.ts", "shared/util.ts"] });
+    assert.equal(wranglerEntry("ops/w/wrangler.jsonc", parseWranglerBuild("ops/w/wrangler.jsonc", '{ "main": "./src/index.js" }')), "ops/w/src/index.js");
+  });
+
+  it("is unmodelled for unresolved, computed, aliased and local-package imports", async () => {
+    assert.deepEqual(await walk({ "ops/w/src/routing.js": [{ specifier: "./publisher-source.generated.json" }] }), { unmodelled: "unresolved import ./publisher-source.generated.json in ops/w/src/routing.js" });
+    assert.deepEqual(await walk({ "ops/w/src/routing.js": [{ specifier: "", computed: true }] }), { unmodelled: "computed import in ops/w/src/routing.js" });
+    assert.deepEqual(await walk({ "ops/w/src/routing.js": [{ specifier: "@/lib/x" }] }), { unmodelled: "unresolved import @/lib/x in ops/w/src/routing.js" });
+    assert.deepEqual(await walk({ "ops/w/src/routing.js": [{ specifier: "kit/server" }] }), { unmodelled: "ops/w/src/routing.js imports the repository's own package kit" });
+  });
+
+  it("plans the Worker from the walk, and deploys it when the walk cannot tell", () => {
+    const heads = Object.fromEntries(files.map((file) => [file, `${file}-1`]));
+    const input = (entryImports: (entry: string) => EntryImports | undefined, changed: string[] = []): DeployPlanInput => ({
+      files, readHead: (path) => (path === "ops/w/wrangler.jsonc" ? '{ "name": "w", "main": "./src/index.js" }' : undefined),
+      blobAtHead: (path) => heads[path], blobAtBase: (path) => (changed.includes(path) ? "old" : heads[path]),
+      graph: { dependenciesOf: () => undefined, entryImports }, unresolved: [], environment: "production",
+    });
+    const walked = () => ({ files: ["ops/w/src/routing.js", "shared/util.ts"] });
+    assert.equal(planDeployTargets(input(walked))[0]!.decision, "reuse");
+    assert.equal(planDeployTargets(input(walked, ["shared/util.ts"]))[0]!.decision, "deploy");
+    assert.equal(planDeployTargets(input(walked, ["ops/w/src/data.json"]))[0]!.decision, "reuse", "a file the Worker does not import");
+    const unknown = planDeployTargets(input(() => ({ unmodelled: "computed import in ops/w/src/routing.js" })))[0]!;
+    assert.deepEqual([unknown.decision, unknown.reason], ["deploy", "DiffCI cannot say what this build reads: entry ops/w/src/index.js is outside the dependency graph and computed import in ops/w/src/routing.js"]);
+    assert.match(planDeployTargets(input(() => undefined))[0]!.reason, /entry ops\/w\/src\/index\.js is outside the dependency graph$/);
+  });
+});
+
 describe("diffci deploy-plan on a real repository", () => {
+  it("plans a JavaScript Worker entry that a TypeScript-only tsconfig leaves out of the graph", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-deploy-plan-js-"));
+    try {
+      const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, stdio: "ignore" });
+      const put = (files: Record<string, string>) => {
+        for (const [path, text] of Object.entries(files)) {
+          mkdirSync(dirname(join(dir, path)), { recursive: true });
+          writeFileSync(join(dir, path), text);
+        }
+      };
+      git("init", "-q");
+      git("config", "user.email", "t@example.test");
+      git("config", "user.name", "t");
+      git("config", "core.autocrlf", "false");
+      put({
+        "package.json": JSON.stringify({ name: "root", private: true, scripts: { test: "node --import tsx --test shared/util.test.ts" } }),
+        "tsconfig.json": JSON.stringify({ compilerOptions: { target: "es2022", module: "esnext", moduleResolution: "bundler", strict: true, noEmit: true }, include: ["**/*.ts"] }),
+        "ops/w/wrangler.jsonc": '{ "name": "w", "main": "./src/index.js" }',
+        "ops/w/src/index.js": 'import { route } from "./routing.js";\nexport default { fetch: (request) => route(request) };\n',
+        "ops/w/src/routing.js": 'import { u } from "../../../shared/util.ts";\nexport const route = () => new Response(u());\n',
+        "shared/util.ts": 'export const u = () => "x";\n', "shared/util.test.ts": 'import { test } from "node:test";\nimport { u } from "./util";\ntest("u", () => { u(); });\n',
+        "docs/readme.md": "one\n",
+      });
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      put({ "docs/readme.md": "two\n" });
+      git("commit", "-qam", "docs");
+      put({ "ops/w/src/routing.js": 'import { u } from "../../../shared/util.ts";\nexport const route = () => new Response(u() + "!");\n' });
+      git("commit", "-qam", "routing");
+      const plan = async (base: string, head: string) => {
+        const written = join(tmpdir(), `diffci-deploy-plan-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+        const log = console.log;
+        console.log = () => {};
+        try { assert.equal(await runDeployPlanCommand(["--repo", dir, "--base", base, "--head", head, "--out", written]), 0); }
+        finally { console.log = log; }
+        const parsed = JSON.parse(readFileSync(written, "utf8")) as { targets: Array<{ id: string; decision: string; reason: string }> };
+        rmSync(written, { force: true });
+        return parsed.targets.find((target) => target.id === "ops/w/wrangler.jsonc")!;
+      };
+      const docs = await plan("HEAD~2", "HEAD~1");
+      assert.equal(docs.decision, "reuse", docs.reason);
+      const routing = await plan("HEAD~1", "HEAD");
+      // Test selection keeps infrastructure code outside the graph global, so this change deploys through the full-suite fallback.
+      assert.equal(routing.decision, "deploy", routing.reason);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("reuses on production, skips on a preview and deploys only the Worker whose inputs changed", async () => {
     const dir = mkdtempSync(join(tmpdir(), "diffci-deploy-plan-"));
     try {

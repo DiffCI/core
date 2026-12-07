@@ -3,10 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { parseImportRefs } from "@diffci.com/core/repo/import-refs";
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 
 import {
-  DEPLOY_PLAN_SCHEMA, formatDeployPlan, planDeployTargets, type DeployEnvironment, type DeployPlan,
+  DEPLOY_PLAN_SCHEMA, discoverDeployTargets, formatDeployPlan, parseWranglerBuild, planDeployTargets, walkEntryImports, wranglerEntry,
+  type DeployEnvironment, type DeployPlan, type EntryImports,
 } from "./deploy-plan.js";
 import { observe } from "./observe.js";
 import { observerIdentity } from "./package-identity.js";
@@ -108,6 +110,26 @@ export async function runDeployPlanCommand(args: readonly string[]): Promise<num
     const head = range ? blobs(repoPath, range.headSha) : new Map<string, string>();
     const nodes = new Set(graph?.graph.nodes.map((node) => node.path) ?? []);
     const sources = graph;
+    const dependenciesOf = (file: string) => (sources && nodes.has(file) ? sources.graph.transitiveDependenciesOf(file) : undefined);
+    // A Worker entry the graph does not hold (nothing imports it) is walked through its own imports.
+    const walked = new Map<string, EntryImports>();
+    if (sources && range && !blanket) {
+      const files = [...head.keys()];
+      const readHead = (path: string) => showAt(repoPath, range.headSha, path);
+      let localPackages: Set<string> | undefined;
+      for (const target of discoverDeployTargets(files)) {
+        if (target.kind !== "wrangler") continue;
+        const entry = wranglerEntry(target.config, parseWranglerBuild(target.config, readHead(target.config) ?? ""));
+        if (!entry || !head.has(entry) || nodes.has(entry) || walked.has(entry)) continue;
+        localPackages ??= new Set(files.filter((file) => file === "package.json" || file.endsWith("/package.json")).flatMap((file) => {
+          try { const name = (JSON.parse(readHead(file) ?? "{}") as { name?: unknown }).name; return typeof name === "string" ? [name] : []; } catch { return []; }
+        }));
+        walked.set(entry, await walkEntryImports(entry, {
+          files, read: readHead, dependenciesOf, localPackages,
+          importsOf: async (file, text) => parseImportRefs(join(repoPath, file), text, { languageVersion: 99 }).refs,
+        }));
+      }
+    }
     plan = {
       schema: DEPLOY_PLAN_SCHEMA,
       mode: "observe",
@@ -120,7 +142,7 @@ export async function runDeployPlanCommand(args: readonly string[]): Promise<num
         readHead: (path) => (range ? showAt(repoPath, range.headSha, path) : undefined),
         blobAtHead: (path) => head.get(path),
         blobAtBase: (path) => base.get(path),
-        ...(sources ? { graph: { dependenciesOf: (file: string) => (nodes.has(file) ? sources.graph.transitiveDependenciesOf(file) : undefined) } } : {}),
+        ...(sources ? { graph: { dependenciesOf, entryImports: (entry: string) => walked.get(entry) } } : {}),
         unresolved: sources?.unresolved ?? [],
         ...(blanket ? { blanket } : {}),
         environment: environment as DeployEnvironment,
