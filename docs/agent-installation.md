@@ -95,7 +95,8 @@ make DiffCI the default:
    neither fail nor pass your commit. `verify --paths <file...>` does the same for
    named files without staging them; pair it with `git commit -- <file...>`. With
    MCP: `diffci_select_tests` with `scope: "staged"` (or `scope: "paths"` and
-   `paths`) returns the one command to run.
+   `paths`) returns the one command to run, and `diffci_run_affected_tests` with the
+   same `scope` runs it.
    ```
 
 5. **Several sessions in one checkout.** `verify --changed` verifies every

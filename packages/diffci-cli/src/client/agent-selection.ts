@@ -36,8 +36,13 @@ export function agentChangedFiles(repoInput: string) {
 
 export type AgentSelectionPlan = Awaited<ReturnType<typeof agentSelection>>;
 
+/** What `diffci_explain_selection` adds to a plan: why each selected test is in it (2026-12-08). */
+export interface AgentSelectionOptions {
+  explain?: boolean;
+}
+
 /** Analyze the live snapshot using the same engine as verification. Never executes tests. */
-export async function agentSelection(repoInput: string) {
+export async function agentSelection(repoInput: string, options: AgentSelectionOptions = {}) {
   const repoPath = resolve(repoInput);
   const before = captureWorkingTreeSnapshot(repoPath);
   const changedFiles = changedPaths(repoPath, before);
@@ -92,6 +97,12 @@ export async function agentSelection(repoInput: string) {
     analysis_mode: result?.mode,
     graph_confidence: result?.graph.effectiveConfidence ?? result?.graph.confidence,
     risk_signals: result?.riskSignals ?? [],
+    // Per selected test, the first changed file that pulled it in and how; per blocked file, the
+    // chain of readers that forced the full suite. Only on request: large selections make it long.
+    ...(options.explain ? {
+      selection_reasons: selection === "selected" ? result?.selectionReasons ?? {} : {},
+      ...(result?.fallbackDetails ? { fallback_details: result.fallbackDetails } : {}),
+    } : {}),
     required_ci_authoritative: true,
   };
 }
@@ -135,7 +146,7 @@ const UNQUOTABLE_PATH = "a path contains a character no shell quoting keeps lite
  * command, which runs the gate checks and the selected tests in isolation: the selected test command
  * itself would run in the shared checkout, where other sessions' files could change its result.
  */
-export async function agentScopedSelection(repoInput: string, scope: VerificationTreeScope) {
+export async function agentScopedSelection(repoInput: string, scope: VerificationTreeScope, options: AgentSelectionOptions = {}) {
   const repoPath = resolve(repoInput);
   const { scoped, verified, excluded } = scopedChanges(repoPath, scope);
   const scopeFields = {
@@ -157,7 +168,7 @@ export async function agentScopedSelection(repoInput: string, scope: Verificatio
   const worktree = createIsolatedWorktree(repoPath, scoped.baseSha, scoped.treeSha);
   if ("error" in worktree) return unplanned("blocked", worktree.error);
   let plan: AgentSelectionPlan;
-  try { plan = await agentSelection(worktree.path); }
+  try { plan = await agentSelection(worktree.path, options); }
   finally { worktree.dispose(); }
   const after = captureScopedTree(repoPath, scope);
   const unchanged = plan.snapshot.unchanged && after.baseSha === scoped.baseSha && after.treeSha === scoped.treeSha;
@@ -194,7 +205,7 @@ export function selectionInstruction(plan: AgentSelectionPlan | AgentScopedSelec
     // scoped files differ from HEAD.
     const what = plan.scope === "staged" ? "HEAD plus your staged files" : "HEAD plus the given files";
     const excluded = plan.excluded_dirty_files ? ` ${plan.excluded_dirty_files} other changed file(s) in this checkout are excluded and stay at their HEAD version.` : "";
-    return `${scope} for ${what}.${excluded} Run exactly:\n${plan.command}\nIt runs the gate checks and those tests in a temporary worktree. Do not run the selected tests in this checkout, substitute your own test files, or run the full suite.`;
+    return `${scope} for ${what}.${excluded} Run exactly:\n${plan.command}\nIt runs the gate checks and those tests in a temporary worktree. Over MCP, diffci_run_affected_tests with the same scope${plan.scope === "paths" ? " and paths" : ""} runs the same verification. Do not run the selected tests in this checkout, substitute your own test files, or run the full suite.`;
   }
   const testCommands = plan.commands && plan.commands.length > 1 ? plan.commands : [plan.command];
   const all = [...plan.checks.map((check) => check.command), ...testCommands];

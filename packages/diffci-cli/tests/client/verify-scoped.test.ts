@@ -409,8 +409,12 @@ describe("diffci_select_tests with a scope", () => {
       const instruction = selectionInstruction(plan);
       assert.match(instruction, /Run exactly:\n.*verify --staged --json\n/);
       assert.match(instruction, /2 other changed file\(s\)/);
+      assert.match(instruction, /diffci_run_affected_tests with the same scope runs the same verification/);
+      assert.equal("selection_reasons" in plan, false, "only diffci_explain_selection asks for reasons");
 
-      const paths = await agentScopedSelection(dir, { kind: "paths", paths: ["src/alpha.js", "test/alpha.test.js"] });
+      const paths = await agentScopedSelection(dir, { kind: "paths", paths: ["src/alpha.js", "test/alpha.test.js"] }, { explain: true });
+      assert.deepEqual(Object.keys((paths as { selection_reasons?: Record<string, unknown> }).selection_reasons ?? {}), ["test/alpha.test.js"]);
+      assert.match(selectionInstruction(paths), /with the same scope and paths runs/);
       assert.match(paths.command ?? "", /verify --json --paths src\/alpha\.js test\/alpha\.test\.js$/);
       assert.equal(worktreeCount(dir), 1);
     } finally {

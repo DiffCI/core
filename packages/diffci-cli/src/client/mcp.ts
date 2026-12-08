@@ -26,23 +26,29 @@ const SERVER_INFO = { name: "diffci-mcp", version: requireDiffciPackageIdentity(
 const usageEnv: NodeJS.ProcessEnv = { ...process.env, DIFFCI_MCP: "1" };
 let startCounted = false;
 
+const SCOPE_PROPERTIES = {
+  scope: { type: "string", enum: ["working-tree", "staged", "paths"], description: "working-tree (default): every uncommitted change. staged: HEAD plus the index only. paths: HEAD plus only `paths`. staged and paths work in a temporary worktree, so other sessions' uncommitted files in a shared checkout can neither fail nor pass the result." },
+  paths: { type: "array", items: { type: "string" }, description: "Repository-relative files for scope \"paths\"." },
+};
+const RUN_AFFECTED = "Verify the current changes with the affected tests and the repository's gate checks, or the full suite when DiffCI cannot prove a smaller set is enough, and return a receipt. Fails closed: do not commit or push unless safe_to_continue is true. scope \"staged\" or \"paths\" verifies HEAD plus only the index or only the given files (`diffci verify --staged`/`--paths`); use it before a commit when other sessions share the checkout. Required CI remains authoritative.";
+const PLAN = "Return the snapshot-bound affected-test plan for the current changes, with fallback reasons and the exact command to run. Runs no tests; a plan is not a passing receipt. With scope \"staged\" or \"paths\", plans HEAD plus only the index or only the given files in a temporary worktree.";
+
 const tools = [
   ...["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection", "diffci_run_affected_tests"].map((name) => ({
     name,
     description: name === "diffci_run_affected_tests"
-      ? "Reanalyze and verify the current working-tree snapshot with affected tests or conservative full fallback. Required CI remains authoritative."
+      ? RUN_AFFECTED
       : name === "diffci_changed_files"
       ? "List staged, unstaged and non-ignored untracked changed paths relative to HEAD, with a snapshot identity. Builds no dependency graph and runs no tests."
-      : "Inspect current staged, unstaged and non-ignored untracked changes and return a snapshot-bound affected-test plan and fallback reasons. Runs no tests; a plan is not a passing receipt. With scope \"staged\" or \"paths\", plans HEAD plus only the index or only the given files in a temporary worktree, and returns the one `diffci verify --staged`/`--paths` command to run; use it before a commit when other sessions share the checkout.",
+      : name === "diffci_explain_selection"
+      ? `${PLAN} Adds selection_reasons (for each selected test, the changed file that pulled it in and how) and fallback_details (for each file that forced the full suite, the chain of readers that led there). Use it to answer why a test is or is not in the plan; use diffci_select_tests otherwise.`
+      : `${PLAN} Use diffci_explain_selection to see why each test is in it.`,
     inputSchema: {
       type: "object",
       properties: {
         repo: { type: "string", description: "Absolute repository path; defaults to server working directory. Always pass the edited repository when using a plugin." },
-        ...(name === "diffci_run_affected_tests" ? { timeoutMs: { type: "number", minimum: 0 } } : {}),
-        ...(name === "diffci_select_tests" || name === "diffci_explain_selection" ? {
-          scope: { type: "string", enum: ["working-tree", "staged", "paths"], description: "working-tree (default): every uncommitted change. staged: HEAD plus the index only. paths: HEAD plus only `paths`." },
-          paths: { type: "array", items: { type: "string" }, description: "Repository-relative files for scope \"paths\"." },
-        } : {}),
+        ...(name === "diffci_run_affected_tests" ? { timeoutMs: { type: "number", minimum: 0, description: "Maximum verification-command runtime in milliseconds." } } : {}),
+        ...(name === "diffci_changed_files" ? {} : SCOPE_PROPERTIES),
       },
       additionalProperties: false,
     },
@@ -65,16 +71,20 @@ const tools = [
   },
   {
     name: "diffci_verify_changed",
-    description: "Verify the current staged, unstaged, and non-ignored untracked changes. Fails closed unless the exact working-tree snapshot passes selected or full fallback verification.",
+    // Kept so existing allowlists and instructions keep working (2026-12-08): it runs exactly what
+    // diffci_run_affected_tests runs, plus redactPaths.
+    description: "Same verification as diffci_run_affected_tests, with an option to redact paths; existing configurations call it by this name. Call one of the two, not both.",
     inputSchema: {
       type: "object",
       properties: {
         repo: { type: "string", description: "Repository path. Defaults to the MCP server working directory." },
-        timeoutMs: { type: "number", description: "Maximum verification-command runtime in milliseconds." },
+        ...SCOPE_PROPERTIES,
+        timeoutMs: { type: "number", minimum: 0, description: "Maximum verification-command runtime in milliseconds." },
         redactPaths: { type: "boolean", description: "Replace paths with stable digests in analysis." },
       },
       additionalProperties: false,
     },
+    annotations: { readOnlyHint: false, openWorldHint: false },
   },
   {
     name: "diffci_check",
@@ -152,11 +162,14 @@ function commandForTool(name: string, args: Record<string, unknown>): string[] {
     }
     case "diffci_run_affected_tests":
     case "diffci_verify_changed": {
-      const command = ["verify", "--changed", "--json"];
+      const scope = stringArg(args, "scope") ?? "working-tree";
+      const command = ["verify", ...(scope === "staged" ? ["--staged"] : scope === "paths" ? [] : ["--changed"]), "--json"];
       if (repo) command.push("--repo", resolve(repo));
       const timeoutMs = args.timeoutMs;
       if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs >= 0) command.push("--timeout-ms", String(timeoutMs));
       if (booleanArg(args, "redactPaths")) command.push("--redact-paths");
+      // One --paths=<file> per file: the inline form keeps a path that starts with "--" a value.
+      if (scope === "paths") for (const path of args.paths as string[]) command.push(`--paths=${path.replace(/\\/g, "/")}`);
       return command;
     }
     case "diffci_check": {
@@ -271,6 +284,14 @@ async function handle(request: JsonRpcRequest): Promise<void> {
           return;
         }
       }
+      if ("scope" in properties) {
+        const scope = stringArg(args, "scope") ?? "working-tree";
+        const paths = Array.isArray(args.paths) ? (args.paths as string[]) : undefined;
+        if ((scope === "paths") !== (paths !== undefined && paths.length > 0)) {
+          failure(id, -32602, scope === "paths" ? "scope \"paths\" needs a non-empty paths array" : "paths applies only to scope \"paths\"");
+          return;
+        }
+      }
       if (["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection"].includes(params.name)) {
         const repo = stringArg(args, "repo") ?? process.cwd();
         if (params.name === "diffci_changed_files") {
@@ -279,14 +300,11 @@ async function handle(request: JsonRpcRequest): Promise<void> {
           return;
         }
         const scope = stringArg(args, "scope") ?? "working-tree";
-        const paths = Array.isArray(args.paths) ? (args.paths as string[]) : undefined;
-        if ((scope === "paths") !== (paths !== undefined && paths.length > 0)) {
-          failure(id, -32602, scope === "paths" ? "scope \"paths\" needs a non-empty paths array" : "paths applies only to scope \"paths\"");
-          return;
-        }
-        const plan = scope === "staged" ? await agentScopedSelection(repo, { kind: "staged" })
-          : scope === "paths" ? await agentScopedSelection(repo, { kind: "paths", paths: paths!.map((path) => path.replace(/\\/g, "/")) })
-          : await agentSelection(repo);
+        const paths = args.paths as string[] | undefined;
+        const options = { explain: params.name === "diffci_explain_selection" };
+        const plan = scope === "staged" ? await agentScopedSelection(repo, { kind: "staged" }, options)
+          : scope === "paths" ? await agentScopedSelection(repo, { kind: "paths", paths: paths!.map((path) => path.replace(/\\/g, "/")) }, options)
+          : await agentSelection(repo, options);
         success(id, { content: [{ type: "text", text: `${selectionInstruction(plan)}\n\n${JSON.stringify(plan)}` }], structuredContent: plan, isError: plan.status === "blocked" });
         // In-process plans never start the CLI, so they are counted here (before 0.3.65 they were not counted at all).
         const blocked = plan.status === "blocked";

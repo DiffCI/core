@@ -94,9 +94,9 @@ npx -y -p @diffci.com/diffci@latest diffci-mcp
 | --- | --- |
 | `diffci_changed_files` | Lists staged, unstaged and untracked changes; runs no tests |
 | `diffci_select_tests` | Returns the affected-test plan for the current changes, with fallback reasons; runs no tests |
-| `diffci_explain_selection` | The same plan, for explaining why each test is in it |
-| `diffci_run_affected_tests` | Verifies the current snapshot with the affected tests, or the full suite as a fallback |
-| `diffci_verify_changed` | Verifies the exact working-tree snapshot; fails closed |
+| `diffci_explain_selection` | The same plan plus why each test is in it and why any file forced the full suite |
+| `diffci_run_affected_tests` | Verifies the current changes (or, with `scope`, only the staged or named files) with the affected tests, or the full suite as a fallback; fails closed |
+| `diffci_verify_changed` | The same verification under its older name, with `redactPaths` |
 | `diffci_verify` | Verifies a clean commit range and returns a receipt bound to HEAD |
 | `diffci_check` | Compares full and selected test runs and reports paired runtime |
 | `diffci_init` | Seeds agent instructions, MCP configs, the verify skill and a pre-push hook |

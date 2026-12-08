@@ -103,8 +103,9 @@ description: Verify an agent's change before reporting it ready, and set up test
 Pass the absolute path of the edited repository as \`repo\` on every tool call.
 
 Use \`diffci_changed_files\` to inspect staged, unstaged, and non-ignored untracked
-changes. Use \`diffci_select_tests\` or \`diffci_explain_selection\` when you need the
-affected-test plan, command, or reasons for full fallback. These tools run no tests;
+changes. Use \`diffci_select_tests\` for the affected-test plan and command, and
+\`diffci_explain_selection\` when you need to know why a test is in it or why DiffCI
+fell back to the full suite. These tools run no tests;
 their counts describe test files, not passing test cases. A plan is not verification.
 
 Before reporting an edited change ready, call \`diffci_run_affected_tests\`. It
@@ -113,6 +114,10 @@ only when \`safe_to_continue\` is true and \`snapshot.unchanged\` is true. After
 edits, rerun verification. For a clean committed change, use \`diffci_verify\` with the
 intended base/head range instead; no uncommitted changes does not mean the commit
 has been tested.
+
+When other sessions share this checkout, stage only your own files and pass
+\`scope: "staged"\` to \`diffci_run_affected_tests\` (or \`scope: "paths"\` with
+\`paths\`), so it verifies HEAD plus only those files in a temporary worktree.
 
 To set up a repository, when the user asks for CI/CD, GitHub Actions, tests before
 push, or test verification and the repository has no \`diffci.config.json\`, run:

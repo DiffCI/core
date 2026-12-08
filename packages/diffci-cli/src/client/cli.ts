@@ -386,7 +386,7 @@ Before a commit, verify what you will commit. Stage your own files by path (\`gi
 ${stagedCommand(command)}
 \`\`\`
 
-It verifies HEAD plus the staged files only, in a temporary worktree, so other uncommitted work in this checkout (another agent session's, for example) can neither fail nor pass your commit; the receipt lists those files under \`scoped.excluded_dirty_paths\`. \`diffci verify --paths <file...>\` does the same for named files without staging them; pair it with \`git commit -- <file...>\`. With MCP: \`diffci_select_tests\` with \`scope: "staged"\` (or \`scope: "paths"\` and \`paths\`) returns the one command to run.
+It verifies HEAD plus the staged files only, in a temporary worktree, so other uncommitted work in this checkout (another agent session's, for example) can neither fail nor pass your commit; the receipt lists those files under \`scoped.excluded_dirty_paths\`. \`diffci verify --paths <file...>\` does the same for named files without staging them; pair it with \`git commit -- <file...>\`. With MCP: \`diffci_select_tests\` with \`scope: "staged"\` (or \`scope: "paths"\` and \`paths\`) returns the one command to run, and \`diffci_run_affected_tests\` with the same \`scope\` runs it.
 
 What this does:
 
