@@ -442,8 +442,8 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
  * exactly `#[cfg(test)]` is among its attributes, and whether the file itself is `#![cfg(test)]`.
  * `unclear` when a declaration's file cannot be told from its name (`#[path]`, `cfg_attr`) or a file
  * module is declared inside an inline module or another block. */
-function rustFileModules(tokens: readonly RustToken[]): { testOnly: boolean; unclear: boolean; modules: Array<{ name: string; test: boolean }> } {
-  const modules: Array<{ name: string; test: boolean }> = [];
+function rustFileModules(tokens: readonly RustToken[]): { testOnly: boolean; unclear: boolean; modules: Array<{ name: string; test: boolean; path?: string }> } {
+  const modules: Array<{ name: string; test: boolean; path?: string }> = [];
   let depth = 0, testOnly = false, unclear = false;
   let attributes: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -469,8 +469,14 @@ function rustFileModules(tokens: readonly RustToken[]): { testOnly: boolean; unc
       continue;
     }
     if (value === "mod" && /^[A-Za-z_]/.test(tokens[i + 1]?.value ?? "") && tokens[i + 2]?.value === ";") {
-      if (depth !== 0 || attributes.some(attribute => /^(?:path|cfg_attr)\b/.test(attribute))) unclear = true;
-      else modules.push({ name: tokens[i + 1]!.value, test: attributes.includes("cfg ( test )") });
+      // A literal `#[path = "x.rs"]` on a top-level file module names its file (Storytold uses it for
+      // test modules and shared support files); `cfg_attr` or a computed path cannot be followed.
+      const paths = attributes.filter(attribute => /^path\b/.test(attribute));
+      const literal = paths.length === 1 ? /^path = ("(?:[^"\\]|\\.)*")$/.exec(paths[0]!)?.[1] : undefined;
+      let path: string | undefined;
+      try { path = literal === undefined ? undefined : JSON.parse(literal) as string; } catch { path = undefined; }
+      if (depth !== 0 || attributes.some(attribute => /^cfg_attr\b/.test(attribute)) || (paths.length && (path === undefined || /[\0\r\n\\]/.test(path)))) unclear = true;
+      else modules.push({ name: tokens[i + 1]!.value, test: attributes.includes("cfg ( test )"), ...(path === undefined ? {} : { path }) });
       attributes = [];
       i += 2;
     }
@@ -480,16 +486,16 @@ function rustFileModules(tokens: readonly RustToken[]): { testOnly: boolean; unc
 
 /** Workspace Rust files compiled only into test targets: a crate's unit tests (modules reached from a
  * lib or bin root only through `#[cfg(test)] mod name;`, or files that are `#![cfg(test)]`) or an
- * integration test target's module tree. A change to one can only change those targets, plus whatever
- * reads the crate's files without depending on it (`readers`: build scripts, path literals, code that
- * compiles or climbs out of its crate, a parent crate around a nested one). A package is left out
- * entirely when any of its module trees is unclear (`#[path]`, file modules inside inline modules, a
- * file that cannot be read or resolved), and a file when other Rust code includes it or reads it as an
- * asset. Storytold (2026-12-07): a change to `crates/ui-egui/src/canvas/tests.rs` selected 101 of 103
+ * integration test target's module tree, following literal `#[path]` modules. A change to one can only
+ * change those targets, plus whatever reads the crate's files without depending on it (`readers`: build
+ * scripts, path literals, code that compiles or climbs out of its crate, a parent crate around a nested
+ * one). A package is left out entirely when any of its module trees is unclear (`cfg_attr`, a computed
+ * `#[path]`, file modules inside inline modules, a file that cannot be read or resolved), and a file
+ * when other Rust code includes it from another crate or reads it as an asset. Storytold (2026-12-07): a change to `crates/ui-egui/src/canvas/tests.rs` selected 101 of 103
  * test files. */
 function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: ReadonlyArray<{ pkg: CargoPackage; manifest: string }>,
   testTargets: Readonly<Record<string, unknown>>, edges: ReadonlyArray<{ from: string; to: string }>, readerEdges: ReadonlySet<string>,
-  assets: ReadonlySet<string>): Record<string, { tests: string[]; readers: string[] }> {
+  assets: ReadonlySet<string>, pathModuleEdges: ReadonlySet<string>): Record<string, { tests: string[]; readers: string[] }> {
   const result: Record<string, { tests: string[]; readers: string[] }> = {};
   const parsed = new Map<string, ReturnType<typeof rustFileModules> | undefined>();
   const modulesOf = (file: string) => {
@@ -500,7 +506,16 @@ function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: R
     }
     return parsed.get(file);
   };
-  const included = new Set(edges.filter(edge => edge.from.endsWith(".rs")).map(edge => edge.to));
+  const included = new Set(edges.filter(edge => edge.from.endsWith(".rs") && !pathModuleEdges.has(`${edge.from}\0${edge.to}`)).map(edge => edge.to));
+  const readersOf = (manifest: string) => edges.filter(edge => edge.to === manifest && readerEdges.has(`${edge.from}\0${edge.to}`)).map(edge => edge.from);
+  // The package whose directory holds a file: crates reading that directory read the file too.
+  const directoryOwner = (file: string) => packages.map(({ manifest }) => manifest)
+    .filter(manifest => { const directory = posix.dirname(manifest); return directory === "." || file.startsWith(`${directory}/`); })
+    .sort((a, b) => b.length - a.length)[0];
+  // Every package's reach of a file: `#[path]` can compile one file into several crates, and it is
+  // test-only only when each of them compiles it into tests.
+  const all = new Map<string, { reached: Array<{ target: string; test: boolean }>; manifests: Set<string> }>();
+  const unclearPackages = new Set<string>();
   for (const { pkg, manifest } of packages) {
     const reaches = new Map<string, Array<{ target: string; test: boolean }>>();
     let unclear = false;
@@ -509,6 +524,7 @@ function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: R
       const start = repositoryPath(root, target.src_path, known);
       if (!start) { unclear = true; break; }
       const seen = new Set<string>();
+      // `root`: the file's modules resolve beside it (a crate root, a mod.rs, or a file loaded by #[path], as rustc does).
       const pending: Array<{ file: string; test: boolean; root: boolean }> = [{ file: start, test: target.kind.includes("test"), root: true }];
       while (pending.length && !unclear) {
         const { file, test, root: isRoot } = pending.pop()!;
@@ -520,6 +536,12 @@ function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: R
         reaches.set(file, [...(reaches.get(file) ?? []), { target: start, test: here }]);
         const directory = isRoot || /(?:^|\/)mod\.rs$/.test(file) ? posix.dirname(file) : file.slice(0, -".rs".length);
         for (const module of declared.modules) {
+          if (module.path !== undefined) {
+            const path = posix.normalize(posix.join(posix.dirname(file), module.path));
+            if (!known.has(path) || !path.endsWith(".rs")) { unclear = true; break; }
+            pending.push({ file: path, test: here || module.test, root: true });
+            continue;
+          }
           const candidates = [`${directory}/${module.name}.rs`, `${directory}/${module.name}/mod.rs`].map(path => path.replace(/^\.\//, "")).filter(path => known.has(path));
           if (candidates.length !== 1) { unclear = true; break; }
           pending.push({ file: candidates[0]!, test: here || module.test, root: false });
@@ -527,12 +549,23 @@ function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: R
       }
       if (unclear) break;
     }
-    if (unclear) continue;
-    const readers = [...new Set(edges.filter(edge => edge.to === manifest && readerEdges.has(`${edge.from}\0${edge.to}`)).map(edge => edge.from))].sort();
+    // An unclear package's files are never test-only; what it might compile from elsewhere through
+    // `#[path]` or `include!` is already an edge in `included`.
+    if (unclear) unclearPackages.add(manifest);
     for (const [file, reached] of reaches) {
-      if (!reached.every(reach => reach.test && Object.hasOwn(testTargets, reach.target)) || included.has(file) || assets.has(file)) continue;
-      result[file] = { tests: [...new Set(reached.map(reach => reach.target))].sort(), readers };
+      const entry = all.get(file) ?? { reached: [], manifests: new Set<string>() };
+      if (unclear) entry.reached.push({ target: "", test: false });
+      else entry.reached.push(...reached);
+      entry.manifests.add(manifest);
+      all.set(file, entry);
     }
+  }
+  for (const [file, { reached, manifests }] of all) {
+    if (!reached.every(reach => reach.test && Object.hasOwn(testTargets, reach.target)) || included.has(file) || assets.has(file)) continue;
+    const owner = directoryOwner(file);
+    if (owner && unclearPackages.has(owner)) continue;
+    if (owner) manifests.add(owner);
+    result[file] = { tests: [...new Set(reached.map(reach => reach.target))].sort(), readers: [...new Set([...manifests].flatMap(readersOf))].filter(reader => !manifests.has(reader)).sort() };
   }
   return result;
 }
@@ -790,6 +823,8 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // Manifest edges through which a crate can read another crate's files without depending on it as
     // Rust code: a change compiled only into the other crate's tests still reaches these readers.
     const readerEdges = new Set<string>();
+    // Same-crate `#[path]` module edges: the test-only walk follows these itself.
+    const pathModuleEdges = new Set<string>();
     const readerEdge = (from: string, to: string) => { readerEdges.add(`${from}\0${to}`); result.edges.push({ from, to, kind: "import" }); };
     for (const parent of packages) for (const child of packages) {
       if (parent !== child && under(child.manifest, parent.directory)) readerEdge(parent.manifest, child.manifest);
@@ -977,6 +1012,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
           // from its own directory, so that tree must be complete too.
           pathModuleTrees.push(dirname(path) === "." ? "" : dirname(path));
           result.edges.push({ from: source, to: path, kind: "import" });
+          pathModuleEdges.add(`${source}\0${path}`);
           continue;
         }
         if (!result.sourcePaths.includes(path)) result.assetPaths.push(path);
@@ -986,7 +1022,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     if (pathModuleTrees.length && !completeRustInventory(root, known, pathModuleTrees)) result.blockers.push("Incomplete Rust source inventory or symlinked inputs require full validation");
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
-    result.rustTestOnlyFiles = rustTestOnlyFiles(root, known, packages, result.rustTestTargets, result.edges, readerEdges, new Set(result.assetPaths));
+    result.rustTestOnlyFiles = rustTestOnlyFiles(root, known, packages, result.rustTestTargets, result.edges, readerEdges, new Set(result.assetPaths), pathModuleEdges);
     // Selective commands must give every package the features the full invocation gives it. Cargo
     // resolves each tested crate alone and with its dependents (what a change to it selects); the
     // planner checks each selected set against those units.

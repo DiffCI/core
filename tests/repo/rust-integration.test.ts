@@ -386,7 +386,7 @@ test("a change compiled only into test targets selects those targets, not the cr
     "core/src/tests.rs": "mod nested;\n#[test] fn one() { assert_eq!(crate::util::value(), 1); }\n",
     "core/src/tests/nested.rs": "#[test] fn two() {}\n",
     "core/tests/it/main.rs": "mod common;\n#[test] fn it() { core::util::value(); }\n",
-    "core/tests/it/common.rs": "pub fn setup() {}\n",
+    "core/tests/it/common.rs": "pub fn setup() {}\n", "core/src/extra_tests.rs": "", "core/src/deeper.rs": "",
     "app/Cargo.toml": '[package]\nname="app"\nversion="0.1.0"\n', "app/src/lib.rs": "pub fn run() -> u8 { core::util::value() }\n",
     "tool/Cargo.toml": '[package]\nname="tool"\nversion="0.1.0"\n', "tool/src/lib.rs": "pub fn none() {}\n" };
   const root = fixture(files);
@@ -425,9 +425,22 @@ test("a change compiled only into test targets selects those targets, not the cr
     assert.deepEqual(selected(graph, "core/src/tests.rs"), ["core/src/lib.rs", "tool/src/lib.rs"]);
     writeFileSync(join(root, "tool/src/lib.rs"), "pub fn none() {}\n");
     // A module tree the walk cannot follow leaves the whole package out.
-    writeFileSync(join(root, "core/src/lib.rs"), 'pub mod util;\n#[cfg(test)]\nmod tests;\n#[path = "util/helpers.rs"] mod again;\n');
+    writeFileSync(join(root, "core/src/lib.rs"), 'pub mod util;\n#[cfg(test)]\nmod tests;\n#[cfg_attr(unix, path = "util/helpers.rs")] mod again;\n');
     graph = await buildDependencyGraph({ repoPath: root });
     assert.deepEqual(Object.keys(graph.profile.rustTestOnlyFiles ?? {}).filter(path => path.startsWith("core/src")), []);
+    // A literal #[path] is followed (Storytold: `#[cfg(test)] #[path = "tests_three_d.rs"] mod tests;`), and the
+    // loaded file's own modules resolve beside it. Reached from library code as well, it is not test-only.
+    writeFileSync(join(root, "core/src/lib.rs"), 'pub mod util;\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = "extra_tests.rs"]\nmod extra;\n');
+    writeFileSync(join(root, "core/src/extra_tests.rs"), "mod deeper;\n#[test] fn extra() {}\n");
+    writeFileSync(join(root, "core/src/deeper.rs"), "pub fn d() {}\n");
+    graph = await buildDependencyGraph({ repoPath: root });
+    for (const path of ["core/src/extra_tests.rs", "core/src/deeper.rs", "core/src/tests.rs"]) {
+      assert.deepEqual(graph.profile.rustTestOnlyFiles?.[path], { tests: ["core/src/lib.rs"], readers: [] }, path);
+    }
+    writeFileSync(join(root, "core/src/lib.rs"), 'pub mod util;\n#[cfg(test)]\nmod tests;\n#[cfg(test)]\n#[path = "extra_tests.rs"]\nmod extra;\n#[path = "deeper.rs"]\npub mod shared;\n');
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.equal(graph.profile.rustTestOnlyFiles?.["core/src/deeper.rs"], undefined);
+    assert.ok(graph.profile.rustTestOnlyFiles?.["core/src/extra_tests.rs"]);
     // A module reached both ways is not test-only.
     writeFileSync(join(root, "core/src/lib.rs"), "pub mod util;\n#[cfg(test)]\nmod tests;\n");
     writeFileSync(join(root, "core/src/util.rs"), "pub fn value() -> u8 { 1 }\npub mod helpers;\n");
