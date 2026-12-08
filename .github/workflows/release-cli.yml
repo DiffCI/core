@@ -355,7 +355,11 @@ jobs:
           test -n "$DIFFCI_REPORT_PATH"
           test -f "$DIFFCI_REPORT_PATH"
 
-      - name: Create the GitHub Release
+      # Immutable releases (repository setting): once published, a release's assets and tag are locked. So the
+      # release is created as a draft, gets its assets, and is published last. A rerun finds the draft and carries
+      # on, or finds the published release and checks its assets are there.
+      - name: Create the GitHub Release as a draft
+        id: github_release
         working-directory: packages/diffci-cli
         shell: bash
         env:
@@ -365,13 +369,17 @@ jobs:
           package_name=$(node -p "require('./package.json').name")
           package_version=$(node -p "require('./package.json').version")
           release_tag="v$package_version"
+          echo "tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "version=$package_version" >> "$GITHUB_OUTPUT"
           if gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             target=$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
             test "$(git rev-parse "$target")" = "$GITHUB_SHA" || {
               echo "GitHub Release $release_tag targets $target, not $GITHUB_SHA" >&2
               exit 1
             }
-            echo "GitHub Release $release_tag already targets this release commit"
+            draft=$(gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+            echo "draft=$draft" >> "$GITHUB_OUTPUT"
+            echo "GitHub Release $release_tag already targets this release commit (draft: $draft)"
             exit 0
           fi
           # Changes land on main without pull requests, so --generate-notes alone
@@ -380,25 +388,52 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/release-notes.mjs" "$GITHUB_SHA" "$package_name@$package_version" >"$notes_file"
           gh release create "$release_tag" \
             --repo "$GITHUB_REPOSITORY" \
+            --draft \
             --target "$GITHUB_SHA" \
             --title "$release_tag" \
-            --latest \
             --notes-file "$notes_file" \
-            --generate-notes || {
-            # The job token cannot create a tag on a commit whose workflow files differ from main's.
-            echo "::error::Could not create the $release_tag release. If main has moved past this commit with a workflow change, push the release tags from the release commit yourself (npm run release:tag) and rerun the failed jobs."
-            exit 1
-          }
+            --generate-notes
+          echo "draft=true" >> "$GITHUB_OUTPUT"
 
       - name: Attach the tarball and its signed provenance to the GitHub Release
         working-directory: packages/diffci-cli
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.github_release.outputs.tag }}
+          RELEASE_DRAFT: ${{ steps.github_release.outputs.draft }}
+          PACKAGE_VERSION: ${{ steps.github_release.outputs.version }}
         run: |
           set -euo pipefail
-          package_version=$(node -p "require('./package.json').version")
-          node "$GITHUB_WORKSPACE/scripts/attach-release-provenance.mjs" "$package_version"
+          if [ "$RELEASE_DRAFT" = "true" ]; then
+            node "$GITHUB_WORKSPACE/scripts/attach-release-provenance.mjs" "$PACKAGE_VERSION"
+            exit 0
+          fi
+          # Already published, so its assets can no longer change: they must all be there.
+          assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for asset in "diffci-$PACKAGE_VERSION.tgz" "diffci-$PACKAGE_VERSION.intoto.jsonl" "diffci-$PACKAGE_VERSION.sigstore.json"; do
+            grep -qxF "$asset" <<<"$assets" || {
+              echo "::error::Published release $RELEASE_TAG has no $asset, and an immutable release cannot gain assets. Cut a new version."
+              exit 1
+            }
+          done
+          echo "Published release $RELEASE_TAG already carries the tarball and its provenance"
+
+      - name: Publish the GitHub Release
+        if: steps.github_release.outputs.draft == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.github_release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Publishing creates the tag on the draft's target commit, unless `npm run release:tag` already pushed it.
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest || {
+            # The job token cannot create a tag on a commit whose workflow files differ from main's.
+            echo "::error::Could not publish the $RELEASE_TAG release. If main has moved past this commit with a workflow change, push the release tags from the release commit yourself (npm run release:tag) and rerun the failed jobs."
+            exit 1
+          }
+          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = "false"
 
       - name: Tag the matching observer Action release
         working-directory: packages/diffci-cli
