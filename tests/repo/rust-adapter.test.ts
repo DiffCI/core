@@ -191,7 +191,7 @@ test("Cargo dependency edges select the changed crate and transitive normal/dev/
 test("workspace build scripts are scoped to their crate; proc macros and required-feature targets do not block", () => {
   const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers = ["gen", "leaf", "other"]\n' };
   for (const name of ["gen", "leaf", "other"]) Object.assign(files, { [`${name}/Cargo.toml`]: manifest(name), [`${name}/src/lib.rs`]: "", [`${name}/tests/api.rs`]: "#[test] fn works() {}" });
-  files["gen/build.rs"] = 'fn main() { println!("cargo:rerun-if-changed=build.rs"); let _ = std::fs::read_dir("."); }';
+  files["gen/build.rs"] = 'fn main() { let _ = std::fs::read_dir("."); }';
   const root = fixture(files);
   try {
     const context = { repoPath: root, files: Object.keys(files), profile: analyzeRepository({ repoPath: root }) };
@@ -206,6 +206,20 @@ test("workspace build scripts are scoped to their crate; proc macros and require
     assert.deepEqual(graph.transitiveDependentsOf("leaf/src/lib.rs").filter(path => tests.has(path)), ["gen/src/lib.rs", "gen/tests/api.rs", "leaf/tests/api.rs"]);
     assert.deepEqual(graph.transitiveDependentsOf("gen/build.rs").filter(path => tests.has(path)), ["gen/src/lib.rs", "gen/tests/api.rs"]);
     assert.ok(!graph.transitiveDependentsOf("leaf/src/lib.rs").includes("other/tests/api.rs"));
+    // A build script that declares its inputs to Cargo reads what it declares and names (Storytold
+    // crates/text, 2026-12-08); naming another crate still reaches it, and running Cargo still reaches all.
+    const declared = (source: string) => {
+      writeFileSync(join(root, "gen/build.rs"), source);
+      const scanned = analyzeRustMetadata(context, metadata(root, packages));
+      const declaredTests = new Set(scanned.testFiles);
+      const declaredGraph = hydrateDependencyGraph({ nodes: scanned.sourcePaths.map(path => ({ path, isSource: true, isAsset: false, isTest: declaredTests.has(path), isEntryPoint: false })), edges: scanned.edges } as unknown as DependencyGraph, root);
+      return declaredGraph.transitiveDependentsOf("leaf/src/lib.rs").filter(path => declaredTests.has(path));
+    };
+    try {
+      assert.deepEqual(declared('fn main() { println!("cargo::rerun-if-changed=assets"); let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(); let _ = std::fs::read_dir(root.join("assets")); }'), ["leaf/tests/api.rs"]);
+      assert.deepEqual(declared('fn main() { println!("cargo:rerun-if-changed=../leaf/src"); }'), ["gen/src/lib.rs", "gen/tests/api.rs", "leaf/tests/api.rs"]);
+      assert.deepEqual(declared('fn main() { println!("cargo:rerun-if-changed=build.rs"); let _ = std::process::Command::new("cargo"); }'), ["gen/src/lib.rs", "gen/tests/api.rs", "leaf/tests/api.rs"]);
+    } finally { writeFileSync(join(root, "gen/build.rs"), files["gen/build.rs"]!); }
     const procMacro = analyzeRustMetadata(context, metadata(root, [packages[0]!, { ...packages[1]!, targets: [target(root, "leaf/src/lib.rs", "leaf", "proc-macro")] }, packages[2]!]));
     assert.deepEqual(procMacro.blockers, []);
     // A target with required features no longer blocks the repository: it is recorded so the planner
@@ -350,6 +364,40 @@ test("Rust runtime reads of another crate become dependencies; non-rs included c
     // Crate-local paths built from the manifest directory, and tree `parent()` without paths, still narrow.
     assert.deepEqual(reads('use std::path::Path; fn fixture() { std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data.bin")).unwrap(); }'), []);
     assert.deepEqual(reads('struct Node; impl Node { fn parent(&self) -> Option<&Node> { None } } fn up(n: &Node) { let _ = n.parent(); let mut v = vec![1]; v.pop(); }'), []);
+    // Storytold (2026-12-08): a climb counts only from a path that starts at the crate. Temporary
+    // directories, a file's own folder, compared or quoted `..` strings, and a current directory that is
+    // only compared do not reach other crates.
+    for (const source of [
+      'use std::path::Path; fn save(path: &Path) { std::fs::create_dir_all(path.parent().unwrap()).unwrap(); }',
+      'use std::path::Path; fn t() { let dir = std::env::temp_dir().join("x"); let file = dir.join("a.txt"); std::fs::create_dir_all(file.parent().unwrap()).unwrap(); }',
+      'fn safe(name: &str) -> bool { name != ".." && name != "." && !matches!(name, "." | "..") }',
+      // A crate function sharing a name with a std or method call (`new`, `join`) does not make those calls start at the crate.
+      'struct S; impl S { fn new() -> Self { let _ = std::env::current_dir(); S } fn join(&self) {} } fn save(p: &str) { let _ = std::path::Path::new(p).parent(); let t = std::env::temp_dir(); let _ = t.join("a").parent(); }',
+      // Function and macro names that are also Object.prototype keys (VectorCraft, 2026-12-08: a TypeError fell back to full validation).
+      'struct S; impl S { fn toString(&self) {} fn constructor() {} fn hasOwnProperty() {} } macro_rules! valueOf { () => {} } fn f() { valueOf!(); }',
+      'fn rel() -> String { std::iter::repeat_n(std::borrow::Cow::Borrowed(".."), 2).collect::<Vec<_>>().join("/") }',
+      'use std::path::Path; fn same(file: &str) -> bool { let cwd = std::env::current_dir().unwrap(); Path::new(file).parent().unwrap() == cwd }',
+    ]) assert.deepEqual(reads(source), [], source);
+    // Still reaching every crate: a variable or `for` binding from the crate's location, a function of the
+    // crate that returns one (even called from another statement), `..` given to a path function or joined
+    // onto the crate path, `file!()` and the current directory climbed.
+    for (const source of [
+      'use std::path::Path; fn root() -> std::path::PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("x") } fn scan() { let r = root(); let _ = std::fs::read_dir(r.parent().unwrap()); }',
+      'use std::path::Path; fn root() -> &\'static Path { Path::new(env!("CARGO_MANIFEST_DIR")) } fn scan() { let _ = std::fs::read_dir(root().parent().unwrap()); }',
+      'use std::path::Path; fn scan() { for dir in [Path::new(env!("CARGO_MANIFEST_DIR"))] { let _ = std::fs::read_dir(dir.parent().unwrap()); } }',
+      'use std::path::Path; fn scan() { let _ = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("..")); }',
+      'use std::path::Path; fn scan() { let _ = std::fs::read_dir(Path::new("../..")); }',
+      'use std::path::Path; fn scan() { let _ = std::fs::read_dir(Path::new(file!()).parent().unwrap().parent().unwrap()); }',
+      'fn scan() { let here = std::env::current_dir().unwrap(); let _ = std::fs::read_dir(here.parent().unwrap()); }',
+    ]) assert.deepEqual(reads(source), ["other/Cargo.toml", "third/Cargo.toml"], source);
+    // The anchoring function may live in another file of the crate.
+    writeFileSync(join(root, "app/src/paths.rs"), 'pub fn workspace() -> std::path::PathBuf { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf() }\n');
+    try {
+      const withHelper = { ...context, files: [...context.files, "app/src/paths.rs"] };
+      writeFileSync(join(root, "app/src/lib.rs"), 'mod paths;\nfn scan() { let _ = std::fs::read_dir(paths::workspace().parent().unwrap()); }');
+      const result = analyzeRustMetadata(withHelper, output);
+      assert.deepEqual(result.edges.filter(edge => edge.from === "app/Cargo.toml" && !edge.to.startsWith("app/")).map(edge => edge.to).sort(), ["other/Cargo.toml", "third/Cargo.toml"]);
+    } finally { rmSync(join(root, "app/src/paths.rs"), { force: true }); }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -958,14 +1006,15 @@ test("a realistic Cargo workspace now narrows: build script, local derive crate,
     assert.deepEqual(result.blockers, []);
     const tests = new Set(result.testFiles);
     const graph = hydrateDependencyGraph({ nodes: result.sourcePaths.map(path => ({ path, isSource: true, isAsset: false, isTest: tests.has(path), isEntryPoint: false })), edges: result.edges } as unknown as DependencyGraph, root);
-    // A change to the server crate selects it and the build-script crate, not cli or core.
-    assert.deepEqual(graph.transitiveDependentsOf("server/src/lib.rs").filter(path => tests.has(path)), ["codegen/src/lib.rs"]);
-    assert.deepEqual(graph.transitiveDependentsOf("derive/src/lib.rs").filter(path => tests.has(path)), ["cli/src/lib.rs", "cli/tests/run.rs", "codegen/src/lib.rs"]);
+    // A change to the server crate selects only it: not cli or core, and not codegen, whose build script
+    // declares its only input (`rerun-if-changed=build.rs`).
+    assert.deepEqual(graph.transitiveDependentsOf("server/src/lib.rs").filter(path => tests.has(path)), []);
+    assert.deepEqual(graph.transitiveDependentsOf("derive/src/lib.rs").filter(path => tests.has(path)), ["cli/src/lib.rs", "cli/tests/run.rs"]);
     // cli asks for core without defaults; server keeps them. Testing either alone changes core's
     // features; a change to core selects core with all its dependents, which Cargo resolves exactly
     // like the full run.
     assert.deepEqual(result.rustFeatureCoverage?.deficits, { cli: ["core v0.1.0"], core: ["core v0.1.0"], server: ["core v0.1.0"] });
-    assert.deepEqual(result.rustFeatureCoverage?.units, [{ crates: ["cli", "codegen", "core", "server"], covers: ["core v0.1.0"] }]);
+    assert.deepEqual(result.rustFeatureCoverage?.units, [{ crates: ["cli", "core", "server"], covers: ["core v0.1.0"] }]);
   } finally { rmSync(root, BUILT_FIXTURE); }
 });
 
