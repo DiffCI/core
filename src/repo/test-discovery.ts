@@ -810,6 +810,29 @@ function familyOfConfigName(file: string): TestFamily | undefined {
 }
 
 const CONFIG_NAME = /^(vitest|jest)(\.[a-z0-9-]+)?\.config\.(ts|mts|cts|js|mjs|cjs)$/i;
+const VITE_CONFIG_NAME = /^vite\.config\.(ts|mts|cts|js|mjs|cjs)$/i;
+const VITEST_DEFAULT_CONFIG_NAME = /^vitest\.config\.(ts|mts|cts|js|mjs|cjs)$/i;
+
+/**
+ * Vitest reads `vite.config.*` when a directory has no `vitest.config.*`, so a `test` block there is the
+ * default suite. Sentry's node-integration-tests (2026-11-09) names its tests only that way
+ * (`include: ['./**\/test.ts']`), and DiffCI never saw them. A vite config without a `test` block is a
+ * plain Vite build config: Vitest then uses its own defaults, which DiffCI already models, so it is left
+ * alone rather than turning every Vite app's plugins into a discovery question. So is a `test` block DiffCI
+ * cannot read whole (spread from a shared base, a computed include): reading part of it would narrow on
+ * evidence that does not cover the suite, and the workspace blind-spot fallback already handles that case.
+ */
+function viteConfigDeclaresTests(source: string): boolean {
+  const ast = ts.createSourceFile("vite.config.ts", source, ts.ScriptTarget.Latest, true);
+  const test = objectProperties(staticVitestRootObject(ast))?.get("test");
+  const options = test && objectProperties(unwrapConfigExpression(test));
+  if (!options) return false;
+  const include = options.get("include");
+  if (!include) return true;
+  const array = unwrapConfigExpression(include);
+  return ts.isArrayLiteralExpression(array) && array.elements.length > 0
+    && array.elements.every((element) => ts.isStringLiteral(element) || ts.isNoSubstitutionTemplateLiteral(element));
+}
 
 /**
  * Lift string literals out of `include: [ ... ]` / `testMatch: [ ... ]` arrays. Tolerates spreads,
@@ -904,20 +927,27 @@ export function discoverTestRunnerConfigs(repoPath: string, scripts: Record<stri
   const configs: TestRunnerConfig[] = [];
   let entries: string[] = [];
   try { entries = existsSync(repoPath) ? readdirSync(repoPath) : []; } catch { entries = []; }
+  const hasDefaultVitestConfig = entries.some((name) => VITEST_DEFAULT_CONFIG_NAME.test(name));
+  let viteConfigTaken = false;
   for (const name of entries.sort()) {
     const m = CONFIG_NAME.exec(name);
-    if (!m) continue;
+    const vite = !m && !hasDefaultVitestConfig && !viteConfigTaken && VITE_CONFIG_NAME.test(name);
+    if (!m && !vite) continue;
     const full = join(repoPath, name);
     try { if (!statSync(full).isFile()) continue; } catch { continue; }
     let source = "";
     try { source = readFileSync(full, "utf8"); } catch { continue; }
-    const runner = m[1]!.toLowerCase() as "vitest" | "jest";
-    const isDefault = m[2] === undefined;
+    if (vite && !viteConfigDeclaresTests(source)) continue;
+    if (vite) viteConfigTaken = true;
+    const runner = vite ? "vitest" : m![1]!.toLowerCase() as "vitest" | "jest";
+    const isDefault = vite || m![2] === undefined;
     const staticVitest = runner === "vitest" ? staticVitestConfig(source) : undefined;
     // Generic extraction remains useful for Jest, but keys in a Vite plugin, callback or arbitrary
     // wrapper must never narrow a Vitest suite. Fall back to an explicitly incomplete declaration.
+    // A vite config's literal includes may still WIDEN the universe (never authoritative): its plugins
+    // are build plugins, and a test file the runner would not execute only costs compute.
     const extracted = runner === "vitest"
-      ? staticVitest ?? { includes: [], includesComplete: false, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: false, declaresTests: false, complete: false }
+      ? staticVitest ?? { includes: vite ? extractIncludeGlobs(source) : [], includesComplete: false, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: false, declaresTests: false, complete: false }
       : extractTestPatterns(source);
     const helperProjectDiscovery = runner === "vitest" && staticVitest?.hasProjects ? helperProjects(source) : undefined;
     const discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range);

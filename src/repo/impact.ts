@@ -890,8 +890,20 @@ export class ImpactAnalyzer {
       let imported: Map<string, string> | undefined;
       const importedBySetup = () => imported ??= new Map([...setup.named].flatMap(([file, config]) =>
         graph.transitiveDependenciesOf(file).map((dependency) => [dependency, config] as const)).reverse());
+      // Where an `import type` edge cannot change a test's outcome (runtimeTestSelection), it cannot change
+      // what a setup file does either. 2026-12-01 LobeHub replay h75: types-only files that vitest.config.mts's
+      // setup reached through type imports put 8 of 19 commits on the full suite (CLI 0.3.31 had narrowed them).
+      const runtimeOnly = this.runtimeTestSelection && typeof graph.transitiveRuntimeDependentsOf === "function";
+      const setupReachedAtRuntime = (path: string): string | undefined => {
+        if (setup.runtime.has(path)) return setup.named.get(path);
+        if (!setup.named.has(path) && !importedBySetup().has(path)) return undefined;
+        for (const dependent of graph.transitiveRuntimeDependentsOf!(path)) {
+          if (setup.runtime.has(dependent)) return setup.named.get(dependent);
+        }
+        return undefined;
+      };
       for (const path of changedPaths) {
-        const config = setup.named.get(path) ?? importedBySetup().get(path);
+        const config = runtimeOnly ? setupReachedAtRuntime(path) : setup.named.get(path) ?? importedBySetup().get(path);
         const message = config !== undefined
           ? `Test setup file or a module it imports changed: ${path} (setup from ${config}); full validation required`
           : setup.unreadable.length > 0 && isSourceFilePath(path) && !this.isTestFile(path)

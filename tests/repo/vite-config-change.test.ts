@@ -51,10 +51,13 @@ async function planForChange(files: Record<string, string>, changedPath: string,
   }
 }
 
-const cases = [
-  { name: "a test.include edit in vite.config.ts", configPath: "vite.config.ts", prefix: "", edit: (p: string) => viteConfig(`${p}src/math.test.ts`) },
+// Since 2026-12-08 DiffCI reads a root vite.config's `test.include` as Vitest does when there is no
+// vitest.config, so "every test" is the head commit's suite: narrowing the include to math.test.ts leaves
+// only that file for Vitest to run. (packages/web is not a declared workspace, so its config is not read.)
+const cases: Array<{ name: string; configPath: string; prefix: string; edit: (p: string) => string; headSuite?: string[] }> = [
+  { name: "a test.include edit in vite.config.ts", configPath: "vite.config.ts", prefix: "", edit: (p: string) => viteConfig(`${p}src/math.test.ts`), headSuite: ["src/math.test.ts"] },
   { name: "a resolve.alias edit in vite.config.ts", configPath: "vite.config.ts", prefix: "", edit: (p: string) => viteConfig(`${p}src/**/*.test.ts`, "./lib") },
-  { name: "a test.include edit in vite.config.mjs", configPath: "vite.config.mjs", prefix: "", edit: (p: string) => viteConfig(`${p}src/math.test.ts`) },
+  { name: "a test.include edit in vite.config.mjs", configPath: "vite.config.mjs", prefix: "", edit: (p: string) => viteConfig(`${p}src/math.test.ts`), headSuite: ["src/math.test.ts"] },
   { name: "a test.include edit in a package's vite.config.ts", configPath: "packages/web/vite.config.ts", prefix: "packages/web/", edit: (p: string) => viteConfig(`${p}src/math.test.ts`) },
 ];
 
@@ -63,7 +66,7 @@ for (const c of cases) {
     const plan = await planForChange(vitestProject(c.configPath, c.prefix), c.configPath, c.edit(c.prefix));
     assert.equal(plan.mode, "FULL");
     assert.equal(plan.safety.fallbackRequired, true);
-    assert.deepEqual([...plan.selectedTests].sort(), [`${c.prefix}src/math.test.ts`, `${c.prefix}src/text.test.ts`]);
+    assert.deepEqual([...plan.selectedTests].sort(), c.headSuite ?? [`${c.prefix}src/math.test.ts`, `${c.prefix}src/text.test.ts`]);
     assert.deepEqual(plan.skippedTests, []);
     assert.ok(plan.fallbackReasons.includes(`Language/framework configuration changed: ${c.configPath}`), plan.fallbackReasons.join("; "));
   });

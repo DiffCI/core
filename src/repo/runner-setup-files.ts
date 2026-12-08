@@ -29,6 +29,23 @@ export interface RunnerSetupFiles {
   readonly named: ReadonlyMap<string, string>;
   /** Configurations with a setup key DiffCI could not read. */
   readonly unreadable: readonly string[];
+  /** The files in `named` a configuration names or a setup file reaches through a runtime import. The rest
+   * are reached only through `import type`/`export type`, which a type-stripping runner erases. */
+  readonly runtime: ReadonlySet<string>;
+}
+
+const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
+const TYPE_ONLY_IMPORT = /(?:^|[;}\n])\s*(?:import|export)\s+type\b[^;'"]*?\bfrom\s*["'](\.{1,2}\/[^"']+)["']/g;
+
+/** Relative specifiers in `content`, each with whether any statement importing it survives type stripping. */
+function relativeImports(content: string): Map<string, boolean> {
+  const count = (pattern: RegExp) => {
+    const counts = new Map<string, number>();
+    for (const match of content.matchAll(pattern)) counts.set(match[1]!, (counts.get(match[1]!) ?? 0) + 1);
+    return counts;
+  };
+  const typeOnly = count(TYPE_ONLY_IMPORT);
+  return new Map([...count(RELATIVE_IMPORT)].map(([specifier, total]) => [specifier, total > (typeOnly.get(specifier) ?? 0)]));
 }
 
 function isRunnerConfig(path: string): boolean {
@@ -145,20 +162,27 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
   }
   // Setup files often sit outside the dependency graph's source roots (`test/setup.ts`), so the modules
   // they import are followed here too: relative specifiers only, resolved like the graph resolves them.
+  const runtime = new Set(named.keys());
   const queue = [...named.keys()];
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
     const content = read(next);
     if (content === undefined) continue;
-    for (const match of content.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g)) {
-      const target = posix.normalize(posix.join(posix.dirname(next), match[1]!));
+    for (const [specifier, atRuntime] of relativeImports(content)) {
+      const target = posix.normalize(posix.join(posix.dirname(next), specifier));
       const stem = target.replace(/\.[cm]?js$/, "");
       const resolved = fileSet.has(target) ? [target] : byStem.get(stem) ?? [];
       for (const file of resolved) {
-        if (named.has(file)) continue;
+        const promoted = atRuntime && runtime.has(next) && !runtime.has(file);
+        if (promoted) runtime.add(file);
+        if (named.has(file)) {
+          // Reached first through types only: walk it again now that its own imports run.
+          if (promoted) queue.push(file);
+          continue;
+        }
         named.set(file, named.get(next)!);
         queue.push(file);
       }
     }
   }
-  return { named, unreadable: unreadable.sort() };
+  return { named, unreadable: unreadable.sort(), runtime };
 }

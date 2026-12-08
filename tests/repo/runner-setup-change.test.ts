@@ -160,3 +160,33 @@ test("runnerSetupFiles ignores runner names that are not files and paths outside
   assert.deepEqual([...result.named], [["test/setup.ts", "jest.config.js"]]);
   assert.deepEqual(result.unreadable, []);
 });
+
+// 2026-12-01 LobeHub replay h75: the setup reached types-only files through `import type`, so a change to one
+// ran the whole suite. With runtime-only selection, only a runtime path from the change to the setup counts.
+const typedSetup = {
+  "vitest.config.ts": "export default { test: { setupFiles: ['./test/setup.ts'] } };\n",
+  "test/setup.ts": "import { register } from './helpers';\nregister();\n",
+  "test/helpers.ts": "import type { Shape } from '../src/shapes';\nimport { unit } from '../src/units';\nexport const register = (shape?: Shape) => unit + (shape?.size ?? 0);\n",
+  "src/shapes.ts": "export interface Shape { size: number }\n",
+  "src/units.ts": "export const unit = 1;\n",
+};
+
+test("a types-only file the setup reaches only through import type does not run every test", async () => {
+  const plan = await planForChange(project("vitest", typedSetup), "src/shapes.ts", "export interface Shape { size: number; label?: string }\n");
+  assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+  assert.ok(!plan.fallbackReasons.some((reason) => reason.includes("Test setup file")), plan.fallbackReasons.join("; "));
+});
+
+test("a file the setup imports at runtime still runs every test", async () => {
+  const plan = await planForChange(project("vitest", typedSetup), "src/units.ts", "export const unit = 2;\n");
+  assertFullRun(plan, "src/units.ts");
+});
+
+test("with Jest (ts-jest type-checks), a types-only file the setup reaches still runs every test", async () => {
+  const files = project("jest", {
+    "package.json": jestPackage({ setupFiles: ["<rootDir>/test/setup.ts"] }),
+    ...Object.fromEntries(Object.entries(typedSetup).filter(([path]) => path !== "vitest.config.ts")),
+  });
+  const plan = await planForChange(files, "src/shapes.ts", "export interface Shape { size: number; label?: string }\n");
+  assertFullRun(plan, "src/shapes.ts");
+});

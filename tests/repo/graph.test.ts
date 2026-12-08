@@ -1253,3 +1253,50 @@ describe("TypeScript import-equals dependencies", () => {
     });
   }
 });
+
+describe("runtime test selection for Node's own runner (#363)", () => {
+  const nodeRepo = (testScript: string, extra: FixtureFiles = {}) => createTempRepo({
+    "package.json": JSON.stringify({ name: "fixture", version: "1.0.0", type: "module", scripts: { test: testScript } }),
+    "src/types.ts": "export interface Shape { size: number }\nexport const unit = 1;\n",
+    "tests/runtime.test.ts": "import { unit } from '../src/types.ts'; export const value = unit;",
+    "tests/typed.test.ts": "import type { Shape } from '../src/types.ts'; export const shape: Shape = { size: 1 };",
+    ...extra,
+  });
+  const changed = (path: string) => ({
+    baseSha: "base", headSha: "head", files: [{ path, changeType: "modified" as const }], directories: [],
+    summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+    analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+  });
+  const select = async (root: string) => {
+    const result = await buildDependencyGraph({ repoPath: root });
+    return { eligible: result.runtimeTestSelection, selected: new ImpactAnalyzer().analyze(changed("src/types.ts"), result, result.profile).affectedTests.map((test) => test.path) };
+  };
+
+  for (const script of ["node --test tests/", "node --experimental-strip-types --test", "tsx --test tests/*.test.ts"]) {
+    it(`skips a type-only importer under \`${script}\` and keeps the runtime importer`, async () => {
+      const root = nodeRepo(script);
+      try {
+        const { eligible, selected } = await select(root);
+        assert.equal(eligible, true);
+        assert.ok(selected.includes("tests/runtime.test.ts"), JSON.stringify(selected));
+        assert.ok(!selected.includes("tests/typed.test.ts"), JSON.stringify(selected));
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  for (const [label, script, extra] of [
+    ["ts-node (type-checks by default)", "node --loader ts-node/esm --test", {}],
+    ["mocha next to node --test", "node --test && mocha", {}],
+    ["jest in a sub-package", "node --test", { "packages/a/package.json": JSON.stringify({ name: "a", devDependencies: { jest: "^29.0.0" } }) }],
+    ["no node --test at all", "echo none", {}],
+  ] as const) {
+    it(`keeps type-only importers when ${label}`, async () => {
+      const root = nodeRepo(script, extra as FixtureFiles);
+      try {
+        const { eligible, selected } = await select(root);
+        assert.equal(eligible, false);
+        if (script !== "echo none") assert.ok(selected.includes("tests/typed.test.ts"), JSON.stringify(selected));
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+});

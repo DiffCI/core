@@ -446,3 +446,68 @@ export default defineConfig({
     ]) assert.match(rootError(config) ?? "", /^Unsupported vitest root/, config);
   });
 });
+
+describe("vite.config.* as Vitest's default config (Sentry node-integration-tests, 2026-11-09)", () => {
+  it("reads test.include from vite.config.ts when no vitest.config.* exists", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vite.config.ts", `import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['./**/test.ts'] } });\n`);
+      const discovery = discoverTestRunnerConfigs(root, { test: "vitest run" });
+      assert.strictEqual(discovery.configs.length, 1);
+      assert.strictEqual(discovery.configs[0]!.file, "vite.config.ts");
+      assert.strictEqual(discovery.configs[0]!.runner, "vitest");
+      assert.strictEqual(discovery.configs[0]!.authoritative, true);
+      assert.deepStrictEqual(discovery.configs[0]!.scripts, ["test"]);
+      assert.ok(discovery.patterns.includes("./**/test.ts"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("ignores a vite.config.ts without a test block (a plain Vite build config)", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vite.config.ts", `import react from '@vitejs/plugin-react';\nexport default { plugins: [react()] };\n`);
+      assert.strictEqual(discoverTestRunnerConfigs(root).configs.length, 0);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("ignores vite.config.ts when a vitest.config.* exists, since Vitest prefers it", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vite.config.ts", `export default { test: { include: ['vite-only/**/*.ts'] } };\n`);
+      write(root, "vitest.config.ts", `export default { test: { include: ['tests/**/*.spec.ts'] } };\n`);
+      const discovery = discoverTestRunnerConfigs(root);
+      assert.deepStrictEqual(discovery.configs.map((c) => c.file), ["vitest.config.ts"]);
+      assert.ok(!discovery.patterns.includes("vite-only/**/*.ts"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("with plugins, widens by the literal includes but never replaces the defaults", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vite.config.ts", `import react from '@vitejs/plugin-react';\nexport default { plugins: [react()], test: { include: ['suites/**/test.ts'] } };\n`);
+      const discovery = discoverTestRunnerConfigs(root);
+      assert.strictEqual(discovery.configs[0]!.authoritative, false);
+      assert.strictEqual(discovery.replacedDefaults, false);
+      assert.ok(discovery.patterns.includes("suites/**/test.ts"));
+      for (const pattern of DEFAULT_TEST_PATTERNS) assert.ok(discovery.patterns.includes(pattern));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("a workspace package's ./-relative include makes its tests tests at the repository root", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"], devDependencies: { vitest: "^3.2.0" } }));
+      write(root, "packages/core/package.json", JSON.stringify({ name: "@x/core", version: "1.0.0", main: "src/index.ts" }));
+      write(root, "packages/core/src/index.ts", "export const f = () => 1;\n");
+      write(root, "packages/node-integration-tests/package.json", JSON.stringify({ name: "node-integration-tests", private: true, scripts: { test: "vitest run" }, dependencies: { "@x/core": "1.0.0" }, devDependencies: { vitest: "^3.2.0" } }));
+      write(root, "packages/node-integration-tests/vite.config.ts", `import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['./**/test.ts'] } });\n`);
+      write(root, "packages/node-integration-tests/suites/a/test.ts", "import { f } from '@x/core'; if (f() !== 1) throw new Error();\n");
+      const profile = analyzeRepository({ repoPath: root });
+      assert.ok(profile.testFilePaths.includes("packages/node-integration-tests/suites/a/test.ts"));
+      assert.ok(profile.testPatterns?.includes("packages/node-integration-tests/**/test.ts"));
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const node = graph.graph.nodes.find((n) => n.path === "packages/node-integration-tests/suites/a/test.ts");
+      assert.strictEqual(node?.isTest, true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});

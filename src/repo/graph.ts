@@ -1796,8 +1796,12 @@ export function validateDependencyGraph(graph: DependencyGraph): GraphIntegrityR
  */
 function runtimeTestSelectionEligible(repoPath: string, files: readonly string[], profile: RepositoryProfile): boolean {
   const configs = profile.testRunnerConfigs ?? [];
-  if (!configs.length || configs.some((config) => config.runner !== "vitest")) return false;
+  if (configs.some((config) => config.runner !== "vitest")) return false;
   const read = (path: string) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } };
+  // Without a Vitest config, Node's own runner qualifies the same way (#363, yc-software/qm 2026-12-01):
+  // `node --test` strips types and `tsx --test` transpiles with esbuild, so neither type-checks a test.
+  // Every test runner any package script names must be one of those two; ts-node type-checks by default.
+  if (!configs.length && !nodeTestRunnerOnly(files, read)) return false;
   for (const file of files) {
     if (file.split("/").includes("node_modules")) continue;
     const name = file.slice(file.lastIndexOf("/") + 1);
@@ -1820,6 +1824,27 @@ function runtimeTestSelectionEligible(repoPath: string, files: readonly string[]
     }
   }
   return true;
+}
+
+/** At least one package script runs `node --test` or `tsx --test`, and no package declares or runs another
+ * test runner (Jest, Mocha, AVA, tap, Jasmine, Bun, Vitest without a config DiffCI read) or ts-node. */
+function nodeTestRunnerOnly(files: readonly string[], read: (path: string) => string | undefined): boolean {
+  const nodeTest = /(?:^|[\s;&|(])(?:node|tsx)\s[^;&|]*--test(?:$|[\s;&|=])/;
+  const otherRunner = /(?:^|[\s;&|(/])(?:jest|mocha|ts-mocha|ava|tap|jasmine|vitest|ts-node)(?:$|[\s;&|/])|(?:^|[\s;&|(])bun\s+test\b|ts-node\//;
+  const otherPackages = ["jest", "ts-jest", "@swc/jest", "jest-cli", "mocha", "ts-mocha", "ava", "tap", "libtap", "jasmine", "jasmine-core", "vitest", "ts-node"];
+  let found = false;
+  for (const file of files) {
+    if (file.split("/").includes("node_modules") || !(file === "package.json" || file.endsWith("/package.json"))) continue;
+    let manifest: { scripts?: Record<string, unknown>; dependencies?: object; devDependencies?: object };
+    try { manifest = JSON.parse(read(file) ?? ""); } catch { return false; }
+    const packages = [manifest.dependencies, manifest.devDependencies].flatMap((group) => Object.keys(group ?? {}));
+    if (packages.some((name) => otherPackages.includes(name))) return false;
+    for (const script of Object.values(manifest.scripts ?? {})) {
+      if (typeof script !== "string" || otherRunner.test(script)) return false;
+      if (nodeTest.test(script)) found = true;
+    }
+  }
+  return found;
 }
 
 /** The files tstyche or tsd check, when either is installed: tstyche.json's `testFileMatch` or tstyche's

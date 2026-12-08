@@ -508,7 +508,9 @@ export function analyzeRepository(
       const scoped = `${suite.packageRoot}/${path}`;
       if (!testFilePaths.includes(scoped)) testFilePaths.push(scoped);
     }
-    for (const glob of suite.profile.testPatterns ?? []) testPatterns.push(`${suite.packageRoot}/${glob}`);
+    // `./**/test.ts` is relative to the package, like `**/test.ts`; prefixed verbatim it became
+    // `pkg/./**/test.ts`, which matches no path, so the package's tests were plain sources at the root.
+    for (const glob of suite.profile.testPatterns ?? []) testPatterns.push(`${suite.packageRoot}/${glob.replace(/^(?:\.\/)+/, "")}`);
   }
   testFilePaths.sort();
   testFileCount = testFilePaths.length;
