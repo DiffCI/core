@@ -594,7 +594,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   if (!includeWorkflow) console.log("  skipped .github/workflows/diffci.yml (pass --workflow to add it)");
   if (!includeVerificationWorkflow) console.log("  skipped .github/workflows/diffci-verify.yml (pass --verification-workflow to add it)");
   console.log(`\nDefault agent command: ${agentCommand}`);
-  console.log("\nDiffCI counts plan, check, observe, verify and gate runs with the repository name (host/owner/repo), never its content. diffci telemetry --mode count-only drops the name; DO_NOT_TRACK=1 stops counting.");
+  console.log("\nDiffCI counts plan, check, observe, verify and gate runs with the repository name (host/owner/repo) and, outside CI, a random installation ID, never its content. diffci telemetry --mode count-only drops both; DO_NOT_TRACK=1 stops counting.");
   return 0;
 }
 
@@ -1870,7 +1870,7 @@ async function main(): Promise<void> {
       const mode = stringFlag(flags, "mode");
       const preference = mode ? configureTelemetry(mode, flags["internal-usage"] === true, env) : readTelemetryPreference(env);
       console.log(`DiffCI telemetry: ${preference.mode}; activity: ${preference.internal ? "internal" : "external"}.`);
-      console.log(telemetryNotice(preference.mode));
+      console.log(telemetryNotice(preference.mode, Boolean(preference.installationId)));
       process.exitCode = 0;
       return;
     }

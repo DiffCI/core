@@ -11,6 +11,12 @@ import { deliverUsageSignal, type BlockReason, type UsageCommand, type UsageOutc
  * DIFFCI_SHARE_USAGE=0 stop the count. No repository content, paths, commits or machine details are sent;
  * a run that chose tests also sends how many (selected, total, path-rule comparator), never which; a local verify
  * also sends how many runs on the same base failed before it and, on a pass, how long the fix took.
+ *
+ * Installation ID (default since 2026-12-08). "repo" mode outside CI saves a random UUID in ~/.diffci/telemetry.json
+ * on the first counted run and sends it with every run, so the project can tell one returning installation from
+ * many first tries (unnamed runs from repositories with no remote could not be told apart). It is random, names no
+ * person or machine, and `--mode count-only` deletes it. CI is left out: its home directory is usually fresh, so a
+ * default ID there would be a new one nearly every run (the reason it stayed opt-in on 2026-11-17).
  */
 export type TelemetryMode = "repo" | "count-only";
 interface Preference { mode: TelemetryMode; installationId?: string; internal: boolean; noticeShown: boolean }
@@ -108,9 +114,11 @@ function isCi(env: NodeJS.ProcessEnv): boolean {
   return Boolean(env.CI && env.CI !== "false" && env.CI !== "0") || Boolean(env.GITHUB_ACTIONS || env.GITLAB_CI || env.TF_BUILD || env.BUILDKITE || env.CIRCLECI);
 }
 
-export function telemetryNotice(mode: TelemetryMode): string {
+export function telemetryNotice(mode: TelemetryMode, installationId = false): string {
   return mode === "repo"
-    ? `DiffCI counts runs with this repository's name (host/owner/repo), never its content. \`diffci telemetry --mode count-only\` drops the name; DO_NOT_TRACK=1 stops counting. ${TELEMETRY_DOCS}`
+    ? installationId
+      ? `DiffCI counts runs with this repository's name (host/owner/repo) and a random installation ID saved in ~/.diffci, never its content. \`diffci telemetry --mode count-only\` drops both; DO_NOT_TRACK=1 stops counting. ${TELEMETRY_DOCS}`
+      : `DiffCI counts runs with this repository's name (host/owner/repo), never its content. \`diffci telemetry --mode count-only\` drops the name; DO_NOT_TRACK=1 stops counting. ${TELEMETRY_DOCS}`
     : `DiffCI counts runs without repository names or content. DO_NOT_TRACK=1 stops counting. ${TELEMETRY_DOCS}`;
 }
 
@@ -118,15 +126,20 @@ export function telemetryNotice(mode: TelemetryMode): string {
 export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, version: string, flags: Flags, env: NodeJS.ProcessEnv, repoPath?: string, selection?: UsageSelection, streak?: UsageStreak, extra: { client?: string; blockReason?: BlockReason } = {}): Promise<void> {
   try {
     if (usageCountingDisabled(env)) return;
-    const preference = readTelemetryPreference(env);
-    if (!preference.noticeShown) {
-      console.error(telemetryNotice(preference.mode));
-      try { writePreference({ ...preference, noticeShown: true }, env); } catch { /* read-only home: show it again next time */ }
+    let preference = readTelemetryPreference(env);
+    const ci = isCi(env);
+    // A new installation ID is news even to a machine that saw the older notice, so it is announced once too.
+    const addId = preference.mode === "repo" && !preference.installationId && !ci;
+    if (!preference.noticeShown || addId) {
+      const next: Preference = { ...preference, noticeShown: true, ...(addId ? { installationId: randomUUID() } : {}) };
+      console.error(telemetryNotice(preference.mode, Boolean(next.installationId)));
+      // Read-only home: show it again next time, and send no ID that could not be kept (it would count as a new install).
+      try { writePreference(next, env); preference = next; } catch { /* keep the unsaved preference */ }
     }
     const repository = preference.mode === "repo" ? repositoryName(repoPath, env) : undefined;
     await deliverUsageSignal({ command, outcome, version,
       surface: surfaceOf(env),
-      ci: isCi(env),
+      ci,
       activity: flags["internal-usage"] === true || env.DIFFCI_USAGE_INTERNAL === "1" || preference.internal ? "internal" : "external",
       ...(preference.installationId ? { installationId: preference.installationId } : {}),
       ...(repository ? { repository } : {}),

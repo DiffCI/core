@@ -53,6 +53,24 @@ function requireGit(repoPath: string, args: string[], context: string, env?: Nod
 }
 
 /**
+ * The checked-out commit, or a plain reason there is none (2026-12-08). Git's own words ("fatal: Needed a single
+ * revision") told a user in a fresh scratch repository nothing, and the usage count filed them as "other".
+ */
+function resolveHead(repoPath: string): string {
+  const head = runGit(repoPath, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (head.status === 0) return head.stdout.trim();
+  if (runGit(repoPath, ["rev-parse", "--git-dir"]).status !== 0) {
+    throw new Error("this folder is not inside a Git repository: DiffCI verifies a change against a commit, so run it inside a Git checkout");
+  }
+  // HEAD names a branch that does not exist yet: a new repository, or a new orphan branch.
+  if (runGit(repoPath, ["symbolic-ref", "-q", "HEAD"]).status === 0) {
+    throw new Error("the checked-out branch has no commit yet: DiffCI verifies a change against HEAD, so commit once (an empty commit is enough) and rerun");
+  }
+  const detail = head.stderr.trim() || head.stdout.trim() || `git exited with status ${String(head.status)}`;
+  throw new Error(`could not resolve repository HEAD: ${detail.split("\n")[0]}`);
+}
+
+/**
  * Files staged in the temporary index that differ from the base tree only because the checkout has CRLF
  * where the commit has LF (2026-11-15). On diffci.com, 968 of 1,020 "changed" files were such checkouts
  * next to 52 real changes. The earlier rule (2026-11-06, DentalPresence's pre-push hook) cleared them only
@@ -129,7 +147,7 @@ export function captureScopedTree(repoPathInput: string, scope: VerificationTree
 
 function captureTree(repoPathInput: string, scope: { kind: "working-tree" } | VerificationTreeScope): WorkingTreeSnapshot {
   const repoPath = resolve(repoPathInput);
-  const baseSha = requireGit(repoPath, ["rev-parse", "--verify", "HEAD^{commit}"], "could not resolve repository HEAD");
+  const baseSha = resolveHead(repoPath);
   const baseTreeSha = requireGit(repoPath, ["rev-parse", "--verify", "HEAD^{tree}"], "could not resolve repository HEAD tree");
   const unmerged = requireGit(repoPath, ["ls-files", "--unmerged"], "could not inspect the repository index");
   if (unmerged !== "") throw new Error("the repository index contains unresolved merge entries");

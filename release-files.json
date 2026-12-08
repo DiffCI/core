@@ -418,6 +418,7 @@
     "packages/diffci-cli/tests/client/verify-snapshot.test.ts",
     "packages/diffci-cli/tests/client/verify-summary.test.ts",
     "packages/diffci-cli/tests/client/workflow-guard.test.ts",
+    "packages/diffci-cli/tests/client/working-tree-head.test.ts",
     "packages/diffci-cli/tests/client/working-tree.test.ts",
     "packages/diffci-cli/tests/helpers/build-client.ts",
     "packages/diffci-cli/tests/helpers/report-fixture.ts",

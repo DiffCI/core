@@ -55,6 +55,48 @@ test("counting is on by default with the repository name; only the environment s
   } finally { globalThis.fetch = originalFetch; console.error = originalError; rmSync(home, { recursive: true, force: true }); }
 });
 
+test("outside CI, repo mode saves and sends a random installation ID by default; CI and count-only send none", async () => {
+  const home = mkdtempSync(join(tmpdir(), "diffci-telemetry-"));
+  const env = { DIFFCI_TELEMETRY_HOME: home };
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const bodies: any[] = [];
+  const notices: string[] = [];
+  globalThis.fetch = async (_url, init) => { bodies.push(JSON.parse(String(init?.body))); return new Response(null, { status: 200 }); };
+  console.error = (message: string) => { notices.push(message); };
+  try {
+    // CI: no ID is created, since its home is usually fresh.
+    await recordUsage("verify", "passed", "0.3.9", {}, { ...env, CI: "true" });
+    assert.equal(bodies[0].installation_id, undefined);
+    assert.equal(readTelemetryPreference(env).installationId, undefined);
+    assert.equal(notices.length, 1);
+
+    // Locally, a machine that already saw the old notice gets an ID, announced once, then kept.
+    await recordUsage("verify", "passed", "0.3.9", {}, env);
+    const id = readTelemetryPreference(env).installationId;
+    assert.match(id ?? "", /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    assert.equal(bodies[1].installation_id, id);
+    assert.equal(notices.length, 2);
+    assert.match(notices[1], /random installation ID/);
+    await recordUsage("plan", "selective", "0.3.9", {}, env);
+    await recordUsage("plan", "selective", "0.3.9", {}, { ...env, CI: "true" });
+    assert.deepEqual([bodies[2].installation_id, bodies[3].installation_id], [id, id], "a saved ID is kept, in CI too");
+    assert.equal(notices.length, 2);
+
+    // count-only deletes it and never makes a new one.
+    configureTelemetry("count-only", false, env);
+    await recordUsage("plan", "selective", "0.3.9", {}, env);
+    assert.equal(bodies[4].installation_id, undefined);
+    assert.equal(readTelemetryPreference(env).installationId, undefined);
+
+    // A home that cannot be written sends no ID, which would be a new one on every run.
+    const blocked = join(home, "file");
+    writeFileSync(blocked, "");
+    await recordUsage("plan", "selective", "0.3.9", {}, { DIFFCI_TELEMETRY_HOME: join(blocked, "sub") });
+    assert.equal(bodies[5].installation_id, undefined);
+  } finally { globalThis.fetch = originalFetch; console.error = originalError; rmSync(home, { recursive: true, force: true }); }
+});
+
 test("a failing endpoint never throws out of recordUsage", async () => {
   const home = mkdtempSync(join(tmpdir(), "diffci-telemetry-"));
   const originalFetch = globalThis.fetch;

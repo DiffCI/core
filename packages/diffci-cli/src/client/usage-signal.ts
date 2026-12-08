@@ -25,14 +25,25 @@ export const MAX_FIX_SECONDS = 24 * 60 * 60;
 /**
  * Why a verify was blocked, as one fixed category (2026-12-01). The reason text names files, so only the category
  * is sent. Keep in step with DiffCI.com src/usage/cli-usage.ts BLOCK_REASONS, which rejects anything else.
+ *
+ * 2026-12-08: in the first week, 4 of 6 categorised blocks were "other": fresh scratch repositories with no commit
+ * (CLI 0.3.76). Setup failures now have their own categories (no_commit, not_a_repository, merge_conflict,
+ * dependency_mismatch, worktree), and any other failure to read the repository is "repository", so "other" is
+ * left for messages nobody has mapped yet. The server must accept the new categories before a CLI sends them.
  */
 export const BLOCK_REASONS = ["snapshot_changed", "snapshot_unreadable", "path_capture", "omitted_deletion", "dirty_checkout",
-  "tests_not_run", "out_of_time", "no_command", "analysis", "other"] as const;
+  "tests_not_run", "out_of_time", "no_command", "analysis", "no_commit", "not_a_repository", "merge_conflict",
+  "dependency_mismatch", "worktree", "repository", "other"] as const;
 export type BlockReason = typeof BLOCK_REASONS[number];
-// First match wins, so the specific messages come before the generic ones (verify.ts writes these reasons).
+// First match wins, so the specific messages come before the generic ones (verify.ts and working-tree.ts write these reasons).
 const BLOCK_PATTERNS: readonly [BlockReason, RegExp][] = [
+  ["no_commit", /has no commit yet/],
+  ["not_a_repository", /not inside a Git repository|not a git repository/i],
+  ["merge_conflict", /unresolved merge entries/],
   ["omitted_deletion", /deleted in this checkout are not in --paths/],
-  ["path_capture", /could not capture the given paths|pathspec/],
+  ["path_capture", /could not capture the given paths|pathspec|--paths needs at least one path/],
+  ["dependency_mismatch", /installed dependencies do not match/],
+  ["worktree", /could not create a temporary worktree|could not check out the verified files in the temporary worktree/],
   ["dirty_checkout", /uncommitted changes|requires a clean checkout/],
   ["snapshot_changed", /HEAD moved|changed while verification was running|changed during DiffCI analysis|is not the checked-out HEAD/],
   ["snapshot_unreadable", /could not confirm the post-|could not re-read|could not capture|did not reproduce the verified files|could not resolve the head commit/],
@@ -44,13 +55,15 @@ const BLOCK_PATTERNS: readonly [BlockReason, RegExp][] = [
 
 /**
  * The category of a blocked verification, from its reason. An unrecognised reason is "analysis" when the analysis
- * itself failed (its message comes from the engine, not verify.ts) and "other" otherwise. Not blocked: undefined.
+ * itself failed (its message comes from the engine, not verify.ts), "repository" when Git could not read the
+ * repository before analysis (stage "context"), and "other" otherwise. Not blocked: undefined.
  */
 export function blockReason(report: { verification: string; reason: string; analysis?: { status: string; stage?: string } }): BlockReason | undefined {
   if (report.verification !== "blocked") return undefined;
   const match = BLOCK_PATTERNS.find(([, pattern]) => pattern.test(report.reason));
   if (match) return match[0];
   const analysis = report.analysis;
+  if (analysis?.stage === "context" && analysis.status === "ERROR") return "repository";
   return analysis && analysis.status !== "OBSERVED" && analysis.status !== "not_needed" && analysis.stage !== "context" ? "analysis" : "other";
 }
 export interface UsageSignal {

@@ -18,7 +18,7 @@ server), and one when an agent client starts and initializes the local MCP serve
 | `surface` | `github-action` | `cli`, `local-mcp`, `github-action`, `gitlab-component` or `azure-devops-task` |
 | `ci` | `true` | whether the run happened in CI |
 | `activity` | `external` | `internal` when labelled with `--internal-usage` or `DIFFCI_USAGE_INTERNAL=1` |
-| `installation_id` | random UUID | sent only after `diffci telemetry --mode repo` creates and saves one in `~/.diffci/telemetry.json`; a default, never-configured installation sends none; not tied to a person |
+| `installation_id` | random UUID | CLI 0.3.81+: created on the first counted run outside CI and saved in `~/.diffci/telemetry.json`, then sent with every run from that home directory, so the project can tell a returning installation from a new one. It is random and names no person or machine. CI runs do not create one (their home directory is usually fresh), but send one saved earlier with `diffci telemetry --mode repo`. `count-only` deletes it. Before 0.3.81 it was sent only after `diffci telemetry --mode repo` |
 | `repository` | `github.com/acme/widgets` | host/owner/repo, from `GITHUB_REPOSITORY`, GitLab CI variables or the `origin` remote, with credentials removed |
 | `mode` | `selective` | `selective` or `full`: whether the run chose a subset of the tests; sent only when tests were found |
 | `tests_selected` | `3` | number of test files the run chose (0 when the change needed none) |
@@ -27,7 +27,7 @@ server), and one when an agent client starts and initializes the local MCP serve
 | `failed_before` | `2` | local `verify` only, outside CI: how many earlier `verify` runs on the same base commit failed since it last passed (within a day), read from the outcome log in `.git/diffci/`; sent on a failed run, and on a passed run that followed failures |
 | `client` | `claude-code` | `mcp`: the agent application's self-reported MCP client name (`clientInfo.name`), lower-cased and at most 48 characters. `verify`: the fixed agent name (`claude`, `codex`, `cursor` or `copilot`) when its `agent-stop` hook ran it. It names the application, not a person or machine. |
 | `fix_seconds` | `420` | local `verify` only, on a pass that followed failures: seconds from the first of those failures to the pass (at most one day) |
-| `block_reason` | `snapshot_changed` | blocked `verify` only (CLI 0.3.76+): why it could not give a verdict, as one fixed category: `snapshot_changed` (HEAD or files changed during the run), `snapshot_unreadable`, `path_capture` (a `--paths` entry git could not read), `omitted_deletion`, `dirty_checkout`, `tests_not_run`, `out_of_time`, `no_command`, `analysis` or `other`; the reason text itself names files and stays in the local outcome log |
+| `block_reason` | `snapshot_changed` | blocked `verify` only (CLI 0.3.76+): why it could not give a verdict, as one fixed category: `snapshot_changed` (HEAD or files changed during the run), `snapshot_unreadable`, `path_capture` (a `--paths` entry git could not read), `omitted_deletion`, `dirty_checkout`, `tests_not_run`, `out_of_time`, `no_command`, `analysis`, and from CLI 0.3.81 `no_commit` (the checked-out branch has no commit yet), `not_a_repository`, `merge_conflict` (unresolved merge entries in the index), `dependency_mismatch` (a lockfile in the verified files differs from the installed one), `worktree` (the temporary worktree could not be made) and `repository` (Git could not read the repository); `other` is a message not yet mapped; the reason text itself names files and stays in the local outcome log |
 
 The MCP server counts its own in-process `diffci_select_tests` and `diffci_explain_selection` plans as `plan` runs (surface
 `local-mcp`, CLI 0.3.65+); its other tools start the CLI, which counts them as before.
@@ -40,13 +40,14 @@ branch names, test names, reports, IP-based
 location, user names, email addresses or machine details. The request has a 3-second timeout, and a
 failed or blocked request never changes the outcome or exit code of a run.
 
-The first run on a machine prints a one-line notice to stderr. In CI, where the home directory is
-usually fresh, the notice appears on each run.
+The first run on a machine prints a one-line notice to stderr, and so does the run that first creates the
+installation ID on a machine that saw the earlier notice. In CI, where the home directory is usually fresh,
+the notice appears on each run.
 
 ## Choices
 
-- **Count without the repository name:** `diffci telemetry --mode count-only`. This also deletes the
-  local installation ID. `diffci telemetry --mode repo` restores the default.
+- **Count without the repository name or installation ID:** `diffci telemetry --mode count-only`. This also
+  deletes the local installation ID. `diffci telemetry --mode repo` restores the default.
 - **Stop counting entirely:** set `DO_NOT_TRACK=1` (or `DIFFCI_NO_SEND=1`, or `DIFFCI_SHARE_USAGE=0`) in
   the environment. Air-gapped and policy-restricted environments should set one of these.
 - `--no-send` stops report uploads to DiffCI Cloud only; it does not stop the count.

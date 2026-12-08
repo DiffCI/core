@@ -115,11 +115,23 @@ test("a blocked verify sends why as a fixed category, never the reason text", as
     ["gate checks used the whole 1800000ms time limit (1800000ms); tests were not run", "out_of_time"],
     ["no executable verification command is available: no test script", "no_command"],
     ["DiffCI analysis did not produce a verification plan", "analysis"],
+    // Setup failures (2026-12-08): in the first week these were most of the "other" blocks.
+    ["the checked-out branch has no commit yet: DiffCI verifies a change against HEAD, so commit once (an empty commit is enough) and rerun", "no_commit"],
+    ["this folder is not inside a Git repository: DiffCI verifies a change against a commit, so run it inside a Git checkout", "not_a_repository"],
+    ["the repository index contains unresolved merge entries", "merge_conflict"],
+    ["--paths needs at least one path", "path_capture"],
+    ["package-lock.json in the verified files differs from this checkout's, so its installed dependencies do not match; install dependencies for it, or include the lockfile change the installed dependencies were made from", "dependency_mismatch"],
+    ["could not create a temporary worktree: fatal: invalid reference", "worktree"],
+    ["could not check out the verified files in the temporary worktree: fatal: bad tree", "worktree"],
+    ["this checkout has uncommitted changes, and verifying abc123 apart from them failed: could not create a temporary worktree: fatal: x", "worktree"],
+    ["the time limit ran out while preparing the temporary worktree", "out_of_time"],
   ];
   for (const [reason, category] of cases) assert.equal(blockReason({ verification: "blocked", reason }), category, reason);
   // The engine's own failure message is unknown text: the analysis status says it was the analysis.
   assert.equal(blockReason({ verification: "blocked", reason: "graph build failed", analysis: { status: "ERROR", stage: "graph" } }), "analysis");
-  assert.equal(blockReason({ verification: "blocked", reason: "not a git repository", analysis: { status: "ERROR", stage: "context" } }), "other");
+  // Git failing to read the repository before analysis is "repository"; only text nobody mapped is "other".
+  assert.equal(blockReason({ verification: "blocked", reason: "could not inspect the repository index: fatal: index file corrupt", analysis: { status: "ERROR", stage: "context" } }), "repository");
+  assert.equal(blockReason({ verification: "blocked", reason: "something new", analysis: { status: "not_needed" } }), "other");
   assert.equal(blockReason({ verification: "failed", reason: "verification timed out after 5ms" }), undefined);
 
   const bodies: any[] = [];
