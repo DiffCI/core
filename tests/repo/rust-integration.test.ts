@@ -133,6 +133,9 @@ test("what reads a crate's files is reached only from a change in that crate, an
   // Library code: `folder` here is not the test helper above, and the inline test module reads other.
   files["ui/src/panel.rs"] = 'pub fn folder() -> String { String::new() }\npub fn show() { let f = folder(); let _ = std::path::Path::new(&f).parent(); }\n'
     + '#[cfg(test)]\nmod tests {\n    #[test]\n    fn walks() { let _ = std::fs::read_dir("../other/src"); }\n}\n#[test]\nfn loose() { let _ = std::fs::read_dir("../other/src"); }\n'
+    // `rows` calls a function starting at the crate but returns a list, not a path (ui-egui find_links.rs).
+    + 'fn home() -> std::path::PathBuf { std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")) }\n'
+    + 'pub fn rows() -> Vec<String> { let _ = home(); Vec::new() }\npub fn list() { let r = rows(); let _ = std::path::Path::new(&r[0]).parent(); }\n'
     // Test-only fields, ending at a comma or at the closing brace (VectorCraft ui-egui app.rs, menus/model.rs).
     + 'pub struct Panel { #[cfg(test)]\n    pub hits: u8,\n    pub name: u8, #[cfg(test)] pub last: u8 }\npub fn make() -> Panel { Panel { #[cfg(test)] hits: 0, name: 0, #[cfg(test)] last: 0 } }\n';
   files["tool/src/lib.rs"] = 'pub fn value() { let _ = std::fs::read_dir("../ui/src"); }';

@@ -680,7 +680,8 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
     if (token.value === "parent" || token.value === "ancestors" || popsPath) judge(chainStart(i - 1), i - 1);
   }
   // What a function body returns: its tail expression and every `return` expression.
-  const returnedFromStart = (open: number, close: number) => {
+  const returned = (open: number, close: number) => {
+    const ranges: Array<[number, number]> = [];
     let tail = open + 1;
     for (let k = open + 1, depth = 0; k < close; k++) {
       const value = tokens[k]!.value;
@@ -695,17 +696,23 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
           else if (v === ")" || v === "]" || v === "}") { if (!inner) break; inner--; }
           else if (!inner && (v === ";" || v === ",")) break;
         }
-        if (startsIn(k + 1, end)) return true;
+        ranges.push([k + 1, end]);
       }
     }
-    return startsIn(tail, close);
+    ranges.push([tail, close]);
+    return ranges;
   };
-  // Functions that return a path starting at the crate, and every function's calls.
+  // Functions that return a path starting at the crate, and for each function returning a path, the
+  // calls its returned expressions make: through those alone can it hand out a path from the crate.
+  // A function returning anything else (a list of rows, a save plan) never does, whatever it calls
+  // (Storytold: ui-egui `rows()` calls `new`, `from`, `default`, names some path helper also has).
   const anchorFunctions: string[] = [];
   const functionCalls: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
   for (const { name, open, close, returnsPath } of functions) {
-    if (returnsPath && returnedFromStart(open, close)) anchorFunctions.push(name);
-    functionCalls[name] = [...new Set([...(functionCalls[name] ?? []), ...callsIn(open, close)])];
+    if (!returnsPath) continue;
+    const ranges = returned(open, close);
+    if (ranges.some(([from, to]) => startsIn(from, to))) anchorFunctions.push(name);
+    functionCalls[name] = [...new Set([...(functionCalls[name] ?? []), ...ranges.flatMap(([from, to]) => [...callsIn(from, to)])])];
   }
   return { anchored, calls: [...calls], anchorFunctions, functionCalls, named };
 }
