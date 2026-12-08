@@ -62,3 +62,19 @@ agent must inspect a checkout or execute tests.
 
 The hosted DiffCI MCP endpoint is intentionally read-only. Use this local
 plugin whenever a coding agent must inspect a checkout or execute tests.
+
+## Update
+
+Each plugin release pins one CLI version, and an installed plugin may not
+update on its own. To move to the latest release in Claude Code:
+
+```bash
+claude plugin marketplace update diffci-marketplace
+claude plugin update diffci@diffci-marketplace
+```
+
+Then restart Claude Code or start a new session.
+
+Update if the DiffCI MCP server fails to connect. Plugin versions 0.3.11 to
+0.3.53 shipped a launcher that cannot start on any platform; 0.3.54 fixed it.
+Check your installed version with `claude plugin list`.
