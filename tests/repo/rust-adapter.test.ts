@@ -285,12 +285,23 @@ test("Rust includes model literal crate-local inputs and reject external or comp
     assert.deepEqual(shared.blockers, []);
     assert.deepEqual(shared.assetPaths, ["assets/icons/save.svg", "other/data.txt"]);
     for (const asset of ["assets/icons/save.svg", "other/data.txt"]) assert.ok(shared.edges.some(edge => edge.from === "app/src/lib.rs" && edge.to === asset && edge.kind === "asset"), asset);
-    // Rust code shared from another workspace crate makes this crate depend on that crate (#413).
+    // Rust code shared from another workspace crate makes this crate depend on that crate (#413), unless
+    // the shared file is self-contained: then this crate depends on that file alone, and the file no longer
+    // stands for its owner's manifest.
     for (const source of ['#[path = "../../other/src/shared.rs"] mod shared;', 'include!("../../other/gen.rs");']) {
+      const file = source.includes("shared") ? "other/src/shared.rs" : "other/gen.rs";
       writeFileSync(join(root, "app/src/lib.rs"), source);
-      const result = analyzeRustMetadata(context, output);
-      assert.deepEqual(result.blockers, [], source);
-      assert.ok(result.edges.some(edge => edge.from === "app/Cargo.toml" && edge.to === "other/Cargo.toml"), source);
+      const contained = analyzeRustMetadata(context, output);
+      assert.deepEqual(contained.blockers, [], source);
+      assert.ok(contained.edges.some(edge => edge.from === "app/src/lib.rs" && edge.to === file), source);
+      assert.ok(!contained.edges.some(edge => edge.from === "app/Cargo.toml" && edge.to === "other/Cargo.toml"), source);
+      assert.ok(!contained.edges.some(edge => edge.from === file && edge.to === "other/Cargo.toml"), source);
+      for (const body of ["pub fn f() {}\nmod nested;",'pub fn f() -> String { std::fs::read_to_string("../data.txt").unwrap() }', 'include!("gen2.rs");']) {
+        writeFileSync(join(root, file), body);
+        const result = analyzeRustMetadata(context, output);
+        assert.ok(result.edges.some(edge => edge.from === "app/Cargo.toml" && edge.to === "other/Cargo.toml"), `${source} ${body}`);
+      }
+      writeFileSync(join(root, file), files[file]!);
     }
     // Code from outside every crate, missing, or shared from a doctest still blocks.
     for (const source of ['include!("../../tools/gen.rs");', 'include!(concat!(env!("OUT_DIR"), "/generated.rs"));', '#[path = "../../tools/gen.rs"] mod external;',
@@ -377,6 +388,16 @@ test("Rust runtime reads of another crate become dependencies; non-rs included c
       'struct S; impl S { fn toString(&self) {} fn constructor() {} fn hasOwnProperty() {} } macro_rules! valueOf { () => {} } fn f() { valueOf!(); }',
       'fn rel() -> String { std::iter::repeat_n(std::borrow::Cow::Borrowed(".."), 2).collect::<Vec<_>>().join("/") }',
       'use std::path::Path; fn same(file: &str) -> bool { let cwd = std::env::current_dir().unwrap(); Path::new(file).parent().unwrap() == cwd }',
+      // VectorCraft crates/text: a helper that reads crate files but returns a font database or a name
+      // built elsewhere does not hand out a crate path (anchor functions return a path from the crate).
+      'struct Db; fn db() -> &\'static Db { let _ = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts")); &Db } fn name(_: &Db) -> String { String::new() } fn f() { let _ = std::path::Path::new(&name(db())).parent(); }',
+      'fn out() -> std::path::PathBuf { let _ = env!("CARGO_MANIFEST_DIR"); std::env::temp_dir() } fn f() { let _ = out().parent(); }',
+      // VectorCraft crates/js: popping a collected list of paths is not climbing a path.
+      'use std::path::PathBuf; fn f() { let mut dirs: Vec<PathBuf> = std::fs::read_dir(env!("CARGO_MANIFEST_DIR")).unwrap().map(|e| e.unwrap().path()).collect(); dirs.pop(); }',
+      // VectorCraft crates/engine: formatted test-data paths that only climb (`"/../{}"`) name no folder.
+      'fn normalized(n: &str) -> String { format!("/../{}", n) } fn other(n: &str) -> String { format!("../../{n}.txt") }',
+      // VectorCraft crates/engine tests_screens.rs: hostile export names are data; a rooted `"/.."` is a climb, not a path.
+      'fn hostile() { for text in ["/../../up", "\\\\..\\\\up", "/..", ".."] { let _ = serde_json::json!({"suffix": text}); } }',
     ]) assert.deepEqual(reads(source), [], source);
     // Still reaching every crate: a variable or `for` binding from the crate's location, a function of the
     // crate that returns one (even called from another statement), `..` given to a path function or joined

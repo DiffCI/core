@@ -84,6 +84,40 @@ test("Rust shared from another workspace crate with #[path] reaches both crates'
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a self-contained Rust file shared from a crate that reads the repository reaches only its borrowers' tests", async t => {
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["cli", "app", "other"]\n', ".github/workflows/test.yml": workflow() };
+  for (const name of ["cli", "app", "other"]) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+    files[`${name}/tests/api.rs`] = "#[test] fn api() {}";
+  }
+  // VectorCraft: xtask reads the whole repository; crates/affinity's tests compile xtask/src/sha256.rs.
+  files["app/src/lib.rs"] = 'pub fn value() { let _ = std::fs::read_dir(".."); }\nmod hash;';
+  files["app/src/hash.rs"] = "pub fn hex(data: &[u8]) -> String { format!(\"{data:?}\") }";
+  files["cli/tests/api.rs"] = '#[path = "../../app/src/hash.rs"]\nmod hash;\n#[test] fn api() {}';
+  const root = fixture(files);
+  const packages = ["cli", "app", "other"].map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+    { name: "api", kind: ["test"], src_path: join(root, name, "tests/api.rs"), test: true, doctest: false },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root, resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    const affected = (path: string) => {
+      const impact = new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
+      return impact.affectedTests.map(test => test.path).sort();
+    };
+    // What app reads reaches app, not the crate that only compiles app's self-contained file.
+    assert.deepEqual(affected("other/src/lib.rs"), ["app/src/lib.rs", "app/tests/api.rs", "other/src/lib.rs", "other/tests/api.rs"]);
+    assert.deepEqual(affected("app/src/lib.rs"), ["app/src/lib.rs", "app/tests/api.rs"]);
+    // The shared file itself reaches both crates.
+    assert.deepEqual(affected("app/src/hash.rs"), ["app/src/lib.rs", "app/tests/api.rs", "cli/src/lib.rs", "cli/tests/api.rs"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("Rust invocation evidence accepts only reproducible plain commands", () => {
   const cases: Array<[Record<string, string>, boolean]> = [
     [{ "Cargo.toml": "[workspace]" }, false],

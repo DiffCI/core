@@ -349,6 +349,8 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
             if (tokens[i + 1]?.value === "!" || !["[", ","].includes(tokens[j - 1]?.value ?? "") || literal === undefined
               || !["]", ",", ")"].includes(tokens[j + 3]?.value ?? "") || /[\0\r\n]/.test(literal)) return undefined;
             paths.push(literal);
+            // Modelled as an input below, not as a path the code reads.
+            includeArguments.add(j + 2);
           }
         }
         if (depth) return undefined;
@@ -429,7 +431,11 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
   tokens.forEach((token, index) => {
     if (token.literal === undefined || includeArguments.has(index)) return;
     // `.`/`..`-only strings are climbs, judged by rustNavigation; any other path literal names its target.
-    if (pathLike(token.literal) && !DOT_SEGMENTS.test(token.literal)) paths.push(token.literal);
+    // A formatted path whose fixed start is only `..` segments (`"/../{}"`, `"{}/../{name}"`) is a climb
+    // too: cut at the placeholder it would name the whole parent directory (every crate under `crates/`).
+    const fixed = token.literal.replace(/\\/g, "/").split(/[{*?[]/)[0]!;
+    const formattedClimb = /\{[^}]*\}/.test(token.literal) && /^\/*(?:\.\.?\/+)*\.\.?\/*$/.test(fixed.slice(0, fixed.lastIndexOf("/") + 1) || fixed);
+    if (pathLike(token.literal) && !DOT_SEGMENTS.test(token.literal) && !formattedClimb) paths.push(token.literal);
     // A path a build script declares to Cargo (`cargo::rerun-if-changed=../shared`), relative to its crate.
     const declared = /^cargo::?rerun-if-changed=(.+)$/.exec(token.literal)?.[1];
     if (declared && !/[{}]/.test(declared)) paths.push(DOT_SEGMENTS.test(declared) ? `${declared.replace(/[\\/]$/, "")}/` : declared);
@@ -448,8 +454,8 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     climbCalls: navigation.calls, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs };
 }
 
-/** A string of only `.` and `..` segments (`".."`, `"../.."`, `"./"`). */
-const DOT_SEGMENTS = /^\.\.?(?:[\\/]\.\.?)*[\\/]?$/;
+/** A string of only `.` and `..` segments (`".."`, `"../.."`, `"./"`, and rooted `"/.."`). */
+const DOT_SEGMENTS = /^[\\/]*\.\.?(?:[\\/]+\.\.?)*[\\/]*$/;
 
 /** Index of the delimiter opening the one at `close`, or -1. */
 function openingToken(tokens: readonly RustToken[], close: number): number {
@@ -465,6 +471,10 @@ function openingToken(tokens: readonly RustToken[], close: number): number {
   }
   return -1;
 }
+
+/** Return types that carry a path. A helper returning a font database or a layout built from crate
+ * files (Storytold crates/text `db() -> &'static FontDb`) does not hand out a path to climb. */
+const PATH_RETURN_TYPES = new Set(["Path", "PathBuf", "OsStr", "OsString", "String", "str", "Cow", "AsRef"]);
 
 /** A binding whose value mentions one of these holds an owned path, whose `.pop()` climbs. */
 const OWNED_PATH_TOKENS = new Set(["PathBuf", "to_path_buf", "into_path_buf", "join", "canonicalize", "current_dir", "current_exe"]);
@@ -521,14 +531,20 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
   };
   // Function bodies, innermost first: a variable is local to the function that binds it, so a `path`
   // bound from the crate in one test does not make another test's `path` start at the crate.
-  const functions: Array<{ name: string; open: number; close: number }> = [];
+  const functions: Array<{ name: string; open: number; close: number; returnsPath: boolean }> = [];
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.value !== "fn" || !identifier(i + 1)) continue;
     let open = i + 2;
-    while (open < tokens.length && tokens[open]!.value !== "{" && tokens[open]!.value !== ";") open++;
+    let arrow = -1;
+    while (open < tokens.length && tokens[open]!.value !== "{" && tokens[open]!.value !== ";") {
+      if (tokens[open]!.value === "-" && tokens[open + 1]?.value === ">") arrow = open;
+      open++;
+    }
     if (tokens[open]?.value !== "{") continue;
     const close = closingToken(tokens, open);
-    if (close >= 0) functions.push({ name: tokens[i + 1]!.value, open, close });
+    // The declared return type names a path (`PathBuf`, `&Path`, `Option<PathBuf>`, `impl AsRef<Path>`, a `String`).
+    const returnsPath = arrow >= 0 && tokens.slice(arrow + 2, open).some(token => PATH_RETURN_TYPES.has(token.value));
+    if (close >= 0) functions.push({ name: tokens[i + 1]!.value, open, close, returnsPath });
   }
   const scope = new Int32Array(tokens.length).fill(-1);
   [...functions.entries()].sort(([, a], [, b]) => (b.close - b.open) - (a.close - a.open))
@@ -560,7 +576,12 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
       else if (!depth && (value === ";" || value === "{" || value === "}")) break;
     }
     bindings.push({ names, from: j + 1, to });
-    if (separator === "=" && tokens.slice(j + 1, to).some(token => OWNED_PATH_TOKENS.has(token.value))) for (const name of names) owned.add(name);
+    const annotation = typed ? tokens.slice(i + 1, j).findIndex(token => token.value === ":") : -1;
+    const declared = annotation >= 0 ? tokens[i + 1 + annotation + 1]?.value : undefined;
+    const value = tokens.slice(j + 1, to);
+    const ownsPath = declared !== undefined ? declared === "PathBuf"
+      : value.some(token => OWNED_PATH_TOKENS.has(token.value)) && !value.some(token => ["collect", "vec", "Vec"].includes(token.value));
+    if (separator === "=" && ownsPath) for (const name of names) owned.add(name);
   }
   const startsIn = (from: number, to: number) => {
     for (let k = from; k < to; k++) if (isStart(k) || (identifier(k) && tainted.has(key(k)))) return true;
@@ -628,11 +649,32 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
     const popsPath = token.value === "pop" && identifier(i - 2) && owned.has(key(i - 2));
     if (token.value === "parent" || token.value === "ancestors" || popsPath) judge(chainStart(i - 1), i - 1);
   }
-  // Functions whose body names a starting point, and every function's calls.
+  // What a function body returns: its tail expression and every `return` expression.
+  const returnedFromStart = (open: number, close: number) => {
+    let tail = open + 1;
+    for (let k = open + 1, depth = 0; k < close; k++) {
+      const value = tokens[k]!.value;
+      if (value === "(" || value === "[" || value === "{") depth++;
+      else if (value === ")" || value === "]" || value === "}") depth--;
+      else if (!depth && value === ";") tail = k + 1;
+      if (value === "return") {
+        let end = k + 1;
+        for (let inner = 0; end < close; end++) {
+          const v = tokens[end]!.value;
+          if (v === "(" || v === "[" || v === "{") inner++;
+          else if (v === ")" || v === "]" || v === "}") { if (!inner) break; inner--; }
+          else if (!inner && (v === ";" || v === ",")) break;
+        }
+        if (startsIn(k + 1, end)) return true;
+      }
+    }
+    return startsIn(tail, close);
+  };
+  // Functions that return a path starting at the crate, and every function's calls.
   const anchorFunctions: string[] = [];
   const functionCalls: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
-  for (const { name, open, close } of functions) {
-    if (startsIn(open, close)) anchorFunctions.push(name);
+  for (const { name, open, close, returnsPath } of functions) {
+    if (returnsPath && returnedFromStart(open, close)) anchorFunctions.push(name);
     functionCalls[name] = [...new Set([...(functionCalls[name] ?? []), ...callsIn(open, close)])];
   }
   return { anchored, calls: [...calls], anchorFunctions, functionCalls, named };
@@ -1146,6 +1188,22 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // A non-exported macro is called only inside its crate, under its own name unless a `use` renames it.
     // Checking every workspace file is coarser than its scope and never misses a call.
     const outDirMacroSafe = (name: string) => [...scans.values()].every(scan => !scan || (scan.macroCalls[name] !== false && !scan.uses.includes(name)));
+    // A Rust file another crate compiles in (`#[path]`, `include!`) is compiled there: its `use`, features
+    // and cfgs resolve against the borrowing crate, not its owner. When the file reads nothing, runs nothing,
+    // climbs nowhere and declares no file modules, the borrower depends on that file alone, and the file
+    // no longer stands for its owner's manifest (VectorCraft: crates/affinity's tests compile
+    // xtask/src/sha256.rs, and xtask reads the whole repository). Anything else keeps the whole-crate edge (#413).
+    const selfContained = (path: string) => {
+      const scan = scans.get(path);
+      if (!scan || scan.compiles || scan.navigates || scan.documentation || scan.climbCalls.length || scan.paths.length || scan.inputs.length) return false;
+      try {
+        const tokens = rustTokens(readFileSync(resolve(root, path), "utf8"));
+        if (!tokens) return false;
+        const modules = rustFileModules(tokens);
+        return !modules.unclear && !modules.modules.length;
+      } catch { return false; }
+    };
+    const borrowedFiles = new Set<string>();
     for (const [source, scanned] of scans) {
       const sourceOwner = owner(source)!;
       if (scanned === undefined) {
@@ -1203,7 +1261,8 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         // support and conformance checks this way). From a doctest, or from outside every crate, it stays a blocker.
         const pathOwner = path ? owner(path) : undefined;
         if (path?.endsWith(".rs") && pathOwner && pathOwner.pkg.id !== sourceOwner.pkg.id && (input.code || input.module) && !input.doctest) {
-          result.edges.push({ from: sourceOwner.manifest, to: pathOwner.manifest, kind: "import" });
+          if (selfContained(path)) borrowedFiles.add(path);
+          else result.edges.push({ from: sourceOwner.manifest, to: pathOwner.manifest, kind: "import" });
           result.edges.push({ from: source, to: path, kind: "import" });
           continue;
         }
@@ -1230,6 +1289,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         result.edges.push({ from: source, to: path, kind: "asset" });
       }
     }
+    if (borrowedFiles.size) result.edges = result.edges.filter(edge => !(borrowedFiles.has(edge.from) && edge.to === owner(edge.from)?.manifest));
     if (pathModuleTrees.length && !completeRustInventory(root, known, pathModuleTrees)) result.blockers.push("Incomplete Rust source inventory or symlinked inputs require full validation");
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
