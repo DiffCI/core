@@ -161,7 +161,7 @@ type WorkflowRecord = Record<string, unknown>;
 type JobInspection =
   | { kind: "no-tests" }
   | { kind: "test-jobs"; commands: string[] }
-  | { kind: "unknown"; reason: string };
+  | { kind: "unknown"; reason: string; field?: string };
 
 function isRecord(value: unknown): value is WorkflowRecord {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -221,7 +221,7 @@ function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, str
   if (value.uses !== undefined) return { kind: "unknown", reason: "uses a reusable workflow" };
   const allowedJobKeys = new Set(["name", "if", "runs-on", "permissions", "env", "strategy", "steps", "timeout-minutes", "continue-on-error"]);
   const unsupportedJobKey = Object.keys(value).find((key) => !allowedJobKeys.has(key));
-  if (unsupportedJobKey) return { kind: "unknown", reason: `changes job field \`${unsupportedJobKey}\`` };
+  if (unsupportedJobKey) return { kind: "unknown", reason: `has job field \`${unsupportedJobKey}\` DiffCI cannot model`, field: unsupportedJobKey };
   if (value.if !== undefined && value.if !== true) return { kind: "unknown", reason: "has a conditional job" };
   if (value.env !== undefined && !isRecord(value.env)) return { kind: "unknown", reason: "has a non-mapping job environment" };
   if (value.strategy !== undefined) {
@@ -256,6 +256,19 @@ function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, str
   return commands.length > 0
     ? { kind: "test-jobs", commands: [...new Set(commands)] }
     : { kind: "no-tests" };
+}
+
+/**
+ * Names what an edit to a job actually changed. An unmodelled field the edit left alone is why
+ * the job cannot be reproduced, not what changed: a pin bump in a job with `outputs` must not read
+ * as an `outputs` change.
+ */
+function changedJobReason(oldJob: unknown, newJob: unknown, inspection: { reason: string; field?: string }): string {
+  if (!inspection.field || !isRecord(oldJob) || !isRecord(newJob)) return inspection.reason;
+  const changed = [...new Set([...Object.keys(oldJob), ...Object.keys(newJob)])]
+    .filter((key) => !sameYamlValue(oldJob[key], newJob[key]));
+  if (changed.length === 0 || changed.includes(inspection.field)) return `changes job field \`${inspection.field}\``;
+  return `changes ${changed.map((key) => `\`${key}\``).join(", ")} in a job with field \`${inspection.field}\`, which DiffCI cannot model`;
 }
 
 function workflowJobs(document: WorkflowRecord): WorkflowRecord | undefined {
@@ -318,7 +331,7 @@ export function classifyWorkflowChange(
       return { kind: "unknown", job, reason: previous.kind === "unknown" ? previous.reason : "removes a test job" };
     }
     const next = inspectWorkflowJob(newJob, afterScripts);
-    if (next.kind === "unknown") return { kind: "unknown", job, reason: next.reason };
+    if (next.kind === "unknown") return { kind: "unknown", job, reason: changedJobReason(oldJob, newJob, next) };
     if (oldJob !== undefined) {
       const previous = inspectWorkflowJob(oldJob, beforeScripts);
       if (previous.kind === "unknown") return { kind: "unknown", job, reason: previous.reason };

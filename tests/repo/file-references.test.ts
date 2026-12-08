@@ -369,6 +369,30 @@ ${extra}`;
       reason: "changes job field `services`",
     });
   });
+
+  it("names the edited field, not an untouched unmodelled one", () => {
+    const planner = (version: string) => `on: push
+jobs:
+  diffci:
+    runs-on: ubuntu-latest
+    env:
+      DIFFCI_CLI_VERSION: "${version}"
+    outputs:
+      decision: \${{ steps.plan.outputs.decision }}
+    steps:
+      - run: npm test
+`;
+    assert.deepEqual(classifyWorkflowChange(planner("0.3.80"), planner("0.3.81"), { test: "node --test" }, { test: "node --test" }), {
+      kind: "unknown",
+      job: "diffci",
+      reason: "changes `env` in a job with field `outputs`, which DiffCI cannot model",
+    });
+    assert.deepEqual(classifyWorkflowChange(undefined, planner("0.3.81"), {}, { test: "node --test" }), {
+      kind: "unknown",
+      job: "diffci",
+      reason: "has job field `outputs` DiffCI cannot model",
+    });
+  });
 });
 
 describe("packageJsonChangeKind", () => {
