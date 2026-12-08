@@ -58,6 +58,8 @@ export interface RepositoryProfile {
   /** Rust files that may read documentation (adapters/rust.ts). While one exists, documentation
    * changes keep the full suite; otherwise they follow the shared documentation classification. */
   rustDocumentationReaders?: string[];
+  /** Rust files compiled only into test targets: the targets, and crates reading the owner's files. */
+  rustTestOnlyFiles?: Record<string, { tests: string[]; readers: string[] }>;
   /** Cargo feature resolution per tested crate (adapters/rust.ts). Absent means a selective command
    * cannot be shown to keep the full invocation's features. */
   rustFeatureCoverage?: { deficits: Record<string, string[]>; units: Array<{ crates: string[]; covers: string[] }> };

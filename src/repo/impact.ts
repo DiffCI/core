@@ -1431,6 +1431,18 @@ export class ImpactAnalyzer {
       this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
       return;
     }
+    const testOnly = profile.rustSources?.includes(changedPath) ? profile.rustTestOnlyFiles?.[changedPath] : undefined;
+    if (testOnly) {
+      // Compiled only into these test targets (a #[cfg(test)] module, an integration test's tree): other
+      // crates never build it. Crates that read the owner's files as data still see it.
+      evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is compiled only into ${testOnly.tests.join(", ")}`));
+      for (const test of testOnly.tests) this.addAffectedTest(changedPath, test, graph, affectedTests, "DEPENDENCY", evidence);
+      for (const reader of testOnly.readers) {
+        evidence.push(makeEvidence("DEPENDENCY", changedPath, `${reader} can read ${changedPath} without depending on it`, reader));
+        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+      }
+      return;
+    }
     if (profile.rustSources?.includes(changedPath)) {
       this.processSourceChange(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
       if (this.isTestFile(changedPath)) this.addAffectedTest(changedPath, changedPath, graph, affectedTests, "DIRECT_CHANGE", evidence);

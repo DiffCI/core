@@ -817,6 +817,7 @@ export async function buildDependencyGraph(
     profile.rustTestInvocation = rustTestInvocation(repoPath, files, { allMembersTested: rustContribution.rustAllMembersTested });
     if (rustContribution.rustFeatureCoverage) profile.rustFeatureCoverage = rustContribution.rustFeatureCoverage;
     profile.rustDocumentationReaders = [...new Set(rustContribution.rustDocumentationReaders ?? [])].sort();
+    if (rustContribution.rustTestOnlyFiles) profile.rustTestOnlyFiles = rustContribution.rustTestOnlyFiles;
   }
   const pythonContribution = contributions.find((item) => item.id === "python");
   if (pythonContribution) {

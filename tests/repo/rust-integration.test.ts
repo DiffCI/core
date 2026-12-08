@@ -374,3 +374,69 @@ test("documentation stays full-suite when Rust code may read it, and excluded fi
     assert.ok(graph.adapterBlockers?.some(reason => reason.startsWith("Local Cargo path dependencies outside the workspace")));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a change compiled only into test targets selects those targets, not the crates depending on its crate", async t => {
+  // Storytold (2026-12-07): crates/ui-egui/src/canvas/tests.rs, a #[cfg(test)] module, selected 101 of 103
+  // test files because every file stood for its whole crate.
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["core", "app", "tool"]\n', ".github/workflows/test.yml": workflow(),
+    "core/Cargo.toml": '[package]\nname="core"\nversion="0.1.0"\n',
+    "core/src/lib.rs": "pub mod util;\n#[cfg(test)]\nmod tests;\n",
+    "core/src/util.rs": "pub fn value() -> u8 { 1 }\n#[cfg(test)] pub(crate) mod helpers;\n",
+    "core/src/util/helpers.rs": "pub fn two() -> u8 { 2 }\n",
+    "core/src/tests.rs": "mod nested;\n#[test] fn one() { assert_eq!(crate::util::value(), 1); }\n",
+    "core/src/tests/nested.rs": "#[test] fn two() {}\n",
+    "core/tests/it/main.rs": "mod common;\n#[test] fn it() { core::util::value(); }\n",
+    "core/tests/it/common.rs": "pub fn setup() {}\n",
+    "app/Cargo.toml": '[package]\nname="app"\nversion="0.1.0"\n', "app/src/lib.rs": "pub fn run() -> u8 { core::util::value() }\n",
+    "tool/Cargo.toml": '[package]\nname="tool"\nversion="0.1.0"\n', "tool/src/lib.rs": "pub fn none() {}\n" };
+  const root = fixture(files);
+  const target = (name: string, kind: string, src: string) => ({ name, kind: [kind], src_path: join(root, src), test: true, doctest: kind === "lib" });
+  const packages = [
+    { id: "core", name: "core", manifest_path: join(root, "core/Cargo.toml"), dependencies: [], features: {}, targets: [target("core", "lib", "core/src/lib.rs"), target("it", "test", "core/tests/it/main.rs")] },
+    { id: "app", name: "app", manifest_path: join(root, "app/Cargo.toml"), dependencies: [], features: {}, targets: [target("app", "lib", "app/src/lib.rs")] },
+    { id: "tool", name: "tool", manifest_path: join(root, "tool/Cargo.toml"), dependencies: [], features: {}, targets: [target("tool", "lib", "tool/src/lib.rs")] },
+  ];
+  const metadata = (extra: Record<string, string[]> = {}) => JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root,
+    resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: p.id === "app" ? ["core"] : extra[p.id] ?? [] })) } });
+  let current = metadata();
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, current));
+  const selected = (graph: Awaited<ReturnType<typeof buildDependencyGraph>>, path: string) => {
+    const impact = new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
+    assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
+    return impact.affectedTests.map(test => test.path).sort();
+  };
+  try {
+    let graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.profile.rustTestOnlyFiles, {
+      "core/src/tests.rs": { tests: ["core/src/lib.rs"], readers: [] },
+      "core/src/tests/nested.rs": { tests: ["core/src/lib.rs"], readers: [] },
+      "core/src/util/helpers.rs": { tests: ["core/src/lib.rs"], readers: [] },
+      "core/tests/it/common.rs": { tests: ["core/tests/it/main.rs"], readers: [] },
+      "core/tests/it/main.rs": { tests: ["core/tests/it/main.rs"], readers: [] },
+    });
+    for (const path of ["core/src/tests.rs", "core/src/tests/nested.rs", "core/src/util/helpers.rs"]) assert.deepEqual(selected(graph, path), ["core/src/lib.rs"], path);
+    assert.deepEqual(selected(graph, "core/tests/it/common.rs"), ["core/tests/it/main.rs"]);
+    // Code the library builds still reaches the crates depending on it.
+    assert.deepEqual(selected(graph, "core/src/util.rs"), ["app/src/lib.rs", "core/src/lib.rs", "core/tests/it/main.rs"]);
+    // A crate that can read core's files without depending on it (a path literal) still sees the change.
+    writeFileSync(join(root, "tool/src/lib.rs"), 'pub fn scan() -> String { std::fs::read_to_string("../core/src/tests.rs").unwrap() }\n');
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.profile.rustTestOnlyFiles?.["core/src/tests.rs"]?.readers, ["tool/Cargo.toml"]);
+    assert.deepEqual(selected(graph, "core/src/tests.rs"), ["core/src/lib.rs", "tool/src/lib.rs"]);
+    writeFileSync(join(root, "tool/src/lib.rs"), "pub fn none() {}\n");
+    // A module tree the walk cannot follow leaves the whole package out.
+    writeFileSync(join(root, "core/src/lib.rs"), 'pub mod util;\n#[cfg(test)]\nmod tests;\n#[path = "util/helpers.rs"] mod again;\n');
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(Object.keys(graph.profile.rustTestOnlyFiles ?? {}).filter(path => path.startsWith("core/src")), []);
+    // A module reached both ways is not test-only.
+    writeFileSync(join(root, "core/src/lib.rs"), "pub mod util;\n#[cfg(test)]\nmod tests;\n");
+    writeFileSync(join(root, "core/src/util.rs"), "pub fn value() -> u8 { 1 }\npub mod helpers;\n");
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.equal(graph.profile.rustTestOnlyFiles?.["core/src/util/helpers.rs"], undefined);
+    assert.ok(graph.profile.rustTestOnlyFiles?.["core/src/tests.rs"]);
+    // A file-level #![cfg(test)] counts as well.
+    writeFileSync(join(root, "core/src/util/helpers.rs"), "#![cfg(test)]\npub fn two() -> u8 { 2 }\n");
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.profile.rustTestOnlyFiles?.["core/src/util/helpers.rs"], { tests: ["core/src/lib.rs"], readers: [] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

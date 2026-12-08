@@ -197,10 +197,12 @@ function completeRustInventory(root: string, files: ReadonlySet<string>, trees: 
   return true;
 }
 
-/** A small lexer, not a Rust parser: ignore comments/strings, but never guess
- * a computed include. Nested comments and raw strings must not hide an input. */
-function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean } | undefined {
-  const tokens: Array<{ value: string; literal?: string }> = [];
+type RustToken = { value: string; literal?: string };
+
+/** Tokens of a Rust file with comments dropped and string literals decoded where JSON can; undefined
+ * for an unterminated comment or string. */
+function rustTokens(source: string): RustToken[] | undefined {
+  const tokens: RustToken[] = [];
   for (let i = 0; i < source.length;) {
     if (/\s/.test(source[i]!)) { i++; continue; }
     if (source.startsWith("//", i)) { const end = source.indexOf("\n", i); i = end < 0 ? source.length : end + 1; continue; }
@@ -236,6 +238,85 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     const identifier = /^[A-Za-z_][A-Za-z0-9_]*/.exec(source.slice(i));
     if (identifier) { tokens.push({ value: identifier[0] }); i += identifier[0].length; continue; }
     tokens.push({ value: source[i++]! });
+  }
+  return tokens;
+}
+
+/** Index of the delimiter closing the one at `open`, or -1. */
+function closingToken(tokens: readonly RustToken[], open: number): number {
+  const pairs: Record<string, string> = { "(": ")", "[": "]", "{": "}" };
+  const stack: string[] = [];
+  for (let i = open; i < tokens.length; i++) {
+    const value = tokens[i]!.value;
+    if (pairs[value]) stack.push(pairs[value]!);
+    else if (value === ")" || value === "]" || value === "}") {
+      if (stack.pop() !== value) return -1;
+      if (!stack.length) return i;
+    }
+    if (i === open && !stack.length) return -1;
+  }
+  return -1;
+}
+
+/** A path built inside OUT_DIR that cannot leave it: no `..` segment, backslash or control character. */
+function outDirName(name: string): boolean {
+  return !/[\0\r\n\\]/.test(name) && !name.split("/").includes("..");
+}
+
+/** `macro_rules!` definitions in a file: each rule's transcriber range and the metavariables its
+ * matcher binds as `literal`, and whether `#[macro_export]` makes it expand in other crates. A
+ * definition this cannot parse is left out, so includes inside it stay computed. */
+function rustMacroRules(tokens: readonly RustToken[]): Array<{ name: string; exported: boolean; rules: Array<{ start: number; end: number; literals: Set<string> }> }> {
+  const macros: ReturnType<typeof rustMacroRules> = [];
+  for (let k = 0; k < tokens.length; k++) {
+    if (tokens[k]!.value !== "macro_rules" || tokens[k + 1]?.value !== "!" || !/^[A-Za-z_]/.test(tokens[k + 2]?.value ?? "")) continue;
+    const bodyEnd = closingToken(tokens, k + 3);
+    if (bodyEnd < 0) continue;
+    let exported = false;
+    for (let j = k - 1; tokens[j]?.value === "]";) {
+      let depth = 0, s = j;
+      for (; s >= 0; s--) { depth += tokens[s]!.value === "]" ? 1 : tokens[s]!.value === "[" ? -1 : 0; if (!depth) break; }
+      if (s < 1 || tokens[s - 1]!.value !== "#") break;
+      if (tokens.slice(s, j).some(token => token.value === "macro_export")) exported = true;
+      j = s - 2;
+    }
+    const rules: Array<{ start: number; end: number; literals: Set<string> }> = [];
+    let valid = true;
+    for (let p = k + 4; p < bodyEnd && valid;) {
+      const matcherEnd = closingToken(tokens, p);
+      if (matcherEnd < 0 || tokens[matcherEnd + 1]?.value !== "=" || tokens[matcherEnd + 2]?.value !== ">") { valid = false; break; }
+      const transcriberEnd = closingToken(tokens, matcherEnd + 3);
+      if (transcriberEnd < 0 || transcriberEnd > bodyEnd) { valid = false; break; }
+      const literals = new Set<string>();
+      for (let m = p; m < matcherEnd; m++) {
+        if (tokens[m]!.value === "$" && tokens[m + 2]?.value === ":" && tokens[m + 3]?.value === "literal") literals.add(tokens[m + 1]!.value);
+      }
+      rules.push({ start: matcherEnd + 3, end: transcriberEnd, literals });
+      p = transcriberEnd + 1;
+      if (tokens[p]?.value === ";") p++;
+    }
+    if (valid) macros.push({ name: tokens[k + 2]!.value, exported, rules });
+    k = bodyEnd;
+  }
+  return macros;
+}
+
+/** A small lexer, not a Rust parser: ignore comments/strings, but never guess
+ * a computed include. Nested comments and raw strings must not hide an input.
+ * `macroCalls` is false for a macro name some call passes anything but plain OUT_DIR-safe string
+ * literals; `uses` holds every name a `use` mentions (a macro re-exported under another name). */
+function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; macroCalls: Record<string, boolean>; uses: string[] } | undefined {
+  const tokens = rustTokens(source);
+  if (!tokens) return undefined;
+  const macros = rustMacroRules(tokens);
+  const macroCalls: Record<string, boolean> = {};
+  const uses = new Set<string>();
+  for (let i = 0; i + 2 < tokens.length; i++) {
+    if (tokens[i + 1]!.value !== "!" || !/^[A-Za-z_]/.test(tokens[i]!.value) || tokens[i]!.value === "macro_rules" || !["(", "[", "{"].includes(tokens[i + 2]!.value)) continue;
+    const end = closingToken(tokens, i + 2);
+    const args = end < 0 ? [] : tokens.slice(i + 3, end);
+    const safe = end >= 0 && args.every((token, index) => index % 2 ? token.value === "," : token.literal !== undefined && outDirName(token.literal));
+    macroCalls[tokens[i]!.value] = (macroCalls[tokens[i]!.value] ?? true) && safe;
   }
   // Runtime file access is not a blocker by itself, matching the Go and Python adapters: a changed
   // non-Rust file is never a modelled source, so it keeps the full suite whoever reads it. What a
@@ -295,6 +376,7 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
       // A renamed or re-exported include macro could be called under a name we cannot recognize.
       // A segment followed by `::` is a module path (`use crate::script::include::uri_forms;`), not the macro.
       for (let j = i + 1; j < tokens.length && tokens[j]!.value !== ";"; j++) {
+        uses.add(tokens[j]!.value);
         if (["include", "include_str", "include_bytes"].includes(tokens[j]!.value)
           && !(tokens[j + 1]?.value === ":" && tokens[j + 2]?.value === ":")) return undefined;
       }
@@ -307,18 +389,32 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
     if (!["include", "include_str", "include_bytes"].includes(tokens[i]!.value) || tokens[i + 1]?.value !== "!") continue;
     const close = new Map([["(", ")"], ["[", "]"], ["{", "}"]]).get(tokens[i + 2]?.value ?? "");
     // `include!(concat!(env!("OUT_DIR"), "/generated.rs"))`: the package's own build-script output.
-    // The caller accepts it only for a package with a build script (#414).
-    const generated = tokens.slice(i + 3, i + 13).map(token => token.literal === undefined ? token.value : `"${token.literal}"`);
-    if (close && generated.slice(0, 9).join(" ") === 'concat ! ( env ! ( "OUT_DIR" ) ,' && tokens[i + 12]?.literal !== undefined) {
-      const name = tokens[i + 12]!.literal!;
-      let tail = i + 13;
-      if (tokens[tail]?.value === ",") tail++;
-      if (tokens[tail]?.value !== ")") return undefined;
+    // The caller accepts it only for a package with a build script (#414). Inside a `macro_rules!`
+    // transcriber the name may also take `$name` metavariables bound as `literal`
+    // (`bundled_font!("Inter-Regular.ttf")`, PhotoCraft): the caller then checks every call of the
+    // macro passes OUT_DIR-safe string literals. An exported macro expands in its caller's crate,
+    // whose OUT_DIR this crate's build script does not write.
+    const generated = tokens.slice(i + 3, i + 12).map(token => token.literal === undefined ? token.value : `"${token.literal}"`);
+    if (close && generated.join(" ") === 'concat ! ( env ! ( "OUT_DIR" ) ,') {
+      const macro = macros.find(item => item.rules.some(rule => rule.start < i && i < rule.end));
+      const rule = macro?.rules.find(item => item.start < i && i < item.end);
+      if (macro?.exported) return undefined;
+      let name = "";
+      let tail = i + 12;
+      for (;;) {
+        const token = tokens[tail];
+        if (token?.literal !== undefined) { name += token.literal; includeArguments.add(tail); tail++; }
+        else if (token?.value === "$" && rule?.literals.has(tokens[tail + 1]?.value ?? "")) { name += "x"; tail += 2; }
+        else return undefined;
+        if (tokens[tail]?.value === ",") tail++;
+        if (tokens[tail]?.value === ")") break;
+      }
       tail++;
       if (tokens[tail]?.value === ",") tail++;
-      if (tokens[tail]?.value !== close || /[\0\r\n\\]/.test(name) || name.split(/[\\/]/).includes("..")) return undefined;
-      inputs.push({ path: name, code: tokens[i]!.value === "include", outDir: true });
-      includeArguments.add(i + 9).add(i + 12);
+      if (tokens[tail]?.value !== close || !outDirName(name)) return undefined;
+      const metavariables = tokens.slice(i + 12, tail).some(token => token.value === "$");
+      inputs.push({ path: name, code: tokens[i]!.value === "include", outDir: true, ...(metavariables ? { macro: macro!.name } : {}) });
+      includeArguments.add(i + 9);
       continue;
     }
     const literal = tokens[i + 3]?.literal;
@@ -339,7 +435,106 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
   });
   const navigates = navigatesUpward(tokens);
   // Code that climbs out of its crate can walk to README or docs without naming them.
-  return { inputs, paths, compiles, navigates, documentation: documentation || navigates };
+  return { inputs, paths, compiles, navigates, documentation: documentation || navigates, macroCalls, uses: [...uses] };
+}
+
+/** The file modules a Rust file declares at its top level (`mod name;`, any visibility), each with whether
+ * exactly `#[cfg(test)]` is among its attributes, and whether the file itself is `#![cfg(test)]`.
+ * `unclear` when a declaration's file cannot be told from its name (`#[path]`, `cfg_attr`) or a file
+ * module is declared inside an inline module or another block. */
+function rustFileModules(tokens: readonly RustToken[]): { testOnly: boolean; unclear: boolean; modules: Array<{ name: string; test: boolean }> } {
+  const modules: Array<{ name: string; test: boolean }> = [];
+  let depth = 0, testOnly = false, unclear = false;
+  let attributes: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const value = tokens[i]!.value;
+    if (value === "#") {
+      let j = i + 1;
+      const inner = tokens[j]?.value === "!";
+      if (inner) j++;
+      if (tokens[j]?.value === "[") {
+        const start = j + 1;
+        let nested = 1;
+        for (j++; j < tokens.length && nested; j++) nested += tokens[j]!.value === "[" ? 1 : tokens[j]!.value === "]" ? -1 : 0;
+        const text = tokens.slice(start, j - 1).map(token => token.literal === undefined ? token.value : JSON.stringify(token.literal)).join(" ");
+        if (depth === 0 && inner && text === "cfg ( test )") testOnly = true;
+        if (depth === 0 && !inner) attributes.push(text);
+        i = j - 1;
+        continue;
+      }
+    }
+    if (value === "{" || value === "}" || value === ";") {
+      depth += value === "{" ? 1 : value === "}" ? -1 : 0;
+      attributes = [];
+      continue;
+    }
+    if (value === "mod" && /^[A-Za-z_]/.test(tokens[i + 1]?.value ?? "") && tokens[i + 2]?.value === ";") {
+      if (depth !== 0 || attributes.some(attribute => /^(?:path|cfg_attr)\b/.test(attribute))) unclear = true;
+      else modules.push({ name: tokens[i + 1]!.value, test: attributes.includes("cfg ( test )") });
+      attributes = [];
+      i += 2;
+    }
+  }
+  return { testOnly, unclear, modules };
+}
+
+/** Workspace Rust files compiled only into test targets: a crate's unit tests (modules reached from a
+ * lib or bin root only through `#[cfg(test)] mod name;`, or files that are `#![cfg(test)]`) or an
+ * integration test target's module tree. A change to one can only change those targets, plus whatever
+ * reads the crate's files without depending on it (`readers`: build scripts, path literals, code that
+ * compiles or climbs out of its crate, a parent crate around a nested one). A package is left out
+ * entirely when any of its module trees is unclear (`#[path]`, file modules inside inline modules, a
+ * file that cannot be read or resolved), and a file when other Rust code includes it or reads it as an
+ * asset. Storytold (2026-12-07): a change to `crates/ui-egui/src/canvas/tests.rs` selected 101 of 103
+ * test files. */
+function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: ReadonlyArray<{ pkg: CargoPackage; manifest: string }>,
+  testTargets: Readonly<Record<string, unknown>>, edges: ReadonlyArray<{ from: string; to: string }>, readerEdges: ReadonlySet<string>,
+  assets: ReadonlySet<string>): Record<string, { tests: string[]; readers: string[] }> {
+  const result: Record<string, { tests: string[]; readers: string[] }> = {};
+  const parsed = new Map<string, ReturnType<typeof rustFileModules> | undefined>();
+  const modulesOf = (file: string) => {
+    if (!parsed.has(file)) {
+      let tokens: RustToken[] | undefined;
+      try { tokens = rustTokens(readFileSync(resolve(root, file), "utf8")); } catch { tokens = undefined; }
+      parsed.set(file, tokens && rustFileModules(tokens));
+    }
+    return parsed.get(file);
+  };
+  const included = new Set(edges.filter(edge => edge.from.endsWith(".rs")).map(edge => edge.to));
+  for (const { pkg, manifest } of packages) {
+    const reaches = new Map<string, Array<{ target: string; test: boolean }>>();
+    let unclear = false;
+    for (const target of pkg.targets) {
+      if (target.kind.includes("custom-build")) continue;
+      const start = repositoryPath(root, target.src_path, known);
+      if (!start) { unclear = true; break; }
+      const seen = new Set<string>();
+      const pending: Array<{ file: string; test: boolean; root: boolean }> = [{ file: start, test: target.kind.includes("test"), root: true }];
+      while (pending.length && !unclear) {
+        const { file, test, root: isRoot } = pending.pop()!;
+        const declared = modulesOf(file);
+        if (!declared || declared.unclear) { unclear = true; break; }
+        const here = test || declared.testOnly;
+        if (seen.has(`${file}\0${here}`)) continue;
+        seen.add(`${file}\0${here}`);
+        reaches.set(file, [...(reaches.get(file) ?? []), { target: start, test: here }]);
+        const directory = isRoot || /(?:^|\/)mod\.rs$/.test(file) ? posix.dirname(file) : file.slice(0, -".rs".length);
+        for (const module of declared.modules) {
+          const candidates = [`${directory}/${module.name}.rs`, `${directory}/${module.name}/mod.rs`].map(path => path.replace(/^\.\//, "")).filter(path => known.has(path));
+          if (candidates.length !== 1) { unclear = true; break; }
+          pending.push({ file: candidates[0]!, test: here || module.test, root: false });
+        }
+      }
+      if (unclear) break;
+    }
+    if (unclear) continue;
+    const readers = [...new Set(edges.filter(edge => edge.to === manifest && readerEdges.has(`${edge.from}\0${edge.to}`)).map(edge => edge.from))].sort();
+    for (const [file, reached] of reaches) {
+      if (!reached.every(reach => reach.test && Object.hasOwn(testTargets, reach.target)) || included.has(file) || assets.has(file)) continue;
+      result[file] = { tests: [...new Set(reached.map(reach => reach.target))].sort(), readers };
+    }
+  }
+  return result;
 }
 
 /** Code that climbs out of its crate directory in code (`.parent()`, `.ancestors()`, `PathBuf::pop`,
@@ -592,8 +787,12 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // A parent crate can load Rust modules from a nested package directory
     // without a Cargo dependency declaration. Keep that containment edge rather
     // than assuming deepest ownership proves the parent never reads the child.
+    // Manifest edges through which a crate can read another crate's files without depending on it as
+    // Rust code: a change compiled only into the other crate's tests still reaches these readers.
+    const readerEdges = new Set<string>();
+    const readerEdge = (from: string, to: string) => { readerEdges.add(`${from}\0${to}`); result.edges.push({ from, to, kind: "import" }); };
     for (const parent of packages) for (const child of packages) {
-      if (parent !== child && under(child.manifest, parent.directory)) result.edges.push({ from: parent.manifest, to: child.manifest, kind: "import" });
+      if (parent !== child && under(child.manifest, parent.directory)) readerEdge(parent.manifest, child.manifest);
     }
     for (const file of result.sourcePaths) {
       const anchor = owner(file)?.manifest;
@@ -674,7 +873,10 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
         if (everything) for (const other of packages) reached.add(other.manifest);
         reached.delete(anchor);
-        for (const target of reached) result.edges.push({ from: anchor, to: target, kind: "import" });
+        for (const target of reached) {
+          if (everything) readerEdge(anchor, target);
+          else result.edges.push({ from: anchor, to: target, kind: "import" });
+        }
       }
     }
     // Registry and Git dependencies are locked and immutable unless Cargo.lock changes, and a
@@ -693,12 +895,15 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // while crates without build scripts still narrow.
     for (const id of buildScriptCrates) {
       const anchor = anchors.get(id)!;
-      for (const other of packages) if (other.manifest !== anchor) result.edges.push({ from: anchor, to: other.manifest, kind: "import" });
+      for (const other of packages) if (other.manifest !== anchor) readerEdge(anchor, other.manifest);
     }
-    for (const source of result.sourcePaths.filter(path => path.endsWith(".rs"))) {
-      const sourceOwner = owner(source);
-      if (!sourceOwner) continue;
-      const scanned = rustSourceInputs(readFileSync(resolve(root, source), "utf8"));
+    const scans = new Map(result.sourcePaths.filter(path => path.endsWith(".rs") && owner(path))
+      .map(path => [path, rustSourceInputs(readFileSync(resolve(root, path), "utf8"))] as const));
+    // A non-exported macro is called only inside its crate, under its own name unless a `use` renames it.
+    // Checking every workspace file is coarser than its scope and never misses a call.
+    const outDirMacroSafe = (name: string) => [...scans.values()].every(scan => !scan || (scan.macroCalls[name] !== false && !scan.uses.includes(name)));
+    for (const [source, scanned] of scans) {
+      const sourceOwner = owner(source)!;
       if (scanned === undefined) {
         result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
         continue;
@@ -728,13 +933,13 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
       }
       reached.delete(sourceOwner.manifest);
-      for (const manifest of reached) result.edges.push({ from: sourceOwner.manifest, to: manifest, kind: "import" });
+      for (const manifest of reached) readerEdge(sourceOwner.manifest, manifest);
       for (const input of scanned.inputs) {
         // Only the package's own build script writes its OUT_DIR. Build-script crates already depend
         // on every workspace crate and read no unmodelled file without a full run, so what they generate
         // adds no edge. Without a build script, or in a doctest, the path stays unknown (#414).
         if (input.outDir) {
-          if (input.doctest || !buildScriptCrates.has(sourceOwner.pkg.id)) result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
+          if (input.doctest || !buildScriptCrates.has(sourceOwner.pkg.id) || (input.macro !== undefined && !outDirMacroSafe(input.macro))) result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
           continue;
         }
         // A `#[path]` is relative to the file's directory; inside inline modules, also to their
@@ -781,6 +986,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     if (pathModuleTrees.length && !completeRustInventory(root, known, pathModuleTrees)) result.blockers.push("Incomplete Rust source inventory or symlinked inputs require full validation");
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
+    result.rustTestOnlyFiles = rustTestOnlyFiles(root, known, packages, result.rustTestTargets, result.edges, readerEdges, new Set(result.assetPaths));
     // Selective commands must give every package the features the full invocation gives it. Cargo
     // resolves each tested crate alone and with its dependents (what a change to it selects); the
     // planner checks each selected set against those units.

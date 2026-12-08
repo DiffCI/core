@@ -28,6 +28,9 @@ export interface AdapterContribution {
   /** Directories of the workspace's Cargo packages ("" for a root package), for confining blockers on
    * non-Rust files to the crate that owns them. */
   rustCrateDirectories?: string[];
+  /** Rust files compiled only into test targets, with those targets and the crates that read the owning
+   * crate's files without depending on it. A change to one selects only these (Storytold, 2026-12-07). */
+  rustTestOnlyFiles?: Record<string, { tests: string[]; readers: string[] }>;
   /** Cargo's default workspace members cover every member (so `--workspace`/`--all` is equivalent to
    * plain `cargo test`). Missing evidence is deliberately false. */
   rustAllMembersTested?: boolean;

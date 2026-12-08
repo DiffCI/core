@@ -374,11 +374,40 @@ test("OUT_DIR includes are accepted only from a package with its own build scrip
     assert.ok(analyzeRustMetadata(context, output).blockers.some(computed));
     writeFileSync(join(root, "plain/src/lib.rs"), "");
     for (const source of ['/// ```\n/// include!(concat!(env!("OUT_DIR"), "/x.rs"));\n/// ```\npub fn f() {}\n',
-      'include!(concat!(env!("OUT_DIR"), "/", "x.rs"));', 'include!(concat!(env!("OUT_DIR"), "/../x.rs"));', 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.rs"));',
+      'include!(concat!(env!("OUT_DIR"), "/.", "./x.rs"));', 'include!(concat!(env!("OUT_DIR"), "/../x.rs"));', 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/x.rs"));',
       'include!(concat!(env!("OUT_DIR"), NAME));', 'include!(concat!(env!("OUT_DIR"), "/x.rs") ;']) {
       writeFileSync(join(root, "text/src/lib.rs"), source);
       assert.ok(analyzeRustMetadata(context, output).blockers.some(computed), source);
     }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an OUT_DIR include inside a local macro is accepted when every call passes a safe literal", () => {
+  // PhotoCraft crates/text/src/fonts.rs: fonts deflated by build.rs, named through a macro argument.
+  const fonts = 'macro_rules! bundled_font {\n    ($file:literal) => {\n        include_bytes!(concat!(env!("OUT_DIR"), "/fonts/", $file, ".deflate"))\n    };\n}\n'
+    + 'pub static A: &[u8] = bundled_font!("Inter-Regular.ttf");\npub static B: &[u8] = bundled_font!("JetBrainsMono-Regular.ttf");\n#[cfg(test)]\nmod tests;\n';
+  const files = { "Cargo.toml": '[workspace]\nmembers=["text", "plain"]\n', "text/Cargo.toml": manifest("text"), "text/build.rs": "fn main() {}",
+    "text/src/lib.rs": fonts, "text/src/tests.rs": '#[test] fn t() { let _ = bundled_font!("Inter-Regular.ttf"); }\n', "plain/Cargo.toml": manifest("plain"), "plain/src/lib.rs": "" };
+  const root = fixture(files);
+  try {
+    const context = { repoPath: root, files: Object.keys(files), profile: analyzeRepository({ repoPath: root }) };
+    const text = pkg(root, "text", "text", [target(root, "text/src/lib.rs", "text"), target(root, "text/build.rs", "build-script-build", "custom-build", false)]);
+    const output = metadata(root, [text, pkg(root, "plain", "plain")]);
+    assert.deepEqual(analyzeRustMetadata(context, output).blockers, []);
+    const computed = (reason: string) => /Rust computed includes/.test(reason);
+    const blocks = (path: string, source: string) => {
+      const before = readFileSync(join(root, path), "utf8");
+      writeFileSync(join(root, path), source);
+      try { assert.ok(analyzeRustMetadata(context, output).blockers.some(computed), source); } finally { writeFileSync(join(root, path), before); }
+    };
+    // A call anywhere that could leave OUT_DIR or is not a plain literal; a rename through `use`.
+    blocks("text/src/tests.rs", '#[test] fn t() { let _ = bundled_font!("../../../src/secret"); }\n');
+    blocks("text/src/tests.rs", "#[test] fn t() { let _ = bundled_font!(NAME); }\n");
+    blocks("text/src/tests.rs", "use crate::bundled_font as font;\n");
+    // An exported macro expands in its caller's crate; a metavariable not bound as a literal; no build script.
+    blocks("text/src/lib.rs", `#[macro_export]\n${fonts}`);
+    blocks("text/src/lib.rs", fonts.replace("$file:literal", "$file:expr"));
+    blocks("plain/src/lib.rs", fonts.replace("#[cfg(test)]\nmod tests;\n", ""));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
