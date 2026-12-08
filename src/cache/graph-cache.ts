@@ -16,7 +16,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 15: registered Rust graph, target ownership and conservative runtime-input inventory (2026-11-15).
 // 16: unresolved computed imports carry their containing workspace package for scoped impact selection.
 // 17: profiles carry scoped helper-built Vitest project discovery and refined Vue/Nuxt blocker scopes.
-export const GRAPH_CACHE_SCHEMA_VERSION = "17";
+// 18: Rust `reads` and `test-reads` edges; reader tests of test-only Rust files (2026-12-08).
+export const GRAPH_CACHE_SCHEMA_VERSION = "18";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

@@ -118,6 +118,52 @@ test("a self-contained Rust file shared from a crate that reads the repository r
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("what reads a crate's files is reached only from a change in that crate, and test-only reads reach only their test", async t => {
+  // VectorCraft (#412): ui's i18n unit test walks the repository; tool (xtask) reads ui's sources in its
+  // library code; audit reads tool's data; app depends on ui.
+  const names = ["ui", "tool", "audit", "app", "other"];
+  const files: Record<string, string> = { "Cargo.toml": `[workspace]\nmembers=${JSON.stringify(names)}\n`, ".github/workflows/test.yml": workflow() };
+  for (const name of names) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+    files[`${name}/tests/api.rs`] = "#[test] fn api() {}";
+  }
+  files["ui/src/lib.rs"] = "pub fn value() {}\nmod panel;\n#[cfg(test)]\nmod i18n;";
+  files["ui/src/i18n.rs"] = '#[test] fn keys() { let _ = std::fs::read_dir(".."); }\nfn folder() -> std::path::PathBuf { std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")) }';
+  // Library code: `folder` here is not the test helper above, and the inline test module reads other.
+  files["ui/src/panel.rs"] = 'pub fn folder() -> String { String::new() }\npub fn show() { let f = folder(); let _ = std::path::Path::new(&f).parent(); }\n'
+    + '#[cfg(test)]\nmod tests {\n    #[test]\n    fn walks() { let _ = std::fs::read_dir("../other/src"); }\n}\n#[test]\nfn loose() { let _ = std::fs::read_dir("../other/src"); }\n'
+    // Test-only fields, ending at a comma or at the closing brace (VectorCraft ui-egui app.rs, menus/model.rs).
+    + 'pub struct Panel { #[cfg(test)]\n    pub hits: u8,\n    pub name: u8, #[cfg(test)] pub last: u8 }\npub fn make() -> Panel { Panel { #[cfg(test)] hits: 0, name: 0, #[cfg(test)] last: 0 } }\n';
+  files["tool/src/lib.rs"] = 'pub fn value() { let _ = std::fs::read_dir("../ui/src"); }';
+  files["tool/data.txt"] = "data";
+  files["audit/src/lib.rs"] = 'pub fn value() { let _ = std::fs::read_to_string("../tool/data.txt"); }';
+  const root = fixture(files);
+  const packages = names.map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+    { name: "api", kind: ["test"], src_path: join(root, name, "tests/api.rs"), test: true, doctest: false },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: names, workspace_default_members: names, workspace_root: root,
+    resolve: { nodes: names.map(id => ({ id, dependencies: id === "app" ? ["ui"] : [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    const affected = (path: string) => {
+      const impact = new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
+      return impact.affectedTests.map(test => test.path).sort();
+    };
+    // ui's walk reaches only the unit-test target it is compiled into: not ui's integration tests, not app.
+    assert.deepEqual(affected("other/src/lib.rs"), ["other/src/lib.rs", "other/tests/api.rs", "ui/src/lib.rs"]);
+    // tool reads ui's files; audit reads tool's, none of which changed.
+    assert.deepEqual(affected("ui/src/lib.rs"), ["app/src/lib.rs", "app/tests/api.rs", "tool/src/lib.rs", "tool/tests/api.rs", "ui/src/lib.rs", "ui/tests/api.rs"]);
+    assert.deepEqual(affected("tool/src/lib.rs"), ["audit/src/lib.rs", "audit/tests/api.rs", "tool/src/lib.rs", "tool/tests/api.rs", "ui/src/lib.rs"]);
+    // A test-only file: its own target, and tool, which reads it; not what reads tool.
+    assert.deepEqual(affected("ui/src/i18n.rs"), ["tool/src/lib.rs", "tool/tests/api.rs", "ui/src/lib.rs"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("Rust invocation evidence accepts only reproducible plain commands", () => {
   const cases: Array<[Record<string, string>, boolean]> = [
     [{ "Cargo.toml": "[workspace]" }, false],

@@ -305,9 +305,10 @@ function rustMacroRules(tokens: readonly RustToken[]): Array<{ name: string; exp
  * a computed include. Nested comments and raw strings must not hide an input.
  * `macroCalls` is false for a macro name some call passes anything but plain OUT_DIR-safe string
  * literals; `uses` holds every name a `use` mentions (a macro re-exported under another name). */
-function rustInputs(source: string): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; macroCalls: Record<string, boolean>; uses: string[];
+function rustInputs(source: string, options: { library?: boolean } = {}): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; macroCalls: Record<string, boolean>; uses: string[];
   climbCalls: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; declaresInputs: boolean } | undefined {
-  const tokens = rustTokens(source);
+  const lexed = rustTokens(source);
+  const tokens = lexed && options.library ? withoutTestItems(lexed) : lexed;
   if (!tokens) return undefined;
   const macros = rustMacroRules(tokens);
   const macroCalls: Record<string, boolean> = Object.create(null) as Record<string, boolean>;
@@ -452,6 +453,35 @@ function rustInputs(source: string): { inputs: Array<{ path: string; code: boole
   // Code that climbs out of its crate can walk to README or docs without naming them.
   return { inputs, paths, compiles, navigates, documentation: documentation || navigates, macroCalls, uses: [...uses],
     climbCalls: navigation.calls, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs };
+}
+
+/** The tokens a build without `--test` compiles: items marked exactly `#[test]` or `#[cfg(test)]`
+ * (attribute through the item's closing brace or semicolon) are removed. Undefined when an item's
+ * extent is unclear; callers then treat the whole file as library code. */
+function withoutTestItems(tokens: readonly RustToken[]): RustToken[] | undefined {
+  const kept: RustToken[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const testAttribute = tokens[i]!.value === "#" && tokens[i + 1]?.value === "[" && tokens[i]!.literal === undefined
+      && ((tokens[i + 2]?.value === "test" && tokens[i + 3]?.value === "]")
+        || (tokens[i + 2]?.value === "cfg" && tokens[i + 3]?.value === "(" && tokens[i + 4]?.value === "test" && tokens[i + 5]?.value === ")" && tokens[i + 6]?.value === "]"));
+    if (!testAttribute) { kept.push(tokens[i]!); continue; }
+    // The item's end, outside parentheses and brackets: its first `;` or `{ ... }`, the `,` after a
+    // field, argument or match arm, or just before the `}` closing the list it is the last entry of.
+    // An end found too early (a comma in generics) leaves test code counted as library code.
+    let j = i;
+    let depth = 0;
+    for (; j < tokens.length; j++) {
+      const value = tokens[j]!.literal === undefined ? tokens[j]!.value : "";
+      if (value === "(" || value === "[") depth++;
+      else if (value === ")" || value === "]") { if (--depth < 0) { j--; break; } }
+      else if (!depth && (value === ";" || value === ",")) break;
+      else if (!depth && value === "{") { j = closingToken(tokens, j); if (j < 0) return undefined; break; }
+      else if (!depth && value === "}") { if (j === i) return undefined; j--; break; }
+    }
+    if (j >= tokens.length) return undefined;
+    i = j;
+  }
+  return kept;
 }
 
 /** A string of only `.` and `..` segments (`".."`, `"../.."`, `"./"`, and rooted `"/.."`). */
@@ -736,9 +766,11 @@ function rustFileModules(tokens: readonly RustToken[]): { testOnly: boolean; unc
  * when other Rust code includes it from another crate or reads it as an asset. Storytold (2026-12-07): a change to `crates/ui-egui/src/canvas/tests.rs` selected 101 of 103
  * test files. */
 function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: ReadonlyArray<{ pkg: CargoPackage; manifest: string }>,
-  testTargets: Readonly<Record<string, unknown>>, edges: ReadonlyArray<{ from: string; to: string }>, readerEdges: ReadonlySet<string>,
-  assets: ReadonlySet<string>, pathModuleEdges: ReadonlySet<string>): Record<string, { tests: string[]; readers: string[] }> {
-  const result: Record<string, { tests: string[]; readers: string[] }> = {};
+  testTargets: Readonly<Record<string, unknown>>, edges: ReadonlyArray<{ from: string; to: string }>,
+  assets: ReadonlySet<string>, pathModuleEdges: ReadonlySet<string>): { testOnly: Record<string, { tests: string[]; manifests: string[] }>; testCompilers: Record<string, string[]> } {
+  const result: Record<string, { tests: string[]; manifests: string[] }> = {};
+  // The test targets compiling each file in a test build, for files of clear packages no other crate includes.
+  const testCompilers: Record<string, string[]> = {};
   const parsed = new Map<string, ReturnType<typeof rustFileModules> | undefined>();
   const modulesOf = (file: string) => {
     if (!parsed.has(file)) {
@@ -749,7 +781,6 @@ function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: R
     return parsed.get(file);
   };
   const included = new Set(edges.filter(edge => edge.from.endsWith(".rs") && !pathModuleEdges.has(`${edge.from}\0${edge.to}`)).map(edge => edge.to));
-  const readersOf = (manifest: string) => edges.filter(edge => edge.to === manifest && readerEdges.has(`${edge.from}\0${edge.to}`)).map(edge => edge.from);
   // The package whose directory holds a file: crates reading that directory read the file too.
   const directoryOwner = (file: string) => packages.map(({ manifest }) => manifest)
     .filter(manifest => { const directory = posix.dirname(manifest); return directory === "." || file.startsWith(`${directory}/`); })
@@ -803,13 +834,16 @@ function rustTestOnlyFiles(root: string, known: ReadonlySet<string>, packages: R
     }
   }
   for (const [file, { reached, manifests }] of all) {
+    if (!included.has(file) && reached.every(reach => reach.target !== "")) {
+      testCompilers[file] = [...new Set(reached.map(reach => reach.target).filter(target => Object.hasOwn(testTargets, target)))].sort();
+    }
     if (!reached.every(reach => reach.test && Object.hasOwn(testTargets, reach.target)) || included.has(file) || assets.has(file)) continue;
     const owner = directoryOwner(file);
     if (owner && unclearPackages.has(owner)) continue;
     if (owner) manifests.add(owner);
-    result[file] = { tests: [...new Set(reached.map(reach => reach.target))].sort(), readers: [...new Set([...manifests].flatMap(readersOf))].filter(reader => !manifests.has(reader)).sort() };
+    result[file] = { tests: [...new Set(reached.map(reach => reach.target))].sort(), manifests: [...manifests].sort() };
   }
-  return result;
+  return { testOnly: result, testCompilers };
 }
 
 /** Doc-comment words that keep a fenced block Rust (rustdoc's doctest attributes). Any other word
@@ -884,8 +918,8 @@ function docComments(source: string): string[][] {
 }
 
 /** The inputs of a Rust file's code and of its doctests. */
-function rustSourceInputs(source: string): ReturnType<typeof rustInputs> {
-  const code = rustInputs(source);
+function rustSourceInputs(source: string, options: { library?: boolean } = {}): ReturnType<typeof rustInputs> {
+  const code = rustInputs(source, options);
   const docs = code && rustInputs(doctestCode(source));
   if (!code || !docs) return undefined;
   // Doctest inputs are marked: rustdoc compiles them from a generated file, so only crate-local ones are modelled.
@@ -1051,10 +1085,15 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // than assuming deepest ownership proves the parent never reads the child.
     // Manifest edges through which a crate can read another crate's files without depending on it as
     // Rust code: a change compiled only into the other crate's tests still reaches these readers.
-    const readerEdges = new Set<string>();
+    // `test-reads` when only a test target reads them (its root is `from`).
+    const readerEdges = new Map<string, "reads" | "test-reads">();
     // Same-crate `#[path]` module edges: the test-only walk follows these itself.
     const pathModuleEdges = new Set<string>();
-    const readerEdge = (from: string, to: string) => { readerEdges.add(`${from}\0${to}`); result.edges.push({ from, to, kind: "import" }); };
+    const readerEdge = (from: string, to: string, kind: "reads" | "test-reads" = "reads") => {
+      if (readerEdges.has(`${from}\0${to}`)) return;
+      readerEdges.set(`${from}\0${to}`, kind);
+      result.edges.push({ from, to, kind });
+    };
     for (const parent of packages) for (const child of packages) {
       if (parent !== child && under(child.manifest, parent.directory)) readerEdge(parent.manifest, child.manifest);
     }
@@ -1135,12 +1174,10 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
           if (opaqueLocal(dependency)) everything = true;
           pending.push(...(byId.get(dependency)?.dependencies ?? []));
         }
-        if (everything) for (const other of packages) reached.add(other.manifest);
+        // Members reached through dependencies are code this crate builds, whatever else the bridge reads.
         reached.delete(anchor);
-        for (const target of reached) {
-          if (everything) readerEdge(anchor, target);
-          else result.edges.push({ from: anchor, to: target, kind: "import" });
-        }
+        for (const target of reached) result.edges.push({ from: anchor, to: target, kind: "import" });
+        if (everything) for (const other of packages) if (other.manifest !== anchor) readerEdge(anchor, other.manifest);
       }
     }
     // Registry and Git dependencies are locked and immutable unless Cargo.lock changes, and a
@@ -1173,9 +1210,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       for (const other of packages) if (other.manifest !== anchor) readerEdge(anchor, other.manifest);
     }
     // Functions of each crate that start from the crate's location, closed over calls within the crate.
-    const crateAnchorFunctions = new Map<string, Set<string>>();
-    for (const { pkg } of packages) {
-      const files = [...scans].filter(([path, scan]) => scan && owner(path)?.pkg.id === pkg.id).map(([, scan]) => scan!);
+    const anchorClosure = (files: ReadonlyArray<NonNullable<ReturnType<typeof rustInputs>>>) => {
       const anchored = new Set(files.flatMap(scan => scan.anchorFunctions));
       const calls = new Map<string, Set<string>>();
       for (const scan of files) for (const [name, called] of Object.entries(scan.functionCalls)) calls.set(name, new Set([...(calls.get(name) ?? []), ...called]));
@@ -1183,41 +1218,20 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         changed = false;
         for (const [name, called] of calls) if (!anchored.has(name) && [...called].some(call => anchored.has(call))) { anchored.add(name); changed = true; }
       }
-      crateAnchorFunctions.set(pkg.id, anchored);
-    }
-    // A non-exported macro is called only inside its crate, under its own name unless a `use` renames it.
-    // Checking every workspace file is coarser than its scope and never misses a call.
-    const outDirMacroSafe = (name: string) => [...scans.values()].every(scan => !scan || (scan.macroCalls[name] !== false && !scan.uses.includes(name)));
-    // A Rust file another crate compiles in (`#[path]`, `include!`) is compiled there: its `use`, features
-    // and cfgs resolve against the borrowing crate, not its owner. When the file reads nothing, runs nothing,
-    // climbs nowhere and declares no file modules, the borrower depends on that file alone, and the file
-    // no longer stands for its owner's manifest (VectorCraft: crates/affinity's tests compile
-    // xtask/src/sha256.rs, and xtask reads the whole repository). Anything else keeps the whole-crate edge (#413).
-    const selfContained = (path: string) => {
-      const scan = scans.get(path);
-      if (!scan || scan.compiles || scan.navigates || scan.documentation || scan.climbCalls.length || scan.paths.length || scan.inputs.length) return false;
-      try {
-        const tokens = rustTokens(readFileSync(resolve(root, path), "utf8"));
-        if (!tokens) return false;
-        const modules = rustFileModules(tokens);
-        return !modules.unclear && !modules.modules.length;
-      } catch { return false; }
+      return anchored;
     };
-    const borrowedFiles = new Set<string>();
-    for (const [source, scanned] of scans) {
+    const crateAnchorFunctions = new Map<string, Set<string>>();
+    for (const { pkg } of packages) {
+      crateAnchorFunctions.set(pkg.id, anchorClosure([...scans].filter(([path, scan]) => scan && owner(path)?.pkg.id === pkg.id).map(([, scan]) => scan!)));
+    }
+    // Code that runs Cargo or rustc can build any workspace crate; a literal path can reach another
+    // crate's sources at run or build time (relative to the crate, as under `cargo test`, or to the
+    // file). Code that climbs out of its crate in code can reach any crate, like code that compiles.
+    // Model these as dependencies of this crate instead of blocking the repository.
+    const readsOf = (source: string, scanned: NonNullable<ReturnType<typeof rustInputs>>, anchorFunctions: ReadonlySet<string>) => {
       const sourceOwner = owner(source)!;
-      if (scanned === undefined) {
-        result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
-        continue;
-      }
-      // Code that runs Cargo or rustc can build any workspace crate; a literal path can reach another
-      // crate's sources at run or build time (relative to the crate, as under `cargo test`, or to the
-      // file). Code that climbs out of its crate in code can reach any crate, like code that compiles.
-      // Model these as dependencies of this crate instead of blocking the repository.
-      if (scanned.documentation) (result.rustDocumentationReaders ??= []).push(source);
       const reached = new Set<string>();
-      const climbs = !declaringBuildScripts.has(source)
-        && (scanned.navigates || scanned.climbCalls.some(call => crateAnchorFunctions.get(sourceOwner.pkg.id)?.has(call)));
+      const climbs = !declaringBuildScripts.has(source) && (scanned.navigates || scanned.climbCalls.some(call => anchorFunctions.has(call)));
       if (scanned.compiles || climbs) for (const other of packages) reached.add(other.manifest);
       for (const literal of scanned.paths) {
         const clean = literal.replace(/\\/g, "/").replace(/^(?:[A-Za-z]:)?\/+/, "");
@@ -1237,7 +1251,38 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
       }
       reached.delete(sourceOwner.manifest);
-      for (const manifest of reached) readerEdge(sourceOwner.manifest, manifest);
+      return reached;
+    };
+    // A non-exported macro is called only inside its crate, under its own name unless a `use` renames it.
+    // Checking every workspace file is coarser than its scope and never misses a call.
+    const outDirMacroSafe = (name: string) => [...scans.values()].every(scan => !scan || (scan.macroCalls[name] !== false && !scan.uses.includes(name)));
+    // A Rust file another crate compiles in (`#[path]`, `include!`) is compiled there: its `use`, features
+    // and cfgs resolve against the borrowing crate, not its owner. When the file reads nothing, runs nothing,
+    // climbs nowhere and declares no file modules, the borrower depends on that file alone, and the file
+    // no longer stands for its owner's manifest (VectorCraft: crates/affinity's tests compile
+    // xtask/src/sha256.rs, and xtask reads the whole repository). Anything else keeps the whole-crate edge (#413).
+    const selfContained = (path: string) => {
+      const scan = scans.get(path);
+      if (!scan || scan.compiles || scan.navigates || scan.documentation || scan.climbCalls.length || scan.paths.length || scan.inputs.length) return false;
+      try {
+        const tokens = rustTokens(readFileSync(resolve(root, path), "utf8"));
+        if (!tokens) return false;
+        const modules = rustFileModules(tokens);
+        return !modules.unclear && !modules.modules.length;
+      } catch { return false; }
+    };
+    const borrowedFiles = new Set<string>();
+    // Crates each source reads, applied once test-only sources are known.
+    const sourceReads: Array<{ source: string; manifests: Set<string> }> = [];
+    for (const [source, scanned] of scans) {
+      const sourceOwner = owner(source)!;
+      if (scanned === undefined) {
+        result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
+        continue;
+      }
+      if (scanned.documentation) (result.rustDocumentationReaders ??= []).push(source);
+      const reached = readsOf(source, scanned, crateAnchorFunctions.get(sourceOwner.pkg.id)!);
+      if (reached.size) sourceReads.push({ source, manifests: reached });
       for (const input of scanned.inputs) {
         // Only the package's own build script writes its OUT_DIR. Build-script crates already depend
         // on every workspace crate and read no unmodelled file without a full run, so what they generate
@@ -1293,7 +1338,59 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     if (pathModuleTrees.length && !completeRustInventory(root, known, pathModuleTrees)) result.blockers.push("Incomplete Rust source inventory or symlinked inputs require full validation");
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
-    result.rustTestOnlyFiles = rustTestOnlyFiles(root, known, packages, result.rustTestTargets, result.edges, readerEdges, new Set(result.assetPaths), pathModuleEdges);
+    const { testOnly, testCompilers } = rustTestOnlyFiles(root, known, packages, result.rustTestTargets, result.edges, new Set(result.assetPaths), pathModuleEdges);
+    // What a source compiled only into test targets reads can change only those tests: no other code
+    // builds it (Storytold: ui-egui's i18n unit test walks the repository, and neither ui-egui's
+    // dependents nor its integration tests run it). Any other source reads for its whole crate, except
+    // what only its `#[test]` and `#[cfg(test)]` items read: that reaches the test targets compiling the
+    // file. Its library code is judged against the functions of the crate's library code alone, since
+    // test functions do not exist outside a test build (Storytold: ui-egui test helpers sharing a name
+    // with library functions made those look like they start at the crate).
+    const libraryScans = new Map<string, ReturnType<typeof rustInputs>>();
+    const libraryScan = (path: string) => {
+      if (!libraryScans.has(path)) {
+        let scan: ReturnType<typeof rustInputs>;
+        try { scan = rustSourceInputs(readFileSync(resolve(root, path), "utf8"), { library: true }); } catch { scan = undefined; }
+        libraryScans.set(path, scan);
+      }
+      return libraryScans.get(path);
+    };
+    const libraryAnchors = new Map<string, Set<string> | undefined>();
+    const libraryAnchorsOf = (id: string) => {
+      if (!libraryAnchors.has(id)) {
+        // A file whose library code cannot be told apart counts with its test code.
+        const files = [...scans.keys()].filter(path => owner(path)?.pkg.id === id && !testOnly[path]).map(path => libraryScan(path) ?? scans.get(path));
+        libraryAnchors.set(id, files.every(scan => scan !== undefined) ? anchorClosure(files as Array<NonNullable<ReturnType<typeof rustInputs>>>) : undefined);
+      }
+      return libraryAnchors.get(id);
+    };
+    for (const { source, manifests } of sourceReads) {
+      const sourceOwner = owner(source)!;
+      const only = testOnly[source]?.tests;
+      if (only) {
+        for (const manifest of manifests) for (const test of only) readerEdge(test, manifest, "test-reads");
+        continue;
+      }
+      const tests = testCompilers[source] ?? [];
+      const library = tests.length ? libraryScan(source) : undefined;
+      const anchorsOfLibrary = library && libraryAnchorsOf(sourceOwner.pkg.id);
+      const libraryReads = library && anchorsOfLibrary ? readsOf(source, library, anchorsOfLibrary) : manifests;
+      for (const manifest of manifests) {
+        if (libraryReads.has(manifest)) readerEdge(sourceOwner.manifest, manifest);
+        else for (const test of tests) readerEdge(test, manifest, "test-reads");
+      }
+    }
+    const readersInto = new Map<string, Array<{ from: string; kind: "reads" | "test-reads" }>>();
+    for (const [key, kind] of readerEdges) {
+      const [from, to] = key.split("\0") as [string, string];
+      (readersInto.get(to) ?? readersInto.set(to, []).get(to)!).push({ from, kind });
+    }
+    result.rustTestOnlyFiles = Object.fromEntries(Object.entries(testOnly).map(([file, { tests, manifests }]) => {
+      const into = manifests.flatMap(manifest => readersInto.get(manifest) ?? []);
+      const readers = [...new Set(into.filter(edge => edge.kind === "reads").map(edge => edge.from))].filter(reader => !manifests.includes(reader)).sort();
+      const readerTests = [...new Set(into.filter(edge => edge.kind === "test-reads").map(edge => edge.from))].filter(test => !tests.includes(test)).sort();
+      return [file, readerTests.length ? { tests, readers, readerTests } : { tests, readers }];
+    }));
     // Selective commands must give every package the features the full invocation gives it. Cargo
     // resolves each tested crate alone and with its dependents (what a change to it selects); the
     // planner checks each selected set against those units.

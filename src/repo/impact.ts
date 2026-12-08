@@ -2,7 +2,7 @@ import { extname, posix } from "node:path";
 import { isGoDiscoveryIgnoredPath } from "./adapters/go.js";
 import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
-import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
+import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import type { ChangedImpact, EntryPointImpact, ImpactEvidence, ImpactEvidencePath, ImpactReason, ImpactResult, ImpactRiskSignal, TestImpact } from "./impact-types.js";
 import { explainUnsafeConfidenceForDelta, refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
@@ -639,9 +639,9 @@ export class ImpactAnalyzer {
 
   /** Dependents whose tests a change to `path` can affect. When the graph allows runtime selection
    * (DependencyGraphResult.runtimeTestSelection) an `import type` edge selects only type tests. */
-  private testDependents(graph: DependencyGraph, path: string, dependents: readonly string[]): ReadonlySet<string> {
+  private testDependents(graph: DependencyGraph, path: string, dependents: readonly string[], options?: DependentsOptions): ReadonlySet<string> {
     if (!this.runtimeTestSelection || !graph.transitiveRuntimeDependentsOf) return new Set(dependents);
-    const selected = new Set(graph.transitiveRuntimeDependentsOf(path));
+    const selected = new Set(graph.transitiveRuntimeDependentsOf(path, options));
     for (const dependent of dependents) if (this.isTypeTest(dependent)) selected.add(dependent);
     return selected;
   }
@@ -1437,9 +1437,15 @@ export class ImpactAnalyzer {
       // crates never build it. Crates that read the owner's files as data still see it.
       evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is compiled only into ${testOnly.tests.join(", ")}`));
       for (const test of testOnly.tests) this.addAffectedTest(changedPath, test, graph, affectedTests, "DEPENDENCY", evidence);
+      // Only the readers' code may behave differently: none of their own files changed, so what reads
+      // those is not reached through them.
       for (const reader of testOnly.readers) {
         evidence.push(makeEvidence("DEPENDENCY", changedPath, `${reader} can read ${changedPath} without depending on it`, reader));
-        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false });
+      }
+      for (const test of testOnly.readerTests ?? []) {
+        evidence.push(makeEvidence("DEPENDENCY", changedPath, `the test target ${test} can read ${changedPath}`, test));
+        this.addAffectedTest(changedPath, test, graph, affectedTests, "DEPENDENCY", evidence);
       }
       return;
     }
@@ -1895,6 +1901,7 @@ export class ImpactAnalyzer {
     affectedTests: Map<string, TestImpact>,
     affectedScripts: Map<string, ImpactEvidence[]>,
     evidence: ImpactEvidence[],
+    options?: DependentsOptions,
   ): void {
     for (const project of this.compiledProjectsFor(graph)) {
       if (!project.files.has(sourcePath)) continue;
@@ -1918,8 +1925,8 @@ export class ImpactAnalyzer {
       this.addAffectedEntryPoint(sourcePath, profile, affectedEntryPoints, "NEXT_ENTRY_POINT", sourcePath, evidence);
     }
 
-    const dependents = graph.transitiveDependentsOf(sourcePath);
-    const testDependents = this.registryLevelTests(sourcePath, this.exportLevelTests(sourcePath, this.testDependents(graph, sourcePath, dependents), evidence), graph, profile, evidence);
+    const dependents = graph.transitiveDependentsOf(sourcePath, options);
+    const testDependents = this.registryLevelTests(sourcePath, this.exportLevelTests(sourcePath, this.testDependents(graph, sourcePath, dependents, options), evidence), graph, profile, evidence);
     for (const dependent of dependents) {
       if (!this.isTestFile(dependent)) {
         if (!affectedSources.has(dependent)) affectedSources.set(dependent, []);

@@ -59,7 +59,7 @@ export interface RepositoryProfile {
    * changes keep the full suite; otherwise they follow the shared documentation classification. */
   rustDocumentationReaders?: string[];
   /** Rust files compiled only into test targets: the targets, and crates reading the owner's files. */
-  rustTestOnlyFiles?: Record<string, { tests: string[]; readers: string[] }>;
+  rustTestOnlyFiles?: Record<string, { tests: string[]; readers: string[]; readerTests?: string[] }>;
   /** Cargo feature resolution per tested crate (adapters/rust.ts). Absent means a selective command
    * cannot be shown to keep the full invocation's features. */
   rustFeatureCoverage?: { deficits: Record<string, string[]>; units: Array<{ crates: string[]; covers: string[] }> };
@@ -162,7 +162,14 @@ export type DependencyEdgeKind =
   | "require"
   | "asset"
   /** A string naming a code file by path (`'./config.ts'`), which code may load at run time. */
-  | "path-literal";
+  | "path-literal"
+  /** `from` reads files stored in the directory of `to` (a Cargo manifest) as data, without depending on
+   * its code. Dependents follow it only from a changed path inside that directory: when `to` is reached
+   * through another edge, none of its files changed, so what `from` reads is the same (Storytold #412). */
+  | "reads"
+  /** As `reads`, where only the test target rooted at `from` reads them: it is reached, and nothing
+   * reaches further through it, since no other code compiles that test. */
+  | "test-reads";
 
 export type DependencyResolution =
   | "internal-source"
@@ -175,6 +182,10 @@ export interface DependencyEdge {
   from: string;
   to: string;
   kind: DependencyEdgeKind;
+}
+
+export interface DependentsOptions {
+  reads?: boolean;
 }
 
 export interface DependencyGraphNode {
@@ -194,10 +205,12 @@ export interface DependencyGraph {
   dependenciesOf(filePath: string): string[];
   dependentsOf(filePath: string): string[];
   transitiveDependenciesOf(filePath: string): string[];
-  transitiveDependentsOf(filePath: string): string[];
+  /** `reads: false` when `filePath` itself is unchanged and only stands for code that may behave
+   * differently: then nothing that reads its files is reached through it. */
+  transitiveDependentsOf(filePath: string, options?: DependentsOptions): string[];
   /** Dependents through edges that exist at runtime (`import type` excluded). Absent means unknown, and
    * callers fall back to transitiveDependentsOf. */
-  transitiveRuntimeDependentsOf?(filePath: string): string[];
+  transitiveRuntimeDependentsOf?(filePath: string, options?: DependentsOptions): string[];
 }
 
 export interface UnresolvedDependency {

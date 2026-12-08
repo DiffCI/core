@@ -557,10 +557,15 @@ test("literal paths from the workspace root reach the crate they name", () => {
       writeFileSync(join(root, "crates/app/src/lib.rs"), source);
       const result = analyzeRustMetadata(context, output);
       assert.deepEqual(result.blockers, [], source);
-      return result.edges.filter(edge => edge.from === "crates/app/Cargo.toml" && edge.to.endsWith("Cargo.toml")).map(edge => edge.to).sort();
+      // A `#[test]` function reads for the crate's unit-test target only; library code reads for the crate.
+      const library = result.edges.filter(edge => edge.from === "crates/app/Cargo.toml" && edge.kind === "reads").map(edge => edge.to).sort();
+      const tests = result.edges.filter(edge => edge.from === "crates/app/src/lib.rs" && edge.kind === "test-reads").map(edge => edge.to).sort();
+      return [...library.map(to => `crate ${to}`), ...tests.map(to => `test ${to}`)];
     };
-    assert.deepEqual(reads('#[test] fn header() { let p = std::path::Path::new(env!("CARGO_WORKSPACE_DIR")).join("crates/other/src/lib.rs"); std::fs::read_to_string(p).unwrap(); }'), ["crates/other/Cargo.toml"]);
-    assert.deepEqual(reads('#[test] fn all() { let _ = std::fs::read_dir(concat!(env!("CARGO_WORKSPACE_DIR"), "crates/")); }'), ["crates/other/Cargo.toml", "crates/third/Cargo.toml"]);
+    assert.deepEqual(reads('pub fn header() -> String { std::fs::read_to_string(std::path::Path::new(env!("CARGO_WORKSPACE_DIR")).join("crates/other/src/lib.rs")).unwrap() }'), ["crate crates/other/Cargo.toml"]);
+    assert.deepEqual(reads('#[test] fn header() { let p = std::path::Path::new(env!("CARGO_WORKSPACE_DIR")).join("crates/other/src/lib.rs"); std::fs::read_to_string(p).unwrap(); }'), ["test crates/other/Cargo.toml"]);
+    assert.deepEqual(reads('#[test] fn all() { let _ = std::fs::read_dir(concat!(env!("CARGO_WORKSPACE_DIR"), "crates/")); }'), ["test crates/other/Cargo.toml", "test crates/third/Cargo.toml"]);
+    assert.deepEqual(reads('#[cfg(test)]\nmod tests { #[test] fn all() { let _ = std::fs::read_dir("../third"); } }\npub fn value() {}'), ["test crates/third/Cargo.toml"]);
     // The root itself, or a path that only makes sense inside the crate, is not a read of another crate.
     assert.deepEqual(reads('#[test] fn local() { let _ = std::fs::read("tests/data/input.bin"); let _ = format!("{}/{}", "a", "b"); let _ = std::path::Path::new("/"); }'), []);
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -619,7 +624,9 @@ test("local path packages inside the repository are unmodelled boundaries; depen
       writeFileSync(join(root, "vendor/bridge/src/lib.rs"), source);
       const opaqueResult = analyze({ ...bridge, targets: [...bridge.targets, ...extraTargets] });
       assert.deepEqual(opaqueResult.blockers, []);
-      return opaqueResult.edges.filter(edge => edge.from === "a/Cargo.toml" && edge.to.endsWith("Cargo.toml")).map(edge => edge.to).sort();
+      // b stays a code dependency of a, so what reaches b through its own dependencies reaches a too.
+      assert.ok(opaqueResult.edges.some(edge => edge.from === "a/Cargo.toml" && edge.to === "b/Cargo.toml" && edge.kind === "import"));
+      return [...new Set(opaqueResult.edges.filter(edge => edge.from === "a/Cargo.toml" && edge.to.endsWith("Cargo.toml")).map(edge => edge.to))].sort();
     };
     assert.deepEqual(opaque("pub fn bridge() {}"), ["b/Cargo.toml"]);
     assert.deepEqual(opaque("pub fn bridge() {}", [target(root, "vendor/bridge/build.rs", "build-script-build", "custom-build", false)]), ["b/Cargo.toml", "c/Cargo.toml"]);

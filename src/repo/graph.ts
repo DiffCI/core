@@ -22,6 +22,7 @@ import type {
   DependencyGraph,
   DependencyGraphNode,
   DependencyGraphResult,
+  DependentsOptions,
   GraphConfidence,
   GraphIntegrityFinding,
   GraphIntegrityReport,
@@ -151,6 +152,11 @@ class DependencyGraphImpl implements DependencyGraph {
   readonly reverse: Record<string, string[]> = {};
   /** `reverse` without `import type` edges, which TypeScript erases before anything runs. */
   private readonly reverseRuntime: Record<string, string[]> = {};
+  /** `reverse` and `reverseRuntime` without `reads` and `test-reads` edges, which the walks apply only from the changed path. */
+  private readonly reverseCode: Record<string, string[]> = {};
+  private readonly reverseRuntimeCode: Record<string, string[]> = {};
+  /** Readers by the directory whose files they read ("" for the repository root). */
+  private readonly readersByDirectory = new Map<string, Array<{ reader: string; terminal: boolean }>>();
 
   constructor(
     sourcePaths: ReadonlySet<string>,
@@ -182,6 +188,8 @@ class DependencyGraphImpl implements DependencyGraph {
       this.forward[node.path] = [];
       this.reverse[node.path] = [];
       this.reverseRuntime[node.path] = [];
+      this.reverseCode[node.path] = [];
+      this.reverseRuntimeCode[node.path] = [];
     }
 
     for (const edge of this.edges) {
@@ -191,10 +199,19 @@ class DependencyGraphImpl implements DependencyGraph {
       if (this.reverse[edge.to] !== undefined) {
         this.reverse[edge.to]!.push(edge.from);
         if (edge.kind !== "type-import") this.reverseRuntime[edge.to]!.push(edge.from);
+        if (edge.kind === "reads" || edge.kind === "test-reads") {
+          if (this.reverse[edge.from] === undefined) continue;
+          const directory = posix.dirname(edge.to) === "." ? "" : posix.dirname(edge.to);
+          const readers = this.readersByDirectory.get(directory) ?? this.readersByDirectory.set(directory, []).get(directory)!;
+          readers.push({ reader: edge.from, terminal: edge.kind === "test-reads" });
+          continue;
+        }
+        this.reverseCode[edge.to]!.push(edge.from);
+        if (edge.kind !== "type-import") this.reverseRuntimeCode[edge.to]!.push(edge.from);
       }
     }
 
-    for (const adjacency of [this.forward, this.reverse, this.reverseRuntime]) {
+    for (const adjacency of [this.forward, this.reverse, this.reverseRuntime, this.reverseCode, this.reverseRuntimeCode]) {
       for (const key of Object.keys(adjacency)) {
         adjacency[key] = [...new Set(adjacency[key]!)].sort();
       }
@@ -223,20 +240,39 @@ class DependencyGraphImpl implements DependencyGraph {
     return this.transitiveTraversal(filePath, this.forward);
   }
 
-  transitiveDependentsOf(filePath: string): string[] {
-    return this.transitiveTraversal(filePath, this.reverse);
+  transitiveDependentsOf(filePath: string, options?: DependentsOptions): string[] {
+    return this.dependentsWalk(filePath, this.reverseCode, options);
   }
 
-  transitiveRuntimeDependentsOf(filePath: string): string[] {
-    return this.transitiveTraversal(filePath, this.reverseRuntime);
+  transitiveRuntimeDependentsOf(filePath: string, options?: DependentsOptions): string[] {
+    return this.dependentsWalk(filePath, this.reverseRuntimeCode, options);
   }
 
-  private transitiveTraversal(filePath: string, adjacency: Record<string, string[]>): string[] {
+  /** Dependents through code edges, plus what reads the files of `filePath`'s directories. A reader is
+   * reached only from the changed path itself, never through another edge: there no file it reads
+   * changed. A `test-reads` reader is reached and not followed. */
+  private dependentsWalk(filePath: string, adjacency: Record<string, string[]>, options?: DependentsOptions): string[] {
+    const rel = this.normalizeQuery(filePath);
+    const followed: string[] = [];
+    const terminal: string[] = [];
+    if (options?.reads !== false && this.readersByDirectory.size) {
+      for (let directory = posix.dirname(rel); ; directory = posix.dirname(directory)) {
+        for (const { reader, terminal: isTerminal } of this.readersByDirectory.get(directory === "." ? "" : directory) ?? []) (isTerminal ? terminal : followed).push(reader);
+        if (directory === "." || directory === "/" || directory === "") break;
+      }
+    }
+    const reached = new Set(this.transitiveTraversal(rel, adjacency, followed));
+    for (const reader of terminal) if (reader !== rel) reached.add(reader);
+    return [...reached].sort();
+  }
+
+  private transitiveTraversal(filePath: string, adjacency: Record<string, string[]>, seeds: readonly string[] = []): string[] {
     const rel = this.normalizeQuery(filePath);
     const visited = new Set<string>([rel]);
     // An index, not shift(): shift() is O(n) and made dependents of hub modules quadratic (2026-11-03,
     // 379 s of impact analysis on one LobeHub commit whose changed files had ~14k dependents).
     const queue: string[] = [rel];
+    for (const seed of seeds) if (!visited.has(seed)) { visited.add(seed); queue.push(seed); }
     for (let head = 0; head < queue.length; head++) {
       for (const next of adjacency[queue[head]!] ?? []) {
         if (visited.has(next)) continue;
