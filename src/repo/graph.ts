@@ -201,7 +201,9 @@ class DependencyGraphImpl implements DependencyGraph {
         if (edge.kind !== "type-import") this.reverseRuntime[edge.to]!.push(edge.from);
         if (edge.kind === "reads" || edge.kind === "test-reads") {
           if (this.reverse[edge.from] === undefined) continue;
-          const directory = posix.dirname(edge.to) === "." ? "" : posix.dirname(edge.to);
+          // A manifest stands for its directory's files; any other target for itself.
+          const manifest = edge.to === "Cargo.toml" || edge.to.endsWith("/Cargo.toml");
+          const directory = !manifest ? `${edge.to}\0` : posix.dirname(edge.to) === "." ? "" : posix.dirname(edge.to);
           const readers = this.readersByDirectory.get(directory) ?? this.readersByDirectory.set(directory, []).get(directory)!;
           readers.push({ reader: edge.from, terminal: edge.kind === "test-reads" });
           continue;
@@ -256,6 +258,7 @@ class DependencyGraphImpl implements DependencyGraph {
     const followed: string[] = [];
     const terminal: string[] = [];
     if (options?.reads !== false && this.readersByDirectory.size) {
+      for (const { reader, terminal: isTerminal } of this.readersByDirectory.get(`${rel}\0`) ?? []) (isTerminal ? terminal : followed).push(reader);
       for (let directory = posix.dirname(rel); ; directory = posix.dirname(directory)) {
         for (const { reader, terminal: isTerminal } of this.readersByDirectory.get(directory === "." ? "" : directory) ?? []) (isTerminal ? terminal : followed).push(reader);
         if (directory === "." || directory === "/" || directory === "") break;

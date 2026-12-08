@@ -1281,6 +1281,8 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     const borrowedFiles = new Set<string>();
     // Crates each source reads, applied once test-only sources are known.
     const sourceReads: Array<{ source: string; manifests: Set<string> }> = [];
+    // Data a source embeds (`include_str!`, `include_bytes!`), checked once test-only code is known.
+    const dataIncludes: Array<{ source: string; path: string; literal: string; doctest: boolean }> = [];
     for (const [source, scanned] of scans) {
       const sourceOwner = owner(source)!;
       if (scanned === undefined) {
@@ -1339,6 +1341,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
         if (!result.sourcePaths.includes(path)) result.assetPaths.push(path);
         result.edges.push({ from: source, to: path, kind: "asset" });
+        dataIncludes.push({ source, path, literal: input.path, doctest: input.doctest === true });
       }
     }
     if (borrowedFiles.size) result.edges = result.edges.filter(edge => !(borrowedFiles.has(edge.from) && edge.to === owner(edge.from)?.manifest));
@@ -1387,6 +1390,21 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         else for (const test of tests) readerEdge(test, manifest, "test-reads");
       }
     }
+    // Data only test code embeds changes only the test targets compiling that code (Storytold: ui-egui's
+    // unsaved.rs tests embed docs/mcp.md, which selected every ui-egui test and the apps).
+    const testEmbeds = new Set<string>();
+    for (const { source, path, literal, doctest } of dataIncludes) {
+      if (doctest) continue;
+      let tests = testOnly[source]?.tests;
+      if (!tests && testCompilers[source]?.length) {
+        const library = libraryScan(source);
+        if (library && !library.inputs.some(input => !input.code && !input.module && input.path === literal)) tests = testCompilers[source];
+      }
+      if (!tests?.length) continue;
+      testEmbeds.add(`${source}\0${path}`);
+      for (const test of tests) readerEdge(test, path, "test-reads");
+    }
+    if (testEmbeds.size) result.edges = result.edges.filter(edge => !(edge.kind === "asset" && testEmbeds.has(`${edge.from}\0${edge.to}`)));
     const readersInto = new Map<string, Array<{ from: string; kind: "reads" | "test-reads" }>>();
     for (const [key, kind] of readerEdges) {
       const [from, to] = key.split("\0") as [string, string];

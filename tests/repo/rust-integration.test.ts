@@ -133,6 +133,8 @@ test("what reads a crate's files is reached only from a change in that crate, an
   // Library code: `folder` here is not the test helper above, and the inline test module reads other.
   files["ui/src/panel.rs"] = 'pub fn folder() -> String { String::new() }\npub fn show() { let f = folder(); let _ = std::path::Path::new(&f).parent(); }\n'
     + '#[cfg(test)]\nmod tests {\n    #[test]\n    fn walks() { let _ = std::fs::read_dir("../other/src"); }\n}\n#[test]\nfn loose() { let _ = std::fs::read_dir("../other/src"); }\n'
+    // A test module embeds documentation (ui-egui unsaved.rs embeds docs/mcp.md).
+    + '#[cfg(test)]\nmod embeds {\n    #[test]\n    fn guide() { let _ = include_str!("../../docs/guide.md"); }\n}\n'
     // `rows` calls a function starting at the crate but returns a list, not a path (ui-egui find_links.rs).
     + 'fn home() -> std::path::PathBuf { std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")) }\n'
     + 'pub fn rows() -> Vec<String> { let _ = home(); Vec::new() }\npub fn list() { let r = rows(); let _ = std::path::Path::new(&r[0]).parent(); }\n'
@@ -140,6 +142,7 @@ test("what reads a crate's files is reached only from a change in that crate, an
     + 'pub struct Panel { #[cfg(test)]\n    pub hits: u8,\n    pub name: u8, #[cfg(test)] pub last: u8 }\npub fn make() -> Panel { Panel { #[cfg(test)] hits: 0, name: 0, #[cfg(test)] last: 0 } }\n';
   files["tool/src/lib.rs"] = 'pub fn value() { let _ = std::fs::read_dir("../ui/src"); }';
   files["tool/data.txt"] = "data";
+  files["docs/guide.md"] = "# Guide";
   files["audit/src/lib.rs"] = 'pub fn value() { let _ = std::fs::read_to_string("../tool/data.txt"); }';
   const root = fixture(files);
   const packages = names.map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
@@ -162,6 +165,8 @@ test("what reads a crate's files is reached only from a change in that crate, an
     // tool reads ui's files; audit reads tool's, none of which changed.
     assert.deepEqual(affected("ui/src/lib.rs"), ["app/src/lib.rs", "app/tests/api.rs", "tool/src/lib.rs", "tool/tests/api.rs", "ui/src/lib.rs", "ui/tests/api.rs"]);
     assert.deepEqual(affected("tool/src/lib.rs"), ["audit/src/lib.rs", "audit/tests/api.rs", "tool/src/lib.rs", "tool/tests/api.rs", "ui/src/lib.rs"]);
+    // Documentation only a test module embeds selects only the test target compiling it.
+    assert.deepEqual(affected("docs/guide.md"), ["ui/src/lib.rs"]);
     // A test-only file: its own target, and tool, which reads it; not what reads tool.
     assert.deepEqual(affected("ui/src/i18n.rs"), ["tool/src/lib.rs", "tool/tests/api.rs", "ui/src/lib.rs"]);
   } finally { rmSync(root, { recursive: true, force: true }); }

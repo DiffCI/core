@@ -168,7 +168,8 @@ export type DependencyEdgeKind =
    * through another edge, none of its files changed, so what `from` reads is the same (Storytold #412). */
   | "reads"
   /** As `reads`, where only the test target rooted at `from` reads them: it is reached, and nothing
-   * reaches further through it, since no other code compiles that test. */
+   * reaches further through it, since no other code compiles that test. `to` is a Cargo manifest
+   * (its directory's files) or a single file test code embeds (`include_str!` in a `#[cfg(test)]` module). */
   | "test-reads";
 
 export type DependencyResolution =
