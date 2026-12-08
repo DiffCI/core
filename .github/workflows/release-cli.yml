@@ -127,8 +127,26 @@ jobs:
           cache: npm
           cache-dependency-path: packages/diffci-cli/package-lock.json
 
-      - name: Install the npm version that packs and publishes
-        run: npm install --global --ignore-scripts npm@11.21.2
+      # Pinned by hash (OpenSSF Scorecard Pinned-Dependencies): npm's own registry tarball, checked against its
+      # dist.integrity (sha512, hex below) and run in place, so nothing is installed and no script runs. npm's
+      # bin/npm shim defers to a global npm when one exists, hence the wrapper that calls npm-cli.js directly.
+      # To move npm: `npm view npm@<v> dist.integrity`, base64-decode it to hex, change both release jobs.
+      - name: Use the npm version that packs and publishes
+        shell: bash
+        env:
+          NPM_VERSION: 11.21.2
+          NPM_SHA512: ec73c0a64f807e53146af4ac78bd4f9ba0a762a3081e4e77c7e2a6ba1aa64c3a8f9233cc8312294cf713aac13dd4428dc3880504957d7e75e249d1a6d435eaf4
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/npm-$NPM_VERSION"
+          mkdir -p "$dir/bin"
+          curl --fail --silent --show-error --location --output "$dir/npm.tgz" "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz"
+          echo "$NPM_SHA512  $dir/npm.tgz" | sha512sum --check --strict -
+          tar -xzf "$dir/npm.tgz" -C "$dir"
+          printf '#!/bin/sh\nexec node "%s/package/bin/npm-cli.js" "$@"\n' "$dir" > "$dir/bin/npm"
+          chmod +x "$dir/bin/npm"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          test "$("$dir/bin/npm" --version)" = "$NPM_VERSION"
 
       - name: Require an exact release tag
         working-directory: packages/diffci-cli
@@ -201,8 +219,26 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - name: Install the npm version that packs and publishes
-        run: npm install --global --ignore-scripts npm@11.21.2
+      # Pinned by hash (OpenSSF Scorecard Pinned-Dependencies): npm's own registry tarball, checked against its
+      # dist.integrity (sha512, hex below) and run in place, so nothing is installed and no script runs. npm's
+      # bin/npm shim defers to a global npm when one exists, hence the wrapper that calls npm-cli.js directly.
+      # To move npm: `npm view npm@<v> dist.integrity`, base64-decode it to hex, change both release jobs.
+      - name: Use the npm version that packs and publishes
+        shell: bash
+        env:
+          NPM_VERSION: 11.21.2
+          NPM_SHA512: ec73c0a64f807e53146af4ac78bd4f9ba0a762a3081e4e77c7e2a6ba1aa64c3a8f9233cc8312294cf713aac13dd4428dc3880504957d7e75e249d1a6d435eaf4
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/npm-$NPM_VERSION"
+          mkdir -p "$dir/bin"
+          curl --fail --silent --show-error --location --output "$dir/npm.tgz" "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz"
+          echo "$NPM_SHA512  $dir/npm.tgz" | sha512sum --check --strict -
+          tar -xzf "$dir/npm.tgz" -C "$dir"
+          printf '#!/bin/sh\nexec node "%s/package/bin/npm-cli.js" "$@"\n' "$dir" > "$dir/bin/npm"
+          chmod +x "$dir/bin/npm"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          test "$("$dir/bin/npm" --version)" = "$NPM_VERSION"
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

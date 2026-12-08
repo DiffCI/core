@@ -79,7 +79,7 @@ export interface StepPlanOptions {
 
 /** Steps that prepare a job and decide nothing about whether its work is needed. */
 const SETUP_ACTION = /^(?:actions\/(?:checkout|setup-node|setup-python|cache|upload-artifact)|pnpm\/action-setup|oven-sh\/setup-bun|astral-sh\/setup-uv)@/;
-const SETUP_LINE = /^(?:set\s+-[euxo]+(?:\s+pipefail)?|(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i)(?:\s+--?[\w-]+(?:=\S+)?)*|yarn|corepack\s+enable(?:\s+\w+)?|echo\s.*|uv\s+sync(?:\s+--?[\w-]+(?:=\S+)?)*)$/;
+const SETUP_LINE = /^(?:set\s+-[euxo]+(?:\s+pipefail)?|(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i)(?:\s+--?\w[\w-]*(?:=\S+)?)*|yarn|corepack\s+enable(?:\s+\w+)?|echo\s.*|uv\s+sync(?:\s+--?\w[\w-]*(?:=\S+)?)*)$/;
 /** The step a wired workflow adds to run DiffCI's narrowed command (examples/github-actions-step-plan.yml). */
 const NARROWED_STEP = /^\$\{\{\s*needs\.[\w-]+\.outputs\.\w+_step_\d+\s*\}\}$/;
 const SCRIPT_LINE = /^(?:npm\s+run(?:-script)?|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+([\w:.@/-]+)$/;

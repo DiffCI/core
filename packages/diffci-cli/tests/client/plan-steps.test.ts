@@ -390,7 +390,7 @@ describe("examples/github-actions-step-plan.yml", () => {
       const narrowed = githubOutput(plan(dir, { gate, checks: [check("lint", "NARROWED", "npx --no-install eslint src/a.ts")], workflow: "ci.yml", mode: "enforce" }));
       for (const name of ["lint_step_4", "test_step_4"]) {
         assert.match(narrowed, new RegExp(`^${name}<<`, "m"));
-        assert.match(example, new RegExp(`steps\.plan\.outputs\.${name} }}`));
+        assert.match(example, new RegExp(`steps\\.plan\\.outputs\\.${name} }}`));
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

@@ -171,7 +171,7 @@ function rootGitIgnoreMatcher(read: (path: string) => string | undefined): (path
         else { source += ".*"; index += 1; }
       } else if (char === "*") source += "[^/]*";
       else if (char === "?") source += "[^/]";
-      else source += char.replace(/[.*+^${}()|]/g, "\\$&");
+      else source += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     }
     try {
       rules.push({ pattern: new RegExp(`${anchored ? "^" : "(?:^|.*/)"}${source}${directory ? "(?:/.*)?$" : "$"}`), negated });

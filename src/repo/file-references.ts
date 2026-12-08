@@ -663,7 +663,7 @@ export function contentNamesPath(
   const names = [target, ...dirs];
   const readerDir = posix.dirname(readerPath);
   for (const match of content.matchAll(CONTENT_PATH_WORD)) {
-    let word = match[0].replace(/[,.]+$/, "");
+    let word = withoutTrailingPunctuation(match[0]);
     // Judged with the characters around it, so a bare directory name in prose (`the overlay packages,`
     // in a workflow comment) does not count, as the reference pattern intends (2026-11-04).
     if (!pattern.test(content.slice(Math.max(0, match.index - 1), match.index + word.length + 1))) continue;
@@ -697,7 +697,7 @@ export function contentNamesPath(
       if (word.startsWith("../")) return true;
       // A glob names what it matches, from the reader's directory, the root, or any directory below the
       // root; `packages/sdk/**` in a workflow's `paths` filter does not name `packages/database/`.
-      word = word.replace(/\[[^\]]*\]/g, "?").replace(/^\/+/, "");
+      word = bracketClassesAsAnyCharacter(word).replace(/^\/+/, "");
       const globs = word.startsWith("./") ? [posix.join(readerDir, word), word.slice(2)] : [word, posix.join(readerDir, word), `**/${word}`];
       if (names.some((name) => globs.some((glob) => matchesGlob(name, glob)))) return true;
       continue;
@@ -1188,4 +1188,24 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
   resolution.tests = [...tests].sort();
   resolution.code = [...code].sort();
   return resolution;
+}
+
+/** `word` without trailing `,` and `.`: a loop, since `/[,.]+$/` backtracks on a long run of commas (CodeQL #43). */
+function withoutTrailingPunctuation(word: string): string {
+  let end = word.length;
+  while (end > 0 && (word[end - 1] === "," || word[end - 1] === ".")) end -= 1;
+  return word.slice(0, end);
+}
+
+/** Each `[...]` class of a glob as `?`, as `/\[[^\]]*\]/g` would, without rescanning from every `[` (CodeQL #44). */
+function bracketClassesAsAnyCharacter(word: string): string {
+  let out = "";
+  let from = 0;
+  for (;;) {
+    const open = word.indexOf("[", from);
+    const close = open < 0 ? -1 : word.indexOf("]", open + 1);
+    if (close < 0) return out + word.slice(from);
+    out += `${word.slice(from, open)}?`;
+    from = close + 1;
+  }
 }

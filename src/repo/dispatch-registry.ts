@@ -215,6 +215,6 @@ export function namesAnyKey(content: string, keys: readonly string[]): boolean {
 /** Whether `content` uses a registry export as a whole: enumerating, spreading or iterating it, or indexing it
  * with a name computed at run time (`registry[name]` can reach any entry). */
 export function usesWholeRegistry(content: string, exportName: string): boolean {
-  const name = exportName.replace(/[$]/g, "\\$");
+  const name = exportName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`Object\\.(?:keys|values|entries|getOwnPropertyNames|assign)\\(\\s*${name}\\b|\\.\\.\\.\\s*${name}\\b|\\b(?:in|of)\\s+${name}\\b|Reflect\\.ownKeys\\(\\s*${name}\\b|\\b${name}\\s*(?:\\?\\.)?\\[\\s*(?!["'\`])`).test(content);
 }
