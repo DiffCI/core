@@ -114,6 +114,8 @@ describe("ImpactAnalyzer with test-fixture ownership", () => {
     assert.deepStrictEqual(r.affectedTests.map((t) => t.path), ["examples/acp-agent/tests/acp.snapshot.ts"]);
     assert.ok(r.affectedTests[0]?.reasons.includes("TEST_FIXTURE_OWNER"));
     assert.ok(r.evidence.some((e) => e.reason === "TEST_FIXTURE_OWNER" && e.message.includes("direct-snapshot-family")));
+    // A fixture's owner is found by directory convention, not read from source (#409).
+    assert.ok(r.affectedTests[0]?.evidence.some((e) => e.reason === "TEST_FIXTURE_OWNER" && e.source === "inferred"), JSON.stringify(r.affectedTests[0]?.evidence));
   });
 
   it("renamed fixture: both sides resolve to owners (union); a rename OUT of any owned location falls back", () => {

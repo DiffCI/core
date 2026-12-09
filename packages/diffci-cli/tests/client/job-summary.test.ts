@@ -22,6 +22,13 @@ test("a selective plan leads with what the change affects and why", () => {
   assert.match(text, /Observation only: DiffCI ran, skipped and changed nothing in this job/);
 });
 
+test("each reason says how DiffCI knows the link, when the engine labels it (#409)", () => {
+  const text = formatJobSummary(withResult({
+    selectionReasons: { "test/alpha.test.ts": { reason: "DEPENDENCY", changed_file: "src/alpha.ts", source: "static" } },
+  }), "raw summary");
+  assert.match(text, /\| `test\/alpha\.test\.ts` \| .* from `src\/alpha\.ts` \(static\) \|/);
+});
+
 test("a full-suite fallback says so and gives its reasons", () => {
   const text = formatJobSummary(withResult({
     mode: "FULL", selectedTests: [], fallbackReasons: ["package.json changed"],

@@ -130,7 +130,7 @@ function sha256(input: string): string {
 
 /** The first piece of engine evidence for each selected test: which changed file selected it, and how. */
 function selectionReasons(
-  affected: ReadonlyArray<{ path: string; reasons: readonly string[]; evidence: ReadonlyArray<{ reason: string; changedFile: string }> }>,
+  affected: ReadonlyArray<{ path: string; reasons: readonly string[]; evidence: ReadonlyArray<{ reason: string; changedFile: string; source?: SelectionReason["source"] }> }>,
   selected: ReadonlySet<string>,
   hashPath: (path: string) => string,
 ): Record<string, SelectionReason> {
@@ -139,7 +139,7 @@ function selectionReasons(
     if (!selected.has(test.path)) continue;
     const first = test.evidence[0];
     reasons[hashPath(test.path)] = first
-      ? { reason: first.reason, changed_file: hashPath(first.changedFile) }
+      ? { reason: first.reason, changed_file: hashPath(first.changedFile), ...(first.source ? { source: first.source } : {}) }
       : { reason: test.reasons[0] ?? "UNKNOWN", changed_file: "" };
   }
   return reasons;

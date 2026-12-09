@@ -79,7 +79,8 @@
             "additionalProperties": true,
             "properties": {
               "reason": { "type": "string" },
-              "changed_file": { "type": "string" }
+              "changed_file": { "type": "string" },
+              "source": { "enum": ["static", "inferred", "fallback"], "description": "How DiffCI knows the link: static (an import, reference or test file read from source), inferred (a framework or naming convention, configuration, policy or recorded runs) or fallback (unmodeled, so everything in scope runs). Absent when the engine gave no label." }
             }
           }
         }

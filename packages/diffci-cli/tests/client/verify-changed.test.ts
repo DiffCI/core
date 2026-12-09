@@ -113,7 +113,10 @@ describe("verify --changed", () => {
       assert.match(report.command, /node --test/);
       // Every selected test says which changed file selected it, and how.
       assert.deepEqual(Object.keys(report.selection_reasons), report.selected_tests);
-      assert.deepEqual(report.selection_reasons["test/alpha.test.js"], { reason: "DEPENDENCY", changed_file: "src/alpha.js" });
+      // `source` comes from Core's evidence (#409): absent until the CLI's pinned Core has it, then "static".
+      const { source, ...alpha } = report.selection_reasons["test/alpha.test.js"];
+      assert.deepEqual(alpha, { reason: "DEPENDENCY", changed_file: "src/alpha.js" });
+      assert.ok(source === undefined || source === "static", String(source));
       // The run is in the outcome log inside .git, which leaves the working tree untouched.
       assert.equal(git(dir, "status", "--porcelain=v1"), beforeStatus);
       const outcomes = spawnSync(process.execPath, ["--import", "tsx", CLI, "outcomes", "--repo", dir, "--json"], { cwd: ROOT, encoding: "utf8", env: localTestEnv() });
@@ -282,7 +285,7 @@ describe("verify --changed", () => {
       assert.equal(report.verification, "passed", report.reason);
       assert.deepEqual(report.selected_tests, ["test/alpha.test.js", "test/beta.test.js"]);
       assert.deepEqual(report.coverage_added, ["test/beta.test.js"]);
-      assert.deepEqual(report.selection_reasons["test/beta.test.js"], { reason: "COVERAGE", changed_file: "src/alpha.js" });
+      assert.deepEqual(report.selection_reasons["test/beta.test.js"], { reason: "COVERAGE", changed_file: "src/alpha.js", source: "inferred" });
       assert.match(report.command, /alpha\.test\.js.*beta\.test\.js/);
       assert.match(report.reason, /the coverage map added 1 test file/);
 

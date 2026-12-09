@@ -41,7 +41,7 @@ const tools = [
       : name === "diffci_changed_files"
       ? "List staged, unstaged and non-ignored untracked changed paths relative to HEAD, with a snapshot identity. Builds no dependency graph and runs no tests."
       : name === "diffci_explain_selection"
-      ? `${PLAN} Adds selection_reasons (for each selected test, the changed file that pulled it in and how) and fallback_details (for each file that forced the full suite, the chain of readers that led there). Use it to answer why a test is or is not in the plan; use diffci_select_tests otherwise.`
+      ? `${PLAN} Adds selection_reasons (for each selected test, the changed file that pulled it in, how, and whether that link was read from source, inferred, or a fallback) and fallback_details (for each file that forced the full suite, the chain of readers that led there). Use it to answer why a test is or is not in the plan; use diffci_select_tests otherwise.`
       : `${PLAN} Use diffci_explain_selection to see why each test is in it.`,
     inputSchema: {
       type: "object",

@@ -53,7 +53,7 @@ export function formatJobSummary(report: ObservationReport, textSummary: string,
       for (const test of result.selectedTests.slice(0, MAX_LISTED_TESTS)) {
         const why = reasons[test];
         const because = why
-          ? `${readableReason(why.reason)}${why.changed_file ? ` from ${code(why.changed_file)}` : ""}`
+          ? `${readableReason(why.reason)}${why.changed_file ? ` from ${code(why.changed_file)}` : ""}${why.source ? ` (${why.source})` : ""}`
           : "affected by the change";
         lines.push(`| ${code(test)} | ${because} |`);
       }
