@@ -36,6 +36,24 @@ export interface FailureBaseline {
   base_execution?: { exit_code: number | null; wall_ms: number; timed_out: boolean };
 }
 
+/** The shortest limit a base rerun gets, however fast the head run was. */
+export const BASELINE_RERUN_FLOOR_MS = 3 * 60_000;
+
+/**
+ * The time a rerun at the base commit may take: twice the head run, and never less than three minutes.
+ * The base runs the same command on nearly the same tree, so a much slower base run says nothing
+ * more about where a failure came from, and an uncapped one made verify slower than the repository's
+ * full suite (Sanity: a 224 s oxlint failure took 2,646 s at the base, #406).
+ */
+export function baselineRerunLimitMs(headWallMs: number | undefined): number {
+  return Math.max(BASELINE_RERUN_FLOOR_MS, 2 * Math.max(0, headWallMs ?? 0));
+}
+
+/** The reason for a base rerun stopped by baselineRerunLimitMs rather than by verify's own deadline. */
+export function baselineCapReason(limitMs: number): string {
+  return `the base run was stopped after ${Math.round(limitMs / 1000)} s, twice the head run (at least ${BASELINE_RERUN_FLOOR_MS / 60_000} min)`;
+}
+
 const DEPENDENCY_FILES = ["package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
 
 /** Test names a runner reported as failing: node:test spec and TAP, Vitest and Jest. */

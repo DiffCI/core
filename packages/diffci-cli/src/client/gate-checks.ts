@@ -329,7 +329,8 @@ export function runChecks(
     cwd: string;
     timeoutMs: number;
     tailBytes: number;
-    baseline?: (check: PlannedCheck, remainingMs: number) => CheckBaseline;
+    /** `headWallMs` is how long the failed check took here, which caps its base rerun (#406). */
+    baseline?: (check: PlannedCheck, remainingMs: number, headWallMs: number) => CheckBaseline;
     /** Remaining time from verify's one deadline, re-read immediately before each child launch. */
     remainingMs?: () => number;
     /** Lets verify record the exact deadline stage and command without changing check ordering. */
@@ -377,7 +378,7 @@ export function runChecks(
     if (status === "failed" && check.decision === "RUN" && !check.ciUses && options.baseline) {
       const remaining = remainingMs();
       if (remaining > 0) options.onBaselineStart?.(check);
-      result.baseline = options.baseline(check, remaining);
+      result.baseline = options.baseline(check, remaining, measurement.wallMs);
       if (result.baseline.status === "preexisting") {
         preexisting.push(result);
         continue;
