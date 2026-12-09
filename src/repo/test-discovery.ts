@@ -353,6 +353,43 @@ function objectProperties(node: ts.Node | undefined): Map<string, ts.Expression>
   return values;
 }
 
+/** `test` options that decide which files are tests, or where they are looked for. */
+const VITEST_DISCOVERY_OPTIONS = new Set(["include", "exclude", "includeSource", "projects", "workspace", "dir", "root", "typecheck", "name", "extends"]);
+
+/**
+ * Whether a spread inside `test` can only add options that leave the set of test files alone:
+ * an object literal, or a conditional whose branches are object literals, with literal keys none of
+ * which is a discovery option. Effect adds `testNamePattern` this way (#418); a name filter runs within
+ * files, so a subset of files under it runs exactly as the full suite would.
+ */
+function spreadKeepsDiscovery(value: ts.Expression): boolean {
+  const expression = unwrapConfigExpression(value);
+  if (ts.isConditionalExpression(expression)) return spreadKeepsDiscovery(expression.whenTrue) && spreadKeepsDiscovery(expression.whenFalse);
+  if (!ts.isObjectLiteralExpression(expression)) return false;
+  return expression.properties.every((property) => {
+    if (ts.isSpreadAssignment(property)) return spreadKeepsDiscovery(property.expression);
+    const name = projectPropertyName(property);
+    return name !== undefined && !VITEST_DISCOVERY_OPTIONS.has(name);
+  });
+}
+
+/** objectProperties() for a `test` block, skipping spreads that spreadKeepsDiscovery() accepts. */
+function testOptionProperties(node: ts.Node | undefined): Map<string, ts.Expression> | undefined {
+  if (!node || !ts.isObjectLiteralExpression(node)) return;
+  const values = new Map<string, ts.Expression>();
+  for (const property of node.properties) {
+    if (ts.isSpreadAssignment(property)) {
+      if (!spreadKeepsDiscovery(property.expression)) return;
+      continue;
+    }
+    const name = projectPropertyName(property);
+    const value = ts.isPropertyAssignment(property) ? property.initializer : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+    if (!name || !value || values.has(name)) return;
+    values.set(name, value);
+  }
+  return values;
+}
+
 function unwrapConfigExpression(value: ts.Expression): ts.Expression {
   while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
   return value;
@@ -431,6 +468,22 @@ function uniqueTopLevelConstants(ast: ts.SourceFile): Map<string, ts.Expression>
     }
   }
   for (const name of duplicate) values.delete(name);
+  // A binding the file writes to or calls a method on (`patterns.push(...)`, `config.test.include = ...`)
+  // may not hold what its initializer says, so it is not a constant here.
+  const mutated = new Set<string>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && values.has(node.text)) {
+      const parent = node.parent;
+      const written = (ts.isPropertyAccessExpression(parent) && parent.expression === node)
+        || (ts.isElementAccessExpression(parent) && parent.expression === node)
+        || (ts.isBinaryExpression(parent) && parent.left === node && parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment)
+        || ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent);
+      if (written) mutated.add(node.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  for (const name of mutated) values.delete(name);
   return values;
 }
 
@@ -506,19 +559,39 @@ function isVitestDefaultExclude(value: ts.Expression, defaultNames: ReadonlySet<
     && defaultNames.has(expression.expression.text) && expression.name.text === "exclude";
 }
 
+/**
+ * The literal globs of an array, following unmutated top-level const arrays by name (Effect's
+ * `include: effectIsolatedTests`, #418). `allowVitestDefaultExclude` marks an exclude list: there a
+ * `cond ? [...] : [...]` spread contributes only the globs both branches share, because excluding
+ * fewer files than the runner does only ever selects more.
+ */
 function staticGlobArray(
   value: ts.Expression,
   constants: ReadonlyMap<string, ts.Expression>,
   defaultNames: ReadonlySet<string>,
   allowVitestDefaultExclude: boolean,
+  seen: ReadonlySet<string> = new Set(),
 ): string[] | undefined {
   const expression = unwrapConfigExpression(value);
   if (allowVitestDefaultExclude && isVitestDefaultExclude(expression, defaultNames)) return [];
+  if (ts.isIdentifier(expression)) {
+    const constant = constants.get(expression.text);
+    return constant && !seen.has(expression.text)
+      ? staticGlobArray(constant, constants, defaultNames, allowVitestDefaultExclude, new Set([...seen, expression.text]))
+      : undefined;
+  }
+  if (allowVitestDefaultExclude && ts.isConditionalExpression(expression)) {
+    const whenTrue = staticGlobArray(expression.whenTrue, constants, defaultNames, true, seen);
+    const whenFalse = staticGlobArray(expression.whenFalse, constants, defaultNames, true, seen);
+    if (!whenTrue || !whenFalse) return;
+    const shared = new Set(whenFalse);
+    return whenTrue.filter((glob) => shared.has(glob));
+  }
   if (!ts.isArrayLiteralExpression(expression)) return;
   const values: string[] = [];
   for (const element of expression.elements) {
     if (ts.isSpreadElement(element)) {
-      const spread = staticGlobArray(element.expression, constants, defaultNames, allowVitestDefaultExclude);
+      const spread = staticGlobArray(element.expression, constants, defaultNames, allowVitestDefaultExclude, seen);
       if (!spread) return;
       values.push(...spread);
       continue;
@@ -551,7 +624,7 @@ function staticVitestConfig(source: string, settings: { allowPlugins?: boolean }
       declaresTests: true, complete: true, implicitInclude: true, hasProjects: false,
     };
   }
-  const options = objectProperties(unwrapConfigExpression(test));
+  const options = testOptionProperties(unwrapConfigExpression(test));
   if (!options) return;
   const defaults = vitestConfigDefaultNames(ast);
   const hasInclude = options.has("include");
@@ -644,7 +717,7 @@ function helperProjects(source: string): HelperProjectDiscovery | undefined {
 
   const constants = uniqueTopLevelConstants(ast);
   const defaults = vitestConfigDefaultNames(ast);
-  const strings = (node: ts.Expression): string[] | undefined => staticGlobArray(node, constants, defaults, false);
+  const strings = (node: ts.Expression, exclude = false): string[] | undefined => staticGlobArray(node, constants, defaults, exclude);
 
   const unwrap = (value: ts.Expression): ts.Expression => {
     while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value) || ts.isNonNullExpression(value)) value = value.expression;
@@ -733,7 +806,7 @@ function helperProjects(source: string): HelperProjectDiscovery | undefined {
           continue;
         }
         if (projectTestProperty(assignment.left, merged, "exclude")) {
-          if (!strings(assignment.right)) defaultExcludeKnown = false;
+          if (!strings(assignment.right, true)) defaultExcludeKnown = false;
           continue;
         }
       }
@@ -794,7 +867,7 @@ function helperProjects(source: string): HelperProjectDiscovery | undefined {
     const includes = include ? strings(include) : helper.defaultIncludes;
     if (!includes?.length) { unreadable(directory); continue; }
     const exclude = test.get("exclude");
-    const excludes = exclude ? strings(exclude) : [];
+    const excludes = exclude ? strings(exclude, true) : [];
     const recognisedTestOptions = [...test.keys()].every(key => ["name", "dir", "include", "exclude", "environment", "isolate"].includes(key));
     const safeIsolation = !test.has("isolate") || test.get("isolate")!.kind === ts.SyntaxKind.TrueKeyword;
     if (projects.some(project => project.name === projectName.text)) { unreadable(directory); continue; }

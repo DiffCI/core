@@ -168,6 +168,61 @@ export default {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("reads Effect's current helper config: spread test options, const-array includes, conditional excludes (#418)", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vitest.config.ts", `
+import * as path from "node:path";
+import { defineConfig, mergeConfig, type ViteUserConfig } from "vitest/config";
+const isBun = process.versions.bun !== undefined;
+const isNode = !isBun;
+const narrowNames = process.env.NARROW === "1";
+const project = (name: string, directory: string, include: boolean = true, config: ViteUserConfig = {}) => {
+  if (!include) {
+    return [];
+  }
+  const merged = mergeConfig({ test: { name, dir: path.join(import.meta.dirname, directory) } }, config);
+  merged.test!.include ??= ["test/**/*.test.{ts,tsx}"];
+  merged.test!.exclude ??= [...exclude];
+  return [merged];
+};
+export const exclude = ["**/node_modules/**", ...(isBun ? ["**/bun-only/**"] : [])];
+const isolatedTests = ["test/schema/HMR.test.ts", "test/ui/kit/**/*.test.ts"];
+export default defineConfig({
+  optimizeDeps: { exclude: ["bun:sqlite"] },
+  test: {
+    passWithNoTests: true,
+    ...(narrowNames ? { testNamePattern: /^x/ } : {}),
+    projects: [
+      ...project("effect", "packages/effect", true, { test: { isolate: !isNode, exclude: [...exclude, ...isolatedTests, ...(isBun ? ["test/node-only.test.ts", "**/shared/**"] : ["**/shared/**"])] } }),
+      ...project("effect-isolated", "packages/effect", true, { test: { include: isolatedTests } }),
+      ...project("native", "packages/native", isNode, { root: "packages/native" }),
+    ],
+  },
+});
+`);
+      const config = discoverTestRunnerConfigs(root).configs[0]!;
+      assert.equal(config.discoveryError, undefined);
+      assert.deepStrictEqual(config.projects?.map(project => [project.name, project.includes, project.excludes]), [
+        // The ternary contributes only the glob both branches exclude.
+        ["effect", ["packages/effect/test/**/*.test.{ts,tsx}"], ["packages/effect/**/node_modules/**", "packages/effect/test/schema/HMR.test.ts", "packages/effect/test/ui/kit/**/*.test.ts", "packages/effect/**/shared/**"]],
+        ["effect-isolated", ["packages/effect/test/schema/HMR.test.ts", "packages/effect/test/ui/kit/**/*.test.ts"], undefined],
+      ]);
+      // A project enabled at run time stays a fallback, confined to its directory.
+      assert.deepStrictEqual(config.projectDiscoveryErrors?.map(error => error.directory), ["packages/native"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps a test-options spread that can set include, and a pushed const array, unreadable (#418)", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "vitest.config.ts", `export default { test: { ...(process.env.CI ? { include: ["ci/**/*.test.ts"] } : {}), include: ["src/**/*.test.ts"] } };\n`);
+      assert.equal(discoverTestRunnerConfigs(root).configs[0]!.authoritative, false);
+      write(root, "vitest.config.ts", `const patterns = ["src/**/*.test.ts"];\npatterns.push("ci/**/*.test.ts");\nexport default { test: { include: patterns } };\n`);
+      assert.equal(discoverTestRunnerConfigs(root).configs[0]!.authoritative, false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("constructs a narrowed Vitest project command for a test.dir helper project", () => {
     const root = tmpRepo();
     try {
