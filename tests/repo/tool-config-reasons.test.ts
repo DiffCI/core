@@ -203,3 +203,14 @@ test("a .yarnrc.yml change runs every test even when the npm lockfile change alo
   assert.equal(combined.mode, "FULL");
   assert.deepEqual([...combined.selectedTests].sort(), TESTS);
 });
+
+// Issue #341: `.dockerignore` is recognized configuration, so the plan gives its one reason and no
+// "Unknown changed file" line on top of it.
+test(".dockerignore edit reports exactly one fallback reason", async () => {
+  const plan = await planForChanges(
+    jestProject(".dockerignore", "node_modules\n"),
+    { ".dockerignore": "node_modules\ndist\n" },
+  );
+  assert.equal(plan.mode, "FULL");
+  assert.deepEqual(plan.fallbackReasons, ["Configuration file(s) changed; full validation required: .dockerignore"]);
+});
