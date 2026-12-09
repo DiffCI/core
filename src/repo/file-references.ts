@@ -159,6 +159,10 @@ const DATABASE_DEFINITION_EXTENSIONS = new Set([".sql", ".prisma", ".dbml"]);
  * `schema.prisma` or `drizzle.config.*` file, or a `.sql`/`.prisma`/`.dbml` file under a `database`,
  * `schema` or `migrations` folder counts. Source code under a nested `schema/` or `database/` folder
  * (zod schemas, query modules) does not: it is code, and the dependency graph resolves its tests.
+ * Inside a nested `prisma`, `drizzle` or `supabase` folder, code files likewise count only under
+ * `migrations/` or `schema/`, or as a `schema.*` file: in monorepos that folder is often a whole
+ * workspace package whose client, middleware and seed scripts the graph already traces (documenso's
+ * `packages/prisma/prisma-middleware.ts` went FULL in the 0.3.77 replay).
  */
 export function isDatabaseDefinitionPath(filePath: string): boolean {
   const segments = filePath.split("/");
@@ -167,7 +171,12 @@ export function isDatabaseDefinitionPath(filePath: string): boolean {
   const directories = segments.slice(0, -1);
   const base = segments[segments.length - 1]!.toLowerCase();
   if (directories.includes("node_modules")) return false;
-  if (directories.some((name) => DATABASE_ONLY_DIRECTORIES.has(name))) return true;
+  const databaseOnly = directories.findIndex((name) => DATABASE_ONLY_DIRECTORIES.has(name));
+  if (databaseOnly >= 0) {
+    if (!CODE_EXTENSIONS.test(base)) return true;
+    const inside = directories.slice(databaseOnly + 1);
+    return inside.includes("migrations") || inside.includes("schema") || /^schema./.test(base);
+  }
   if (base === "schema.prisma" || /^drizzle\.config\./.test(base)) return true;
   const dot = base.lastIndexOf(".");
   return dot > 0 && DATABASE_DEFINITION_EXTENSIONS.has(base.slice(dot)) && directories.some((name) => DATABASE_DIRECTORY_NAMES.has(name));
