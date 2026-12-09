@@ -413,7 +413,7 @@ async function executeWithPolicy(
             ...result,
             selectedTests: [...result.selectedTests, ...tests],
             proposedCommands: [extended],
-            selectionReasons: { ...result.selectionReasons, ...Object.fromEntries(additions.map((addition) => [addition.test, { reason: "COVERAGE", changed_file: addition.changed_file }])) },
+            selectionReasons: { ...result.selectionReasons, ...Object.fromEntries(additions.map((addition) => [addition.test, { reason: "COVERAGE", changed_file: addition.changed_file, source: "inferred" as const }])) },
           }
         : { ...result, mode: "FULL", fallbackReasons: [...result.fallbackReasons, `the coverage map adds ${tests.length} test file(s) the selected command cannot include, such as ${tests[0]}`] };
       counts.testsSelected = result.selectedTests.length;

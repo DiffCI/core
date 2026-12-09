@@ -842,6 +842,8 @@ describe("runtime module references", () => {
         assert.ok(selected.includes("tests/loader.test.ts"), JSON.stringify(selected));
         assert.ok(!selected.includes("tests/unrelated.test.ts"), JSON.stringify(selected));
         assert.ok(impact.evidence.some(item => item.reason === "COMPUTED_IMPORT" && item.changedFile === "src/loader.ts"));
+        // A computed import nobody can resolve is a fallback scoped to its package (#409).
+        assert.ok(impact.evidence.some(item => item.reason === "COMPUTED_IMPORT" && item.source === "fallback"), JSON.stringify(impact.evidence));
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

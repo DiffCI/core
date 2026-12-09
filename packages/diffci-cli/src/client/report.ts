@@ -214,6 +214,9 @@ export interface ObservationBaseline {
 export interface SelectionReason {
   reason: string;
   changed_file: string;
+  /** How DiffCI knows the link (DiffCI/core#409): read from source, inferred from a convention, configuration
+   * or recorded runs, or a fallback that runs everything in scope. Absent when the engine gave no label. */
+  source?: "static" | "inferred" | "fallback";
 }
 
 /** A CI job this pull request cannot exercise. It is advisory evidence, not a test-selection fallback. */

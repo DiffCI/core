@@ -34,6 +34,6 @@ A consumer that follows these rules never runs less than the repository's own ga
 
 ## Status
 
-v1 is what DiffCI 0.3.21 and later write. Before Core 1.0 the field set may grow; anything that would break a consumer following the rules above gets a new schema name. `tests.selection_reasons` (which changed file selected each test, and how) was added in 0.3.26. `enforcement` (whether the repository's enforce policy allows the plan to replace the full gate; written by `gate --plan-out --mode enforce`, and a plan without it is never enforced) was added in 0.3.78. Planned additions are build, deploy and promotion decisions.
+v1 is what DiffCI 0.3.21 and later write. Before Core 1.0 the field set may grow; anything that would break a consumer following the rules above gets a new schema name. `tests.selection_reasons` (which changed file selected each test, and how) was added in 0.3.26; each reason's `source` (`static`, `inferred` or `fallback`: how DiffCI knows that link) after 0.3.83. `enforcement` (whether the repository's enforce policy allows the plan to replace the full gate; written by `gate --plan-out --mode enforce`, and a plan without it is never enforced) was added in 0.3.78. Planned additions are build, deploy and promotion decisions.
 
 Other DiffCI receipts, such as `diffci.verification.v1` from `diffci verify` and `diffci.gate.v1` from `diffci gate`, record what ran. They aren't specified here yet.
