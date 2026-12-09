@@ -1194,7 +1194,9 @@ describe("runtime test selection", () => {
   for (const [name, extra] of Object.entries<FixtureFiles>({
     "a root Jest config": { "jest.config.js": "module.exports = {};" },
     "ts-jest at the root": { "package.json": JSON.stringify({ name: "fixture", version: "1.0.0", scripts: { test: "vitest run" }, devDependencies: { vitest: "^3.0.0", "ts-jest": "^29.0.0" } }) },
-    "Vitest typecheck mode": { "vitest.config.ts": "export default { test: { typecheck: { enabled: true } } };" },
+    "Vitest typecheck mode over regular tests": { "vitest.config.ts": "export default { test: { typecheck: { enabled: true, include: ['tests/**/*.test.ts'] } } };" },
+    "Vitest typecheck mode with an include it cannot read": { "vitest.config.ts": "const include = ['tests/**/*.test.ts'];\nexport default { test: { typecheck: { enabled: true, include } } };" },
+    "a Vitest typecheck block that spreads a base without turning it off": { "vitest.config.ts": "import base from './base';\nexport default { test: { typecheck: { ...base.test.typecheck } } };" },
   })) {
     it(`keeps type-only edges selecting tests when the repository has ${name}`, async () => {
       const root = vitestRepo(extra);
@@ -1203,6 +1205,28 @@ describe("runtime test selection", () => {
         assert.equal(result.runtimeTestSelection, false);
         const selected = new ImpactAnalyzer().analyze(changed("src/types.ts"), result, result.profile).affectedTests.map((test) => test.path);
         assert.ok(selected.includes("tests/typed.test.ts"), JSON.stringify(selected));
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  // 2026-12-09 Sanity replay s84 (#438): Vitest typecheck mode checks only the files `typecheck.include` names, by
+  // default `*.test-d.*`, and the other tests are transpiled. Those type tests already keep every type edge, so the
+  // setting must not turn runtime selection off for the whole repository.
+  for (const [name, config] of Object.entries({
+    "typecheck enabled with Vitest's default include": "export default { test: { typecheck: { enabled: true, ignoreSourceErrors: true } } };",
+    "typecheck enabled for type-test files only": "export default { test: { typecheck: { enabled: true, include: ['tests/**/*.test-d.ts', '**/*.{test,spec}-d.?(c|m)[jt]s?(x)'] } } };",
+    "typecheck turned off over a spread base": "import base from './base';\nexport default { test: { typecheck: { ...base.test.typecheck, enabled: false } } };",
+  })) {
+    it(`keeps runtime selection when a Vitest config has ${name}`, async () => {
+      const root = vitestRepo({ "vitest.config.ts": config });
+      try {
+        const result = await buildDependencyGraph({ repoPath: root });
+        assert.equal(result.runtimeTestSelection, true);
+        const selected = new ImpactAnalyzer().analyze(changed("src/types.ts"), result, result.profile).affectedTests.map((test) => test.path);
+        assert.ok(selected.includes("tests/shape.test-d.ts"), JSON.stringify(selected));
+        assert.ok(!selected.includes("tests/typed.test.ts"), JSON.stringify(selected));
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
