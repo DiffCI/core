@@ -182,6 +182,35 @@ test("a file the setup imports at runtime still runs every test", async () => {
   assertFullRun(plan, "src/units.ts");
 });
 
+// 2026-12-09 Sanity replay s84 (#438): the setup's preferences.ts imports { type useStudioPreference } from a
+// product module (and mocks it). Every specifier is a type, so the type-stripping runner drops the import, but only
+// "import type" was recognised, so the module and everything it imports counted as setup reach.
+const inlineTypedSetup = {
+  ...typedSetup,
+  "test/helpers.ts": "import { type Shape } from '../src/shapes';\nimport { unit } from '../src/units';\nexport const register = (shape?: Shape) => unit + (shape?.size ?? 0);\n",
+};
+
+test("a file the setup reaches only through an import of inline type specifiers does not run every test (#438)", async () => {
+  const plan = await planForChange(project("vitest", inlineTypedSetup), "src/shapes.ts", "export interface Shape { size: number; label?: string }\n");
+  assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+  assert.ok(!plan.fallbackReasons.some((reason) => reason.includes("Test setup file")), plan.fallbackReasons.join("; "));
+});
+
+test("an import that mixes type and value specifiers still runs the module at runtime (#438)", async () => {
+  const files = { ...inlineTypedSetup, "test/helpers.ts": "import { type Shape, shapeName } from '../src/shapes';\nexport const register = (shape?: Shape) => shapeName + (shape?.size ?? 0);\n", "src/shapes.ts": "export interface Shape { size: number }\nexport const shapeName = 'a';\n" };
+  const plan = await planForChange(project("vitest", files), "src/shapes.ts", "export interface Shape { size: number }\nexport const shapeName = 'b';\n");
+  assertFullRun(plan, "src/shapes.ts");
+});
+
+test("with Jest (ts-jest type-checks), inline type specifiers still run every test (#438)", async () => {
+  const files = project("jest", {
+    "package.json": jestPackage({ setupFiles: ["<rootDir>/test/setup.ts"] }),
+    ...Object.fromEntries(Object.entries(inlineTypedSetup).filter(([path]) => path !== "vitest.config.ts")),
+  });
+  const plan = await planForChange(files, "src/shapes.ts", "export interface Shape { size: number; label?: string }\n");
+  assertFullRun(plan, "src/shapes.ts");
+});
+
 test("with Jest (ts-jest type-checks), a types-only file the setup reaches still runs every test", async () => {
   const files = project("jest", {
     "package.json": jestPackage({ setupFiles: ["<rootDir>/test/setup.ts"] }),
