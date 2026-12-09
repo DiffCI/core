@@ -32,6 +32,28 @@ sample project after an edit to `src/cart.js`:
 A passing result counts only when `safe_to_continue` is true and the
 snapshot is unchanged. Your project's required CI stays authoritative.
 
+## Verify on every turn: run `diffci init` once per repository
+
+The plugin gives the agent DiffCI's MCP tools and skill, but it does not
+install the hook that verifies when the agent ends a turn. A plugin hook would
+run your tests in every repository the agent opens, including ones that never
+chose DiffCI. With the plugin alone, the agent verifies when the skill or you
+ask it to, and nothing stops it from reporting done without verifying.
+
+To make verification run whenever the agent finishes a turn, run this once in
+each repository you want it in:
+
+```bash
+npx "@diffci.com/diffci@latest" init --repo /absolute/path/to/repository
+```
+
+It adds `diffci agent-stop` hooks for Claude Code, Codex, Cursor and GitHub
+Copilot, plus agent instructions and a pre-push hook (`--no-hook` leaves the
+pre-push hook out, `--no-agent-hooks` the stop hooks), keeping existing
+settings. Commit the files it lists so everyone working in the repository gets
+them. `DIFFCI_AGENT_HOOK=0` turns the stop hook off. See the
+[installation guide](../../docs/agent-installation.md) for what each hook does.
+
 ## Install from this marketplace
 
 Codex:
