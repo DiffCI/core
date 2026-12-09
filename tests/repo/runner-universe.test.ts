@@ -400,9 +400,10 @@ export default defineConfig({ test: { exclude: [...configDefaults.exclude, "**/*
   });
 
   for (const [kind, source] of [
-    ["plugin", `import { defineConfig } from "vitest/config";
-const unknownPlugin = () => ({ name: "unknown" });
-export default defineConfig({ plugins: [unknownPlugin()], test: {} });`],
+    // Storybook's Vitest plugin rewrites test.include from its config hook (#417 keeps it conservative).
+    ["Storybook plugin", `import { defineConfig } from "vitest/config";
+import { storybookTest } from "@storybook/addon-vitest/vitest-plugin";
+export default defineConfig({ plugins: [storybookTest()], test: {} });`],
     ["extends", `import { defineConfig } from "vitest/config";
 export default defineConfig({ extends: "./base.ts", test: {} });`],
   ] as const) {
@@ -519,6 +520,68 @@ export default { test: { projects: [
       assert.ok(project.args.includes("src/value.mutation.test.js"));
       const mutation = plan.commandSpecs.find(command => command.args.includes("vitest.mutation.config.ts"))!;
       assert.ok(mutation.args.includes("src/value.mutation.test.js"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("reads a vitest.config with a repository-local plugin beside a second config (stagehand, #417)", async () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", scripts: {
+        test: "vitest run", "test:integration": "vitest run --config vitest.integration.config.ts",
+      }, devDependencies: { vitest: "1" } }));
+      write(root, "build/decorators.ts", "export const instrumentedDecoratorBuild = () => ({ name: 'decorators' });\n");
+      write(root, "vitest.config.ts", `import { defineConfig } from "vitest/config";
+import { instrumentedDecoratorBuild } from "./build/decorators.ts";
+export default defineConfig({
+  plugins: [instrumentedDecoratorBuild()],
+  test: { testTimeout: 15_000, include: ["src/**/*.test.js", "test/**/*.test.js"], exclude: ["**/node_modules/**", "test/integration/**"] },
+});`);
+      write(root, "vitest.integration.config.ts", "export default { test: { include: ['test/integration/**/*.test.js'] } };\n");
+      write(root, "src/value.js", "export const value = 1;\n");
+      write(root, "src/other.js", "export const other = 1;\n");
+      write(root, "src/value.test.js", "import { value } from './value.js'; export const checked = value;\n");
+      write(root, "test/other.test.js", "import { other } from '../src/other.js'; export const checked = other;\n");
+      write(root, "test/integration/value.test.js", "import { value } from '../../src/value.js'; export const checked = value;\n");
+
+      const discovery = discoverTestRunnerConfigs(root, { test: "vitest run" });
+      assert.ok(discovery.configs.every(config => config.authoritative), JSON.stringify(discovery.configs));
+      const { plan } = await sourcePlan(root);
+      assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("\n"));
+      assert.deepEqual([...plan.selectedTests].sort(), ["src/value.test.js", "test/integration/value.test.js"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("reads a config exported through a const, with an in-file plugin and a typecheck-only project (nuqs, #417)", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ type: "module", scripts: {
+        test: "vitest run", "test:mutation": "vitest run --config vitest.mutation.config.ts",
+      }, devDependencies: { vitest: "1" } }));
+      write(root, "vitest.config.ts", `import { normalizePath, type Plugin } from "vite";
+import { defineConfig, type ViteUserConfig } from "vitest/config";
+function duplicateLibraryCopy(): Plugin { return { name: "copy" }; }
+const config: ViteUserConfig = defineConfig({
+  plugins: [duplicateLibraryCopy()],
+  optimizeDeps: { exclude: ["copy"] },
+  define: { "process.env": JSON.stringify({}) },
+  test: {
+    setupFiles: ["vitest.setup.ts"],
+    exclude: ["node_modules/**"],
+    projects: [
+      { extends: true, test: { name: "browser", include: ["**/*.browser.test.?(c|m)[jt]s?(x)"] } },
+      { extends: true, test: { environment: "node", name: "unit", include: ["**/*.test.?(c|m)[jt]s?(x)"], exclude: ["**/*.browser.test.?(c|m)[jt]s?(x)"] } },
+      { extends: true, test: { name: "types", typecheck: { enabled: true, only: true } } },
+    ],
+  },
+});
+export default config;`);
+      write(root, "vitest.mutation.config.ts", "export default { test: { include: ['src/**/*.test.?(c|m)[jt]s?(x)'] } };\n");
+
+      const discovery = discoverTestRunnerConfigs(root, { test: "vitest run" });
+      const main = discovery.configs.find(config => config.file === "vitest.config.ts")!;
+      assert.equal(main.authoritative, true, JSON.stringify(main));
+      assert.deepEqual(main.projects?.find(project => project.name === "types")?.includes, ["**/*.{test,spec}-d.?(c|m)[jt]s?(x)"]);
+      assert.equal(discovery.configs.find(config => config.file === "vitest.mutation.config.ts")!.authoritative, true);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 

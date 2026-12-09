@@ -301,7 +301,17 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     const exclude = fields?.get("exclude");
     // `extends: true` concatenates arrays, so a project without `include` takes the root's, and with no
     // root include Vitest's default. A root include is not modelled.
-    const includes = include ? strings(include) : inherited?.has("include") ? undefined : [VITEST_DEFAULT_INCLUDE];
+    const runtimeIncludes = include ? strings(include) : inherited?.has("include") ? undefined : [VITEST_DEFAULT_INCLUDE];
+    // A type-check project runs `typecheck.include` (Vitest's default when absent): with `only: true`
+    // instead of its runtime tests, with `enabled: true` beside them (nuqs's `types` project, #417).
+    const typecheck = fields?.get("typecheck");
+    const typecheckFields = typecheck && properties(typecheck);
+    const typecheckOnly = typecheckFields?.get("only")?.kind === ts.SyntaxKind.TrueKeyword;
+    const typecheckEnabled = typecheckOnly || typecheckFields?.get("enabled")?.kind === ts.SyntaxKind.TrueKeyword;
+    const typecheckInclude = typecheckFields?.get("include");
+    const typecheckIncludes = !typecheckEnabled ? [] : typecheckInclude ? strings(typecheckInclude) : [VITEST_TYPECHECK_DEFAULT_INCLUDE];
+    if (typecheck && (!typecheckFields || !typecheckIncludes)) return null;
+    const includes = typecheckOnly ? typecheckIncludes : runtimeIncludes && [...runtimeIncludes, ...typecheckIncludes!];
     const excludes = exclude ? strings(exclude, true) : [];
     if (!project || project.size !== 2 || project.get("extends")?.kind !== ts.SyntaxKind.TrueKeyword || !fields || !name || !ts.isStringLiteral(name) || !/^[\w-]+$/.test(name.text) || !includes?.length || !excludes) return null;
     if (projects.some(value => value.name === name.text)) return null;
@@ -363,7 +373,37 @@ function staticVitestConfigWrappers(ast: ts.SourceFile): Set<string> {
   return wrappers;
 }
 
-const VITEST_CONFIG_TRANSFORM_FIELDS = new Set(["plugins", "extends"]);
+const VITEST_CONFIG_TRANSFORM_FIELDS = new Set(["extends"]);
+
+/** Vitest's documented default `typecheck.include`. */
+export const VITEST_TYPECHECK_DEFAULT_INCLUDE = "**/*.{test,spec}-d.?(c|m)[jt]s?(x)";
+
+/**
+ * Whether a `plugins` value may change which files are tests. A plugin's `config` hook can rewrite
+ * `test.include`, and Storybook's Vitest plugin does exactly that, so anything imported from a module
+ * whose name mentions Storybook or Vitest keeps the config conservative. Other plugins (React, PandaCSS,
+ * a repository's own build transform) shape how files load, not which files run (#417: stagehand's
+ * local decorator plugin and nuqs's in-file resolver plugin blocked every commit).
+ */
+function pluginsMayConfigureTests(value: ts.Expression, ast: ts.SourceFile): boolean {
+  const testModules = new Set<string>();
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/storybook|vitest/i.test(statement.moduleSpecifier.text)) continue;
+    const clause = statement.importClause;
+    if (clause?.name) testModules.add(clause.name.text);
+    const bindings = clause?.namedBindings;
+    if (bindings && ts.isNamespaceImport(bindings)) testModules.add(bindings.name.text);
+    if (bindings && ts.isNamedImports(bindings)) for (const element of bindings.elements) testModules.add(element.name.text);
+  }
+  let found = false;
+  const visit = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isIdentifier(node) && testModules.has(node.text)) { found = true; return; }
+    ts.forEachChild(node, visit);
+  };
+  visit(value);
+  return found;
+}
 
 interface StaticVitestConfig extends ExtractedTestPatterns {
   /** The documented default include is known for this direct static config. */
@@ -407,6 +447,17 @@ function vitestConfigDefaultNames(ast: ts.SourceFile): Set<string> {
   return names;
 }
 
+/** How many identifiers in the file spell `name` (a declaration and each use). */
+function identifierReferences(ast: ts.SourceFile, name: string): number {
+  let count = 0;
+  const visit = (node: ts.Node): void => {
+    if (ts.isIdentifier(node) && node.text === name) count += 1;
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return count;
+}
+
 function staticVitestRootObject(ast: ts.SourceFile): ts.ObjectLiteralExpression | undefined {
   const moduleExports = (node: ts.Expression): boolean => (ts.isPropertyAccessExpression(node)
     && ts.isIdentifier(node.expression) && node.expression.text === "module" && node.name.text === "exports")
@@ -420,9 +471,16 @@ function staticVitestRootObject(ast: ts.SourceFile): ts.ObjectLiteralExpression 
   });
   if (exports.length !== 1) return;
   const wrappers = staticVitestConfigWrappers(ast);
-  const resolve = (expression: ts.Expression): ts.ObjectLiteralExpression | undefined => {
+  const constants = uniqueTopLevelConstants(ast);
+  const resolve = (expression: ts.Expression, seen = new Set<string>()): ts.ObjectLiteralExpression | undefined => {
     const value = unwrapConfigExpression(expression);
     if (ts.isObjectLiteralExpression(value)) return value;
+    // `const config = defineConfig({...}); export default config` (nuqs, #417). Only when nothing else
+    // in the file names the binding: `config.test.include = [...]` would rewrite what was read.
+    if (ts.isIdentifier(value) && !seen.has(value.text) && identifierReferences(ast, value.text) === 2) {
+      const constant = constants.get(value.text);
+      return constant ? resolve(constant, new Set([...seen, value.text])) : undefined;
+    }
     if (!ts.isCallExpression(value) || !ts.isIdentifier(value.expression) || !wrappers.has(value.expression.text) || value.arguments.length !== 1) return;
     const argument = unwrapConfigExpression(value.arguments[0]!);
     return ts.isObjectLiteralExpression(argument) ? argument : undefined;
@@ -477,12 +535,15 @@ function staticGlobArray(
  * and only its direct `test` options. This boundary is what makes a config declaration authoritative:
  * plugin options, callback return values and arbitrary wrappers can all rewrite test discovery.
  */
-function staticVitestConfig(source: string): StaticVitestConfig | undefined {
+function staticVitestConfig(source: string, settings: { allowPlugins?: boolean } = {}): StaticVitestConfig | undefined {
   const ast = ts.createSourceFile("vitest.config.ts", source, ts.ScriptTarget.Latest, true);
   const constants = uniqueTopLevelConstants(ast);
   const root = staticVitestRootObject(ast);
   const config = objectProperties(root);
   if (!config || [...VITEST_CONFIG_TRANSFORM_FIELDS].some(field => config.has(field))) return;
+  // A dedicated vitest.config.* names its plugins for the test run; a vite.config.* is an app's build,
+  // whose plugins stay conservative.
+  if (config.has("plugins") && (!settings.allowPlugins || pluginsMayConfigureTests(config.get("plugins")!, ast))) return;
   const test = config.get("test");
   if (!test) {
     return {
@@ -941,7 +1002,7 @@ export function discoverTestRunnerConfigs(repoPath: string, scripts: Record<stri
     if (vite) viteConfigTaken = true;
     const runner = vite ? "vitest" : m![1]!.toLowerCase() as "vitest" | "jest";
     const isDefault = vite || m![2] === undefined;
-    const staticVitest = runner === "vitest" ? staticVitestConfig(source) : undefined;
+    const staticVitest = runner === "vitest" ? staticVitestConfig(source, { allowPlugins: !vite }) : undefined;
     // Generic extraction remains useful for Jest, but keys in a Vite plugin, callback or arbitrary
     // wrapper must never narrow a Vitest suite. Fall back to an explicitly incomplete declaration.
     // A vite config's literal includes may still WIDEN the universe (never authoritative): its plugins
