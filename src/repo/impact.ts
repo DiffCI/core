@@ -31,16 +31,21 @@ const JS_TS_CODE = /\.[cm]?[jt]sx?$/;
 const TOOL_LOADED_NAME = /(?:\.(?:config|conf)\.[cm]?[jt]sx?|^\.[^/]*rc\.[cm]?[jt]s)$/;
 function isAssetFilePath(filePath: string): boolean { return ASSET_EXTENSIONS.has(extname(filePath).toLowerCase()); }
 /**
- * `apps/<app>/public/llms.txt` is a conventional static LLM documentation endpoint, not an
- * application input. A test or source reader still selects normally; only an unreferenced document
- * may be outside the suite. Keep this deliberately narrower than every `public/` asset: images and
- * generic static files can affect visual or route tests without being named (#389, Medusa).
+ * Generated documentation an app serves or renders, committed to the repository: `apps/<app>/public/llms.txt`
+ * (and `llms-full.txt` or another `llms-*.txt`), and an OpenAPI document anywhere in an app
+ * (`apps/api-reference/specs/admin/openapi.full.yaml`). None is an input a test reads by default. A test or
+ * source reader still selects normally; only an unreferenced document may be outside the suite. Keep this
+ * deliberately narrower than every `public/` asset: images and generic static files can affect visual or
+ * route tests without being named (#389, #419, Medusa).
  */
 function isAppPublicLlmDocument(filePath: string): boolean {
   const parts = filePath.split("/");
+  const appIndex = parts.lastIndexOf("apps");
+  if (appIndex < 0 || parts.length < appIndex + 3) return false;
+  const base = parts[parts.length - 1]!;
+  if (/^openapi(?:[.-][\w.-]+)?\.(?:ya?ml|json)$/.test(base)) return !parts.slice(appIndex + 2, -1).includes("node_modules");
   const publicIndex = parts.lastIndexOf("public");
-  return publicIndex >= 2 && parts[publicIndex - 2] === "apps" && parts[publicIndex - 1] !== undefined
-    && publicIndex === parts.length - 2 && parts[publicIndex + 1] === "llms.txt";
+  return publicIndex === appIndex + 2 && publicIndex === parts.length - 2 && /^llms(?:-[\w-]+)?\.txt$/.test(base);
 }
 function isGoReaderFile(filePath: string): boolean { return filePath.endsWith(".go"); }
 /**
