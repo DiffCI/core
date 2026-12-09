@@ -1,6 +1,8 @@
 # Design: narrowing config-only changes
 
-Status: candidate (2026-10-30). Not implemented. Today every edit to a file in `CONFIG_PATTERNS`
+Status: Vitest reporter and `testTimeout` edits implemented 2026-12-09 (#350, `src/git/vitest-config-change.ts`);
+the lockfile step below and other configs are still candidates.
+Original note (2026-10-30): not implemented. Today every edit to a file in `CONFIG_PATTERNS`
 (`src/git/git-diff.ts`) sets `configChanged`, raises `CONFIG_GLOBAL` and forces the full suite.
 
 ## Why

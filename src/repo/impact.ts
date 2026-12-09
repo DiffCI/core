@@ -372,6 +372,7 @@ export class ImpactAnalyzer {
   private layout: RepositoryLayout = UNKNOWN_REPOSITORY_LAYOUT;
   private repositoryFiles: ReadonlySet<string> | undefined;
   private contentCleared: ReadonlySet<string> = new Set();
+  private selectionNeutral: ReadonlySet<string> = new Set();
   private dependencyLockfile: string | undefined;
   private packageJsonSpecifiersOnly = false;
   private specifiersOnlyManifests: ReadonlySet<string> = new Set();
@@ -865,6 +866,7 @@ export class ImpactAnalyzer {
     });
     const referenceResolved = new Set(delta.analysis.referenceResolvedPaths ?? []);
     this.contentCleared = referenceResolved;
+    this.selectionNeutral = new Set(delta.analysis.selectionNeutralPaths ?? []);
     this.dependencyLockfile = delta.analysis.dependencyLockfile;
     this.packageJsonSpecifiersOnly = delta.analysis.packageJsonSpecifiersOnly === true;
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
@@ -1431,6 +1433,10 @@ export class ImpactAnalyzer {
       this.addAffectedTest(changedPath, test, graph, affectedTests, "DECLARED_INPUT", evidence);
     }
     const covered = this.declaredCovered.has(changedPath);
+    // #350: a Vitest config edit that only swaps built-in reporters or raises `testTimeout` does not change
+    // which tests are collected. Vitest loads the file implicitly, so reader resolution cannot bound it;
+    // the content check in git-diff.ts is what proves it neutral.
+    if (this.selectionNeutral.has(changedPath)) return;
     // An `exports` remap reaches the importers of each subpath it changed, which depend on the subpath's
     // target at HEAD or at the base. A target gone at HEAD is a changed file of this delta or was never
     // importable; one present but outside the graph has unknown importers.

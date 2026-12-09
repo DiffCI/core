@@ -19,17 +19,23 @@ function write(root: string, path: string, content: string): void {
 function git(root: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
 }
-const config = (reporter: string, timeout: number) =>
+const config = (reporter: string, timeout: number, include = "src/**/*.test.ts") =>
   "import { defineConfig } from 'vitest/config';\n" +
-  "export default defineConfig({ test: { include: ['src/**/*.test.ts'], " +
+  "export default defineConfig({ test: { include: ['" + include + "'], " +
   "reporters: ['" + reporter + "'], testTimeout: " + timeout + " } });\n";
 
-describe("Vitest config-only changes: conservative fallback (#53)", () => {
+describe("Vitest config-only changes (#53, #350)", () => {
+  // Built-in reporter swaps and a raised timeout cannot change which tests are collected (#350).
+  // Everything else keeps the full-suite fallback.
   for (const testCase of [
-    { name: "reporter-only", changed: config("verbose", 5000) },
-    { name: "timeout-only", changed: config("default", 10000) },
+    { name: "reporter-only", changed: config("verbose", 5000), narrowed: true },
+    { name: "raised-timeout-only", changed: config("default", 10000), narrowed: true },
+    { name: "lowered-timeout", changed: config("default", 1000), narrowed: false },
+    { name: "custom-reporter", changed: config("./my-reporter.ts", 5000), narrowed: false },
+    { name: "include-change", changed: config("default", 5000, "lib/**/*.test.ts"), narrowed: false },
+    { name: "include-change-with-reporter", changed: config("verbose", 5000, "lib/**/*.test.ts"), narrowed: false },
   ]) {
-    it(testCase.name + " edit still requests the full test suite", async () => {
+    it(testCase.name + (testCase.narrowed ? " edit is narrowed" : " edit still requests the full test suite"), async () => {
       const root = mkdtempSync(join(tmpdir(), "diffci-vitest-config-"));
       try {
         git(root, "init", "--quiet");
@@ -58,17 +64,28 @@ describe("Vitest config-only changes: conservative fallback (#53)", () => {
         if (!analyzed.success) return;
         const delta = analyzed.delta;
         assert.deepEqual(delta.files.map((f) => f.path), ["vitest.config.ts"]);
-        assert.equal(delta.analysis.configChanged, true);
-        assert.deepEqual(delta.analysis.signalPaths?.config, ["vitest.config.ts"]);
+        if (testCase.narrowed) {
+          assert.equal(delta.analysis.configChanged, false);
+          assert.deepEqual(delta.analysis.signalPaths?.config, []);
+          assert.deepEqual(delta.analysis.referenceResolvedPaths, ["vitest.config.ts"]);
+        } else {
+          assert.equal(delta.analysis.configChanged, true);
+          assert.deepEqual(delta.analysis.signalPaths?.config, ["vitest.config.ts"]);
+        }
 
         const graph = await buildDependencyGraph({ repoPath: root, excludeDirs: [".git", "node_modules"] });
         const impact = new ImpactAnalyzer().analyze(delta, graph, graph.profile, {
           repositoryFiles: analyzed.inventory?.files,
           readRepositoryFile: repositoryFileReader(root),
         });
-        assert.equal(impact.fallbackRequired, true);
-        assert.ok(impact.riskSignals.some((s) => s.reason === "CONFIG_GLOBAL"));
-        assert.ok(impact.fallbackReasons.some((r) => /Configuration file\(s\) changed/.test(r)));
+        if (testCase.narrowed) {
+          assert.ok(!impact.riskSignals.some((s) => s.reason === "CONFIG_GLOBAL"));
+          assert.ok(!impact.fallbackReasons.some((r) => /Configuration file\(s\) changed|Unknown changed file/.test(r)));
+        } else {
+          assert.equal(impact.fallbackRequired, true);
+          assert.ok(impact.riskSignals.some((s) => s.reason === "CONFIG_GLOBAL"));
+          assert.ok(impact.fallbackReasons.some((r) => /Configuration file\(s\) changed/.test(r)));
+        }
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
