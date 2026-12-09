@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 
 import { createTestFileMatcher, discoverTestRunnerConfigs, matchesGlob, type TestFileMatcherOptions } from "./test-discovery.js";
+import { workspaceModuleReader } from "./vitest-module-reader.js";
 import { compileIgnoreRegexes, isIgnoredPath, isUnderRoots } from "./runner-universe.js";
 import { defaultExcludesFor, defaultIncludesFor, detectDeclaredFrameworks } from "./test-framework.js";
 import { readRepositoryConfig } from "./repo-config.js";
@@ -440,7 +441,7 @@ export function analyzeRepository(
   // framework the repository declares, PLUS what its own root Vitest/Jest configs declare explicitly
   // (static read, never executed). The middle term is Phase 01's addition: a repository that relies
   // on its runner's defaults - immer, execa - previously contributed nothing at all.
-  const testDiscovery = discoverTestRunnerConfigs(repoPath, scripts);
+  const testDiscovery = discoverTestRunnerConfigs(repoPath, scripts, { moduleReader: workspaceModuleReader });
   const declaredFrameworks = detectDeclaredFrameworks(packageJsonRaw);
   const diffciConfig = readRepositoryConfig(repoPath, packageJsonRaw as Record<string, unknown> | undefined);
   // `testDiscovery.patterns` is authoritative: DiffCI's conventional globs plus whatever the
