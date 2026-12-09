@@ -144,6 +144,8 @@ function isConfigFile(filePath: string): boolean {
   if (["go.mod", "go.sum", "go.work", "go.work.sum"].includes(base)) return true;
   if (/^(?:vite|vue|nuxt)\.config\./.test(base)) return true;
   if (CONFIG_FILE_NAMES.has(base)) return true;
+  // The shared config pattern (git-diff.ts) already counts it, so it must not also be an unknown file (#341).
+  if (base === ".dockerignore") return true;
   if (base.startsWith("next.config")) return true;
   if (base.startsWith("tailwind.config")) return true;
   if (base.startsWith("postcss.config")) return true;
