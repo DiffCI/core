@@ -665,6 +665,24 @@ describe("end-to-end specs by the routes they visit (2026-11-06)", () => {
     assert.deepStrictEqual(selected(result), []);
   });
 
+  it("does not require reader evidence for llms-full.txt or an app's generated OpenAPI document (#419)", () => {
+    for (const document of ["www/apps/book/public/llms-full.txt", "www/apps/cloud/public/llms.txt", "www/apps/api-reference/specs/admin/openapi.full.yaml", "apps/docs/openapi.json"]) {
+      const sources: Record<string, string> = { [document]: "generated\n", "e2e/unrelated.spec.ts": "import { test } from '@playwright/test'; test('u', async ({ page }) => { await page.goto('/x'); });" };
+      const options = { readRepositoryFile: (path: string) => sources[path], repositoryFiles: new Set(Object.keys(sources)) };
+      const delta = makeDelta("base", "head", [{ path: document, changeType: "modified" }], {}, { modified: 1 });
+      const result = analyzer.analyze(delta, makeDependencyGraphResult(makeGraph(["e2e/unrelated.spec.ts"], [])), makeProfile({ next: true, tests: ["e2e/**/*.spec.ts"] }), options);
+      assert.strictEqual(result.fallbackRequired, false, `${document}: ${result.fallbackReasons.join("; ")}`);
+    }
+    // Other public assets and files outside an app keep needing a reader.
+    for (const other of ["www/apps/book/public/logo.svg.txt", "www/apps/book/public/nested/llms.txt", "specs/openapi.yaml", "www/apps/book/public/robots.txt"]) {
+      const sources: Record<string, string> = { [other]: "x\n" };
+      const options = { readRepositoryFile: (path: string) => sources[path], repositoryFiles: new Set(Object.keys(sources)) };
+      const delta = makeDelta("base", "head", [{ path: other, changeType: "modified" }], {}, { modified: 1 });
+      const result = analyzer.analyze(delta, makeDependencyGraphResult(makeGraph([], [])), makeProfile({ next: true }), options);
+      assert.strictEqual(result.fallbackRequired, true, other);
+    }
+  });
+
   it("selects specs visiting a route that dynamically reads a changed OpenAPI document (#383)", () => {
     const route = "src/app/download/[area]/route.ts";
     const specification = "specs/admin/openapi.full.yaml";
