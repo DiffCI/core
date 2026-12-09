@@ -313,3 +313,41 @@ test("a check rerun at the base resolves workspace packages from the base, not f
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+// ov76 (DiffCI/core#407): the same exit code at base and head is not the same failure.
+const LINT_SOURCE = "import { a } from \"../src/a.js\";\nconsole.error(`${process.cwd()}/src/a.js:${a * 10}:2 error no-unused-vars`);\nif (a === 5) console.error(\"src/c.js:1:1 error new-problem\");\nprocess.exit(1);\n";
+
+test("a check failing the same way at the base is preexisting and keeps the head output", () => {
+  const { repo, base, head } = fixture("true", 4, LINT_SOURCE);
+  try {
+    const headOutput = { stdoutTail: "", stderrTail: `${repo}/src/a.js:40:2 error no-unused-vars\n` };
+    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 60_000, headOutput });
+    assert.equal(result.status, "preexisting", result.reason);
+    assert.match(result.reason, /with the same output/);
+    assert.equal(result.output?.compared, true);
+    assert.equal(result.output?.head_fingerprint, result.output?.base_fingerprint);
+    assert.match(result.head_tail ?? "", /no-unused-vars/);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("a check whose head output has new lines is not waved through as preexisting", () => {
+  const { repo, base, head } = fixture("true", 5, LINT_SOURCE);
+  try {
+    const headOutput = { stdoutTail: "", stderrTail: `${repo}/src/a.js:50:2 error no-unused-vars\nsrc/c.js:1:1 error new-problem\n` };
+    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 60_000, headOutput });
+    assert.equal(result.status, "unknown", result.reason);
+    assert.match(result.reason, /1 line\(s\) of its output here do not appear in the base run/);
+    assert.equal(result.output?.new_at_head, 1);
+    assert.equal(result.head_tail, undefined);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("verify fails a check that added to an already failing check's output", async () => {
+  const { repo, base, head } = fixture("true", 5, LINT_SOURCE);
+  try {
+    const report = await verify(repo, base, head, true);
+    assert.equal(report.verification, "failed", report.reason);
+    assert.equal(report.checks?.[0]?.baseline?.status, "unknown");
+    assert.match(report.failed_gate_check?.execution.stderrTail ?? "", /new-problem/);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
