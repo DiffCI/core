@@ -52,6 +52,33 @@ export interface SelectiveTestCommandPlan {
   /** Set when no complete plan could be produced. The caller must treat this as "cannot run a
    * subset" and fall back, never as "there is nothing to run". */
   refusalReason?: string;
+  /** The selected Rust packages and targets, for a repository whose own test wrapper (an xtask,
+   * cargo-make, nextest archives) runs them. Set when every Rust check passed except reproducing the
+   * wrapper itself, so it can accompany a refusal: DiffCI vouches for what to test, not how. */
+  rustSelection?: RustTestSelection;
+}
+
+/** One Cargo invocation's share of a Rust selection: what `cargo test` would be given, and the same
+ * targets as a nextest filterset. */
+export interface RustTestSelectionGroup {
+  label: string;
+  packages: string[];
+  /** Arguments after `cargo`, as the full `cargo test` would take them (`test -p a --test b`). */
+  cargoTestArgs: string[];
+  /** Absent when a package is named NAME@VERSION, which nextest's `package()` cannot express. */
+  nextestFilter?: string;
+  paths: string[];
+}
+
+export interface RustTestSelection {
+  /** Every package the selection tests, sorted, including crates added so shared dependencies build
+   * with the full run's features. */
+  packages: string[];
+  groups: RustTestSelectionGroup[];
+  /** The union of the groups' filtersets; absent when any group has none. */
+  nextestFilter?: string;
+  /** Libraries tested whole, whose doctests `cargo test -p` runs and nextest does not. */
+  doctestPackages: string[];
 }
 
 interface RunnerInvocation {

@@ -1,0 +1,49 @@
+# Rust selection for your own test wrapper
+
+DiffCI emits a runnable Rust command only when your CI runs plain `cargo test`: that is the one invocation
+whose flags, features and environment it can reproduce. Many Rust repositories test through their own
+wrapper instead: a `cargo xtask ci` step, cargo-make, nextest archives split into shards. DiffCI does not
+guess a command for those. It hands your wrapper the selection, and your wrapper runs it its own way.
+
+```sh
+npx @diffci.com/diffci plan --base "$BASE_SHA" --head "$HEAD_SHA" --format rust-selection > selection.json
+```
+
+```json
+{
+  "schema": "diffci.rust-selection.v1",
+  "mode": "SELECTIVE",
+  "selectedTests": ["crates/ui-egui/src/lib.rs", "xtask/src/main.rs"],
+  "packages": ["vectorcraft-ui-egui", "xtask"],
+  "groups": [
+    {
+      "label": "Cargo package tests",
+      "packages": ["vectorcraft-ui-egui", "xtask"],
+      "cargoTestArgs": ["test", "-p", "vectorcraft-ui-egui", "-p", "xtask"],
+      "nextestFilter": "package(=vectorcraft-ui-egui) | package(=xtask)",
+      "paths": ["crates/ui-egui/src/lib.rs", "xtask/src/main.rs"]
+    }
+  ],
+  "nextestFilter": "package(=vectorcraft-ui-egui) | package(=xtask)",
+  "doctestPackages": ["vectorcraft-ui-egui"]
+}
+```
+
+## The contract
+
+- **`mode: "FULL"` means run everything**, exactly as without DiffCI. A `reason` says why. Treat a non-zero
+  exit, a missing or unreadable file, or a `schema` you do not know the same way.
+- **`mode: "SELECTIVE"` means run the tests in `groups`**, with your wrapper's own flags, features and
+  environment, unchanged. Each group is one Cargo invocation: `cargoTestArgs` is what `cargo` would be
+  given, and `nextestFilter` is the same set of test binaries as a nextest filterset. The top-level
+  `nextestFilter` is all groups together. An empty `packages` list means the change reaches no test target.
+- **Doctests:** nextest does not run them. A nextest-based wrapper runs `cargo test --doc -p <name>` for
+  each of `doctestPackages`, the libraries the selection tests whole.
+- `packages` may include crates the change does not reach: when testing only the reached crates would
+  build a shared dependency with fewer features than your full run, DiffCI adds the crates that keep those
+  features, so every selected test is built as your full run builds it.
+- A package named `NAME@VERSION` (a dependency shares its name) has no `nextestFilter`; use `cargoTestArgs`.
+
+DiffCI vouches for what to test: the same graph, blockers and feature checks as its own commands. How the
+tests run is your wrapper's. If your wrapper adds tests of its own (a lint pass, a corpus, a second build
+with other features), decide for each whether it belongs to the selection or always runs.

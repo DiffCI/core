@@ -81,6 +81,7 @@ import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
 import { confidenceCurve, formatConfidenceCurve } from "./test-ranking.js";
 import { parseShard, readTimings, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
 import { analyzePlanIsolated, planAnalysisFailure } from "./plan-analysis.js";
+import { rustSelectionHandoff } from "./rust-selection.js";
 import {
   findReceipt,
   findWindowStart,
@@ -119,7 +120,7 @@ function readCheckPlanInput(path: string): string {
   }
 }
 
-const PLAN_USAGE = "Usage: diffci plan --base <commit> [--head HEAD] [--repo <clean-checkout>]\nPrints Core's advisory JSON plan, the input check-plan reads. Accepts --flag=value. Does not run, skip or cancel tests.\nCounts the run with the repository name (see diffci telemetry); DO_NOT_TRACK=1 stops counting.";
+const PLAN_USAGE = "Usage: diffci plan --base <commit> [--head HEAD] [--repo <clean-checkout>] [--format json|rust-selection]\nPrints Core's advisory JSON plan, the input check-plan reads. Accepts --flag=value. Does not run, skip or cancel tests.\n--format rust-selection prints only the Rust packages and targets the change reaches (schema diffci.rust-selection.v1),\nfor a repository that runs its tests through its own wrapper (cargo xtask, cargo-make, nextest archives): mode FULL\nmeans run everything, and so does a non-zero exit. See docs/rust-selection.md.\nCounts the run with the repository name (see diffci telemetry); DO_NOT_TRACK=1 stops counting.";
 
 /** Same output and exit codes as Core's own `plan` command, so saved plans stay interchangeable. */
 async function runPlanCommand(args: readonly string[]): Promise<number> {
@@ -135,7 +136,7 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
       const token = args[index]!;
       const equals = token.indexOf("=");
       const flag = equals < 0 ? token : token.slice(0, equals);
-      if (!["--repo", "--base", "--head"].includes(flag)) throw new Error(`Unsupported plan argument: ${flag}`);
+      if (!["--repo", "--base", "--head", "--format"].includes(flag)) throw new Error(`Unsupported plan argument: ${flag}`);
       if (values.has(flag)) throw new Error(`Repeated plan argument: ${flag}`);
       const value = equals < 0 ? args[++index] : token.slice(equals + 1);
       if (!value || value.startsWith("--")) throw new Error(`Missing value for ${flag}`);
@@ -143,9 +144,11 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
     }
     const base = values.get("--base");
     if (!base) throw new Error("Expected: diffci plan --base <commit> [--head HEAD] [--repo <path>]");
+    const format = values.get("--format") ?? "json";
+    if (!["json", "rust-selection"].includes(format)) throw new Error(`Unsupported plan --format: ${format} (json or rust-selection)`);
     repoPath = values.get("--repo") ?? process.cwd();
     const plan = await analyzePlanIsolated({ repoPath, base, head: values.get("--head") ?? "HEAD" });
-    console.log(JSON.stringify(plan, null, 2));
+    console.log(JSON.stringify(format === "rust-selection" ? rustSelectionHandoff(plan.plan) : plan, null, 2));
     await recordUsage("plan", plan.plan.mode === "SELECTIVE" ? "selective" : "full", observerIdentity().version, {}, process.env, repoPath, planSelection(plan.plan));
     return 0;
   } catch (error: unknown) {
@@ -1676,7 +1679,7 @@ Usage:
   diffci telemetry [--mode repo|count-only] [--internal-usage]
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
                [--redact-paths] [--json] [--quiet] [--fail-on-error] [--timeout-ms <ms>]
-  diffci plan --base <sha> [--head <sha>] [--repo <path>]
+  diffci plan --base <sha> [--head <sha>] [--repo <path>] [--format json|rust-selection]
   diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
               [--base <sha> [--head <sha>]] [--repo <path>] [--out <file>]
   diffci deploy-plan [--repo <path>] [--base <sha> [--head <sha>]] [--environment production|preview]

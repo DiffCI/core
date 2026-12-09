@@ -143,6 +143,12 @@ export class DefaultCIPlanner implements CIPlanner {
         ? { status: "UNAVAILABLE", reason: commandPlan.refusalReason }
         : { status: "OK", groups: commandPlan?.groups.map((g) => ({ runnerId: g.runnerId, label: g.label, paths: g.paths })) };
 
+    // Nothing selected in a Rust repository is an empty selection, not a refusal: no test target is
+    // reached, so a wrapper runs none (the Rust planner is only consulted for selected .rs paths).
+    const rustSelection = fallbackRequired || workflowCommands.length > 0 ? undefined
+      : selectedTests.length === 0 && profile.adapters?.some((adapter) => adapter.id === "rust")
+        ? { packages: [], groups: [], nextestFilter: "none()", doctestPackages: [] }
+        : commandPlan?.rustSelection;
     return {
       version: PLAN_VERSION,
       mode,
@@ -168,6 +174,7 @@ export class DefaultCIPlanner implements CIPlanner {
       },
       commandSpecs,
       commandSynthesis,
+      ...(rustSelection ? { rustSelection } : {}),
     };
   }
 

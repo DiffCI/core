@@ -1,30 +1,57 @@
 // SPDX-License-Identifier: MIT
 import type { RepositoryProfile } from "../repo/types.js";
-import type { SelectiveTestCommandGroup, SelectiveTestCommandPlan } from "./test-command.js";
+import type { RustTestSelection, SelectiveTestCommandGroup, SelectiveTestCommandPlan } from "./test-command.js";
 
 /** Cargo target names are literal arguments, not paths, globs, package specs or shell fragments. */
 const literalName = /^[A-Za-z0-9_][A-Za-z0-9_-]*$/;
 /** A package is its name, or NAME@VERSION when a dependency shares the name (adapters/rust.ts). */
 const packageSpec = /^[A-Za-z0-9_][A-Za-z0-9_-]*(?:@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)?$/;
 
+/** nextest's binary id for a Cargo target (`pkg`, `pkg::name`, `pkg::bin/name`, `pkg::example/name`). */
+function binaryId(pkg: string, kind: string, name: string): string {
+  if (kind === "lib") return pkg;
+  if (kind === "test") return `${pkg}::${name}`;
+  return `${pkg}::${kind}/${name}`;
+}
+
+/** The selection a repository's own test wrapper runs (DiffCI/core#412: Storytold tests through
+ * `cargo xtask ci` and nextest archives). A whole-package group is `package(=name)`, which runs that
+ * package's lib, bin and integration tests; named targets are `binary_id(=...)`. */
+function rustSelectionOf(groups: readonly SelectiveTestCommandGroup[], targets: NonNullable<RepositoryProfile["rustTestTargets"]>, packages: NonNullable<RepositoryProfile["rustTestPackages"]>): RustTestSelection {
+  const named = (spec: string) => !spec.includes("@");
+  const selectionGroups = groups.map(group => {
+    const args = group.commandSpec.args;
+    const groupPackages = args.flatMap((arg, index) => args[index - 1] === "-p" ? [arg] : []);
+    const flagged = args.flatMap((arg, index) => /^--(?:test|bench|example)$/.test(args[index - 1] ?? "") ? [[args[index - 1]!.slice(2), arg] as const] : []);
+    const filter = !groupPackages.every(named) ? undefined
+      : flagged.length ? flagged.map(([kind, name]) => `binary_id(=${binaryId(groupPackages[0]!, kind, name)})`).join(" | ")
+      : groupPackages.map(pkg => `package(=${pkg})`).join(" | ");
+    return { label: group.label, packages: groupPackages, cargoTestArgs: [...args], ...(filter ? { nextestFilter: filter } : {}), paths: [...group.paths] };
+  });
+  const filters = selectionGroups.map(group => group.nextestFilter);
+  const whole = groups.find(group => group.runnerId === "cargo:test:packages");
+  const doctestPackages = whole ? [...new Set(whole.paths.filter(path => targets[path]?.kind === "lib").map(path => packages[path]!))].sort() : [];
+  return {
+    packages: [...new Set(selectionGroups.flatMap(group => group.packages))].sort(),
+    groups: selectionGroups,
+    ...(filters.every(filter => filter !== undefined) ? { nextestFilter: filters.map(filter => filters.length > 1 ? `(${filter})` : filter).join(" | ") } : {}),
+    doctestPackages,
+  };
+}
+
 /** Only the Rust adapter may attest that the repository's invocation is reproducible. Missing
- * evidence (including old cached profiles) must never become a guessed default test command. */
+ * evidence (including old cached profiles) must never become a guessed default test command.
+ * Without it the selection still comes back as `rustSelection` beside the refusal, once every other
+ * check has passed: the repository's own wrapper may run those targets its way. */
 export function planRustTestCommands(profile: RepositoryProfile, selectedPaths: readonly string[]): SelectiveTestCommandPlan {
   const paths = [...new Set(selectedPaths)].sort();
-  const refuse = (refusalReason: string): SelectiveTestCommandPlan => ({ commands: [], groups: [], unroutedPaths: paths, refusalReason });
+  const refuse = (refusalReason: string, rustSelection?: RustTestSelection): SelectiveTestCommandPlan =>
+    ({ commands: [], groups: [], unroutedPaths: paths, refusalReason, ...(rustSelection ? { rustSelection } : {}) });
   if (!paths.length) return { commands: [], groups: [], unroutedPaths: [] };
   if (paths.some(path => !path.endsWith(".rs"))) return refuse("Mixed Rust selective execution requires separate CI jobs");
-  if (!profile.adapters?.some(adapter => adapter.id === "rust") || profile.rustTestInvocation !== "cargo test") {
-    return refuse("Rust tests require verified plain cargo test invocation evidence");
-  }
+  if (!profile.adapters?.some(adapter => adapter.id === "rust")) return refuse("Rust tests require verified plain cargo test invocation evidence");
   const blockers = [...(profile.adapterBlockers ?? []), ...profile.adapters.flatMap(adapter => adapter.blockers)];
   if (blockers.length) return refuse(blockers.join("; "));
-  // A wrapper or lifecycle phase cannot be replaced by Cargo just because Cargo also appears in CI.
-  const scripts = Object.entries(profile.packageJson.scripts).filter(([name, command]) =>
-    /^(?:pretest|posttest|test)(?::|$)/.test(name) || /\b(?:cargo|nextest|just)\b/.test(command));
-  if (scripts.some(([, command]) => command.trim() !== "cargo test")) {
-    return refuse("Rust test wrappers, scripts and Cargo options require full validation");
-  }
   const packages = profile.rustTestPackages ?? {};
   const targets = profile.rustTestTargets ?? {};
   const known = new Set(profile.testFilePaths);
@@ -121,5 +148,14 @@ export function planRustTestCommands(profile: RepositoryProfile, selectedPaths: 
       }
     }
   }
-  return { commands: groups.map(group => group.commandSpec), groups, unroutedPaths: [] };
+  const rustSelection = rustSelectionOf(groups, targets, packages);
+  // The commands themselves stand in for the repository's own invocation, so they need its evidence.
+  if (profile.rustTestInvocation !== "cargo test") return refuse("Rust tests require verified plain cargo test invocation evidence", rustSelection);
+  // A wrapper or lifecycle phase cannot be replaced by Cargo just because Cargo also appears in CI.
+  const scripts = Object.entries(profile.packageJson.scripts).filter(([name, command]) =>
+    /^(?:pretest|posttest|test)(?::|$)/.test(name) || /\b(?:cargo|nextest|just)\b/.test(command));
+  if (scripts.some(([, command]) => command.trim() !== "cargo test")) {
+    return refuse("Rust test wrappers, scripts and Cargo options require full validation", rustSelection);
+  }
+  return { commands: groups.map(group => group.commandSpec), groups, unroutedPaths: [], rustSelection };
 }

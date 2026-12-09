@@ -185,3 +185,72 @@ describe("Rust selective command synthesis", () => {
     }
   });
 });
+
+describe("Rust selection for a repository's own test wrapper", () => {
+  it("hands the selection to a wrapper DiffCI cannot reproduce, beside the refusal", () => {
+    // DiffCI/core#412: Storytold runs its tests through `cargo xtask ci` and nextest archives.
+    const p = profile(); delete p.rustTestInvocation;
+    const plan = planSelectiveTestCommands(p, ["cli/src/main.rs", "crates/core/src/lib.rs", "crates/core/tests/one.rs"]);
+    assert.equal(plan.refusalReason, "Rust tests require verified plain cargo test invocation evidence");
+    assert.deepEqual(plan.commands, []);
+    assert.deepEqual(plan.rustSelection, {
+      packages: ["actual-core", "cli"],
+      groups: [{ label: "Cargo package tests", packages: ["actual-core", "cli"], cargoTestArgs: ["test", "-p", "actual-core", "-p", "cli"],
+        nextestFilter: "package(=actual-core) | package(=cli)", paths: ["cli/src/main.rs", "crates/core/src/lib.rs", "crates/core/tests/one.rs"] }],
+      nextestFilter: "package(=actual-core) | package(=cli)",
+      doctestPackages: ["actual-core"],
+    });
+    const wrapped = profile(); wrapped.packageJson.scripts.test = "cargo xtask ci";
+    const viaScript = planSelectiveTestCommands(wrapped, ["crates/core/src/lib.rs"]);
+    assert.equal(viaScript.refusalReason, "Rust test wrappers, scripts and Cargo options require full validation");
+    assert.deepEqual(viaScript.rustSelection?.packages, ["actual-core"]);
+    // A reproducible invocation gets both: the commands, and the same selection.
+    const verified = planSelectiveTestCommands(profile(), ["crates/core/src/lib.rs"]);
+    assert.equal(verified.refusalReason, undefined);
+    assert.deepEqual(verified.rustSelection?.groups[0]?.cargoTestArgs, verified.commands[0]?.args);
+  });
+
+  it("names integration, bench and example targets by nextest binary id", () => {
+    const p = profile(); delete p.rustTestInvocation;
+    p.testFilePaths.push("benches/speed.rs", "examples/demo.rs");
+    p.rustTestPackages!["benches/speed.rs"] = "actual-core";
+    p.rustTestPackages!["examples/demo.rs"] = "actual-core";
+    p.rustTestTargets!["benches/speed.rs"] = { name: "speed", kind: "bench" };
+    p.rustTestTargets!["examples/demo.rs"] = { name: "demo", kind: "example" };
+    const selection = planSelectiveTestCommands(p, ["crates/core/tests/one.rs", "crates/core/tests/two.rs", "benches/speed.rs", "examples/demo.rs"]).rustSelection!;
+    assert.deepEqual(selection.groups.map(group => group.nextestFilter), [
+      "binary_id(=actual-core::custom-integration) | binary_id(=actual-core::second)",
+      "binary_id(=actual-core::bench/speed)",
+      "binary_id(=actual-core::example/demo)",
+    ]);
+    assert.equal(selection.nextestFilter, "(binary_id(=actual-core::custom-integration) | binary_id(=actual-core::second)) | (binary_id(=actual-core::bench/speed)) | (binary_id(=actual-core::example/demo))");
+    // Integration tests alone are not the library, so its doctests are not part of the selection.
+    assert.deepEqual(selection.doctestPackages, []);
+  });
+
+  it("keeps crates added for the full run's features, and omits nextest for NAME@VERSION", () => {
+    const p = profile(); delete p.rustTestInvocation;
+    p.rustFeatureCoverage = { deficits: { "actual-core": ["actual-core v0.1.0"] }, units: [{ crates: ["actual-core", "cli"], covers: ["actual-core v0.1.0"] }] };
+    assert.deepEqual(planSelectiveTestCommands(p, ["crates/core/src/lib.rs"]).rustSelection?.packages, ["actual-core", "cli"]);
+    const versioned = profile(); delete versioned.rustTestInvocation;
+    versioned.rustTestPackages!["crates/core/src/lib.rs"] = "actual-core@0.2.0";
+    const selection = planSelectiveTestCommands(versioned, ["crates/core/src/lib.rs"]).rustSelection!;
+    assert.deepEqual(selection.packages, ["actual-core@0.2.0"]);
+    assert.equal(selection.nextestFilter, undefined);
+    assert.equal(selection.groups[0]?.nextestFilter, undefined);
+  });
+
+  it("hands nothing over when any other Rust check refuses", () => {
+    const blocked = profile(); delete blocked.rustTestInvocation; blocked.adapters![0]!.blockers.push("Unsupported Cargo features");
+    const unknownTarget = profile(); delete unknownTarget.rustTestInvocation;
+    const noFeatures = profile(); delete noFeatures.rustTestInvocation; delete noFeatures.rustFeatureCoverage;
+    const uncovered = profile(); delete uncovered.rustTestInvocation;
+    uncovered.rustFeatureCoverage = { deficits: { "actual-core": ["actual-core v0.1.0"] }, units: [] };
+    for (const [p, paths] of [[blocked, ["crates/core/src/lib.rs"]], [unknownTarget, ["unknown.rs"]], [noFeatures, ["crates/core/src/lib.rs"]],
+      [uncovered, ["crates/core/src/lib.rs"]], [profile(), ["crates/core/src/lib.rs", "unit.test.ts"]]] as const) {
+      const plan = planSelectiveTestCommands(p, [...paths]);
+      assert.ok(plan.refusalReason);
+      assert.equal(plan.rustSelection, undefined, plan.refusalReason);
+    }
+  });
+});

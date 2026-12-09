@@ -1,6 +1,7 @@
 import type { GitDelta } from "../git/types.js";
 import type { ImpactEvidence, ImpactResult } from "../repo/impact-types.js";
 import type { RepositoryProfile } from "../repo/types.js";
+import type { RustTestSelection } from "./test-command.js";
 
 export type PlanMode = "FULL" | "SELECTIVE";
 
@@ -75,6 +76,10 @@ export interface ExecutionPlan {
     reason?: string;
     groups?: Array<{ runnerId: string; label: string; paths: string[] }>;
   };
+  /** The selected Rust packages and targets for a repository's own test wrapper, set even when
+   * `commandSynthesis` is UNAVAILABLE because DiffCI cannot reproduce that wrapper. Absent in FULL mode
+   * and whenever any other Rust check refused: a wrapper must then run everything. */
+  rustSelection?: RustTestSelection;
 }
 
 export interface CIPlannerInput {

@@ -9,6 +9,8 @@ import type { AdapterContext } from "../../src/repo/adapters/types.js";
 import { rustTestInvocation } from "../../src/repo/adapters/rust-invocation.js";
 import { buildDependencyGraph, classifyRepositoryProject, hydrateDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { DefaultCIPlanner } from "../../src/planner/planner.js";
+import { createTaskRegistry } from "../../src/planner/task-registry.js";
 import { testFileMatcherForProfile } from "../../src/repo/test-discovery.js";
 import type { GitDelta, ChangedFile } from "../../src/git/types.js";
 
@@ -539,5 +541,51 @@ test("a change compiled only into test targets selects those targets, not the cr
     writeFileSync(join(root, "core/src/util/helpers.rs"), "#![cfg(test)]\npub fn two() -> u8 { 2 }\n");
     graph = await buildDependencyGraph({ repoPath: root });
     assert.deepEqual(graph.profile.rustTestOnlyFiles?.["core/src/util/helpers.rs"], { tests: ["core/src/lib.rs"], readers: [] });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a repository testing through its own wrapper gets the Rust selection in the plan, not a command (#412)", async t => {
+  // Storytold runs `cargo xtask ci`: DiffCI cannot reproduce that invocation, so it emits no command,
+  // but the plan still says which packages and targets the change reaches, for the wrapper to run.
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["cli", "other"]\n', ".github/workflows/test.yml": workflow("cargo xtask ci") };
+  for (const name of ["cli", "other"]) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+    files[`${name}/tests/api.rs`] = "#[test] fn api() {}";
+  }
+  files["docs/notes.md"] = "# Notes\n";
+  const root = fixture(files);
+  const packages = ["cli", "other"].map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+    { name: "api", kind: ["test"], src_path: join(root, name, "tests/api.rs"), test: true, doctest: false },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root, resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.equal(graph.profile.rustTestInvocation, undefined);
+    const plan = (path: string) => {
+      const change = delta(path);
+      return new DefaultCIPlanner(createTaskRegistry([])).plan({ delta: change, impact: new ImpactAnalyzer().analyze(change, graph, graph.profile), profile: graph.profile });
+    };
+    const library = plan("other/src/lib.rs");
+    assert.equal(library.mode, "SELECTIVE", library.fallbackReasons.join("; "));
+    assert.deepEqual(library.commandSpecs, []);
+    assert.deepEqual(library.commandSynthesis, { status: "UNAVAILABLE", reason: "Rust tests require verified plain cargo test invocation evidence" });
+    assert.deepEqual(library.rustSelection?.packages, ["other"]);
+    assert.equal(library.rustSelection?.nextestFilter, "package(=other)");
+    assert.deepEqual(library.rustSelection?.doctestPackages, ["other"]);
+    const integration = plan("other/tests/api.rs");
+    assert.deepEqual(integration.rustSelection?.groups.map(group => group.cargoTestArgs), [["test", "-p", "other", "--test", "api"]]);
+    assert.equal(integration.rustSelection?.nextestFilter, "binary_id(=other::api)");
+    // A change that reaches no test is an empty selection, which the wrapper runs as nothing.
+    const docs = plan("docs/notes.md");
+    assert.equal(docs.mode, "SELECTIVE", docs.fallbackReasons.join("; "));
+    assert.deepEqual(docs.selectedTests, []);
+    assert.deepEqual(docs.rustSelection, { packages: [], groups: [], nextestFilter: "none()", doctestPackages: [] });
+    // A full fallback hands nothing over: the wrapper runs everything.
+    const workspace = plan("Cargo.toml");
+    assert.equal(workspace.mode, "FULL");
+    assert.equal(workspace.rustSelection, undefined);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
