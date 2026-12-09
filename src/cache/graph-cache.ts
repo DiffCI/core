@@ -17,7 +17,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 16: unresolved computed imports carry their containing workspace package for scoped impact selection.
 // 17: profiles carry scoped helper-built Vitest project discovery and refined Vue/Nuxt blocker scopes.
 // 18: Rust `reads` and `test-reads` edges; reader tests of test-only Rust files (2026-12-08).
-export const GRAPH_CACHE_SCHEMA_VERSION = "18";
+// 19: Vitest typecheck over type-test files only keeps runtime selection on (2026-12-09).
+export const GRAPH_CACHE_SCHEMA_VERSION = "19";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

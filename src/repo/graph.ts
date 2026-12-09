@@ -1836,7 +1836,7 @@ function runtimeTestSelectionEligible(repoPath: string, files: readonly string[]
     if (/^jest\.config\./.test(name)) { if (atRoot) return false; continue; }
     if (/^vit(?:e|est)[\w.-]*\.(?:config|workspace|projects)\.[cm]?[jt]s$/.test(name)) {
       const text = read(file);
-      if (text === undefined || /\btypecheck\b/.test(text)) return false;
+      if (text === undefined || vitestTypecheckMayCheckRegularTests(file, text)) return false;
     } else if (name === "package.json") {
       let manifest: { scripts?: Record<string, unknown>; dependencies?: object; devDependencies?: object; peerDependencies?: object; optionalDependencies?: object };
       try { manifest = JSON.parse(read(file) ?? ""); } catch { return false; }
@@ -1850,6 +1850,52 @@ function runtimeTestSelectionEligible(repoPath: string, files: readonly string[]
     }
   }
   return true;
+}
+
+/**
+ * Whether a Vitest configuration's `typecheck` setting may type-check files other than type tests.
+ *
+ * Typecheck mode runs `tsc` over the files `typecheck.include` names, `*.test-d.*` by default, and every other
+ * test is only transpiled, so it keeps runtime selection on when the include names type tests alone: those files
+ * keep every type edge (impact.ts, TYPE_TEST_FILE). `enabled: false` turns it off, even over a spread base.
+ * Anything it cannot read (a base spread without `enabled: false`, an include that is not string literals, a
+ * shorthand or non-object value) stays conservative (2026-12-09 Sanity replay s84, #438: `typecheck: { enabled:
+ * true }` in five configs had turned runtime selection off for all of Sanity).
+ */
+function vitestTypecheckMayCheckRegularTests(path: string, text: string): boolean {
+  if (!/\btypecheck\b/.test(text)) return false;
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  let risky = false;
+  const visit = (node: ts.Node): void => {
+    if (risky) return;
+    const named = (ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) && node.name.text === "typecheck";
+    if (named) {
+      if (!ts.isPropertyAssignment(node) || !ts.isObjectLiteralExpression(node.initializer)) { risky = true; return; }
+      const fields = new Map<string, ts.Expression>();
+      let spreads = false;
+      for (const field of node.initializer.properties) {
+        if (ts.isSpreadAssignment(field)) { spreads = true; continue; }
+        if (!ts.isPropertyAssignment(field) || !(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name))) { risky = true; return; }
+        fields.set(field.name.text, field.initializer);
+      }
+      if (fields.get("enabled")?.kind === ts.SyntaxKind.FalseKeyword) return;
+      const include = fields.get("include");
+      if (include === undefined) { if (spreads) risky = true; return; }
+      const globs: string[] = [];
+      const literals = (child: ts.Node): void => {
+        if (ts.isStringLiteral(child) || ts.isNoSubstitutionTemplateLiteral(child)) globs.push(child.text);
+        else if (!ts.isArrayLiteralExpression(child) && !ts.isParenthesizedExpression(child)) risky = true;
+        if (ts.isArrayLiteralExpression(child)) child.elements.forEach(literals);
+        else if (ts.isParenthesizedExpression(child)) literals(child.expression);
+      };
+      literals(include);
+      if (spreads || globs.length === 0 || !globs.every((glob) => /-d\.[^/]*$/.test(glob))) risky = true;
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return risky;
 }
 
 /** At least one package script runs `node --test` or `tsx --test`, and no package declares or runs another
