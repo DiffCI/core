@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
+import { rootGitIgnoreMatcher } from "../gitignore.js";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 /**
@@ -140,50 +141,6 @@ export interface PythonFileImports { imports?: PythonImport[]; dynamic?: boolean
 
 const EXCLUDED_DIRS = new Set([".venv", "venv", "env", ".env", ".tox", ".nox", "site-packages", "__pycache__", ".eggs", ".mypy_cache", ".pytest_cache", ".ruff_cache"]);
 const PROJECT_FILES = ["pyproject.toml", "setup.py", "setup.cfg", "pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini", "tox.ini", "conftest.py"];
-
-/**
- * A deliberately small, fail-closed reader for root `.gitignore` entries. It is only used for a
- * missing Python module that a repository explicitly says is generated. Unsupported positive patterns
- * are skipped, and an unsupported negative rule makes no path ignorable rather than guessing that a
- * source file is external. This covers setuptools-scm's common recursive `src` version-file form
- * without turning ignored source trees into invisible graph nodes.
- */
-function rootGitIgnoreMatcher(read: (path: string) => string | undefined): (path: string) => boolean {
-  const rules: Array<{ pattern: RegExp; negated: boolean }> = [];
-  let unknownNegation = false;
-  for (const raw of (read(".gitignore") ?? "").split(/\r?\n/)) {
-    let line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-    const negated = line.startsWith("!");
-    if (negated) line = line.slice(1);
-    // Escapes and character classes have Git-specific rules. Refusing them is safer than a
-    // partial translation that could misclassify a real first-party module as generated.
-    if (!line || /[\\[\]]/.test(line)) { if (negated) unknownNegation = true; continue; }
-    const directory = line.endsWith("/");
-    if (directory) line = line.slice(0, -1);
-    const anchored = line.startsWith("/") || line.includes("/");
-    line = line.replace(/^\//, "");
-    let source = "";
-    for (let index = 0; index < line.length; index += 1) {
-      const char = line[index]!;
-      if (char === "*" && line[index + 1] === "*") {
-        if (line[index + 2] === "/") { source += "(?:.*/)?"; index += 2; }
-        else { source += ".*"; index += 1; }
-      } else if (char === "*") source += "[^/]*";
-      else if (char === "?") source += "[^/]";
-      else source += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    }
-    try {
-      rules.push({ pattern: new RegExp(`${anchored ? "^" : "(?:^|.*/)"}${source}${directory ? "(?:/.*)?$" : "$"}`), negated });
-    } catch { if (negated) unknownNegation = true; }
-  }
-  return (path) => {
-    if (unknownNegation) return false;
-    let ignored = false;
-    for (const rule of rules) if (rule.pattern.test(path)) ignored = !rule.negated;
-    return ignored;
-  };
-}
 
 export function isPythonSource(path: string): boolean {
   return path.endsWith(".py") && !path.split("/").some((part) => EXCLUDED_DIRS.has(part) || part.endsWith(".egg-info"));

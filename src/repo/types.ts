@@ -221,6 +221,9 @@ export interface UnresolvedDependency {
   dynamic: boolean;
   /** The specifier is an expression, not a module name, so the target is unknown. */
   computed?: boolean;
+  /** A relative import of a file its workspace package gitignores (generated output, #411). Always
+   * recorded with `computed` and `workspaceRoot`, so it is selected like a package-owned computed load. */
+  generated?: boolean;
   /** Declared workspace package containing a computed importer. Absent for root or unowned importers. */
   workspaceRoot?: string;
   /** An Astro content-collection glob loader whose pattern or base could not be read statically. */
