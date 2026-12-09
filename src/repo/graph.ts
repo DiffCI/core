@@ -15,6 +15,7 @@ import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOpt
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
 import { WorkspaceSources } from "./workspace-sources.js";
+import { gitIgnoreMatcher } from "./gitignore.js";
 import type {
   DependencyEdge,
   ModuleBindings,
@@ -981,22 +982,40 @@ export async function buildDependencyGraph(
     importerRel: string,
     ref: ImportRef,
     reason: string,
+    generatedIn?: string,
   ): void {
     if (ref.mock) return;
     // A nested workspace package can safely confine a computed load only when impact analysis can
     // also prove that every known caller remains in that package. Root and unowned files deliberately
     // carry no scope, so they retain the repository-wide conservative behavior.
-    const workspaceRoot = ref.computed ? workspaceSources.packageContaining(importerRel)?.root : undefined;
+    const workspaceRoot = generatedIn ?? (ref.computed ? workspaceSources.packageContaining(importerRel)?.root : undefined);
     unresolved.push({
       importer: importerRel,
       specifier: ref.specifier,
       reason,
       dynamic: ref.dynamic,
-      ...(ref.computed ? { computed: true } : {}),
+      ...(ref.computed || generatedIn ? { computed: true } : {}),
+      ...(generatedIn ? { generated: true } : {}),
       ...(workspaceRoot ? { workspaceRoot } : {}),
       ...(ref.astroContentGlob ? { astroContentGlob: true } : {}),
       typeOnly: ref.kind === "type-import",
     });
+  }
+
+  // A relative import of a file the importer's own workspace package gitignores is build output that a
+  // clean checkout lacks (sentry-mcp's src/generated grammar, Prisma clients: #411). Its target is not
+  // knowable, but its contents come from the package's generator, so it is modelled as a computed load
+  // owned by that package: the tests that run the importer are selected whenever the package changes
+  // or a change reaches the importer. Root, unowned and cross-package targets stay unresolved.
+  const isGitIgnored = gitIgnoreMatcher((path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
+  function generatedTargetPackage(importerRel: string, specifier: string): string | undefined {
+    const pkg = workspaceSources.packageContaining(importerRel);
+    if (!pkg) return undefined;
+    const target = posix.normalize(posix.join(posix.dirname(importerRel), specifier.split(/[?#]/)[0]!));
+    if (!target.startsWith(`${pkg.root}/`) || workspaceSources.packageContaining(target)?.root !== pkg.root) return undefined;
+    const extensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".json"];
+    const candidates = [target, ...extensions.map((ext) => `${target}${ext}`), ...extensions.map((ext) => `${target}/index${ext}`)];
+    return candidates.some(isGitIgnored) ? pkg.root : undefined;
   }
 
   function recordReference(
@@ -1392,7 +1411,14 @@ export async function buildDependencyGraph(
               continue;
             }
           }
-          recordUnresolved(importerRel, ref, "unresolved internal module");
+          const generatedIn = category === "relative" ? generatedTargetPackage(importerRel, resolvableSpecifier) : undefined;
+          if (generatedIn) {
+            // A static import runs the generated module whenever the importer loads.
+            if (!ref.dynamic) bindingsOf(importerRel).computedAtLoad = true;
+            recordUnresolved(importerRel, ref, `gitignored generated module inside workspace package ${generatedIn}`, generatedIn);
+          } else {
+            recordUnresolved(importerRel, ref, "unresolved internal module");
+          }
           recordReference("unresolved", importerRel, ref);
         } else {
           recordReference("external-package", importerRel, ref);

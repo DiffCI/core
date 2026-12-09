@@ -2159,7 +2159,10 @@ export class ImpactAnalyzer {
         if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
         continue;
       }
-      if (graphResult.profile.diffciConfig?.computedImports === "follow-path-literals") {
+      const generated = refs.every((ref) => ref.generated);
+      const anyGenerated = generated || refs.some((ref) => ref.generated);
+      // follow-path-literals describes computed specifiers; a generated file names no path string.
+      if (!anyGenerated && graphResult.profile.diffciConfig?.computedImports === "follow-path-literals") {
         evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed module specifier; the repository declares (diffci.json computedImports: follow-path-literals) that such loads reach only files named by path strings, which are already dependencies`));
         continue;
       }
@@ -2185,7 +2188,8 @@ export class ImpactAnalyzer {
       const runners = this.computedLoadRunners(importer, loaders);
       for (const test of runners) this.addAffectedTest(importer, test, graph, affectedTests, "COMPUTED_IMPORT", evidence);
       const skipped = loaders.length - runners.length;
-      evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed module specifier; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that only load its package through re-exports are not)` : ""}`));
+      const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot}, generated before tests run)` : "loads a computed module specifier";
+      evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that only load its package through re-exports are not)` : ""}`));
     }
   }
 
