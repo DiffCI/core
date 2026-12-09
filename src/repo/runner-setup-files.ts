@@ -37,6 +37,11 @@ export interface RunnerSetupFiles {
 const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
 const TYPE_ONLY_IMPORT = /(?:^|[;}\n])\s*(?:import|export)\s+type\b[^;'"]*?\bfrom\s*["'](\.{1,2}\/[^"']+)["']/g;
 
+// `import { type A, type B } from "./x"`: every specifier is a type, so a type-stripping runner drops the whole
+// statement just as it does `import type` (2026-12-09 Sanity replay s84, #438). One value specifier, a default
+// import or empty braces (a side-effect import) keeps the statement at runtime.
+const INLINE_TYPE_ONLY_IMPORT = /(?:^|[;}\n])\s*(?:import|export)\s*\{\s*type\s+[^,{}]+?(?:\s*,\s*type\s+[^,{}]+?)*\s*,?\s*\}\s*from\s*["'](\.{1,2}\/[^"']+)["']/g;
+
 /** Relative specifiers in `content`, each with whether any statement importing it survives type stripping. */
 function relativeImports(content: string): Map<string, boolean> {
   const count = (pattern: RegExp) => {
@@ -45,6 +50,7 @@ function relativeImports(content: string): Map<string, boolean> {
     return counts;
   };
   const typeOnly = count(TYPE_ONLY_IMPORT);
+  for (const [specifier, total] of count(INLINE_TYPE_ONLY_IMPORT)) typeOnly.set(specifier, (typeOnly.get(specifier) ?? 0) + total);
   return new Map([...count(RELATIVE_IMPORT)].map(([specifier, total]) => [specifier, total > (typeOnly.get(specifier) ?? 0)]));
 }
 
