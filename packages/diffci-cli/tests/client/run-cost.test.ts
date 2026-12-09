@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 
 import { OUTCOME_SCHEMA, type OutcomeRecord } from "../../src/client/outcome-log.js";
-import { estimateRunCost, formatRunCost } from "../../src/client/run-cost.js";
+import { estimateRunCost, formatRunCost, fullRunCost } from "../../src/client/run-cost.js";
 
 function record(fields: Partial<OutcomeRecord>): OutcomeRecord {
   return {
@@ -101,5 +101,35 @@ describe("estimateRunCost", () => {
     assert.match(line, /verify total 61\.0s \(analysis 1\.0s, checks 55\.0s, tests 5\.0s\)/);
     assert.match(line, /full test command's time is unknown/);
     assert.doesNotMatch(line, /MORE than|saved nothing/);
+  });
+});
+
+// GitBook, 0.3.77 rerun (DiffCI/core#403): all 8 commits selected FULL, and the receipts had no cost block.
+describe("fullRunCost", () => {
+  it("compares analysis and checks against this FULL run's own tests, with an empty outcome log", () => {
+    const cost = fullRunCost([], 10, { analysisMs: 2_000, checksMs: 51_000, testsMs: 28_000 }, 28_000);
+    assert.equal(cost.full_wall_ms, 28_000);
+    assert.equal(cost.full_from_this_run, true);
+    assert.equal(cost.verify_wall_ms, 81_000);
+    assert.equal(cost.verify_exceeds_full, true);
+    assert.equal(cost.exceeds_full, false);
+    assert.equal(formatRunCost(cost, 0), "  cost: selection was FULL and saved nothing; analysis and checks came on top of the full test command (checks still run: they catch what tests don't): "
+      + "verify total 81.0s (analysis 2.0s, checks 51.0s, tests 28.0s) vs 28.0s for the full test command alone, which this FULL run ran (53.0s more)");
+  });
+
+  it("uses the outcome log's median when the FULL run stopped early", () => {
+    const cost = fullRunCost([full], undefined, { checksMs: 4_000, testsMs: 1_000 }, undefined);
+    assert.equal(cost.full_from_this_run, undefined);
+    assert.equal(cost.full_wall_ms, 217_000);
+    assert.equal(cost.verify_exceeds_full, false);
+    assert.doesNotMatch(formatRunCost(cost, 0)!, /saved nothing/);
+  });
+
+  it("reports checks alone when no tests ran and no full run is known", () => {
+    const cost = fullRunCost([], undefined, { analysisMs: 500, checksMs: 60_000, testsMs: 0 }, undefined);
+    assert.equal(cost.verify_wall_ms, 60_500);
+    assert.equal(cost.actual_wall_ms, undefined);
+    assert.equal(cost.verify_exceeds_full, undefined);
+    assert.ok(formatRunCost(cost, 0)!.includes("verify total 60.5s (analysis 0.5s, checks 60.0s); the full test command's time is unknown"));
   });
 });

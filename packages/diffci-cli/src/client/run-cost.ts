@@ -35,6 +35,9 @@ export interface RunCost {
   verify_checks_ms?: number;
   /** True when verify_wall_ms is at least the median full test run: selection saved nothing overall. */
   verify_exceeds_full?: boolean;
+  /** The selection was FULL and this run's tests ran the whole full test command to completion, so
+   * full_wall_ms is this run's own test time rather than a median from the outcome log (#403). */
+  full_from_this_run?: boolean;
 }
 
 /** The parts of one verify's own time. Each may be absent (no analysis timing, checks skipped). */
@@ -110,20 +113,52 @@ export function estimateRunCost(
   };
 }
 
+/**
+ * The cost block for a FULL selection (#403). Its tests are the full test command, so when they ran to
+ * completion this run measures the full command itself: verify's analysis and checks are pure overhead
+ * on top of it. That holds in a fresh checkout or CI sandbox whose outcome log is empty. A FULL run that
+ * stopped early (a failure with --fail-fast, a first pass that failed, a timeout, checks that used the
+ * time) falls back to the outcome log's median full run, if any.
+ */
+export function fullRunCost(
+  records: readonly OutcomeRecord[],
+  suiteSize: number | undefined,
+  verifyTime: VerifyTime,
+  completedFullMs: number | undefined,
+): RunCost {
+  const fullWallMs = completedFullMs ?? median(comparableFullRuns(records, suiteSize).slice(-FULL_RUNS).map((record) => record.tests_ms!));
+  const verifyWallMs = (verifyTime.analysisMs ?? 0) + (verifyTime.checksMs ?? 0) + verifyTime.testsMs;
+  return {
+    selected_file_ms: 0,
+    outside_suite_file_ms: 0,
+    untimed_files: 0,
+    ...(fullWallMs !== undefined ? { full_wall_ms: fullWallMs } : {}),
+    ...(verifyTime.testsMs > 0 ? { actual_wall_ms: verifyTime.testsMs } : {}),
+    exceeds_full: false,
+    verify_wall_ms: verifyWallMs,
+    ...(verifyTime.analysisMs !== undefined ? { verify_analysis_ms: verifyTime.analysisMs } : {}),
+    ...(verifyTime.checksMs !== undefined ? { verify_checks_ms: verifyTime.checksMs } : {}),
+    ...(fullWallMs !== undefined ? { verify_exceeds_full: completedFullMs !== undefined ? verifyWallMs > fullWallMs : verifyWallMs >= fullWallMs } : {}),
+    ...(completedFullMs !== undefined ? { full_from_this_run: true } : {}),
+  };
+}
+
 /** One line for the verify summary, or undefined when there is nothing to compare against. */
 export function formatRunCost(cost: RunCost, outsideCount: number): string | undefined {
   const s = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
   const parts: string[] = [];
   if (cost.full_file_ms !== undefined && cost.untimed_files === 0) parts.push(`test time ${s(cost.selected_file_ms)} vs ${s(cost.full_file_ms)} for the full suite`);
   else if (cost.full_file_ms !== undefined) parts.push(`test time at least ${s(cost.selected_file_ms)} (${cost.untimed_files} file(s) untimed) vs ${s(cost.full_file_ms)} for the full suite`);
-  if (cost.actual_wall_ms !== undefined && cost.full_wall_ms !== undefined) parts.push(`this run ${s(cost.actual_wall_ms)} vs ${s(cost.full_wall_ms)} median full run`);
+  if (cost.actual_wall_ms !== undefined && cost.full_wall_ms !== undefined && !cost.full_from_this_run) parts.push(`this run ${s(cost.actual_wall_ms)} vs ${s(cost.full_wall_ms)} median full run`);
   if (cost.verify_wall_ms !== undefined) {
     const detail = [
       cost.verify_analysis_ms !== undefined ? `analysis ${s(cost.verify_analysis_ms)}` : undefined,
       cost.verify_checks_ms !== undefined ? `checks ${s(cost.verify_checks_ms)}` : undefined,
       cost.actual_wall_ms !== undefined ? `tests ${s(cost.actual_wall_ms)}` : undefined,
     ].filter(Boolean).join(", ");
-    parts.push(cost.full_wall_ms !== undefined
+    parts.push(cost.full_from_this_run && cost.full_wall_ms !== undefined
+      ? `verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""} vs ${s(cost.full_wall_ms)} for the full test command alone, which this FULL run ran (${s(Math.max(0, cost.verify_wall_ms - cost.full_wall_ms))} more)`
+      : cost.full_wall_ms !== undefined
       ? `verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""} vs ${s(cost.full_wall_ms)} for the full test command alone`
       : `verify total ${s(cost.verify_wall_ms)}${detail ? ` (${detail})` : ""}; the full test command's time is unknown (no comparable full run in the outcome log), so whether selection saved time cannot be told. Time the repository's own full test command once to compare`);
   }
@@ -131,6 +166,8 @@ export function formatRunCost(cost: RunCost, outsideCount: number): string | und
   const outside = outsideCount ? `; ${outsideCount} file(s) outside the full test command ran in addition to it (${s(cost.outside_suite_file_ms)})` : "";
   const note = cost.exceeds_full
     ? "this selection cost MORE than the full suite: "
+    : cost.verify_exceeds_full && cost.full_from_this_run
+      ? "selection was FULL and saved nothing; analysis and checks came on top of the full test command (checks still run: they catch what tests don't): "
     : cost.verify_exceeds_full
       ? "selection saved nothing overall, verify took at least as long as the full test command (checks still run: they catch what tests don't): "
       : "";
