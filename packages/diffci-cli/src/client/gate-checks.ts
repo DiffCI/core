@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { narrowGateChecks, type ChangedPath } from "@diffci.com/core/planner/check-narrowing";
 import { discoverGateChecks, workflowGateScripts, type GateCheckKind } from "@diffci.com/core/planner/pipeline-steps";
 import { discoverPythonChecks, narrowPythonChecks, type WorkflowFile } from "@diffci.com/core/planner/python-checks";
+import { CHECK_OUTPUT_COMPARE_BYTES, type CheckOutput } from "./check-output.js";
 import type { CheckBaseline } from "./failure-baseline.js";
 import { isPythonSession, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
-import { measureCommand } from "./verify-savings.js";
+import { measureCommand, tail } from "./verify-savings.js";
 import { discoverCiConfigChecks, validateChangedUses, type ChangedUsesReference } from "./ci-config-checks.js";
 
 /** One leaf of the repository's gate (`npm run check`), as an agent or verify runs it. */
@@ -330,7 +331,7 @@ export function runChecks(
     timeoutMs: number;
     tailBytes: number;
     /** `headWallMs` is how long the failed check took here, which caps its base rerun (#406). */
-    baseline?: (check: PlannedCheck, remainingMs: number, headWallMs: number) => CheckBaseline;
+    baseline?: (check: PlannedCheck, remainingMs: number, headWallMs: number, headOutput: CheckOutput) => CheckBaseline;
     /** Remaining time from verify's one deadline, re-read immediately before each child launch. */
     remainingMs?: () => number;
     /** Lets verify record the exact deadline stage and command without changing check ordering. */
@@ -363,22 +364,27 @@ export function runChecks(
       continue;
     }
     options.onCheckStart?.(check);
-    const measurement = check.ciUses
+    // A failed check's output is compared with its base rerun (#407), so hold more of it than a receipt keeps.
+    const comparable = check.decision === "RUN" && !check.ciUses && options.baseline !== undefined;
+    const tailBytes = comparable ? Math.max(options.tailBytes, CHECK_OUTPUT_COMPARE_BYTES) : options.tailBytes;
+    const measured = check.ciUses
       ? usesMeasurement(options.cwd, check.command, check.ciUses, launchRemaining)
-      : withSessionEnvironment(check.command, (env) => measureCommand(check.command, { ...options, env, timeoutMs: launchRemaining }));
-    if (!measurement) {
+      : withSessionEnvironment(check.command, (env) => measureCommand(check.command, { ...options, tailBytes, env, timeoutMs: launchRemaining }));
+    if (!measured) {
       results.push({ ...check, decision: "SKIP", status: "skipped", reason: "a private Python bytecode cache could not be prepared; CI runs this session" });
       continue;
     }
+    const measurement = tailBytes === options.tailBytes ? measured
+      : { ...measured, stdoutTail: tail(measured.stdoutTail, options.tailBytes), stderrTail: tail(measured.stderrTail, options.tailBytes) };
     const status = measurement.timedOut ? "timed_out" : measurement.exitCode === 0 && measurement.signal === null ? "passed" : "failed";
     const result: CheckResult = { ...check, status, exit_code: measurement.exitCode, wall_ms: measurement.wallMs };
     results.push(result);
     if (status === "passed") continue;
     // Only a check run as written is comparable at the base: a NARROWED one names files the base may not have.
-    if (status === "failed" && check.decision === "RUN" && !check.ciUses && options.baseline) {
+    if (status === "failed" && comparable && options.baseline) {
       const remaining = remainingMs();
       if (remaining > 0) options.onBaselineStart?.(check);
-      result.baseline = options.baseline(check, remaining, measurement.wallMs);
+      result.baseline = options.baseline(check, remaining, measurement.wallMs, { stdoutTail: measured.stdoutTail, stderrTail: measured.stderrTail });
       if (result.baseline.status === "preexisting") {
         preexisting.push(result);
         continue;

@@ -3,6 +3,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, re
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 
+import { CHECK_OUTPUT_COMPARE_BYTES, checkOutputTail, compareCheckOutput, type CheckOutput, type CheckOutputComparison } from "./check-output.js";
 import { measureCommands } from "./command-batches.js";
 import { isPythonSession, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
 
@@ -159,6 +160,10 @@ export interface CheckBaseline {
   base_sha: string;
   reason: string;
   base_execution?: { exit_code: number | null; wall_ms: number; timed_out: boolean };
+  /** How the two runs' output compares, when both failed and the head output was given (#407). */
+  output?: CheckOutputComparison;
+  /** The last lines of the head run's output, for a check recorded as already failing (#407). */
+  head_tail?: string;
 }
 
 export function checkAtBaseline(input: {
@@ -166,6 +171,8 @@ export function checkAtBaseline(input: {
   canRunSession?: (directory: string, command: string) => boolean;
   /** Remaining time from verify's one deadline, re-read after exporting the base tree. */
   remainingMs?: () => number;
+  /** The failed head run's output, held up to CHECK_OUTPUT_COMPARE_BYTES per stream (#407). */
+  headOutput?: CheckOutput;
 }): CheckBaseline {
   const report = (status: CheckBaseline["status"], reason: string, extra: Partial<CheckBaseline> = {}): CheckBaseline => ({ status, base_sha: input.baseSha, reason, ...extra });
   const remaining = () => input.remainingMs?.() ?? input.timeoutMs;
@@ -181,15 +188,25 @@ export function checkAtBaseline(input: {
     }
     const timeoutMs = remaining();
     if (timeoutMs <= 0) return report("unknown", "the time limit ran out before the base run");
-    const execution = withSessionEnvironment(input.command, (env) => measureCommands([input.command], { cwd: directory, timeoutMs, tailBytes: 0, env }));
+    const tailBytes = input.headOutput ? CHECK_OUTPUT_COMPARE_BYTES : 0;
+    const execution = withSessionEnvironment(input.command, (env) => measureCommands([input.command], { cwd: directory, timeoutMs, tailBytes, env }));
     if (!execution) return report("unknown", "a private Python bytecode cache could not be prepared for the base run");
     const baseExecution = { exit_code: execution.exitCode, wall_ms: execution.wallMs, timed_out: execution.timedOut };
     if (execution.timedOut) return report("unknown", "the base run timed out", { base_execution: baseExecution });
     const killed = killedReason(execution);
     if (killed) return report("unknown", killed, { base_execution: baseExecution });
-    return execution.exitCode === 0
-      ? report("introduced", "the same check passes at the base commit", { base_execution: baseExecution })
-      : report("preexisting", "the same check also fails at the base commit", { base_execution: baseExecution });
+    if (execution.exitCode === 0) return report("introduced", "the same check passes at the base commit", { base_execution: baseExecution });
+    if (!input.headOutput) return report("preexisting", "the same check also fails at the base commit", { base_execution: baseExecution });
+    // Same exit status is not the same failure (#407): lint errors the change added print new lines.
+    const output = compareCheckOutput(input.headOutput, input.repoPath, execution, directory);
+    const evidence = { base_execution: baseExecution, output };
+    if (output.compared && output.new_at_head > 0) {
+      return report("unknown", `the same check also fails at the base commit, but ${output.new_at_head} line(s) of its output here do not appear in the base run, so this change may have added to the failure`, evidence);
+    }
+    const how = !output.compared
+      ? "; its output was too long to compare"
+      : output.head_fingerprint === output.base_fingerprint ? ", with the same output" : ", and every line of its output here also appears in the base run";
+    return report("preexisting", `the same check also fails at the base commit${how}`, { ...evidence, head_tail: checkOutputTail(input.headOutput) });
   });
   return run.ok ? run.value : report("unknown", run.reason);
 }

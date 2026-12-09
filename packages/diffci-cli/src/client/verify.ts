@@ -11,6 +11,7 @@ import { appendToCommand, batchCommand, measureCommands, orderCommand, splitComm
 import { collectCompanionFindings, formatCompanionFinding, type CompanionFinding } from "./companion-findings.js";
 import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
 import { baselineCapReason, baselineRerunLimitMs, checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
+import type { CheckOutput } from "./check-output.js";
 import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
 import { canRunPythonSession, globalGateRiskSignals, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
@@ -527,13 +528,13 @@ async function executeWithPolicy(
   const checkBaseline = options.baselineOnFailure && checkBase && checkHead
     // With no time left the base rerun would get a 0ms limit, which means none: report it as unknown instead.
     // The rerun is capped relative to the head run (#406); verify's own deadline still applies on top.
-    ? (check: { command: string }, remainingMs: number, headWallMs: number): CheckBaseline => {
+    ? (check: { command: string }, remainingMs: number, headWallMs: number, headOutput: CheckOutput): CheckBaseline => {
       const limitMs = baselineRerunLimitMs(headWallMs);
       const timeoutMs = Math.min(remainingMs, deadline.remainingMs(), limitMs);
       if (timeoutMs <= 0) return { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" };
       const started = Date.now();
       const baseline = checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
-        timeoutMs, canRunSession: canRunPythonSession, remainingMs: () => Math.min(deadline.remainingMs(), limitMs - (Date.now() - started)) });
+        timeoutMs, canRunSession: canRunPythonSession, headOutput, remainingMs: () => Math.min(deadline.remainingMs(), limitMs - (Date.now() - started)) });
       const capped = limitMs < Math.min(remainingMs, deadline.remainingMs() + (Date.now() - started));
       return baseline.base_execution?.timed_out && capped ? { ...baseline, reason: baselineCapReason(limitMs) } : baseline;
     }
@@ -1125,7 +1126,8 @@ function redactReceipt(report: VerificationReport, result: ObservationReport["re
     ...(report.timeout ? { timeout: { ...report.timeout, ...(report.timeout.command ? { command: scrub(report.timeout.command) } : {}) } } : {}),
     ...(report.failed_gate_check ? { failed_gate_check: { ...report.failed_gate_check, execution: redactMeasurement(report.failed_gate_check.execution, scrub) } } : {}),
     // Gate checks name the changed files in their reasons, and a NARROWED check's command lists them.
-    ...(report.checks ? { checks: report.checks.map((check) => ({ ...check, command: scrub(check.command), reason: scrub(check.reason) })) } : {}),
+    ...(report.checks ? { checks: report.checks.map((check) => ({ ...check, command: scrub(check.command), reason: scrub(check.reason),
+      ...(check.baseline?.head_tail !== undefined ? { baseline: { ...check.baseline, head_tail: scrub(check.baseline.head_tail) } } : {}) })) } : {}),
     ...(report.companion_findings ? { companion_findings: report.companion_findings.map((finding) => ({ ...finding, files: finding.files.map(digest), message: scrub(finding.message), fix: scrub(finding.fix) })) } : {}),
     ...(report.failure_baseline ? {
       failure_baseline: {
