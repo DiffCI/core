@@ -19,6 +19,7 @@ import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConf
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
 import { inspectCiConfigChanges } from "./ci-config-findings.js";
+import { vitestConfigIsSelectionNeutral } from "./vitest-config-change.js";
 
 export const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 export const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -1091,6 +1092,15 @@ export async function analyzeGitDelta(
           (analysis.workflowTestCommands ??= []).push(...change.jobs.map(({ job, command }) => ({ workflow: file.path, job, command })));
         }
       }
+    }
+    // Issue #350: a root Vitest config edit that only swaps built-in reporters or raises `testTimeout`
+    // cannot change which tests are collected. Everything else in the file must be token-identical.
+    for (const file of filesWithBinary) {
+      if (file.changeType !== "modified" || !/^vitest\.config\.[cm]?[jt]s$/.test(file.path)) continue;
+      if (!vitestConfigIsSelectionNeutral(file.path, readFileAtSha(baseSha, file.path, repoPath), readFileAtSha(headSha, file.path, repoPath))) continue;
+      narrowed.add(file);
+      referenceResolvedPaths.push(file.path);
+      (analysis.selectionNeutralPaths ??= []).push(file.path);
     }
     if (narrowed.size > 0) {
       // Do not let the generic path rules undo the content-level narrowing. Other changes in the same

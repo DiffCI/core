@@ -84,6 +84,10 @@ export interface GitDeltaAnalysis {
    * did not set a global flag above. Tests may still read them, so ImpactAnalyzer resolves their
    * readers by reference and falls back to full validation when it cannot (2026-10-21). */
   referenceResolvedPaths?: string[];
+  /** Config files whose edit provably does not change which tests are collected (a Vitest reporter swap
+   * or a raised `testTimeout`, #350). They are also in referenceResolvedPaths; a file that tests read
+   * as data still selects those tests, but having no reader is not a gap. */
+  selectionNeutralPaths?: string[];
   /** Test files a package.json test-list edit added to the test script (2026-10-28). They are part of
    * the suite from this change on, so ImpactAnalyzer selects them. */
   testScriptAddedPaths?: string[];
