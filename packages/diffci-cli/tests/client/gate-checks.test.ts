@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { globalGateRiskSignals, onPath, plannedChecks, runChecks } from "../../src/client/gate-checks.js";
+import { BASELINE_RERUN_FLOOR_MS, baselineCapReason, baselineRerunLimitMs } from "../../src/client/failure-baseline.js";
 import { selectionInstruction, type AgentSelectionPlan } from "../../src/client/agent-selection.js";
 import { discoverCiConfigChecks, validateChangedUses } from "../../src/client/ci-config-checks.js";
 
@@ -194,6 +195,29 @@ test("checks stop at the first failure", () => {
     assert.equal(run.failure?.check.id, "b");
     assert.equal(run.failure?.check.exit_code, 3);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a failed check's base rerun is told how long the head run took (#406)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "diffci-gate-"));
+  try {
+    const seen: number[] = [];
+    const run = runChecks([{ id: "lint", kind: "script" as const, decision: "RUN" as const, command: "exit 1", reason: "test" }], {
+      cwd: dir, timeoutMs: 60_000, tailBytes: 0,
+      baseline: (_check, _remaining, headWallMs) => { seen.push(headWallMs); return { status: "unknown", base_sha: "base", reason: "stub" }; },
+    });
+    assert.equal(run.results[0]?.status, "failed");
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0], run.results[0]?.wall_ms);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("the base rerun limit is twice the head run with a three-minute floor (#406)", () => {
+  assert.equal(baselineRerunLimitMs(0), BASELINE_RERUN_FLOOR_MS);
+  assert.equal(baselineRerunLimitMs(undefined), BASELINE_RERUN_FLOOR_MS);
+  assert.equal(baselineRerunLimitMs(60_000), BASELINE_RERUN_FLOOR_MS);
+  // Sanity's oxlint: 224 s at head, 2,646 s at the base. The base now stops at 448 s.
+  assert.equal(baselineRerunLimitMs(224_000), 448_000);
+  assert.equal(baselineCapReason(448_000), "the base run was stopped after 448 s, twice the head run (at least 3 min)");
 });
 
 test("verify declines a previously planned session when its workflow is gone", (t) => {

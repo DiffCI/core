@@ -10,7 +10,7 @@ import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 import { appendToCommand, batchCommand, measureCommands, orderCommand, splitCommand, subsetCommand } from "./command-batches.js";
 import { collectCompanionFindings, formatCompanionFinding, type CompanionFinding } from "./companion-findings.js";
 import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
-import { checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
+import { baselineCapReason, baselineRerunLimitMs, checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
 import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
 import { canRunPythonSession, globalGateRiskSignals, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
@@ -526,12 +526,16 @@ async function executeWithPolicy(
   }
   const checkBaseline = options.baselineOnFailure && checkBase && checkHead
     // With no time left the base rerun would get a 0ms limit, which means none: report it as unknown instead.
-    ? (check: { command: string }, remainingMs: number): CheckBaseline => {
-      const timeoutMs = Math.min(remainingMs, deadline.remainingMs());
-      return timeoutMs <= 0
-        ? { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" }
-        : checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
-          timeoutMs, canRunSession: canRunPythonSession, remainingMs: () => deadline.remainingMs() });
+    // The rerun is capped relative to the head run (#406); verify's own deadline still applies on top.
+    ? (check: { command: string }, remainingMs: number, headWallMs: number): CheckBaseline => {
+      const limitMs = baselineRerunLimitMs(headWallMs);
+      const timeoutMs = Math.min(remainingMs, deadline.remainingMs(), limitMs);
+      if (timeoutMs <= 0) return { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" };
+      const started = Date.now();
+      const baseline = checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
+        timeoutMs, canRunSession: canRunPythonSession, remainingMs: () => Math.min(deadline.remainingMs(), limitMs - (Date.now() - started)) });
+      const capped = limitMs < Math.min(remainingMs, deadline.remainingMs() + (Date.now() - started));
+      return baseline.base_execution?.timed_out && capped ? { ...baseline, reason: baselineCapReason(limitMs) } : baseline;
     }
     : undefined;
   deadline.mark(options.skipChecks ? "tests" : "gate-check", options.skipChecks ? runCommands.join(" && ") : undefined);
@@ -646,11 +650,14 @@ async function executeWithPolicy(
   if (verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha) {
     const baselineCommands = stoppedInFirstPass ? firstPass.parts : commands;
     deadline.mark("test-baseline", baselineCommands.join(" && "));
-    const timeoutMs = deadline.remainingMs();
+    const limitMs = baselineRerunLimitMs(execution.wallMs);
+    const timeoutMs = Math.min(deadline.remainingMs(), limitMs);
+    const started = Date.now();
     failureBaseline = timeoutMs <= 0
       ? { status: "unknown", base_sha: baselineSha, reason: "the time limit ran out before the base run", failing_at_head: (execution.failingTests ?? []).length, preexisting: [], introduced: [] }
       // The base reruns only the parts that ran here: a first-pass failure is compared without the full suite.
-      : compareWithBaseline({ repoPath: options.repoPath, baseSha: baselineSha, headSha: scope === "commit-range" ? before.baseSha : before.commitSha, commands: baselineCommands, headFailures: execution.failingTests ?? [], timeoutMs, remainingMs: () => deadline.remainingMs() });
+      : compareWithBaseline({ repoPath: options.repoPath, baseSha: baselineSha, headSha: scope === "commit-range" ? before.baseSha : before.commitSha, commands: baselineCommands, headFailures: execution.failingTests ?? [], timeoutMs, remainingMs: () => Math.min(deadline.remainingMs(), limitMs - (Date.now() - started)) });
+    if (failureBaseline.base_execution?.timed_out && limitMs < deadline.remainingMs() + (Date.now() - started)) failureBaseline = { ...failureBaseline, reason: baselineCapReason(limitMs) };
   }
   const timeout = deadline.expired() || execution.timedOut || timedOutCheck || testsOutOfTime ? deadline.timeout() : undefined;
   const timedOutReason = timeout ? timeoutReason(deadline) : undefined;
