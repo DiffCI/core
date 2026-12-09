@@ -240,6 +240,10 @@ describe("verify --policy enforce", () => {
       assert.equal(report.enforcement.fired_fallback, "kill-switch");
       assert.equal(report.enforcement.applied, false);
       assert.match(report.reason, /enforce fallback \(kill-switch\)/);
+      // A FULL receipt still says what verify itself cost (DiffCI/core#403): its tests were the full command.
+      assert.equal(report.cost?.full_from_this_run, true, JSON.stringify(report.cost));
+      assert.equal(report.cost.full_wall_ms, report.execution.wallMs);
+      assert.ok(report.cost.verify_wall_ms >= report.cost.full_wall_ms);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
