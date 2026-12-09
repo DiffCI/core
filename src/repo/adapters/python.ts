@@ -76,13 +76,17 @@ for path in json.load(sys.stdin):
         for statement in attempt.body:
             imports.extend(imports_in(statement))
         return imports
+    def is_type_checking(test):
+        return exception_name(test) == "TYPE_CHECKING"
     def import_options(node):
-        fallback_imports, expected_missing = [], False
+        fallback_imports, expected_missing, type_checking = [], False, False
         current = node
         while id(current) in parents:
             parent = parents[id(current)]
             if isinstance(parent, ast.ExceptHandler) and catches_import_error(parent.type):
                 fallback_imports = fallback_when(parent)
+            if isinstance(parent, ast.If) and is_type_checking(parent.test) and any(statement is current for statement in parent.body):
+                type_checking = True
             if isinstance(parent, (ast.With, ast.AsyncWith)) and any(pytest_raises_import_error(item.context_expr) for item in parent.items):
                 expected_missing = True
             current = parent
@@ -91,6 +95,8 @@ for path in json.load(sys.stdin):
             options["fallbackWhen"] = fallback_imports
         if expected_missing:
             options["expectedMissing"] = True
+        if type_checking:
+            options["typeChecking"] = True
         return options
     def add_import(module, level, names, node):
         options = import_options(node)
@@ -133,6 +139,8 @@ export interface PythonImportOptions {
   fallbackWhen?: PythonImportTarget[];
   /** The import is inside `with pytest.raises(ImportError|ModuleNotFoundError)`. */
   expectedMissing?: boolean;
+  /** The import is in the body of `if TYPE_CHECKING:` (or `typing.TYPE_CHECKING`), which never runs. */
+  typeChecking?: boolean;
 }
 
 export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
@@ -492,7 +500,10 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     const basedir = basedirOf(dir);
     const fileRoots = basedir === undefined || roots.includes(basedir) ? roots : [...roots, basedir];
     const add = (targets: string[] | undefined) => { for (const to of targets ?? []) edge(file, to); };
-    const importResolves = (module: string, level: number, names: string[]): boolean => {
+    // `namesMustBeModules: false` accepts `from module import Name` once the module itself resolves. It
+    // proves less than the default, so it only ever silences a missing fallback edge, never a found one.
+    const importResolves = (module: string, level: number, names: string[], namesMustBeModules = true): boolean => {
+      if (!namesMustBeModules) return importResolves(module, level, [], true);
       if (level > 0) {
         let base = dir;
         for (let up = 1; up < level; up += 1) base = posix.dirname(base) === "." ? "" : posix.dirname(base);
@@ -518,7 +529,13 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       // A test that explicitly expects an import error has no source dependency, and a conventional
       // fallback handler is unreachable when every protected import is known to resolve.
       if (options?.expectedMissing || fallbackIsUnreachable) continue;
-      const recordMissing = (reason: string) => { unresolved.push({ importer: file, reason }); };
+      // An ImportError fallback whose protected modules all exist is kept for other versions of a
+      // dependency (Prefect's integrations import a module older Prefect releases had, #416). Its resolvable
+      // targets keep their edges in case a protected name is absent, but a missing one is not a hole: a
+      // file that does not exist cannot be changed. An unresolved import under TYPE_CHECKING never runs.
+      const optionalFallback = Boolean(options?.fallbackWhen?.length)
+        && options!.fallbackWhen!.every(([tryModule, tryLevel, tryNames]) => importResolves(tryModule, tryLevel, tryNames, false));
+      const recordMissing = (reason: string) => { if (!optionalFallback && !options?.typeChecking) unresolved.push({ importer: file, reason }); };
       if (level > 0) {
         let base = dir;
         for (let up = 1; up < level; up += 1) base = posix.dirname(base) === "." ? "" : posix.dirname(base);

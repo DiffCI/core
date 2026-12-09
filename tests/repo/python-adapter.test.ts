@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { isPytestFile, PYTHON_INTERPRETER_CANDIDATES, pythonAdapter, pythonInterpreter, readPytestSettings, resolvePythonGraph, type PythonFileImports } from "../../src/repo/adapters/python.js";
+import { isPytestFile, PYTHON_INTERPRETER_CANDIDATES, pythonAdapter, pythonInterpreter, readPytestSettings, resolvePythonGraph, type PythonFileImports, type PythonImportTarget } from "../../src/repo/adapters/python.js";
 import { computeAnalysis } from "../../src/git/git-diff.js";
 import type { ChangedFile, GitDelta } from "../../src/git/types.js";
 import { buildDependencyGraph, classifyRepositoryProject } from "../../src/repo/graph.js";
@@ -79,6 +79,34 @@ describe("Python import resolution (2026-11-06)", () => {
       { importer: "src/prefect/missing.py", reason: "Unresolved first-party Python import in src/prefect/missing.py: prefect.not_there" },
       { importer: "src/prefect/missing.py", reason: "Unresolved first-party Python import in src/prefect/missing.py: prefect.also_missing" },
     ]);
+  });
+
+  it("treats a missing fallback as optional once the protected modules exist, even for a class import (#416)", () => {
+    const files = ["src/prefect/__init__.py", "src/prefect/bundles/__init__.py", "src/prefect/bundles/_zip_extractor.py", "src/prefect/bundles/execute.py", "src/prefect/legacy.py", "src/prefect/aws.py", "src/prefect/stale.py"];
+    const parsed: Record<string, PythonFileImports> = Object.fromEntries(files.map((file) => [file, { imports: [] }]));
+    const protectedImports: PythonImportTarget[] = [["prefect.bundles._zip_extractor", 0, ["ZipExtractor"]], ["prefect.bundles.execute", 0, ["execute_bundle"]]];
+    parsed["src/prefect/aws.py"] = { imports: [
+      ...protectedImports.map(([module, level, names]) => [module, level, names] as NonNullable<PythonFileImports["imports"]>[number]),
+      ["prefect._experimental.bundles._zip_extractor", 0, ["ZipExtractor"], { fallbackWhen: protectedImports }],
+      // A fallback that does resolve keeps its edge: a protected name may still be absent.
+      ["prefect.legacy", 0, ["ZipExtractor"], { fallbackWhen: protectedImports }],
+    ] };
+    // The protected module itself is missing, so the fallback can run and stays a hole.
+    parsed["src/prefect/stale.py"] = { imports: [["prefect._experimental.gone", 0, ["X"], { fallbackWhen: [["prefect.not_there", 0, ["X"]]] }]] };
+    const graph = resolvePythonGraph(files, parsed, defaults, new Set());
+    assert.deepEqual(graph.unresolved, [{ importer: "src/prefect/stale.py", reason: "Unresolved first-party Python import in src/prefect/stale.py: prefect._experimental.gone" }]);
+    assert.ok(graph.edges.some((edge) => edge.from === "src/prefect/aws.py" && edge.to === "src/prefect/legacy.py"), JSON.stringify(graph.edges));
+  });
+
+  it("ignores an unresolved import under TYPE_CHECKING but keeps a resolved one (#416)", () => {
+    const files = ["src/prefect_redis/__init__.py", "src/prefect_redis/tasks.py", "src/prefect_redis/client.py"];
+    const graph = resolvePythonGraph(files, {
+      "src/prefect_redis/__init__.py": { imports: [] },
+      "src/prefect_redis/client.py": { imports: [] },
+      "src/prefect_redis/tasks.py": { imports: [[".database", 1, ["RedisDatabase"], { typeChecking: true }], [".client", 1, ["Client"], { typeChecking: true }]] },
+    }, defaults, new Set());
+    assert.deepEqual(graph.unresolved, []);
+    assert.ok(graph.edges.some((edge) => edge.from === "src/prefect_redis/tasks.py" && edge.to === "src/prefect_redis/client.py"), JSON.stringify(graph.edges));
   });
 });
 
@@ -282,6 +310,45 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     }
   });
 
+  it("parses Prefect's class-import fallback and TYPE_CHECKING imports without a blocker (#416)", async () => {
+    const root = fixture({
+      "pyproject.toml": ["[project]", "name = \"prefect-416\"", "[tool.pytest.ini_options]", "testpaths = [\"tests\"]", ""].join("\n"),
+      "src/prefect/__init__.py": "",
+      "src/prefect/bundles/__init__.py": "",
+      "src/prefect/bundles/_zip_extractor.py": ["class ZipExtractor:", "    pass", ""].join("\n"),
+      "src/prefect/bundles/execute.py": ["def execute_bundle():", "    return 1", ""].join("\n"),
+      "src/integrations/prefect-aws/prefect_aws/bundles/execute.py": [
+        "try:",
+        "    from prefect.bundles._zip_extractor import ZipExtractor",
+        "    from prefect.bundles.execute import execute_bundle",
+        "except ImportError:",
+        "    from prefect._experimental.bundles._zip_extractor import ZipExtractor",
+        "",
+      ].join("\n"),
+      "src/integrations/prefect-redis/prefect_redis/__init__.py": "",
+      "src/integrations/prefect-redis/prefect_redis/tasks.py": [
+        "from typing import TYPE_CHECKING",
+        "import typing",
+        "if TYPE_CHECKING:",
+        "    from .database import RedisDatabase",
+        "if typing.TYPE_CHECKING:",
+        "    from .other import Other",
+        "else:",
+        "    from .runtime_missing import Missing",
+        "",
+      ].join("\n"),
+      "tests/test_zip.py": ["from prefect.bundles._zip_extractor import ZipExtractor", "", "def test_zip():", "    assert ZipExtractor", ""].join("\n"),
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
+      // Only the else branch of TYPE_CHECKING runs, so its missing import is still a hole.
+      assert.deepEqual((graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason), ["Unresolved relative import in src/integrations/prefect-redis/prefect_redis/tasks.py: .runtime_missing"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps mixed handlers and unproved from-import fallbacks conservative (#391)", async () => {
     const root = fixture({
       "pyproject.toml": "[project]\nname = \"prefect-fallback-safety\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
@@ -296,12 +363,11 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     try {
       const graph = await buildDependencyGraph({ repoPath: root });
       const mixedHandler = "Unresolved first-party Python import in src/integrations/prefect-mixed/prefect_mixed/execute.py: prefect._experimental.bundles";
-      const unprovedLeaf = "Unresolved first-party Python import in src/integrations/prefect-leaf/prefect_leaf/execute.py: prefect._legacy";
+      // Since #416 a missing fallback is optional once its protected module exists, whatever names it imports.
       assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
       const scoped = new Map((graph.scopedAdapterBlockers ?? []).map(({ reason, directories }) => [reason, directories]));
-      assert.equal(scoped.size, 2, JSON.stringify(graph.scopedAdapterBlockers));
+      assert.equal(scoped.size, 1, JSON.stringify(graph.scopedAdapterBlockers));
       assert.deepEqual(scoped.get(mixedHandler), ["src/integrations/prefect-mixed/prefect_mixed"]);
-      assert.deepEqual(scoped.get(unprovedLeaf), ["src/integrations/prefect-leaf/prefect_leaf"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
