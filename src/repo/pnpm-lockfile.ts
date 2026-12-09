@@ -27,8 +27,9 @@
  * lockfile signal: another lockfile format, an unparseable or oversized file, an importer added or
  * removed, a `link:` request that changed or points outside the importers, `file:` or `workspace:`
  * references, an importer field other than the dependency sections (`dependenciesMeta`,
- * `publishDirectory`), a change to any top-level field such as `settings`, `overrides`,
- * `patchedDependencies` or `catalogs`, a missing or local snapshot edge, or a changed package no
+ * `publishDirectory`), a change to any top-level field such as `settings`,
+ * `patchedDependencies` or `catalogs`, a change to `overrides` that the root manifest's
+ * `pnpm.overrides` edit does not account for (PnpmOverridesEdit), a missing or local snapshot edge, or a changed package no
  * registry request reaches. The single-project entry point still rejects any importer other than ".".
  */
 import { posix } from "node:path";
@@ -47,14 +48,27 @@ interface Lockfile {
   importers: Record<string, Importer>;
   packages: Record<string, unknown>;
   snapshots: Record<string, YamlRecord>;
+  /** The top-level `overrides` section, canonicalized; see overridesDigest. */
+  overrides: string;
   rest: string;
+}
+
+/** The `pnpm.overrides` a root package.json declared on each side of a change. */
+export interface PnpmOverridesEdit {
+  before: Record<string, string>;
+  after: Record<string, string>;
+}
+
+/** An overrides map in one canonical spelling, to compare a manifest's with a lockfile's. */
+export function overridesDigest(overrides: Readonly<Record<string, string>>): string {
+  return JSON.stringify(Object.entries(overrides).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
 // Bounded independently of the repository's Git output limit, like yarn-lockfile.ts.
 const MAX_CONTENT_LENGTH = 8 * 1024 * 1024;
 const IMPORTER_DEPENDENCY_FIELDS = ["dependencies", "devDependencies", "optionalDependencies"];
 const SNAPSHOT_EDGE_FIELDS = ["dependencies", "optionalDependencies"];
-const MODELLED_FIELDS = new Set(["lockfileVersion", "importers", "packages", "snapshots"]);
+const MODELLED_FIELDS = new Set(["lockfileVersion", "importers", "packages", "snapshots", "overrides"]);
 
 const isRecord = (value: unknown): value is YamlRecord => !!value && typeof value === "object" && !Array.isArray(value);
 
@@ -122,8 +136,10 @@ function parseLockfile(content: string | undefined, workspace: boolean): Lockfil
   const packages = raw.packages ?? {};
   const snapshots = raw.snapshots ?? {};
   if (!isRecord(packages) || !isRecord(snapshots) || !Object.values(snapshots).every(isRecord)) return undefined;
+  const rawOverrides = raw.overrides ?? {};
+  if (!isRecord(rawOverrides) || !Object.values(rawOverrides).every((value) => typeof value === "string")) return undefined;
   const rest = JSON.stringify(Object.entries(raw).filter(([field]) => !MODELLED_FIELDS.has(field)).sort(([a], [b]) => a.localeCompare(b)));
-  return { importers, packages, snapshots: snapshots as Record<string, YamlRecord>, rest };
+  return { importers, packages, snapshots: snapshots as Record<string, YamlRecord>, overrides: overridesDigest(rawOverrides as Record<string, string>), rest };
 }
 
 /** The snapshot keys reachable from `root`, or undefined when an edge is local or dangling. */
@@ -154,8 +170,12 @@ function closure(lock: Lockfile, root: string): Set<string> | undefined {
  * The registry requests, per importer, whose request or installed tree differs between two parsed
  * lockfiles, unioned by name, or undefined when the change cannot be attributed.
  */
-function attribute(before: Lockfile, after: Lockfile, directByImporter: Readonly<Record<string, readonly string[]>>): string[] | undefined {
+function attribute(before: Lockfile, after: Lockfile, directByImporter: Readonly<Record<string, readonly string[]>>, edit?: PnpmOverridesEdit): string[] | undefined {
   if (before.rest !== after.rest) return undefined;
+  // The lockfile's `overrides` section mirrors the root manifest's `pnpm.overrides`. A change to it is
+  // accepted only when the manifest edit names exactly what each lockfile records, so the resolved
+  // versions it moved are the ones attributed below; otherwise it stays global.
+  if (edit ? before.overrides !== overridesDigest(edit.before) || after.overrides !== overridesDigest(edit.after) : before.overrides !== after.overrides) return undefined;
   const dirs = Object.keys(after.importers).sort();
   if (JSON.stringify(Object.keys(before.importers).sort()) !== JSON.stringify(dirs)) return undefined;
   const links = (importer: Importer) => JSON.stringify(Object.entries(importer.links).sort(([a], [b]) => a.localeCompare(b)));
@@ -203,10 +223,10 @@ function attribute(before: Lockfile, after: Lockfile, directByImporter: Readonly
  * installed tree differs between two pnpm-lock.yaml contents, or undefined when the change cannot
  * be attributed.
  */
-export function pnpmLockAffectedDependencies(oldContent: string | undefined, newContent: string | undefined, directDependencies: readonly string[]): string[] | undefined {
+export function pnpmLockAffectedDependencies(oldContent: string | undefined, newContent: string | undefined, directDependencies: readonly string[], overrides?: PnpmOverridesEdit): string[] | undefined {
   const before = parseLockfile(oldContent, false);
   const after = parseLockfile(newContent, false);
-  return before && after ? attribute(before, after, { ".": directDependencies }) : undefined;
+  return before && after ? attribute(before, after, { ".": directDependencies }, overrides) : undefined;
 }
 
 /** The importer directories of a pnpm-lock.yaml, "." included, or undefined when it is not modelled. */
@@ -226,11 +246,11 @@ export interface PnpmWorkspaceLockImpact {
  * Workspace attribution: `directByImporter` maps each importer directory to the names its
  * package.json declares (old and new). Undefined when the change cannot be attributed.
  */
-export function pnpmWorkspaceLockImpact(oldContent: string | undefined, newContent: string | undefined, directByImporter: Readonly<Record<string, readonly string[]>>): PnpmWorkspaceLockImpact | undefined {
+export function pnpmWorkspaceLockImpact(oldContent: string | undefined, newContent: string | undefined, directByImporter: Readonly<Record<string, readonly string[]>>, overrides?: PnpmOverridesEdit): PnpmWorkspaceLockImpact | undefined {
   const before = parseLockfile(oldContent, true);
   const after = parseLockfile(newContent, true);
   if (!before || !after) return undefined;
-  const dependencies = attribute(before, after, directByImporter);
+  const dependencies = attribute(before, after, directByImporter, overrides);
   if (!dependencies) return undefined;
   const declared: Record<string, string[]> = {};
   for (const dir of Object.keys(after.importers).sort()) {

@@ -305,6 +305,22 @@ describe("pnpm workspace dependency bumps end to end", () => {
     });
   });
 
+  it("attributes a root pnpm.overrides pin through the workspace lockfile (#350)", async () => {
+    const overrides = { shared: ">=1.0.1" };
+    const pinned = stringify({ ...(parse(workspaceLock({ shared: "1.0.1" })) as Record<string, unknown>), overrides });
+    const rootManifest = (withOverrides: boolean) => json({ name: "fixture", private: true, type: "module", scripts: { test: "node --test" }, devDependencies: { tool: "^1.0.0" }, ...(withOverrides ? { pnpm: { overrides } } : {}) });
+    await inRepo({}, async (dir) => {
+      const pin = await analyze(dir, { "package.json": rootManifest(true), "pnpm-lock.yaml": pinned });
+      assert.deepEqual(pin.delta.analysis.changedDependencies, ["a"]);
+      assert.deepEqual(pin.impact.fallbackReasons, []);
+      assert.deepEqual(pin.impact.affectedTests.map((t) => t.path), ["packages/web/src/uses-a.test.js"]);
+    });
+    await inRepo({}, async (dir) => {
+      const unrecorded = await analyze(dir, { "package.json": rootManifest(true), "pnpm-lock.yaml": workspaceLock({ shared: "1.0.1" }) });
+      assert.ok(unrecorded.impact.fallbackReasons.length > 0);
+    });
+  });
+
   it("keeps the full suite for script edits, workspace scripts, undeclared imports and workspace configuration", async () => {
     await inRepo({}, async (dir) => {
       const scripted = await analyze(dir, { ...bumpB, "packages/lib/package.json": libManifest("^1.1.0", { scripts: { build: "tsc" } }) });
@@ -325,6 +341,76 @@ describe("pnpm workspace dependency bumps end to end", () => {
     await inRepo({ "packages/web/src/uses-b.test.js": `import b from "b";\nimport test from "node:test";\ntest("b", () => b);\n` }, async (dir) => {
       const hoisted = await analyze(dir, bumpB);
       assert.deepEqual(hoisted.impact.fallbackReasons, ["pnpm lockfile changed and repository imports undeclared dependencies (b); full validation required"]);
+    });
+  });
+});
+
+describe("pnpm.overrides edits (#350)", () => {
+  const direct = ["a", "b", "c"];
+  const edit = (before: Record<string, string>, after: Record<string, string>) => ({ before, after });
+
+  it("accepts a lockfile overrides change that the manifest edit accounts for", () => {
+    const after = lock({ shared: "1.0.1" }, { overrides: { shared: ">=1.0.1" } });
+    assert.deepEqual(pnpmLockAffectedDependencies(lock(), after, direct, edit({}, { shared: ">=1.0.1" })), ["a"]);
+    const before = lock({ shared: "1.0.1" }, { overrides: { shared: ">=1.0.1" } });
+    assert.deepEqual(pnpmLockAffectedDependencies(before, lock({ shared: "1.0.2" }, { overrides: { shared: ">=1.0.2" } }), direct, edit({ shared: ">=1.0.1" }, { shared: ">=1.0.2" })), ["a"]);
+  });
+
+  it("returns undefined when the manifest and the lockfile disagree about the overrides", () => {
+    const after = lock({ shared: "1.0.1" }, { overrides: { shared: ">=1.0.1" } });
+    assert.equal(pnpmLockAffectedDependencies(lock(), after, direct, edit({}, { shared: ">=1.0.5" })), undefined, "wrong value");
+    assert.equal(pnpmLockAffectedDependencies(lock(), after, direct, edit({}, {})), undefined, "manifest declares none");
+    assert.equal(pnpmLockAffectedDependencies(lock(), after, direct), undefined, "no manifest edit at all");
+    assert.equal(pnpmLockAffectedDependencies(lock(), lock({ shared: "1.0.1" }), direct, edit({}, { shared: ">=1.0.1" })), undefined, "lockfile records none");
+  });
+
+  describe("end to end", () => {
+    function write(dir: string, files: Record<string, string>) {
+      for (const [path, content] of Object.entries(files)) { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), content); }
+    }
+    const manifest = (fields: Record<string, unknown> = {}) => JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test" },
+      dependencies: { a: "^1.0.0", b: "^1.0.0", c: "^1.0.0" }, ...fields }, null, 2);
+    const files = {
+      "package.json": manifest(),
+      "pnpm-lock.yaml": lock(),
+      "src/uses-a.test.js": `import a from "a";\nimport test from "node:test";\ntest("a", () => a);\n`,
+      "src/uses-b.test.js": `import b from "b";\nimport test from "node:test";\ntest("b", () => b);\n`,
+    };
+    async function analyze(change: Record<string, string>) {
+      const dir = join(tmpdir(), `diffci-pnpm-overrides-${randomUUID()}`);
+      mkdirSync(dir, { recursive: true });
+      try {
+        execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+        write(dir, files);
+        execSync("git add -A && git commit --quiet -m base", { cwd: dir });
+        const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+        write(dir, change);
+        execSync("git add -A && git commit --quiet -m head", { cwd: dir });
+        const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+        const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
+        assert.ok(delta.success);
+        const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
+        return { delta: delta.delta, impact: new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(dir) }) };
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+    const overridden = { shared: ">=1.0.1" };
+
+    it("attributes a security pin to the dependencies whose installed tree it moved", async () => {
+      const result = await analyze({ "package.json": manifest({ pnpm: { overrides: overridden } }), "pnpm-lock.yaml": lock({ shared: "1.0.1" }, { overrides: overridden }) });
+      assert.deepEqual(result.delta.analysis.changedDependencies, ["a"]);
+      assert.deepEqual(result.impact.fallbackReasons, []);
+      assert.deepEqual(result.impact.affectedTests.map((t) => t.path), ["src/uses-a.test.js"]);
+    });
+
+    it("keeps the full suite when the lockfile does not record the edit, or the edit is not only overrides", async () => {
+      const unrecorded = await analyze({ "package.json": manifest({ pnpm: { overrides: overridden } }), "pnpm-lock.yaml": lock({ shared: "1.0.1" }) });
+      assert.ok(unrecorded.impact.fallbackReasons.length > 0, "lockfile without overrides");
+      const lockUntouched = await analyze({ "package.json": manifest({ pnpm: { overrides: overridden } }) });
+      assert.ok(lockUntouched.impact.fallbackReasons.some((reason) => reason.startsWith("Dependency manifest changed")), "lockfile unchanged");
+      const withScript = await analyze({ "package.json": manifest({ pnpm: { overrides: overridden }, scripts: { test: "node --test --watch" } }), "pnpm-lock.yaml": lock({ shared: "1.0.1" }, { overrides: overridden }) });
+      assert.ok(withScript.impact.fallbackReasons.length > 0, "test script edited too");
+      const withPatch = await analyze({ "package.json": manifest({ pnpm: { overrides: overridden, patchedDependencies: { shared: "patches/shared.patch" } } }), "pnpm-lock.yaml": lock({ shared: "1.0.1" }, { overrides: overridden }) });
+      assert.ok(withPatch.impact.fallbackReasons.length > 0, "other pnpm field changed");
     });
   });
 });

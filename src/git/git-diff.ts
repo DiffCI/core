@@ -13,7 +13,7 @@ import {
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
-import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../repo/pnpm-lockfile.js";
+import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
@@ -468,6 +468,59 @@ export function packageJsonChange(oldContent: string | undefined, newContent: st
     : result("data", [...added].sort());
 }
 
+export interface PackageJsonChangeWithOverrides extends PackageJsonChange {
+  /** The root manifest's `pnpm.overrides` on each side, when the edit changed them. Only a pnpm
+   * lockfile that records exactly these overrides can account for the edit. */
+  pnpmOverrides?: PnpmOverridesEdit;
+}
+
+function pnpmOverridesOf(json: Record<string, unknown>): Record<string, string> | undefined {
+  const pnpm = json.pnpm;
+  if (pnpm === undefined) return {};
+  if (!pnpm || typeof pnpm !== "object" || Array.isArray(pnpm)) return undefined;
+  const overrides = (pnpm as Record<string, unknown>).overrides;
+  if (overrides === undefined) return {};
+  if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) return undefined;
+  return Object.values(overrides).every((value) => typeof value === "string") ? { ...overrides as Record<string, string> } : undefined;
+}
+
+/** `content` without `pnpm.overrides`, so the rest of the manifest can be classified on its own. */
+function withoutPnpmOverrides(json: Record<string, unknown>): string {
+  const { pnpm, ...rest } = json;
+  if (pnpm && typeof pnpm === "object" && !Array.isArray(pnpm)) {
+    const { overrides: _overrides, ...others } = pnpm as Record<string, unknown>;
+    if (Object.keys(others).length > 0) return JSON.stringify({ ...rest, pnpm: others });
+  }
+  return JSON.stringify(rest);
+}
+
+/**
+ * packageJsonChange, except that an edit whose only behavioral part is the root's `pnpm.overrides` is
+ * a dependency edit (#350): a security pin such as `"esbuild": ">=0.28.1"` changes what pnpm installs,
+ * which the lockfile shows, so it is attributed like a bumped dependency. It is never narrowed here:
+ * the caller needs a pnpm lockfile whose `overrides` section matches `pnpmOverrides`.
+ */
+export function packageJsonChangeWithPnpmOverrides(oldContent: string | undefined, newContent: string | undefined): PackageJsonChangeWithOverrides {
+  const change = packageJsonChange(oldContent, newContent);
+  if (change.kind !== "behavioral" || oldContent === undefined || newContent === undefined) return change;
+  let oldJson: Record<string, unknown>;
+  let newJson: Record<string, unknown>;
+  try {
+    oldJson = JSON.parse(oldContent) as Record<string, unknown>;
+    newJson = JSON.parse(newContent) as Record<string, unknown>;
+  } catch { return change; }
+  if (!oldJson || !newJson || Array.isArray(oldJson) || Array.isArray(newJson) || typeof oldJson !== "object" || typeof newJson !== "object") return change;
+  const before = pnpmOverridesOf(oldJson);
+  const after = pnpmOverridesOf(newJson);
+  if (!before || !after || JSON.stringify(Object.entries(before).sort()) === JSON.stringify(Object.entries(after).sort())) return change;
+  const rest = packageJsonChange(withoutPnpmOverrides(oldJson), withoutPnpmOverrides(newJson));
+  if (rest.kind === "behavioral") return change;
+  // The lockfile accounts for the whole edit, like a request-only bump, so no reader is needed unless the
+  // manifest also changed data fields (a test may assert on those).
+  const accounted = rest.kind === "metadata" || (rest.kind === "dependencies" && rest.specifiersOnly);
+  return { ...rest, kind: "dependencies", specifiersOnly: accounted, pnpmOverrides: { before, after } };
+}
+
 /**
  * The files a package.json edit remaps through `exports`, when that is its only behavioral change
  * (2026-11-06: LobeHub's model-bank moved `./qwen` from `./src/aiModels/qwen.ts` to
@@ -791,7 +844,7 @@ export async function analyzeGitDelta(
     const changedPackageJson = filesWithBinary.find((f) => f.path === "package.json" && f.changeType === "modified");
     const oldPackageJson = readFileAtSha(baseSha, "package.json", repoPath);
     const newPackageJson = readFileAtSha(headSha, "package.json", repoPath);
-    const packageChange = changedPackageJson ? packageJsonChange(oldPackageJson, newPackageJson) : undefined;
+    const packageChange = changedPackageJson ? packageJsonChangeWithPnpmOverrides(oldPackageJson, newPackageJson) : undefined;
     if (analysis.dependencyManifestChanged && changedPackageJson && packageChange) {
       analysis.dependencyManifestChanged = packageChange.kind === "behavioral" || packageChange.kind === "dependencies";
       if (packageChange.kind === "metadata" || packageChange.kind === "data") narrowed.add(changedPackageJson);
@@ -907,7 +960,7 @@ export async function analyzeGitDelta(
       const unsupportedLayout = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb"]
         .some((path) => [baseSha, headSha].some((sha) => readFileAtSha(sha, path, repoPath) !== undefined));
       const affected = modelled && !unsupportedLayout
-        ? pnpmLockAffectedDependencies(readFileAtSha(baseSha, "pnpm-lock.yaml", repoPath), readFileAtSha(headSha, "pnpm-lock.yaml", repoPath), [...direct])
+        ? pnpmLockAffectedDependencies(readFileAtSha(baseSha, "pnpm-lock.yaml", repoPath), readFileAtSha(headSha, "pnpm-lock.yaml", repoPath), [...direct], packageChange?.pnpmOverrides)
         : undefined;
       if (affected && (packageChange?.changedDependencies ?? []).every((name) => affected.includes(name))) {
         analysis.dependencyManifestChanged = false;
@@ -972,7 +1025,7 @@ export async function analyzeGitDelta(
           for (const name of change.changedDependencies) changedNames.add(name);
           nested.push({ file, kind: change.kind, specifiersOnly: change.kind === "dependencies" && change.specifiersOnly === true });
         }
-        const impact = modelled ? pnpmWorkspaceLockImpact(oldLock, newLock, direct) : undefined;
+        const impact = modelled ? pnpmWorkspaceLockImpact(oldLock, newLock, direct, packageChange?.pnpmOverrides) : undefined;
         if (impact && [...changedNames].every((name) => impact.dependencies.includes(name))) {
           analysis.dependencyManifestChanged = false;
           analysis.lockfileChanged = false;

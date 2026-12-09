@@ -1,7 +1,8 @@
 # Design: narrowing config-only changes
 
 Status: Vitest reporter and `testTimeout` edits implemented 2026-12-09 (#350, `src/git/vitest-config-change.ts`);
-the lockfile step below and other configs are still candidates.
+a root `pnpm.overrides` edit is attributed through the pnpm lockfile (#350, `packageJsonChangeWithPnpmOverrides`);
+other configs and the npm `overrides` / Yarn `resolutions` equivalents are still candidates.
 Original note (2026-10-30): not implemented. Today every edit to a file in `CONFIG_PATTERNS`
 (`src/git/git-diff.ts`) sets `configChanged`, raises `CONFIG_GLOBAL` and forces the full suite.
 
