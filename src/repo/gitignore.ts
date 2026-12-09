@@ -32,7 +32,8 @@ function parseRules(text: string): IgnoreRules {
         else { source += ".*"; index += 1; }
       } else if (char === "*") source += "[^/]*";
       else if (char === "?") source += "[^/]";
-      else source += char.replace(/[.*+^${}()|]/g, "\\$&");
+      // Backslashes were refused above; escaping them as well keeps this a complete escape on its own.
+      else source += char.replace(/[.*+^${}()|\\]/g, "\\$&");
     }
     try {
       rules.push({ pattern: new RegExp(`${anchored ? "^" : "(?:^|.*/)"}${source}${directory ? "(?:/.*)?$" : "$"}`), negated });
