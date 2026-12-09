@@ -855,5 +855,14 @@ describe("nested database definitions (issue #402)", () => {
       assert.ok(!plan(path).fallbackReasons.some((reason) => reason.startsWith("Database definition")), path);
     }
   });
+
+  it("leaves code in a nested prisma/drizzle package to the graph, except migrations and schema files", () => {
+    for (const path of ["packages/prisma/prisma-middleware.ts", "packages/prisma/seed/analytics-seed.ts", "packages/prisma/index.ts", "apps/web/supabase/functions/hello/index.ts"]) {
+      assert.ok(!plan(path).fallbackReasons.some((reason) => reason.startsWith("Database definition")), path);
+    }
+    for (const path of ["packages/db/drizzle/schema.ts", "packages/db/drizzle/schema/users.ts", "packages/db/drizzle/migrations/0001_init.ts", "packages/prisma/schema.prisma", "packages/prisma/migrations/1/migration.sql", "apps/web/supabase/seed.sql"]) {
+      assert.deepStrictEqual(plan(path).fallbackReasons, [`Database definition(s) changed; full validation required: ${path}`], path);
+    }
+  });
 });
 
