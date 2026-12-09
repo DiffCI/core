@@ -40,7 +40,13 @@ const TYPE_ONLY_IMPORT = /(?:^|[;}\n])\s*(?:import|export)\s+type\b[^;'"]*?\bfro
 // `import { type A, type B } from "./x"`: every specifier is a type, so a type-stripping runner drops the whole
 // statement just as it does `import type` (2026-12-09 Sanity replay s84, #438). One value specifier, a default
 // import or empty braces (a side-effect import) keeps the statement at runtime.
-const INLINE_TYPE_ONLY_IMPORT = /(?:^|[;}\n])\s*(?:import|export)\s*\{\s*type\s+[^,{}]+?(?:\s*,\s*type\s+[^,{}]+?)*\s*,?\s*\}\s*from\s*["'](\.{1,2}\/[^"']+)["']/g;
+const BRACED_IMPORT = /(?:^|[;}\n])\s*(?:import|export)\s*\{([^{}]*)\}\s*from\s*["'](\.{1,2}\/[^"']+)["']/g;
+
+/** Whether the contents of `{ ... }` are specifiers that are all `type X`, with at least one. */
+function allInlineTypes(braced: string): boolean {
+  const specifiers = braced.split(",").map((part) => part.trim()).filter((part) => part !== "");
+  return specifiers.length > 0 && specifiers.every((part) => /^type\s/.test(part));
+}
 
 /** Relative specifiers in `content`, each with whether any statement importing it survives type stripping. */
 function relativeImports(content: string): Map<string, boolean> {
@@ -50,7 +56,9 @@ function relativeImports(content: string): Map<string, boolean> {
     return counts;
   };
   const typeOnly = count(TYPE_ONLY_IMPORT);
-  for (const [specifier, total] of count(INLINE_TYPE_ONLY_IMPORT)) typeOnly.set(specifier, (typeOnly.get(specifier) ?? 0) + total);
+  for (const match of content.matchAll(BRACED_IMPORT)) {
+    if (allInlineTypes(match[1]!)) typeOnly.set(match[2]!, (typeOnly.get(match[2]!) ?? 0) + 1);
+  }
   return new Map([...count(RELATIVE_IMPORT)].map(([specifier, total]) => [specifier, total > (typeOnly.get(specifier) ?? 0)]));
 }
 
