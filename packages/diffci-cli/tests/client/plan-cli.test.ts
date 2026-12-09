@@ -101,6 +101,15 @@ describe("plan CLI", () => {
     assert.equal(JSON.parse(result.stdout).summary.selected, 1);
   });
 
+  it("hands a non-Rust selection to a wrapper as FULL with --format rust-selection", () => {
+    const result = run(CLI, ["plan", "--repo", repo, "--base", base, "--head", head, "--format", "rust-selection"]);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    const handoff = JSON.parse(result.stdout);
+    assert.equal(handoff.schema, "diffci.rust-selection.v1");
+    assert.equal(handoff.mode, "FULL");
+    assert.match(handoff.reason, /^No Rust selection for this change/);
+  });
+
   it("prints usage for --help", () => {
     const result = run(CLI, ["plan", "--help"]);
     assert.equal(result.status, 0);
@@ -112,6 +121,7 @@ describe("plan CLI", () => {
     ["an unknown flag", ["plan", "--base", "BASE", "--out", "plan.json"]],
     ["a repeated flag", ["plan", "--base", "BASE", "--base", "BASE"]],
     ["a flag without a value", ["plan", "--base"]],
+    ["an unknown format", ["plan", "--base", "BASE", "--format", "yaml"]],
     ["a head that is not checked out", ["plan", "--repo", "REPO", "--base", "BASE", "--head", "BASE"]],
   ] as const) {
     it(`fails closed on ${name}`, () => {
