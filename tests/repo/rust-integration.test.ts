@@ -407,9 +407,9 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("documentation stays full-suite when Rust code may read it, and excluded fixture crates are confined", async t => {
+test("documentation Rust code may read selects only the crates that read it, and excluded fixture crates are confined", async t => {
   const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["core", "app"]\nexclude=["tests/fixtures"]\n', ".github/workflows/test.yml": workflow(),
-    "tests/fixtures/sample/Cargo.toml": '[package]\nname="sample"\nversion="0.1.0"\n', "tests/fixtures/sample/src/lib.rs": "pub fn sample() {}" };
+    "tests/fixtures/sample/Cargo.toml": '[package]\nname="sample"\nversion="0.1.0"\n', "tests/fixtures/sample/src/lib.rs": "pub fn sample() {}", "README.md": "# Readme", "docs/guide.md": "# Guide" };
   for (const name of ["core", "app"]) {
     files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
     files[`${name}/src/lib.rs`] = "pub fn value() {}";
@@ -430,24 +430,35 @@ test("documentation stays full-suite when Rust code may read it, and excluded fi
     const fixtureChange = new ImpactAnalyzer().analyze(delta("tests/fixtures/sample/src/lib.rs"), graph, graph.profile);
     assert.equal(fixtureChange.fallbackRequired, true);
     assert.equal(new ImpactAnalyzer().analyze(delta("README.md"), graph, graph.profile).fallbackRequired, false);
-    // A test that names README.md may read it at run time: documentation keeps the full suite.
+    // A test that names README.md may read it at run time: a README change selects that crate's tests,
+    // not the whole suite and not the crates that never name it.
+    const affectedBy = (path: string) => {
+      const impact = new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
+      return impact.affectedTests.map(test => test.path).sort();
+    };
     writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn readme() { assert!(std::fs::read_to_string("../README.md").is_ok()); }');
     graph = await buildDependencyGraph({ repoPath: root });
-    assert.deepEqual(graph.profile.rustDocumentationReaders, ["app/src/lib.rs"]);
-    assert.equal(new ImpactAnalyzer().analyze(delta("README.md"), graph, graph.profile).fallbackRequired, true);
-    // Paths that reach docs relative to the crate, or walk up and match the Markdown extension (review on #94).
+    assert.deepEqual(graph.profile.rustDocumentationReaders, []);
+    assert.deepEqual(affectedBy("README.md"), ["app/src/lib.rs"]);
+    // Another document it does not name is not read by it.
+    assert.deepEqual(affectedBy("docs/guide.md"), []);
+    // Paths that reach docs relative to the crate, or walk up and match the Markdown extension (review on #94):
+    // any documentation file may be read, but only by this crate's tests.
     for (const body of ['let _ = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs");',
       'let _ = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs");',
       'let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(); for e in std::fs::read_dir(root).unwrap() { let p = e.unwrap().path(); if p.extension().map_or(false, |x| x == "md") { let _ = p; } }']) {
       writeFileSync(join(root, "app/src/lib.rs"), `#[test] fn docs() { ${body} }`);
       graph = await buildDependencyGraph({ repoPath: root });
-      assert.deepEqual(graph.profile.rustDocumentationReaders, ["app/src/lib.rs"], body);
-      assert.equal(new ImpactAnalyzer().analyze(delta("docs/guide.md"), graph, graph.profile).fallbackRequired, true, body);
+      assert.deepEqual(affectedBy("docs/guide.md"), ["app/src/lib.rs"], body);
     }
-    // Ordinary strings that merely contain "doc" or "md" are not documentation paths.
-    writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn names() { assert_eq!("cmd", "cmd"); let _ = "doctor/visit"; }');
+    // Ordinary strings that merely contain "doc" or "md" are not documentation paths, and neither are
+    // virtual file paths under an absolute /docs directory (Storytold: 62 sources named docs this way).
+    writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn names() { assert_eq!("cmd", "cmd"); let _ = "doctor/visit"; let _ = "doc"; let _ = "/docs/first.vectorcraft"; let _ = "/run/user/1000/doc/a1b2"; }');
     graph = await buildDependencyGraph({ repoPath: root });
     assert.deepEqual(graph.profile.rustDocumentationReaders, []);
+    assert.deepEqual(affectedBy("docs/guide.md"), []);
+    assert.deepEqual(affectedBy("README.md"), []);
     // A member that path-depends on the fixture inside the repository: the fixture stays an
     // unmodelled boundary (its changes keep the full suite) and other changes still narrow.
     const sample = (manifest: string) => [{ id: "sample", name: "sample", manifest_path: manifest, dependencies: [], features: {},

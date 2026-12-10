@@ -305,7 +305,7 @@ function rustMacroRules(tokens: readonly RustToken[]): Array<{ name: string; exp
  * a computed include. Nested comments and raw strings must not hide an input.
  * `macroCalls` is false for a macro name some call passes anything but plain OUT_DIR-safe string
  * literals; `uses` holds every name a `use` mentions (a macro re-exported under another name). */
-function rustInputs(source: string, options: { library?: boolean } = {}): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; macroCalls: Record<string, boolean>; uses: string[];
+function rustInputs(source: string, options: { library?: boolean } = {}): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; docNames: string[]; docWalk: boolean; macroCalls: Record<string, boolean>; uses: string[];
   climbCalls: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; declaresInputs: boolean } | undefined {
   const lexed = rustTokens(source);
   const tokens = lexed && options.library ? withoutTestItems(lexed) : lexed;
@@ -428,7 +428,8 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
     inputs.push({ path: literal, code: tokens[i]!.value === "include" });
     includeArguments.add(i + 3);
   }
-  let documentation = false;
+  const docNames: string[] = [];
+  let docWalk = false;
   tokens.forEach((token, index) => {
     if (token.literal === undefined || includeArguments.has(index)) return;
     // `.`/`..`-only strings are climbs, judged by rustNavigation; any other path literal names its target.
@@ -443,7 +444,19 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
     // A test that checks README or docs content at run time (version-sync, link checks and the like):
     // a Markdown name or bare extension (`"md"` in an extension check), or a documentation directory
     // anywhere in the path (`../docs`, `concat!(env!("CARGO_MANIFEST_DIR"), "/../docs")`).
-    if (/(?:^|\.)mdx?$|(?:^|[\\/])(?:docs?|documentation)(?:[\\/]|$)/i.test(token.literal)) documentation = true;
+    // Only a path counts: the bare word `doc`, and an absolute file path under a virtual `/docs/` directory
+    // (`/docs/first.vectorcraft` in a test), name no repository file. What it names is kept for the caller
+    // to scope: a file name, or every documentation file (a bare extension or a directory).
+    const text = token.literal.replace(/\\/g, "/");
+    const docsAt = /(?:^|\/)(?:docs|documentation)(?:\/|$)/i.exec(text);
+    const virtualFile = text.startsWith("/") && !/(?:^|\/)\.\.(?:\/|$)/.test(text) && /\.[A-Za-z0-9]+$/.test(text.slice(text.lastIndexOf("/") + 1)) && !/\.mdx?$/i.test(text);
+    if (/^(?:mdx?|\.mdx?)$/i.test(text) && (text.startsWith(".") || text === text.toLowerCase())) docWalk = true;
+    else if (/\.mdx?$/i.test(text)) docNames.push(text.replace(/^(?:\.{0,2}\/+)+/, "").replace(/^\/+/, ""));
+    else if (docsAt && !virtualFile) {
+      const tail = text.slice(docsAt.index + (text[docsAt.index] === "/" ? 1 : 0));
+      if (/^[^/]+\/?$/.test(tail)) docWalk = true;
+      else docNames.push(tail);
+    }
   });
   const navigation = rustNavigation(tokens);
   paths.push(...navigation.named);
@@ -451,7 +464,7 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
   // Rust that declares its inputs to Cargo (a build script printing `cargo::rerun-if-changed=`).
   const declaresInputs = tokens.some(token => /^cargo::?rerun-if-changed=/.test(token.literal ?? ""));
   // Code that climbs out of its crate can walk to README or docs without naming them.
-  return { inputs, paths, compiles, navigates, documentation: documentation || navigates, macroCalls, uses: [...uses],
+  return { inputs, paths, compiles, navigates, documentation: docNames.length > 0 || docWalk || navigates, docNames, docWalk, macroCalls, uses: [...uses],
     climbCalls: navigation.calls, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs };
 }
 
@@ -1046,7 +1059,6 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
           // The build script is the crate's own source; what it reads is modelled below.
           result.sourcePaths.push(path);
           buildScriptCrates.add(pkg.id);
-          (result.rustDocumentationReaders ??= []).push(path);
           continue;
         }
         const kind = target.kind.includes("test") ? "test"
@@ -1209,6 +1221,9 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // build script resolves CRAFT_FONTS_DIR from the repository root). One that declares nothing reads any file.
     const declaringBuildScripts = new Set(packages.flatMap(({ pkg }) => pkg.targets.filter(target => target.kind.includes("custom-build"))
       .map(target => repositoryPath(root, target.src_path, known)).filter((path): path is string => path !== undefined && scans.get(path)?.declaresInputs === true)));
+    // A build script that declares nothing can read any file, documentation included; one that declares its
+    // inputs reads what it names, scoped below like any other source.
+    for (const path of result.sourcePaths) if (path.endsWith("build.rs") && !declaringBuildScripts.has(path) && packages.some(({ pkg }) => pkg.targets.some(target => target.kind.includes("custom-build") && repositoryPath(root, target.src_path, known) === path))) (result.rustDocumentationReaders ??= []).push(path);
     for (const id of buildScriptCrates) {
       const anchor = anchors.get(id)!;
       const script = packages.find(({ pkg }) => pkg.id === id)!.pkg.targets.filter(target => target.kind.includes("custom-build"))
@@ -1283,13 +1298,15 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     const sourceReads: Array<{ source: string; manifests: Set<string> }> = [];
     // Data a source embeds (`include_str!`, `include_bytes!`), checked once test-only code is known.
     const dataIncludes: Array<{ source: string; path: string; literal: string; doctest: boolean }> = [];
+    // Documentation a source may read at run time (README, docs): scoped to that source's crate below.
+    const docReads: Array<{ source: string; names: string[]; walk: boolean }> = [];
     for (const [source, scanned] of scans) {
       const sourceOwner = owner(source)!;
       if (scanned === undefined) {
         result.blockers.push(`Rust computed includes or path attributes require full validation: ${source}`);
         continue;
       }
-      if (scanned.documentation) (result.rustDocumentationReaders ??= []).push(source);
+      if (scanned.docNames.length > 0 || scanned.docWalk) docReads.push({ source, names: scanned.docNames, walk: scanned.docWalk });
       const reached = readsOf(source, scanned, crateAnchorFunctions.get(sourceOwner.pkg.id)!);
       if (reached.size) sourceReads.push({ source, manifests: reached });
       for (const input of scanned.inputs) {
@@ -1405,6 +1422,30 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       for (const test of tests) readerEdge(test, path, "test-reads");
     }
     if (testEmbeds.size) result.edges = result.edges.filter(edge => !(edge.kind === "asset" && testEmbeds.has(`${edge.from}\0${edge.to}`)));
+    // Documentation a source reads at run time changes only what that source's crate tests (Storytold: a
+    // docs change ran the full VectorCraft suite because 62 sources mentioned a docs path or the word
+    // `doc`). A file name matches tracked files by path suffix; a directory, a bare `md` extension or a
+    // climb out of the crate may reach any documentation file. A test-only source reaches its test targets.
+    if (docReads.length) {
+      const documentationFiles = [...known].filter(path => /\.mdx?$/i.test(path) || /^(?:docs|documentation)\//i.test(path));
+      const docAssets = new Set<string>();
+      for (const { source, names, walk } of docReads) {
+        const files = new Set(walk ? documentationFiles : []);
+        for (const name of names) for (const path of known) if (path === name || path.endsWith(`/${name}`)) files.add(path);
+        let tests = testOnly[source]?.tests;
+        if (!tests && testCompilers[source]?.length) {
+          const library = libraryScan(source);
+          if (library && !library.documentation) tests = testCompilers[source];
+        }
+        for (const path of files) {
+          if (result.sourcePaths.includes(path)) continue;
+          docAssets.add(path);
+          if (tests?.length) for (const test of tests) readerEdge(test, path, "test-reads");
+          else result.edges.push({ from: source, to: path, kind: "asset" });
+        }
+      }
+      result.assetPaths = [...new Set([...result.assetPaths, ...docAssets])].sort();
+    }
     const readersInto = new Map<string, Array<{ from: string; kind: "reads" | "test-reads" }>>();
     for (const [key, kind] of readerEdges) {
       const [from, to] = key.split("\0") as [string, string];
