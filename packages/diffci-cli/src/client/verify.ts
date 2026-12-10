@@ -16,7 +16,7 @@ import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecisio
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
 import { canRunPythonSession, globalGateRiskSignals, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
 import { makeGitRunner, observe, separateProjectReason } from "./observe.js";
-import { redactPath, type ObservationCommitRange, type ObservationReport, type SelectionReason } from "./report.js";
+import { delegationReason, redactPath, type ObservationCommitRange, type ObservationReport, type SelectionReason } from "./report.js";
 import { createIsolatedWorktree } from "./isolated-worktree.js";
 import { selectedNodeTests, traceNodeTestFiles, unmatchedNodeTests, unstartedNodeTests } from "./selected-coverage.js";
 import { outcomeLogPath, readOutcomes, reusablePass } from "./outcome-log.js";
@@ -1388,8 +1388,7 @@ function findReusablePass(options: VerifyOptions, treeSha: string, selection: "s
 /** Shared executable plan for read-only agent selection and verification. */
 export function executableSelection(repoPath: string, result: NonNullable<ObservationReport["result"]>, ordering?: SelectedOrdering, shard?: { tests: ReadonlySet<string>; first: boolean }) {
   if (result.testSelection) {
-    const { tool, evidence } = result.testSelection;
-    return fullSelection(repoPath, `test selection is delegated to the repository's own ${tool} (${evidence}); its test command runs, and DiffCI covers checks, reuse and red builds`);
+    return fullSelection(repoPath, delegationReason(result.testSelection.tool, result.testSelection.evidence));
   }
   const workflow = result.mode === "SELECTIVE" ? verifiedWorkflowCommands(repoPath, result) : undefined;
   if (workflow) {

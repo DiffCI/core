@@ -258,7 +258,7 @@ export interface ObservationResult {
   fallbackReasons: string[];
   /** Present when the repository's own tooling narrows tests by change (Nx, Turbo, Lerna, or Vitest or Jest with a change flag). DiffCI selects none:
    * `selectedTests` and `proposedCommands` are empty and verify runs the repository's own test command. */
-  testSelection?: { owner: "REPOSITORY"; tool: string; evidence: string };
+  testSelection?: { owner: "REPOSITORY"; tool: string; evidence: string; reason: string };
   /** For each changed file whose readers could not be resolved, every blocker with the readers leading to it.
    * Like `fallbackReasons`, these name repository paths. Present only on a fallback. */
   fallbackDetails?: Record<string, string[]>;
@@ -362,4 +362,9 @@ export function validateObservationReport(
     return { ok: false, error: "missing non-interference evidence" };
   }
   return { ok: true, report: value as ObservationReport };
+}
+
+/** Why DiffCI selects no tests when the repository owns test selection. Shared by the observe receipt and verify. */
+export function delegationReason(tool: string, evidence: string): string {
+  return `test selection is delegated to the repository's own ${tool} (${evidence}); its test command runs, and DiffCI covers checks, reuse and red builds`;
 }

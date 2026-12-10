@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { executableSelection } from "../../src/client/verify.js";
-import type { ObservationReport } from "../../src/client/report.js";
+import { delegationReason, type ObservationReport } from "../../src/client/report.js";
 
 type Result = NonNullable<ObservationReport["result"]>;
 
@@ -23,4 +23,10 @@ test("a repository that selects its own tests runs its own test command and says
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("the receipt reason and the verify reason are one sentence naming the tool and its evidence", () => {
+  const reason = delegationReason("turbo", "package.json scripts.test");
+  assert.match(reason, /delegated to the repository's own turbo \(package\.json scripts\.test\)/);
+  assert.match(reason, /checks, reuse and red builds/);
 });

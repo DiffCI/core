@@ -40,6 +40,7 @@ import {
 } from "./context.js";
 import {
   OBSERVATION_SCHEMA,
+  delegationReason,
   readTypeScriptProgramMetrics,
   redactPath,
   type NonInterferenceEvidence,
@@ -497,7 +498,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     return finish("OBSERVED", "complete", {
       result: {
         mode: impact.fallbackRequired || nativeSelection ? "FULL" : "SELECTIVE",
-        ...(nativeSelection ? { testSelection: { owner: "REPOSITORY" as const, tool: nativeSelection.tool, evidence: nativeSelection.evidence } } : {}),
+        ...(nativeSelection ? { testSelection: { owner: "REPOSITORY" as const, tool: nativeSelection.tool, evidence: nativeSelection.evidence, reason: delegationReason(nativeSelection.tool, nativeSelection.evidence) } } : {}),
         changedFileCount: delta.files.length,
         changedFiles: delta.files.map((file) => hashPath(file.path)),
         affectedSourceFileCount: impact.affectedSourceFiles.length,
