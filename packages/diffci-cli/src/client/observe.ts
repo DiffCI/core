@@ -433,7 +433,12 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
       return finish("REFUSED", "graph", {
         reason:
           "the dependency graph came back empty - DiffCI will not propose a selection from a graph that sees none of this repository" +
-          (graphResult.adapterBlockers?.length ? `; ${graphResult.adapterBlockers.join("; ")}` : ""),
+          (graphResult.adapterBlockers?.length ? `; ${graphResult.adapterBlockers.join("; ")}` : "") +
+          // The graph is built from the working tree, not from the commits of the range: a checkout of
+          // another commit (or one without its dependencies fetched) can show nothing of the head.
+          (before.head !== undefined && range.headSha && !before.head.startsWith(range.headSha) && !range.headSha.startsWith(before.head)
+            ? `; the working tree is at ${before.head.slice(0, 12)} but the range's head is ${range.headSha.slice(0, 12)} - check out the head commit and fetch its dependencies, then observe again`
+            : "; observe from a checkout of the range's head with its dependencies fetched (cargo fetch, npm ci and the like)"),
       });
     }
     const profile = graphResult.profile;

@@ -1468,7 +1468,7 @@ export class ImpactAnalyzer {
       // those is not reached through them.
       for (const reader of testOnly.readers) {
         evidence.push(makeEvidence("DEPENDENCY", changedPath, `${reader} can read ${changedPath} without depending on it`, reader));
-        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false });
+        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false }, changedPath);
       }
       for (const test of testOnly.readerTests ?? []) {
         evidence.push(makeEvidence("DEPENDENCY", changedPath, `the test target ${test} can read ${changedPath}`, test));
@@ -1929,6 +1929,9 @@ export class ImpactAnalyzer {
     affectedScripts: Map<string, ImpactEvidence[]>,
     evidence: ImpactEvidence[],
     options?: DependentsOptions,
+    /** The file that actually changed, when `sourcePath` is a reader that only stands for it (a crate
+     * manifest that can read the change): selection reasons then name the change, not the reader. */
+    changedFile: string = sourcePath,
   ): void {
     for (const project of this.compiledProjectsFor(graph)) {
       if (!project.files.has(sourcePath)) continue;
@@ -1963,7 +1966,7 @@ export class ImpactAnalyzer {
         this.addAffectedEntryPoint(dependent, profile, affectedEntryPoints, "DEPENDENCY", sourcePath, evidence);
       }
       if (this.isTestFile(dependent) && testDependents.has(dependent)) {
-        this.addAffectedTest(sourcePath, dependent, graph, affectedTests, "DEPENDENCY", evidence);
+        this.addAffectedTest(changedFile, dependent, graph, affectedTests, "DEPENDENCY", evidence);
       }
     }
 

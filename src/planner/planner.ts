@@ -171,7 +171,7 @@ export class DefaultCIPlanner implements CIPlanner {
     // reached, so a wrapper runs none (the Rust planner is only consulted for selected .rs paths).
     const rustSelection = fallbackRequired || workflowCommands.length > 0 ? undefined
       : selectedTests.length === 0 && profile.adapters?.some((adapter) => adapter.id === "rust")
-        ? { packages: [], groups: [], nextestFilter: "none()", doctestPackages: [] }
+        ? { packages: [], groups: [], targets: [], nextestFilter: "none()", doctestPackages: [] }
         : commandPlan?.rustSelection;
     return {
       version: PLAN_VERSION,

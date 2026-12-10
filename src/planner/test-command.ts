@@ -70,11 +70,26 @@ export interface RustTestSelectionGroup {
   paths: string[];
 }
 
+/** One Cargo test target the selection runs. */
+export interface RustTestSelectionTarget {
+  package: string;
+  /** Cargo target kind: `lib`, `bin`, `test`, `bench` or `example`. */
+  kind: string;
+  name: string;
+  /** The target's source root, repository-relative. */
+  src: string;
+  /** nextest's binary id for the target (`pkg`, `pkg::name`, `pkg::bin/name`). */
+  nextestBinaryId: string;
+}
+
 export interface RustTestSelection {
   /** Every package the selection tests, sorted, including crates added so shared dependencies build
    * with the full run's features. */
   packages: string[];
   groups: RustTestSelectionGroup[];
+  /** Every test target the groups run, sorted by package, kind and name: a package named whole lists its
+   * lib, bin and integration targets (what `cargo test -p` and nextest's `package()` run). */
+  targets: RustTestSelectionTarget[];
   /** The union of the groups' filtersets; absent when any group has none. */
   nextestFilter?: string;
   /** Libraries tested whole, whose doctests `cargo test -p` runs and nextest does not. */

@@ -28,12 +28,26 @@ function rustSelectionOf(groups: readonly SelectiveTestCommandGroup[], targets: 
       : groupPackages.map(pkg => `package(=${pkg})`).join(" | ");
     return { label: group.label, packages: groupPackages, cargoTestArgs: [...args], ...(filter ? { nextestFilter: filter } : {}), paths: [...group.paths] };
   });
+  // Targets each group runs: a whole-package group runs every lib, bin and integration target of its
+  // packages (not only the selected roots); the others run exactly the targets they name.
+  const ran = new Map<string, NonNullable<RustTestSelection["targets"]>[number]>();
+  const add = (path: string) => {
+    const target = targets[path], pkg = packages[path];
+    if (!target || pkg === undefined) return;
+    ran.set(path, { package: pkg, kind: target.kind, name: target.name, src: path, nextestBinaryId: binaryId(pkg, target.kind, target.name) });
+  };
+  for (const group of groups) {
+    if (group.runnerId !== "cargo:test:packages") { group.paths.forEach(add); continue; }
+    const whole = new Set(group.commandSpec.args.flatMap((arg, index) => group.commandSpec.args[index - 1] === "-p" ? [arg] : []));
+    for (const path of Object.keys(targets)) if (whole.has(packages[path] ?? "") && ["lib", "bin", "test"].includes(targets[path]!.kind)) add(path);
+  }
   const filters = selectionGroups.map(group => group.nextestFilter);
   const whole = groups.find(group => group.runnerId === "cargo:test:packages");
   const doctestPackages = whole ? [...new Set(whole.paths.filter(path => targets[path]?.kind === "lib").map(path => packages[path]!))].sort() : [];
   return {
     packages: [...new Set(selectionGroups.flatMap(group => group.packages))].sort(),
     groups: selectionGroups,
+    targets: [...ran.values()].sort((a, b) => a.package.localeCompare(b.package) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name) || a.src.localeCompare(b.src)),
     ...(filters.every(filter => filter !== undefined) ? { nextestFilter: filters.map(filter => filters.length > 1 ? `(${filter})` : filter).join(" | ") } : {}),
     doctestPackages,
   };

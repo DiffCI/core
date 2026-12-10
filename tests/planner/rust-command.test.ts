@@ -193,12 +193,20 @@ describe("Rust selection for a repository's own test wrapper", () => {
     const plan = planSelectiveTestCommands(p, ["cli/src/main.rs", "crates/core/src/lib.rs", "crates/core/tests/one.rs"]);
     assert.equal(plan.refusalReason, "Rust tests require verified plain cargo test invocation evidence");
     assert.deepEqual(plan.commands, []);
-    assert.deepEqual(plan.rustSelection, {
+    // Every target a whole package runs is listed with its nextest binary id, not only the selected roots.
+    assert.deepEqual(plan.rustSelection?.targets.map(target => `${target.package} ${target.kind} ${target.name} ${target.src} ${target.nextestBinaryId}`), [
+      "actual-core lib actual_core crates/core/src/lib.rs actual-core",
+      "actual-core test custom-integration crates/core/tests/one.rs actual-core::custom-integration",
+      "actual-core test second crates/core/tests/two.rs actual-core::second",
+      "cli bin cli cli/src/main.rs cli::bin/cli",
+    ]);
+    assert.deepEqual({ ...plan.rustSelection, targets: undefined }, {
       packages: ["actual-core", "cli"],
       groups: [{ label: "Cargo package tests", packages: ["actual-core", "cli"], cargoTestArgs: ["test", "-p", "actual-core", "-p", "cli"],
         nextestFilter: "package(=actual-core) | package(=cli)", paths: ["cli/src/main.rs", "crates/core/src/lib.rs", "crates/core/tests/one.rs"] }],
       nextestFilter: "package(=actual-core) | package(=cli)",
       doctestPackages: ["actual-core"],
+      targets: undefined,
     });
     const wrapped = profile(); wrapped.packageJson.scripts.test = "cargo xtask ci";
     const viaScript = planSelectiveTestCommands(wrapped, ["crates/core/src/lib.rs"]);

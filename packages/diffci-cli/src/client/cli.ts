@@ -19,6 +19,7 @@
  *   check              analysis plus automatic paired runtime measurement
  *   plan               print Core's advisory JSON plan for a commit range (the input check-plan reads)
  *   check-plan         compare a saved test selection with one full-suite JUnit result
+ *   check-rust-selection  compare a Rust selection's targets with the binaries nextest will run
  *   red-builds         count a repository's red PR builds a check before the push could have prevented
  *   observe            analyse the checkout and write an observation report
  *   verify-savings     run a paired full-versus-selected timing check
@@ -81,7 +82,7 @@ import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
 import { confidenceCurve, formatConfidenceCurve } from "./test-ranking.js";
 import { parseShard, readTimings, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
 import { analyzePlanIsolated, planAnalysisFailure } from "./plan-analysis.js";
-import { rustSelectionHandoff } from "./rust-selection.js";
+import { checkRustSelection, rustSelectionHandoff } from "./rust-selection.js";
 import {
   findReceipt,
   findWindowStart,
@@ -118,6 +119,30 @@ function readCheckPlanInput(path: string): string {
   } finally {
     closeSync(descriptor);
   }
+}
+
+const CHECK_RUST_SELECTION_USAGE = "Usage: diffci check-rust-selection --selection <selection.json> --nextest-list <list.json>\nCompares the targets of a `plan --format rust-selection` file with the binaries `cargo nextest list --message-format json` (or the same on an archive) will run.\nPrints JSON. Exit 0: VERIFIED or RAN_MORE (extra binaries cost time only); exit 1: MISSING (a selected binary will not run); exit 2: FULL, or invalid input (run everything).";
+
+/** Stateless like check-plan: no telemetry, no shared flags. */
+function runCheckRustSelectionCommand(args: readonly string[]): number {
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) { console.log(CHECK_RUST_SELECTION_USAGE); return 0; }
+  const values = new Map<string, string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const token = args[index]!;
+    const equals = token.indexOf("=");
+    const flag = equals < 0 ? token : token.slice(0, equals);
+    const value = equals < 0 ? args[++index] : token.slice(equals + 1);
+    if (!["--selection", "--nextest-list"].includes(flag) || !value || value.startsWith("--") || values.has(flag)) {
+      console.error(CHECK_RUST_SELECTION_USAGE);
+      return 2;
+    }
+    values.set(flag, value);
+  }
+  const read = (flag: string): unknown => { try { return JSON.parse(readFileSync(resolve(values.get(flag)!), "utf8")); } catch { return undefined; } };
+  if (!values.has("--selection") || !values.has("--nextest-list")) { console.error(CHECK_RUST_SELECTION_USAGE); return 2; }
+  const result = checkRustSelection(read("--selection"), read("--nextest-list"));
+  console.log(JSON.stringify(result, null, 2));
+  return result.status === "VERIFIED" || result.status === "RAN_MORE" ? 0 : result.status === "MISSING" ? 1 : 2;
 }
 
 const PLAN_USAGE = "Usage: diffci plan --base <commit> [--head HEAD] [--repo <clean-checkout>] [--format json|rust-selection]\nPrints Core's advisory JSON plan, the input check-plan reads. Accepts --flag=value. Does not run, skip or cancel tests.\n--format rust-selection prints only the Rust packages and targets the change reaches (schema diffci.rust-selection.v1),\nfor a repository that runs its tests through its own wrapper (cargo xtask, cargo-make, nextest archives): mode FULL\nmeans run everything, and so does a non-zero exit. See docs/rust-selection.md.\nCounts the run with the repository name (see diffci telemetry); DO_NOT_TRACK=1 stops counting.";
@@ -1685,6 +1710,7 @@ Usage:
   diffci deploy-plan [--repo <path>] [--base <sha> [--head <sha>]] [--environment production|preview]
                      [--previous-key <config-path>=<key> ...] [--format text|json] [--out <file>]
   diffci check-plan --plan <plan.json> --results <junit.xml>
+  diffci check-rust-selection --selection <selection.json> --nextest-list <list.json>
   diffci red-builds <owner/repo> [--runs <n>] [--workflow <id|file>] [--json <file>] [--check-jobs <regex>] [--ci-only-jobs <regex>]
   diffci pilot --full <command> [--selected <command>] [--repo <path>] [--out-dir <dir>] [--label <name>]
   diffci pilot-packet [--repo <path>] [--out-dir <dir>] [--base <sha> --head <sha>]
@@ -1844,6 +1870,10 @@ async function main(): Promise<void> {
   // This stateless command deliberately bypasses shared flag handling, telemetry and feedback.
   if (process.argv[2] === "check-plan") {
     process.exitCode = runCheckPlanCommand(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === "check-rust-selection") {
+    process.exitCode = runCheckRustSelectionCommand(process.argv.slice(3));
     return;
   }
   if (process.argv[2] === "plan") {
