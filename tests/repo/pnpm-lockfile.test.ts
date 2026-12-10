@@ -177,6 +177,13 @@ describe("pnpm dependency bumps end to end", () => {
     });
   });
 
+  it("does not count Astro's astro:* virtual modules as undeclared imports (#439)", async () => {
+    await inRepo({ "src/uses-astro.test.js": `import { getCollection } from "astro:content";\nimport test from "node:test";\ntest("c", () => getCollection);\n` }, async (dir) => {
+      const bump = await analyze(dir, { "pnpm-lock.yaml": lock({ shared: "1.0.1" }) });
+      assert.deepEqual(bump.impact.fallbackReasons, []);
+    });
+  });
+
   it("resolves tests that read the lockfile itself", async () => {
     await inRepo({ "tests/lock.test.js": `import { readFileSync } from "node:fs";\nimport test from "node:test";\ntest("l", () => readFileSync("pnpm-lock.yaml", "utf8"));\n` }, async (dir) => {
       const noop = await analyze(dir, { "pnpm-lock.yaml": lock() + "\n# regenerated\n" });
