@@ -1246,6 +1246,8 @@ export class ImpactAnalyzer {
       fail(`${yarnCandidates ? "Potential dependency impact" : "Dependency change"} (${packages.join(", ")}) cannot be traced without repository contents; full validation required`);
       return;
     }
+    // Astro's `astro:*` namespace (`astro:content`, `astro:assets`) is served by the framework, never installed (#439).
+    const isInstalledPackage = (ref: { specifier: string }) => !ref.specifier.startsWith("astro:");
     const packageRoot = (specifier: string) => {
       const parts = specifier.split("/");
       return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
@@ -1253,7 +1255,7 @@ export class ImpactAnalyzer {
     if (yarnCandidates) {
       // Yarn's node-modules linkers can hoist packages that repository code imports without declaring them.
       // All-root widening covers peers, but cannot attribute these additional importers to a root.
-      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package")
+      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref))
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !packages.includes(name)))].sort();
       if (undeclared.length) fail(`Yarn lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
@@ -1267,7 +1269,7 @@ export class ImpactAnalyzer {
       const declaredFor = (file: string) => importers
         ? new Set(Object.entries(importers).filter(([dir]) => dir === "." || file.startsWith(`${dir}/`)).flatMap(([, names]) => names))
         : rootDeclared;
-      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && !declaredFor(ref.importer).has(packageRoot(ref.specifier)))
+      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref) && !declaredFor(ref.importer).has(packageRoot(ref.specifier)))
         .map((ref) => packageRoot(ref.specifier)))].sort();
       if (undeclared.length) fail(`pnpm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
@@ -1278,7 +1280,7 @@ export class ImpactAnalyzer {
       // Only an undeclared package whose installed tree this change moved can behave differently
       // (npmChangedTrees, 2026-11-24); one the lockfile left alone, or never installed, loads the same files.
       const moved = delta.analysis.npmChangedTrees ? new Set(delta.analysis.npmChangedTrees) : undefined;
-      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package")
+      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref))
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !declared.has(name) && (!moved || moved.has(name))))].sort();
       if (undeclared.length) fail(`npm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
