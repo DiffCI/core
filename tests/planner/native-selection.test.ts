@@ -10,11 +10,17 @@ import type { CITaskDefinition } from "../../src/planner/task-registry.js";
 describe("native test selection detection", () => {
   const input = (over: object = {}) => ({ scripts: {}, dependencies: [], devDependencies: [], ...over });
 
-  it("treats a repository that runs Nx, Turbo or Lerna as selecting its own tests", () => {
-    assert.deepEqual(detectNativeTestSelection(input({ rootFiles: ["nx.json"] })), { tool: "nx", evidence: "nx.json" });
-    assert.equal(detectNativeTestSelection(input({ rootFiles: ["turbo.json"] }))?.tool, "turbo");
-    assert.equal(detectNativeTestSelection(input({ devDependencies: ["lerna"] }))?.tool, "lerna");
+  it("treats a repository whose test script runs Nx, Turbo or Lerna as selecting its own tests", () => {
+    assert.equal(detectNativeTestSelection(input({ scripts: { test: "nx run-many -t test" } }))?.tool, "nx");
+    assert.equal(detectNativeTestSelection(input({ scripts: { "test:unit": "pnpm exec turbo run test:unit:run --continue=always --" } }))?.tool, "turbo");
+    assert.equal(detectNativeTestSelection(input({ scripts: { ci: "lerna run test --since main" } }))?.tool, "lerna");
     assert.equal(detectNativeTestSelection(input({ scripts: { ci: "npm run lint && turbo run test" } }))?.tool, "turbo");
+  });
+
+  it("does not count an orchestrator that only builds, so DiffCI selects when the tests run plain", () => {
+    assert.equal(detectNativeTestSelection(input({ devDependencies: ["turbo", "vitest"], scripts: { build: "turbo run build", test: "vitest run" } })), undefined);
+    assert.equal(detectNativeTestSelection(input({ devDependencies: ["nx"], scripts: { lint: "nx run-many -t lint", test: "jest" } })), undefined);
+    assert.equal(detectNativeTestSelection(input({ devDependencies: ["lerna"] })), undefined);
   });
 
   it("treats Vitest and Jest as selecting only when a gating script passes a change-based flag", () => {
@@ -34,7 +40,7 @@ describe("native test selection detection", () => {
   });
 
   it("puts an orchestrator ahead of the runner under it", () => {
-    assert.equal(detectNativeTestSelection(input({ devDependencies: ["turbo"], scripts: { test: "vitest --changed" } }))?.tool, "turbo");
+    assert.equal(detectNativeTestSelection(input({ scripts: { test: "vitest --changed", ci: "turbo run test" } }))?.tool, "turbo");
   });
 
   it("finds nothing in a repository with none of these tools", () => {

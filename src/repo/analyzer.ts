@@ -517,9 +517,8 @@ export function analyzeRepository(
   testFilePaths.sort();
   testFileCount = testFilePaths.length;
 
-  const rootFiles = ["nx.json", "turbo.json", "lerna.json"].filter((name) => existsSync(join(repoPath, name)));
   // A monorepo often declares Vitest or Jest only in its packages, so a package's tool counts too.
-  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies, rootFiles })
+  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies })
     ?? workspaceTestPackages.map((suite) => suite.profile.nativeTestSelection).find((found) => found !== undefined);
   const nativeTestSelection = diffciConfig.testSelection === "diffci" ? undefined
     : diffciConfig.testSelection === "repository" ? detectedNative ?? { tool: "repository" as const, evidence: "diffci.json testSelection" }
