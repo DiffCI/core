@@ -75,6 +75,7 @@ import { runDeployPlanCommand } from "./deploy-plan-command.js";
 import { observerIdentity } from "./package-identity.js";
 import { buildPilotWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
+import { assessReceipts, formatCoverage, lookupReceipts, minimalLocalReceipt, submitLocalReceipt } from "./receipt-reuse.js";
 import { appendOutcome, formatOutcomeSummary, outcomeLogPath, outcomeRecord, readOutcomes, summarizeOutcomes, verifyStreak } from "./outcome-log.js";
 import { checkPlan } from "./check-plan.js";
 import { runRedBuildsCommand } from "./red-builds.js";
@@ -867,6 +868,7 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
       mkdirSync(dirname(reportPath), { recursive: true });
       writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
     }
+    if (flags.submit === true) await submitReceiptIfConfigured(report, flags, env);
     if (flags.json === true) console.log(JSON.stringify(report, null, 2));
     else {
       console.log(formatVerificationSummary(report));
@@ -874,6 +876,68 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
     }
     return verificationExitCode(report);
   }
+}
+
+/**
+ * `verify --submit`: send a summary of this run's receipt to DiffCI Cloud so a CI step can ask whether a passing run
+ * already covered the tree (receipt-reuse.ts). Opt-in, never fails the run, writes only to stderr so --json stays clean.
+ */
+async function submitReceiptIfConfigured(report: VerificationReport, flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<void> {
+  const apiUrl = stringFlag(flags, "api-url") ?? env.DIFFCI_API_URL;
+  const token = stringFlag(flags, "api-token") ?? env.DIFFCI_TOKEN;
+  if (!apiUrl || !token) {
+    console.error("diffci: --submit needs an api url and an ingest token (DIFFCI_API_URL and DIFFCI_TOKEN); the receipt was not sent.");
+    return;
+  }
+  const outcome = await submitLocalReceipt({ apiUrl, token, receipt: minimalLocalReceipt(report) });
+  console.error(outcome.ok
+    ? `diffci: receipt sent${outcome.value.duplicate ? " (already recorded)" : ""}`
+    : `diffci: receipt not sent (${outcome.kind}): ${outcome.message}`);
+}
+
+/**
+ * `diffci receipt-check`: does a passing local receipt already cover this tree? Observe-only: it prints what it found
+ * and exits 0 whatever the answer (2 only for a malformed --tree), so a CI step can record "would have skipped" without
+ * changing the build.
+ */
+async function runReceiptCheckCommand(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<number> {
+  const repoPath = resolve(stringFlag(flags, "repo") ?? env.GITHUB_WORKSPACE ?? process.cwd());
+  let treeSha = stringFlag(flags, "tree");
+  if (treeSha === undefined) {
+    const read = spawnSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: repoPath, encoding: "utf8", windowsHide: true });
+    treeSha = read.status === 0 ? (read.stdout ?? "").trim() : undefined;
+  }
+  if (!treeSha || !/^[0-9a-f]{40}$/.test(treeSha)) {
+    console.error("diffci receipt-check needs a tree hash: run it in a Git repository or pass --tree <40 hex characters>");
+    return 2;
+  }
+  const apiUrl = stringFlag(flags, "api-url") ?? env.DIFFCI_API_URL;
+  const token = stringFlag(flags, "api-token") ?? env.DIFFCI_TOKEN;
+  const identity = observerIdentity();
+  let text: string;
+  let json: Record<string, unknown>;
+  if (!apiUrl || !token) {
+    text = "DiffCI receipt check: not checked (set DIFFCI_API_URL and DIFFCI_TOKEN)";
+    json = { checked: false, reason: "not_configured", tree_sha: treeSha };
+  } else {
+    const outcome = await lookupReceipts({ apiUrl, token, treeSha });
+    if (!outcome.ok) {
+      text = `DiffCI receipt check: not checked (${outcome.kind}): ${outcome.message}`;
+      json = { checked: false, reason: outcome.kind, tree_sha: treeSha };
+    } else {
+      const assessment = assessReceipts(outcome.value, { diffciVersion: identity.version, nodeVersion: process.versions.node });
+      text = formatCoverage(treeSha, assessment);
+      json = { checked: true, tree_sha: treeSha, coverage: assessment.coverage, receipt_count: assessment.receiptCount,
+        ...(assessment.receipt ? { receipt: { selection: assessment.receipt.selection, produced_at: assessment.receipt.producedAt,
+          tests_selected: assessment.receipt.testsSelected, diffci_version: assessment.receipt.diffciVersion, node_version: assessment.receipt.nodeVersion } } : {}),
+        notes: assessment.notes };
+    }
+  }
+  console.log(flags.json === true ? JSON.stringify(json, null, 2) : text);
+  if (env.GITHUB_STEP_SUMMARY) {
+    try { writeFileSync(env.GITHUB_STEP_SUMMARY, `\n### DiffCI receipt check\n\n\`\`\`\n${text}\n\`\`\`\n`, { flag: "a" }); } catch { /* the summary is a convenience */ }
+  }
+  return 0;
 }
 
 /** Unstaged or untracked (non-ignored) files, for the `--changed` hint. Zero when Git cannot say. */
@@ -1699,8 +1763,9 @@ Usage:
   diffci verify [--changed | --staged | --paths <file...> | --paths-from <file|-> | --base <sha> --head <sha>]
                 [--policy enforce] [--repo <path>] [--out <file>] [--json]
                 [--redact-paths] [--timeout-ms <ms>] [--baseline-on-failure] [--no-checks | --checks]
-                [--no-send] [--no-log] [--no-reuse] [--no-rank] [--fail-fast]
+                [--no-send] [--no-log] [--no-reuse] [--no-rank] [--fail-fast] [--submit]
                 [--shard <i/N> [--timings <file>]] [--no-coverage] [--no-queue] [--queue-timeout-ms <ms>]
+  diffci receipt-check [--tree <sha>] [--repo <path>] [--api-url <url>] [--api-token <token>] [--json]
   diffci telemetry [--mode repo|count-only] [--internal-usage]
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
                [--redact-paths] [--json] [--quiet] [--fail-on-error] [--timeout-ms <ms>]
@@ -1936,6 +2001,9 @@ async function main(): Promise<void> {
     case "observe":
       process.exitCode = await runObserve(flags, env);
       maybeShowFeedbackPrompt(flags, env);
+      return;
+    case "receipt-check":
+      process.exitCode = await runReceiptCheckCommand(flags, env);
       return;
     case "verify-savings":
       process.exitCode = runVerifySavingsCommand(flags, env);
