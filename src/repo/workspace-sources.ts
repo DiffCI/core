@@ -303,6 +303,23 @@ export class WorkspaceSources {
     return this.toSource(pkg, target) ?? this.bundledSource(pkg, subpath, target);
   }
 
+  /** A committed declaration file the manifest names for `subpath` as the package's own interface, such as
+   * LobeHub's `@lobehub/desktop-ipc-typings` (`"exports": { ".": "./exports.d.ts" }`, beside its sources).
+   * Build output never qualifies: the file must exist outside every output directory and must not be
+   * ignored by Git, which build output a developer's checkout holds usually is. */
+  handWrittenDeclaration(pkg: WorkspacePackage, subpath: string, isIgnored: (path: string) => boolean): string | undefined {
+    const manifest = this.manifest(pkg.root);
+    if (!manifest || this.blocksSubpath(pkg, subpath)) return undefined;
+    const entry = entryTarget(manifest, subpath);
+    if (!entry || entry.startsWith("/") || /^[A-Za-z]:/.test(entry) || !DECLARATION.test(entry)) return undefined;
+    const target = posix.normalize(posix.join(pkg.root, entry));
+    if (!target.startsWith(`${pkg.root}/`) || isIgnored(target)) return undefined;
+    const isOutput = this.outputDirectories(pkg).some(({ declarationDir, outDir }) =>
+      [declarationDir, outDir].some((directory) => directory && target.startsWith(`${directory}/`)));
+    if (isOutput || target.startsWith(`${pkg.root}/dist/`)) return undefined;
+    return existsSync(join(this.repoPath, target)) ? target : undefined;
+  }
+
   /** Whether package exports expressly blocks this subpath. A blocked import is unresolved at its
    * importer, rather than becoming an unmapped edge for every importer of the package. */
   blocksSubpath(pkg: WorkspacePackage, subpath: string): boolean {

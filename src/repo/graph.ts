@@ -1384,6 +1384,16 @@ export async function buildDependencyGraph(
           if (source && (internalSourcePaths.has(source) || (!/\.d\.[mc]?ts$/.test(source) && followImplementation(join(repoPath, source), source)))) {
             addEdge(importerRel, source, ref.kind, ref);
             recordReference("internal-source", importerRel, ref);
+            continue;
+          }
+          // A committed declaration file that is the package's interface is followed like any other
+          // declaration TypeScript resolves to, so its own imports keep the edge into the package's
+          // sources. Before this, LobeHub's `@lobehub/desktop-ipc-typings` was unresolved at every importer
+          // and 12 of 40 replayed commits reached it and fell back (2026-12-10, CLI 0.3.83).
+          const declaration = source ? undefined : workspaceSources.handWrittenDeclaration(pkg, subpath, isGitIgnored);
+          if (declaration && followImplementation(join(repoPath, declaration), declaration)) {
+            addEdge(importerRel, declaration, ref.kind, ref);
+            recordReference("internal-source", importerRel, ref);
           } else {
             recordUnresolved(importerRel, ref, `workspace package ${pkg.name} import could not be mapped to source`);
             recordReference("unresolved", importerRel, ref);
