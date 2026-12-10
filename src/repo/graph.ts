@@ -1011,11 +1011,38 @@ export async function buildDependencyGraph(
   function generatedTargetPackage(importerRel: string, specifier: string): string | undefined {
     const pkg = workspaceSources.packageContaining(importerRel);
     if (!pkg) return undefined;
-    const target = posix.normalize(posix.join(posix.dirname(importerRel), specifier.split(/[?#]/)[0]!));
-    if (!target.startsWith(`${pkg.root}/`) || workspaceSources.packageContaining(target)?.root !== pkg.root) return undefined;
+    const targets = specifier.startsWith("#") ? packageImportsTargets(pkg.root, specifier) : [posix.normalize(posix.join(posix.dirname(importerRel), specifier.split(/[?#]/)[0]!))];
     const extensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".json"];
-    const candidates = [target, ...extensions.map((ext) => `${target}${ext}`), ...extensions.map((ext) => `${target}/index${ext}`)];
-    return candidates.some(isGitIgnored) ? pkg.root : undefined;
+    for (const target of targets) {
+      if (!target.startsWith(`${pkg.root}/`) || workspaceSources.packageContaining(target)?.root !== pkg.root) continue;
+      const candidates = [target, ...extensions.map((ext) => `${target}${ext}`), ...extensions.map((ext) => `${target}/index${ext}`)];
+      // A directory-only ignore (`styled-system`, no slash) matches the directory, not the files below it.
+      const parts = target.slice(pkg.root.length + 1).split("/");
+      for (let i = 1; i < parts.length; i++) candidates.push(`${pkg.root}/${parts.slice(0, i).join("/")}`);
+      if (candidates.some(isGitIgnored)) return pkg.root;
+    }
+    return undefined;
+  }
+
+  // A `#name` import resolves through the package's own `imports` map. Returns the repository-relative
+  // targets it names (a string, or every string in a conditions object), `*` filled in from the specifier.
+  function packageImportsTargets(packageRoot: string, specifier: string): string[] {
+    let map: unknown;
+    try { map = (JSON.parse(readFileSync(join(repoPath, packageRoot, "package.json"), "utf8")) as { imports?: unknown }).imports; } catch { return []; }
+    if (!map || typeof map !== "object") return [];
+    const out: string[] = [];
+    const collect = (value: unknown, star: string): void => {
+      if (typeof value === "string") { if (value.startsWith("./")) out.push(posix.normalize(posix.join(packageRoot, value.replace(/\*/g, star)))); }
+      else if (Array.isArray(value)) value.forEach((item) => collect(item, star));
+      else if (value && typeof value === "object") Object.values(value).forEach((item) => collect(item, star));
+    };
+    for (const [key, value] of Object.entries(map as Record<string, unknown>)) {
+      const at = key.indexOf("*");
+      if (at < 0) { if (key === specifier) collect(value, ""); continue; }
+      const head = key.slice(0, at), tail = key.slice(at + 1);
+      if (specifier.length >= key.length - 1 && specifier.startsWith(head) && specifier.endsWith(tail)) collect(value, specifier.slice(head.length, specifier.length - tail.length));
+    }
+    return out;
   }
 
   function recordReference(
@@ -1411,7 +1438,7 @@ export async function buildDependencyGraph(
               continue;
             }
           }
-          const generatedIn = category === "relative" ? generatedTargetPackage(importerRel, resolvableSpecifier) : undefined;
+          const generatedIn = category === "relative" || resolvableSpecifier.startsWith("#") ? generatedTargetPackage(importerRel, resolvableSpecifier) : undefined;
           if (generatedIn) {
             // A static import runs the generated module whenever the importer loads.
             if (!ref.dynamic) bindingsOf(importerRel).computedAtLoad = true;

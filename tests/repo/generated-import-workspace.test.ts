@@ -158,3 +158,33 @@ describe("gitIgnoreMatcher", () => {
     assert.equal(ignored("dist/index.js"), true);
   });
 });
+
+describe("package imports map onto gitignored generated output (#442)", () => {
+  function importsFixture(ignored: boolean): string {
+    const root = fixture({ ignore: "none" });
+    write(root, "packages/cli/package.json", JSON.stringify({ name: "@fixture/cli", type: "module", imports: { "#styled-system/*": "./styled-system/*/index.js" }, scripts: { test: "node --test" } }));
+    if (ignored) write(root, "packages/cli/.gitignore", "styled-system\n");
+    write(root, "packages/cli/src/lib/arg-parsing.ts", "import { css } from '#styled-system/css';\nexport const parse = () => css;\n");
+    return root;
+  }
+
+  it("treats an imports-map target the package gitignores as generated output", async () => {
+    const root = importsFixture(true);
+    try {
+      const { graph, confidence, tests } = await analyze(root, "packages/cli/src/index.ts");
+      const ref = graph.unresolved.find((item) => item.specifier === "#styled-system/css");
+      assert.ok(ref?.generated && ref.workspaceRoot === "packages/cli", JSON.stringify(graph.unresolved));
+      assert.notEqual(confidence, "UNSAFE");
+      assert.deepEqual(tests, ["packages/cli/test/arg-parsing.test.ts", "packages/cli/test/index.test.ts"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps a missing imports-map target that nothing ignores unresolved", async () => {
+    const root = importsFixture(false);
+    try {
+      const { graph } = await analyze(root, "packages/cli/src/index.ts");
+      const ref = graph.unresolved.find((item) => item.specifier === "#styled-system/css");
+      assert.ok(ref && !ref.generated, JSON.stringify(graph.unresolved));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
