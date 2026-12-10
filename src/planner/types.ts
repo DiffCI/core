@@ -76,6 +76,10 @@ export interface ExecutionPlan {
     reason?: string;
     groups?: Array<{ runnerId: string; label: string; paths: string[] }>;
   };
+  /** Present when the repository's own tooling already narrows tests by change (Nx, Turbo, Lerna, or Vitest or
+   * Jest with a change-based flag). DiffCI then does not narrow them: `selectedTests` is the whole suite, `skippedTests`
+   * is empty and no test command is synthesised. Checks, result reuse and red-build decisions still apply. */
+  testSelection?: { owner: "REPOSITORY"; tool: string; evidence: string; reason: string };
   /** The selected Rust packages and targets for a repository's own test wrapper, set even when
    * `commandSynthesis` is UNAVAILABLE because DiffCI cannot reproduce that wrapper. Absent in FULL mode
    * and whenever any other Rust check refused: a wrapper must then run everything. */

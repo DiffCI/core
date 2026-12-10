@@ -102,6 +102,30 @@ export class DefaultCIPlanner implements CIPlanner {
     const fallbackRequired = impact.fallbackRequired;
     const fallbackReasons = impact.fallbackReasons;
     const mode = fallbackRequired ? "FULL" : "SELECTIVE";
+    // A repository whose own scripts already select tests keeps that selection. DiffCI does not run a
+    // second one on top: it hands the test layer back and keeps the checks, reuse and red-build work.
+    const native = profile.nativeTestSelection;
+    if (native) {
+      const reason = `Test selection is delegated to the repository's own \`${native.tool}\` (${native.evidence}); DiffCI plans checks, reuse and red-build prevention`;
+      const baseTasks = this.buildTasks(fallbackRequired, fallbackReasons, changedPaths, impact, allTestPaths, allTestPaths);
+      const tasks = baseTasks.map((task): TaskDecision => task.category === "test" && task.status !== "ALWAYS_RUN"
+        ? { ...task, status: "RUN", reason }
+        : task);
+      return {
+        version: PLAN_VERSION,
+        mode,
+        tasks,
+        selectedTests: allTestPaths,
+        skippedTests: [],
+        alwaysRunTasks: tasks.filter((t) => t.status === "ALWAYS_RUN").map((t) => t.id),
+        fallbackReasons,
+        evidence: this.collectEvidence(impact),
+        safety: { graphConfidence: impact.effectiveGraphConfidence, impactStatus: impact.analysisStatus, fallbackRequired },
+        commandSpecs: [],
+        commandSynthesis: { status: "NOT_APPLICABLE", reason },
+        testSelection: { owner: "REPOSITORY", tool: native.tool, evidence: native.evidence, reason },
+      };
+    }
     const selectedTests = fallbackRequired ? allTestPaths : impact.affectedTests.map((t) => t.path);
     const skippedTests = fallbackRequired ? [] : allTestPaths.filter((p) => !selectedTests.includes(p));
     const tasks = this.buildTasks(fallbackRequired, fallbackReasons, changedPaths, impact, selectedTests, allTestPaths);

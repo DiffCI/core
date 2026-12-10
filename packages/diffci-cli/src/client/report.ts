@@ -256,6 +256,9 @@ export interface ObservationResult {
    * are commands and are not redacted. */
   testPhases?: string[];
   fallbackReasons: string[];
+  /** Present when the repository's own tooling narrows tests by change (Nx, Turbo, Lerna, or Vitest or Jest with a change flag). DiffCI selects none:
+   * `selectedTests` and `proposedCommands` are empty and verify runs the repository's own test command. */
+  testSelection?: { owner: "REPOSITORY"; tool: string; evidence: string };
   /** For each changed file whose readers could not be resolved, every blocker with the readers leading to it.
    * Like `fallbackReasons`, these name repository paths. Present only on a fallback. */
   fallbackDetails?: Record<string, string[]>;

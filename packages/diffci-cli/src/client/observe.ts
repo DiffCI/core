@@ -453,7 +453,10 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     const affected = impact.affectedTests.map((test) => test.path).sort();
     // The CLI intentionally remains source-compatible with an older bundled Core. Newer Core emits
     // this additive field for #365; absent data simply follows the ordinary command plan below.
-    const workflowTestCommands = impact.fallbackRequired ? [] : (impact as typeof impact & {
+    // Newer than some bundled engines, which never set it. The repository's own tool selects tests, so
+    // DiffCI proposes none and verify runs the repository's test command (checks and reuse still apply).
+    const nativeSelection = (profile as typeof profile & { nativeTestSelection?: { tool: string; evidence: string } }).nativeTestSelection;
+    const workflowTestCommands = impact.fallbackRequired || nativeSelection ? [] : (impact as typeof impact & {
       workflowTestCommands?: Array<{ workflow: string; job: string; command: string }>;
     }).workflowTestCommands ?? [];
     // Like workflowTestCommands, this is additive to an older bundled Core. It tells a PR what its
@@ -470,12 +473,12 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     });
     // `outsideSuitePaths` is newer than some bundled engines, which never return it.
     const firstPlan: (ReturnType<typeof planSelectiveTestCommands> & { outsideSuitePaths?: string[] }) | undefined =
-      impact.fallbackRequired ? undefined : planSelectiveTestCommands(profile, affected);
+      impact.fallbackRequired || nativeSelection ? undefined : planSelectiveTestCommands(profile, affected);
     // Affected tests the plan finds the full test command never runs (every Vitest project that would
     // include them excludes them) move beside the selection, as impact.ts moves tests a node:test script
     // never runs (2026-11-04, LobeHub: `apps/desktop` tests refused every plan).
     const planOutside = new Set(firstPlan?.outsideSuitePaths ?? []);
-    const selectedTests = affected.filter((path) => !planOutside.has(path));
+    const selectedTests = nativeSelection ? [] : affected.filter((path) => !planOutside.has(path));
     const commandPlan = planOutside.size ? planSelectiveTestCommands(profile, selectedTests) : firstPlan;
     // The comparator's own identities, sorted and redacted identically so the two arms of an economics
     // experiment are executed the same way rather than merely counted the same way.
@@ -488,7 +491,8 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     const fallbackDetails = (impact as { fallbackDetails?: Record<string, string[]> }).fallbackDetails;
     return finish("OBSERVED", "complete", {
       result: {
-        mode: impact.fallbackRequired ? "FULL" : "SELECTIVE",
+        mode: impact.fallbackRequired || nativeSelection ? "FULL" : "SELECTIVE",
+        ...(nativeSelection ? { testSelection: { owner: "REPOSITORY" as const, tool: nativeSelection.tool, evidence: nativeSelection.evidence } } : {}),
         changedFileCount: delta.files.length,
         changedFiles: delta.files.map((file) => hashPath(file.path)),
         affectedSourceFileCount: impact.affectedSourceFiles.length,

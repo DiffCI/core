@@ -9,6 +9,22 @@ This is not a ranking. Use a native runner or task tool when its smaller scope
 is all you need; combine it with DiffCI when package or job selection and
 test-file selection belong at separate layers of the same CI pipeline.
 
+## When your repository already selects its own tests
+
+DiffCI does not select tests for a repository whose own tooling already narrows them by change:
+
+- **Nx, Turborepo and Lerna** select and cache by design, so declaring one counts: a dependency, a root
+  config file (`nx.json`, `turbo.json`, `lerna.json`), or a package script that calls it.
+- **Vitest and Jest** narrow only when asked, so they count only when a gating script (`test`, `ci`,
+  `check`, `verify`, ...) passes `--changed`, `related`, `--onlyChanged`, `--changedSince` or
+  `--findRelatedTests`. A plain `vitest run` or `jest` runs every test, and DiffCI's selection applies.
+
+The plan then reports `testSelection.owner: "REPOSITORY"` with the tool and its evidence, lists the whole
+suite as selected, synthesises no test command, and leaves the test task to your tool. Checks (lint,
+typecheck, repository scripts), result reuse and red-build prevention are planned as usual. Set
+`"testSelection": "diffci"` in `diffci.json` to make DiffCI select anyway, or `"repository"` to hand tests to
+the repository whatever it runs.
+
 ## Jest: `--changedSince` and `--onlyChanged`
 
 - **Selects:** [Jest's flags](https://jestjs.io/docs/cli#--changedsince) run

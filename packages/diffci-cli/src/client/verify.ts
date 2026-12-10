@@ -1387,6 +1387,10 @@ function findReusablePass(options: VerifyOptions, treeSha: string, selection: "s
 
 /** Shared executable plan for read-only agent selection and verification. */
 export function executableSelection(repoPath: string, result: NonNullable<ObservationReport["result"]>, ordering?: SelectedOrdering, shard?: { tests: ReadonlySet<string>; first: boolean }) {
+  if (result.testSelection) {
+    const { tool, evidence } = result.testSelection;
+    return fullSelection(repoPath, `test selection is delegated to the repository's own ${tool} (${evidence}); its test command runs, and DiffCI covers checks, reuse and red builds`);
+  }
   const workflow = result.mode === "SELECTIVE" ? verifiedWorkflowCommands(repoPath, result) : undefined;
   if (workflow) {
     if (!workflow.commands?.length) {

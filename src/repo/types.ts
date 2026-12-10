@@ -127,6 +127,9 @@ export interface RepositoryProfile {
   /** What this repository declares about how DiffCI should treat it (src/repo/repo-config.ts).
    * Absent means the repository has declared nothing, which is not the same as a default. */
   diffciConfig?: DiffCiRepositoryConfig;
+  /** Set when the repository's own tooling already narrows tests: Nx, Turbo or Lerna, or a Vitest or Jest
+   * script with a change-based flag. The planner then delegates test selection to that tool. */
+  nativeTestSelection?: import("./native-selection.js").NativeTestSelection;
   /** What the repository declares it tests with, and whether DiffCI could actually see any of it
    * (Phase 01, 2026-08-26). Optional for fixture compatibility; absent means "not evaluated", which
    * is treated as no blind spot rather than as one. */

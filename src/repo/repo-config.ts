@@ -72,6 +72,10 @@ export interface DiffCiRepositoryConfig {
   /** Companion checks (src/planner/companion-checks.ts): "warn" (the default) reports a change that lacks the file
    * it normally needs; "off" does not look. `ignore` lists finding codes to leave out (issue #393). */
   companions?: { mode: "warn" | "off"; ignore: string[] };
+  /** Who selects tests. Absent: the repository's own tool when it already narrows tests by change
+   * (native-selection.ts), DiffCI otherwise. "diffci" makes DiffCI select even then; "repository" leaves
+   * test selection to the repository whatever it runs. */
+  testSelection?: "diffci" | "repository";
   configurationError?: string;
 }
 
@@ -126,6 +130,8 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
   return {
     ...(validCompanions && companions ? { companions: { mode: (companions.mode ?? "warn") as "warn" | "off", ignore: (companions.ignore as string[] | undefined) ?? [] } }
       : record.companions !== undefined ? { configurationError: 'Invalid companions: expected { "mode": "warn" | "off", "ignore": ["STALE_LOCKFILE"] }' } : {}),
+    ...(record.testSelection === "diffci" || record.testSelection === "repository" ? { testSelection: record.testSelection }
+      : record.testSelection !== undefined ? { configurationError: 'Invalid testSelection: expected "diffci" or "repository"' } : {}),
     ...(validNoTests ? { selectsNoTests: (noTests as DeclaredNoTestInput[]).map(({ files, because }) => ({ files: [...files], because: because.trim() })) }
       : noTests !== undefined ? { configurationError: "Invalid selectsNoTests: each entry needs a non-empty files glob list and a because reason" } : {}),
     ...(validRegistries ? { dispatchRegistries: (registries as { module: string; export: string }[]).map((entry) => ({ module: entry.module, export: entry.export })) }
@@ -150,7 +156,7 @@ export function readRepositoryConfig(repoPath: string, packageJson?: Record<stri
   const dedicated = readJsonFile(join(repoPath, "diffci.json"));
   if (dedicated) {
     const parsed = parseConfig(dedicated);
-    if (parsed.alwaysRunTests || parsed.inputs || parsed.go || parsed.vue || parsed.maven || parsed.computedImports || parsed.dispatchRegistries || parsed.selectsNoTests || parsed.companions || parsed.configurationError) return parsed;
+    if (parsed.alwaysRunTests || parsed.inputs || parsed.go || parsed.vue || parsed.maven || parsed.computedImports || parsed.dispatchRegistries || parsed.selectsNoTests || parsed.testSelection || parsed.companions || parsed.configurationError) return parsed;
   }
   const pkg = packageJson ?? readJsonFile(join(repoPath, "package.json"));
   return parseConfig(pkg?.diffci);

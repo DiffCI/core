@@ -17,6 +17,7 @@ import { defaultExcludesFor, defaultIncludesFor, detectDeclaredFrameworks } from
 import { readRepositoryConfig } from "./repo-config.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { LOCKFILE_NAMES } from "./lockfiles.js";
+import { detectNativeTestSelection } from "./native-selection.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -516,8 +517,17 @@ export function analyzeRepository(
   testFilePaths.sort();
   testFileCount = testFilePaths.length;
 
+  const rootFiles = ["nx.json", "turbo.json", "lerna.json"].filter((name) => existsSync(join(repoPath, name)));
+  // A monorepo often declares Vitest or Jest only in its packages, so a package's tool counts too.
+  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies, rootFiles })
+    ?? workspaceTestPackages.map((suite) => suite.profile.nativeTestSelection).find((found) => found !== undefined);
+  const nativeTestSelection = diffciConfig.testSelection === "diffci" ? undefined
+    : diffciConfig.testSelection === "repository" ? detectedNative ?? { tool: "repository" as const, evidence: "diffci.json testSelection" }
+    : detectedNative;
+
   return {
     ...(workspaceTestPackages.length ? { workspaceTestPackages } : {}),
+    ...(nativeTestSelection ? { nativeTestSelection } : {}),
     packageManager,
     packageJson: {
       name: packageJsonRaw?.name,
