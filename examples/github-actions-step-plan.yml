@@ -27,7 +27,7 @@ jobs:
     runs-on: ubuntu-26.04
     env:
       # Pinned like the DiffCI GitHub Action. Bump it after reviewing a new CLI release.
-      DIFFCI_CLI_VERSION: "0.3.88"
+      DIFFCI_CLI_VERSION: "0.3.89"
     outputs:
       lint: ${{ steps.plan.outputs.lint_should_run }}
       lint_decision: ${{ steps.plan.outputs.lint }}
@@ -102,7 +102,7 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-26.04
     env:
-      DIFFCI_CLI_VERSION: "0.3.88"
+      DIFFCI_CLI_VERSION: "0.3.89"
     steps:
       - name: Compare the plan with how the jobs ended
         continue-on-error: true
