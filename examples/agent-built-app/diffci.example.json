@@ -1,0 +1,24 @@
+{
+  "inputs": [
+    {
+      "files": ["migrations/**"],
+      "tests": ["tests/migrations.test.ts"]
+    }
+  ],
+  "dispatchRegistries": [
+    { "module": "src/gateway/worker.mjs", "export": "operations" }
+  ],
+  "selectsNoTests": [
+    {
+      "files": [".github/diffci-release.json"],
+      "because": "the DiffCI pin file: read only by the DiffCI workflows; no test or source file reads it"
+    }
+  ],
+  "deployTargets": [
+    {
+      "target": "Dockerfile",
+      "ignoreArgs": ["RELEASE_COMMIT"],
+      "because": "names the commit the image was built from; it does not change what the image contains"
+    }
+  ]
+}

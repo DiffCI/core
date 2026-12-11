@@ -1,5 +1,9 @@
 # Examples
 
+## The whole setup for an agent-built app
+
+[`agent-built-app/`](agent-built-app/README.md) puts the examples below in order, the way DentalPresence (our own production app, mostly written by coding agents) runs them: agent hooks, a `diffci.json` template (`diffci.example.json`) for dependencies the import graph can't see, the pull request check, observe-mode job planning and planning inside the build.
+
 ## Skip or narrow whole jobs
 
 [`github-actions-step-plan.yml`](github-actions-step-plan.yml) runs `diffci plan --steps` in a first job and makes the lint and test jobs depend on its outputs. In observe mode, the default, every job still runs and the plan job's log says which jobs DiffCI would have skipped or narrowed. Switch the plan step to `--mode enforce` only after comparing those decisions with how the jobs ended. Jobs run unless DiffCI's output is exactly `'false'`, so a failed plan runs everything. See [Skip or narrow whole CI jobs](../docs/using-diffci.md#skip-or-narrow-whole-ci-jobs).

@@ -36,6 +36,8 @@
     "examples/github-actions-observer.yml",
     "examples/github-actions-step-plan.yml",
     "examples/README.md",
+    "examples/agent-built-app/README.md",
+    "examples/agent-built-app/diffci.example.json",
     ".github/workflows/ci.yml",
     ".github/workflows/credit-contributors.yml",
     ".github/workflows/request-area-reviews.yml",
