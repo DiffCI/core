@@ -1,5 +1,24 @@
 {
   "inputs": [
+    {
+      "files": ["packages/diffci-cli/package.json"],
+      "exclusive": true,
+      "because": "Core's analyzer code names \"package.json\" for the manifests of the repositories it analyses, not this one; these tests read the CLI manifest or its version, or pack the CLI",
+      "tests": [
+        "tests/action-metadata.test.ts",
+        "tests/agent-packaging.test.ts",
+        "tests/attach-release-provenance.test.ts",
+        "tests/azure-devops-task.test.ts",
+        "tests/ci-selected-tests.test.ts",
+        "tests/gitlab-component.test.ts",
+        "tests/release-surfaces.test.ts",
+        "tests/release-tags.test.ts",
+        "tests/scripts/check-reuse-replay.test.ts",
+        "packages/diffci-cli/tests/client/cli-agent.test.ts",
+        "packages/diffci-cli/tests/client/install.test.ts",
+        "packages/diffci-cli/tests/client/workflow-guard.test.ts"
+      ]
+    },
     { "files": ["action.yml"], "tests": ["tests/action-metadata.test.ts", "tests/cli-workflow-templates.test.ts", "tests/agent-packaging.test.ts"] },
     { "files": ["examples/github-actions-step-plan.yml"], "tests": ["packages/diffci-cli/tests/client/plan-steps.test.ts", "tests/agent-packaging.test.ts"] },
     {

@@ -549,6 +549,23 @@ A change under `packages/db/` then selects those dependent tests with `DECLARED_
 
 When a changed file matches `files`, every test matching `tests` is selected, with the reason `DECLARED_INPUT`. Declared tests are always added to what the dependency graph selects. For an unknown file, an unread asset or fixture, code under `ops/` outside the graph, a deleted file, and a database or infrastructure definition, a declaration that selects at least one test also replaces the full-suite fallback.
 
+A non-code file is also selected through the files that name it: a test or code that names its path, its file name or a folder containing it is treated as a reader. For a name as common as `package.json` that can reach most of the suite, because any code that reads some manifest names it. When you know every test that reads a file, add `"exclusive": true` and a `because` reason to its entry. DiffCI then selects only the declared tests for that file and stops looking for readers by name, and the plan shows the reason:
+
+```json
+{
+  "inputs": [
+    {
+      "files": ["packages/cli/package.json"],
+      "exclusive": true,
+      "because": "the analyzer code names package.json for the repositories it analyses, not this one",
+      "tests": ["tests/release-surfaces.test.ts", "packages/cli/tests/version.test.ts"]
+    }
+  ]
+}
+```
+
+`exclusive` replaces only that search for readers. A source file still selects the tests that import it, the rules below still apply (so a dependency or script edit to a `package.json` still runs the full suite), and an exclusive entry whose `tests` match nothing falls back like any stale declaration. Leave a test out of the list and DiffCI will not run it for that file, so list every test that reads it.
+
 Some changes still run the full suite whatever `inputs` says, because they change how every test runs: test-runner and tool configuration, `package.json` and workspace manifests, lockfiles and CI workflows. So does a declaration whose `tests` match no test file, and so does any edit to `diffci.json` itself, so a change cannot narrow its own selection.
 
 A file no test reads at all, whose only readers DiffCI cannot map to tests (a workflow that reads a release pin, say), can be declared with the reason it affects no tests:
@@ -780,7 +797,7 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `Deleted test …; legacy coverage/dependents cannot be established safely` | Delete `src/a.test.ts` | No |
 | `Deleted source/asset … not present in HEAD dependency graph; legacy dependents cannot be determined` | Delete `src/legacy.css` while an unchanged `src/app.tsx` still imports it, or while a workflow step names it (renamed or deleted files whose importers all changed are narrowed) | Yes: declare it in `inputs` |
 | `Declared input … selects no tests; full validation required` | `inputs` names the changed file, but its `tests` globs match no test file | Fix: point `tests` at existing tests |
-| `Invalid inputs: each entry needs non-empty files and tests glob lists` | `"inputs": [{ "files": ["fixtures/**"] }]` | Fix: give every entry `files` and `tests` |
+| `Invalid inputs: each entry needs non-empty files and tests glob lists, and an exclusive entry a because reason` | `"inputs": [{ "files": ["fixtures/**"] }]` | Fix: give every entry `files` and `tests`, and an `exclusive` entry a `because` |
 | `Invalid selectsNoTests: each entry needs a non-empty files glob list and a because reason` | `"selectsNoTests": [{ "files": [".github/pins.json"] }]` | Fix: give every entry `files` and a `because` reason |
 | `Invalid computedImports: the only supported value is follow-path-literals` | `"computedImports": "trust"` | Fix: use `"follow-path-literals"` or remove the key |
 | `Invalid dispatchRegistries: each entry needs a repository-relative module path and an export name` | `"dispatchRegistries": [{ "module": "../worker.mjs" }]` | Fix: give every entry a repository-relative `module` and an `export` identifier |

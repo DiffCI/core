@@ -32,6 +32,17 @@ import { join } from "node:path";
 export interface DeclaredInput {
   files: string[];
   tests: string[];
+  /**
+   * The declared tests are the only readers of `files` (2026-12-11). Without it, `tests` add to the readers
+   * DiffCI finds by name; with it, DiffCI does not look for readers of a matching non-code file at all. For a
+   * file whose name is so common that naming it proves nothing: Core's own analyzer code names "package.json"
+   * forty times, for the manifests of the repositories it analyses, so a version bump of the CLI's manifest
+   * reached 114 tests. Only reader resolution is replaced: a source file still selects its dependents, the
+   * dependency, script and configuration rules still apply, and a stale `tests` list never stands in.
+   */
+  exclusive?: true;
+  /** Required with `exclusive`: the plan shows it, as for `selectsNoTests`. */
+  because?: string;
 }
 
 /**
@@ -109,9 +120,14 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
   // declared edge into a silent skip, so the analysis falls back instead (graph.ts, adapterBlockers).
   const globs = (value: unknown): value is string[] => Array.isArray(value) && value.length > 0
     && value.every((entry) => typeof entry === "string" && entry.trim() !== "");
+  // `exclusive` must be exactly true and carry a reason; `because` alone is accepted as a note.
+  const exclusiveValid = (entry: Record<string, unknown>) => (entry.exclusive === undefined || entry.exclusive === true)
+    && (entry.because === undefined || typeof entry.because === "string")
+    && (entry.exclusive !== true || (typeof entry.because === "string" && entry.because.trim().length > 0));
   const inputs = record.inputs;
   const validInputs = Array.isArray(inputs) && inputs.every((entry: unknown) => entry !== null && typeof entry === "object"
-    && globs((entry as Record<string, unknown>).files) && globs((entry as Record<string, unknown>).tests));
+    && globs((entry as Record<string, unknown>).files) && globs((entry as Record<string, unknown>).tests)
+    && exclusiveValid(entry as Record<string, unknown>));
   // Malformed is an error, as for `inputs`. A reason is required: the declaration is a claim about the
   // repository that only it can make, so the plan shows it.
   const noTests = record.selectsNoTests;
@@ -138,8 +154,9 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
       : registries !== undefined ? { configurationError: "Invalid dispatchRegistries: each entry needs a repository-relative module path and an export name" } : {}),
     ...(alwaysRunTests && alwaysRunTests.length > 0 ? { alwaysRunTests } : {}),
     ...(validInputs && inputs.length > 0
-      ? { inputs: (inputs as DeclaredInput[]).map(({ files, tests }) => ({ files: [...files], tests: [...tests] })) }
-      : inputs !== undefined && !validInputs ? { configurationError: "Invalid inputs: each entry needs non-empty files and tests glob lists" } : {}),
+      ? { inputs: (inputs as DeclaredInput[]).map(({ files, tests, exclusive, because }) => ({ files: [...files], tests: [...tests],
+        ...(exclusive ? { exclusive } : {}), ...(because !== undefined ? { because: because.trim() } : {}) })) }
+      : inputs !== undefined && !validInputs ? { configurationError: "Invalid inputs: each entry needs non-empty files and tests glob lists, and an exclusive entry a because reason" } : {}),
     ...(go?.scope === "root-module" ? { go: { scope: "root-module" as const } } : {}),
     ...(validVue ? { vue: { packageRoot: vue.packageRoot as string, testConfig: vue.testConfig as string } } : record.vue !== undefined ? { configurationError: "Invalid Vue package/suite scope" } : {}),
     ...(record.computedImports === "follow-path-literals" ? { computedImports: "follow-path-literals" as const }

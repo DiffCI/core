@@ -121,9 +121,19 @@ describe("repository DiffCI configuration", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("keeps an exclusive input and its reason", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "diffci.json", JSON.stringify({ inputs: [{ files: ["a"], tests: ["b"], exclusive: true, because: " only b reads a " }, { files: ["c"], tests: ["d"] }] }));
+      assert.deepEqual(readRepositoryConfig(root).inputs, [{ files: ["a"], tests: ["b"], exclusive: true, because: "only b reads a" }, { files: ["c"], tests: ["d"] }]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("reports a malformed inputs block as a configuration error instead of dropping entries", () => {
     // Dropping one entry would turn a declared edge into a silent skip; the error falls back instead.
-    for (const inputs of [{ files: ["a"] }, [{ files: ["a"] }], [{ files: [], tests: ["b"] }], [{ files: ["a"], tests: [""] }], [null]]) {
+    for (const inputs of [{ files: ["a"] }, [{ files: ["a"] }], [{ files: [], tests: ["b"] }], [{ files: ["a"], tests: [""] }], [null],
+      [{ files: ["a"], tests: ["b"], exclusive: true }], [{ files: ["a"], tests: ["b"], exclusive: true, because: " " }],
+      [{ files: ["a"], tests: ["b"], exclusive: "yes", because: "r" }], [{ files: ["a"], tests: ["b"], because: 1 }]]) {
       const root = tmpRepo();
       try {
         write(root, "diffci.json", JSON.stringify({ inputs }));

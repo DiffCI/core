@@ -474,6 +474,22 @@ export class ImpactAnalyzer {
   }
 
   /**
+   * Whether an `exclusive` declaration (repo-config.ts) names `path` and its tests exist, so the declared
+   * tests, already selected, stand in for reader resolution (2026-12-11). Records why in the plan.
+   */
+  private exclusivelyDeclared(path: string, profile: RepositoryProfile, graph: DependencyGraph, evidence: ImpactEvidence[]): boolean {
+    const entries = (profile.diffciConfig?.inputs ?? []).filter((input) => input.exclusive && input.files.some((glob) => matchesTestGlob(path, glob)));
+    if (entries.length === 0) return false;
+    const known = this.knownTestPaths(profile, graph);
+    // Every exclusive entry naming the path must still match a test: a stale one is not evidence.
+    if (!entries.every((input) => known.some((test) => input.tests.some((glob) => matchesTestGlob(test, glob))))) return false;
+    for (const input of entries) {
+      evidence.push(makeEvidence("DECLARED_INPUT", path, `${path} is read only by its declared tests: ${input.because} (diffci.json inputs, exclusive)`));
+    }
+    return true;
+  }
+
+  /**
    * Groups the Go adapter's test files by their package's directory and maps each changed
    * `testdata/` path to its owning package (`testdata` is excluded from package discovery, so go
    * list cannot report this ownership itself; the go tool runs a package's tests with its
@@ -1559,6 +1575,7 @@ export class ImpactAnalyzer {
       // not some file happens to reference it: a reader of `.mocharc.json` cannot prove which tests
       // notice a change to the runner's settings, so this is still a full run (issue #142).
       const subject = toolConfigurationSubject(changedPath);
+      if (subject === undefined && this.exclusivelyDeclared(changedPath, profile, graph, evidence)) return;
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, options)
         && subject === undefined) return;
       if (covered) return;
@@ -1579,6 +1596,7 @@ export class ImpactAnalyzer {
       // src/spawn/__fixtures__/copilotAcp/handshake.json beside the spawn tests).
       if (this.claimFixture(changedPath, graph, affectedTests, evidence)) return;
       const subject = toolConfigurationSubject(changedPath);
+      if (subject === undefined && this.exclusivelyDeclared(changedPath, profile, graph, evidence)) return;
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence,
         { allowNoReaders: isAppPublicLlmDocument(changedPath) })
         && subject === undefined) return;
