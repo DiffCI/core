@@ -62,6 +62,7 @@ import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markSt
 import { detectSpecificationConflicts, readSpecificationFile } from "./spec-conflicts.js";
 import { formatVerificationSummary, verificationExitCode, verifyChanged, verifyRange, verifyScoped, type VerificationReport } from "./verify.js";
 import { formatAvoidedComputeMarkdown } from "./avoided-compute.js";
+import { unknownFileHint } from "./fallback-hint.js";
 import { startWatch } from "./watch.js";
 import { captureWorkingTreeSnapshot } from "./working-tree.js";
 import { decideStop, HOOK_AGENTS, maxAttempts, parseStopPayload, sessionAttempts, stopRepoPath, type HookAgent } from "./agent-stop.js";
@@ -1162,6 +1163,8 @@ function summarise(report: ObservationReport, executionFollows = false): string 
         lines.push(`  why ${path} is unknown:`);
         for (const blocker of blockers) lines.push(`    - ${blocker}`);
       }
+      const hint = unknownFileHint(result.fallbackReasons);
+      if (hint) lines.push(hint);
     }
     for (const finding of result.ciConfigFindings ?? []) {
       lines.push(`  ${finding.message}`);

@@ -23,6 +23,7 @@ import { outcomeLogPath, readOutcomes, reusablePass } from "./outcome-log.js";
 import { likelyFailures, rankTests, testHistory } from "./test-ranking.js";
 import { estimateRunCost, formatRunCost, fullRunCost, type RunCost, type VerifyTime } from "./run-cost.js";
 import { formatAvoidedCompute, withAvoidedCompute } from "./avoided-compute.js";
+import { unknownFileHint } from "./fallback-hint.js";
 import type { VerifyQueueOutcome } from "./verify-queue.js";
 import { assignShards, type ShardSpec, type TimingsFile } from "./test-shards.js";
 import { mergeTestFileResults } from "./test-results.js";
@@ -1234,6 +1235,8 @@ export function formatVerificationSummary(report: VerificationReport): string {
     `  reason: ${report.reason}`,
     `  snapshot: ${report.snapshot.before_tree_sha.slice(0, 12)} (${report.snapshot.unchanged ? "unchanged" : "not confirmed"})`,
   ];
+  const hint = report.selection === "full" ? unknownFileHint(report.analysis.fallback_reasons) : undefined;
+  if (hint) lines.push(hint);
   if (report.commit_range) lines.splice(2, 0, `  range: ${report.commit_range.base_sha.slice(0, 12)}..${report.commit_range.head_sha.slice(0, 12)}`);
   const scoped = report.scoped;
   if (scoped) {

@@ -1,5 +1,36 @@
 {
   "inputs": [
-    { "files": ["action.yml"], "tests": ["tests/action-metadata.test.ts", "tests/cli-workflow-templates.test.ts"] }
+    { "files": ["action.yml"], "tests": ["tests/action-metadata.test.ts", "tests/cli-workflow-templates.test.ts", "tests/agent-packaging.test.ts"] },
+    { "files": ["examples/github-actions-step-plan.yml"], "tests": ["packages/diffci-cli/tests/client/plan-steps.test.ts", "tests/agent-packaging.test.ts"] },
+    {
+      "files": [
+        ".agents/plugins/marketplace.json",
+        ".claude-plugin/marketplace.json",
+        ".cursor-plugin/marketplace.json",
+        "docs/agent-installation.md",
+        "examples/github-actions-check-plan.yml",
+        "integrations/agent-plugin/.claude-plugin/plugin.json",
+        "integrations/agent-plugin/.codex-plugin/plugin.json",
+        "integrations/agent-plugin/.cursor-plugin/plugin.json",
+        "integrations/agent-plugin/.mcp.json",
+        "integrations/agent-plugin/mcp.json",
+        "integrations/agent-plugin/plugin.json",
+        "integrations/azure-devops/DiffCIObserve/index.js",
+        "integrations/azure-devops/DiffCIObserve/task.json",
+        "integrations/azure-devops/vss-extension.json",
+        "integrations/gitlab/README.md",
+        "integrations/gitlab/templates/observe/template.yml",
+        "integrations/muse-plugin/.muse-plugin/plugin.json",
+        "integrations/muse-plugin/scripts/launch-diffci-mcp.cjs",
+        "marketplace.json",
+        "packages/diffci-cli/package-lock.json",
+        "packages/diffci-cli/package.json",
+        "server.json"
+      ],
+      "tests": ["tests/agent-packaging.test.ts"]
+    }
+  ],
+  "selectsNoTests": [
+    { "files": ["examples/github-actions-core-plan.yml", "examples/github-actions-fast-check.yml", "examples/github-actions-observer.yml"], "because": "documentation examples; read by no test or script" }
   ]
 }
