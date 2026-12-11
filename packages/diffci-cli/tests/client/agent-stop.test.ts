@@ -196,8 +196,18 @@ describe("diffci agent-stop", () => {
       writeFileSync(join(dir, "src/a.js"), "export const a = () => 2;\n");
       const payload = { session_id: "usage", cwd: dir, hook_event_name: "Stop", stop_hook_active: false };
       const shared = { DO_NOT_TRACK: "0", DIFFCI_TELEMETRY_HOME: telemetry, DIFFCI_USAGE_CAPTURE: capture };
-      const counted = stop(dir, "codex", payload, shared, usagePreload(telemetry), 15_000);
+      // "Without delaying": the send never answers here, so a hook that waited on it would take its 3 s send timeout
+      // or longer. Timed against the same run with counting off, not a wall-clock limit: under a loaded full suite the
+      // run alone took over 15 s and failed three release pushes (2026-12-11).
+      const quietStarted = Date.now();
+      const quiet = stop(dir, "codex", payload, { ...shared, DO_NOT_TRACK: "1", DIFFCI_USAGE_CAPTURE: join(telemetry, "quiet.jsonl") }, usagePreload(telemetry), 300_000);
+      const quietMs = Date.now() - quietStarted;
+      assert.equal(quiet.status, 0, quiet.stderr);
+      const countedStarted = Date.now();
+      const counted = stop(dir, "codex", payload, shared, usagePreload(telemetry), 300_000);
+      const countedMs = Date.now() - countedStarted;
       assert.equal(counted.status, 0, counted.stderr);
+      assert.ok(countedMs < quietMs * 1.5 + 2_500, `counting usage delayed the hook: ${countedMs} ms against ${quietMs} ms without it`);
       const signals = readFileSync(capture, "utf8").trim().split("\n").map((line) => JSON.parse(line));
       assert.equal(signals.length, 1);
       const [signal] = signals;
@@ -208,7 +218,7 @@ describe("diffci agent-stop", () => {
       const suppressed = join(telemetry, "suppressed.jsonl");
       const optOuts: readonly Record<string, string>[] = [{ DO_NOT_TRACK: "1" }, { DO_NOT_TRACK: "0", DIFFCI_SHARE_USAGE: "0" }];
       for (const extra of optOuts) {
-        const result = stop(dir, "codex", payload, { ...shared, ...extra, DIFFCI_USAGE_CAPTURE: suppressed }, usagePreload(telemetry), 15_000);
+        const result = stop(dir, "codex", payload, { ...shared, ...extra, DIFFCI_USAGE_CAPTURE: suppressed }, usagePreload(telemetry), 300_000);
         assert.equal(result.status, 0, result.stderr);
       }
       assert.equal(existsSync(suppressed), false);
