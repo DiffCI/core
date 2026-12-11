@@ -12,7 +12,7 @@ import { collectCompanionFindings, formatCompanionFinding, type CompanionFinding
 import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
 import { baselineCapReason, baselineRerunLimitMs, checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
 import type { CheckOutput } from "./check-output.js";
-import { collectEnforcementContext, evaluateEnforcement, type EnforcementDecision } from "./enforce-policy.js";
+import { collectEnforcementContext, evaluateEnforcement, isDocumentationPath, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
 import { canRunPythonSession, globalGateRiskSignals, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
 import { makeGitRunner, observe, separateProjectReason } from "./observe.js";
@@ -490,6 +490,26 @@ async function executeWithPolicy(
     checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
     { globalRiskSignals: globalGateRiskSignals(result?.riskSignals) },
   );
+  // A documentation-only change the graph selected no tests for, with no gate check to run, has nothing to
+  // verify. It used to fall through to the full suite (2026-12-11: Core's pre-push hook ran 677 s of
+  // npm test for a README edit). Any other empty selection still runs the full suite.
+  if (result && !enforcedFull && documentationOnlyWithoutTests(result) && planned.every((check) => check.decision === "SKIP")) {
+    return {
+      ...baseReport(before, scope, boundRange),
+      verification: "passed",
+      safe_to_continue: true,
+      reason: `nothing to run: only documentation changed (${result.changedFiles.length} file(s)) and no test reads it`,
+      changed_files: counts.changedFiles,
+      tests_available: counts.testsAvailable,
+      tests_selected: 0,
+      selection: "none",
+      snapshot: { ...baseReport(before, scope, boundRange).snapshot, after_base_sha: before.baseSha, after_tree_sha: before.treeSha, unchanged: true },
+      analysis,
+      required_actions: [],
+      ...shardField,
+      ...companionField,
+    };
+  }
   // An earlier pass of this exact tree that covers these tests and checks ends the run here (2026-11-06).
   // Never under enforce, whose receipt must show the decision it applied. Tests outside the full suite are
   // covered only by a pass that ran them too (2026-11-26: refusing reuse for any of them made the pre-push
@@ -1383,6 +1403,17 @@ function findReusablePass(options: VerifyOptions, treeSha: string, selection: "s
     checks: planned.filter((check) => check.decision !== "SKIP").map(({ id, command: checkCommand }) => ({ id, command: checkCommand })),
     outside_tests: outsideTests,
   });
+}
+
+/** Every changed file is documentation and the graph found no test, test-script phase or fallback for it. */
+export function documentationOnlyWithoutTests(result: NonNullable<ObservationReport["result"]>): boolean {
+  return result.mode === "SELECTIVE"
+    && result.selectedTests.length === 0
+    && result.fallbackReasons.length === 0
+    && !result.testSelection
+    && !(result.testPhases?.length)
+    && result.changedFiles.length > 0
+    && result.changedFiles.every(isDocumentationPath);
 }
 
 /** Shared executable plan for read-only agent selection and verification. */

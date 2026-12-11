@@ -73,7 +73,7 @@ const GLOBAL_RISK_PATTERNS: readonly RegExp[] = [
 const DOC_DIRECTORIES: readonly string[] = ["docs", "doc", "documentation"];
 
 /** Same rule as RepositoryLayout.isDocumentationPath, without needing a repository profile. */
-function isDocumentationPath(path: string): boolean {
+export function isDocumentationPath(path: string): boolean {
   const ext = extname(path).toLowerCase();
   if (ext === ".md" || ext === ".mdx") return true;
   const first = path.split("/")[0];
