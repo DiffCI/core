@@ -1394,6 +1394,11 @@ export async function buildDependencyGraph(
           if (declaration && followImplementation(join(repoPath, declaration), declaration)) {
             addEdge(importerRel, declaration, ref.kind, ref);
             recordReference("internal-source", importerRel, ref);
+          } else if (workspaceSources.generatedExportTarget(pkg, subpath, isGitIgnored)) {
+            // The dependency's export is output its own generator writes and its .gitignore lists (#448).
+            if (!ref.dynamic) bindingsOf(importerRel).computedAtLoad = true;
+            recordUnresolved(importerRel, ref, `gitignored generated module inside workspace package ${pkg.root}`, pkg.root);
+            recordReference("unresolved", importerRel, ref);
           } else {
             recordUnresolved(importerRel, ref, `workspace package ${pkg.name} import could not be mapped to source`);
             recordReference("unresolved", importerRel, ref);

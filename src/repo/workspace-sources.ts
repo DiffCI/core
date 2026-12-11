@@ -320,6 +320,24 @@ export class WorkspaceSources {
     return existsSync(join(this.repoPath, target)) ? target : undefined;
   }
 
+  /** Whether the manifest names a file for `subpath` that the package gitignores and a clean checkout therefore lacks:
+   * GitBook's `@gitbook/emoji-codepoints` exports `./dist/index.ts`, which its `generate` script writes under a
+   * `dist/` its own .gitignore lists. The import depends on generated output, not on an unmodelled module (#448).
+   * A target that exists, or that nothing ignores, never qualifies. */
+  generatedExportTarget(pkg: WorkspacePackage, subpath: string, isIgnored: (path: string) => boolean): boolean {
+    const manifest = this.manifest(pkg.root);
+    if (!manifest || this.blocksSubpath(pkg, subpath)) return false;
+    const entry = entryTarget(manifest, subpath);
+    if (!entry || entry.startsWith("/") || /^[A-Za-z]:/.test(entry)) return false;
+    const target = posix.normalize(posix.join(pkg.root, entry));
+    if (!target.startsWith(`${pkg.root}/`) || existsSync(join(this.repoPath, target))) return false;
+    const parts = target.slice(pkg.root.length + 1).split("/");
+    const candidates = [target];
+    // A directory-only ignore (`dist`, `dist/`) matches the directory, not the files below it.
+    for (let i = 1; i < parts.length; i++) candidates.push(`${pkg.root}/${parts.slice(0, i).join("/")}`);
+    return candidates.some(isIgnored);
+  }
+
   /** Whether package exports expressly blocks this subpath. A blocked import is unresolved at its
    * importer, rather than becoming an unmapped edge for every importer of the package. */
   blocksSubpath(pkg: WorkspacePackage, subpath: string): boolean {

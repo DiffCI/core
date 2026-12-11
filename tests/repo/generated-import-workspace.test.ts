@@ -188,3 +188,37 @@ describe("package imports map onto gitignored generated output (#442)", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("workspace dependency whose exports target is gitignored generated output (#448)", () => {
+  // GitBook: packages/gitbook imports `@gitbook/emoji-codepoints`, whose exports name ./dist/index.ts,
+  // written by its `generate` script under a `dist/` its own .gitignore lists.
+  function exportsFixture(ignored: boolean): string {
+    const root = fixture({ ignore: "none" });
+    write(root, "packages/dep/package.json", JSON.stringify({ name: "@fixture/dep", type: "module", exports: "./dist/index.ts", scripts: { generate: "node build.ts" } }));
+    if (ignored) write(root, "packages/dep/.gitignore", "dist/\n");
+    write(root, "packages/cli/package.json", JSON.stringify({ name: "@fixture/cli", type: "module", dependencies: { "@fixture/dep": "workspace:*" }, scripts: { test: "node --test" } }));
+    write(root, "packages/cli/src/lib/arg-parsing.ts", "import { codes } from '@fixture/dep';\nexport const parse = () => codes;\n");
+    return root;
+  }
+
+  it("treats the dependency's gitignored exports target as generated output owned by that package", async () => {
+    const root = exportsFixture(true);
+    try {
+      const { graph, confidence, tests } = await analyze(root, "packages/cli/src/index.ts");
+      const ref = graph.unresolved.find((item) => item.specifier === "@fixture/dep");
+      assert.ok(ref?.generated && ref.workspaceRoot === "packages/dep", JSON.stringify(graph.unresolved));
+      assert.notEqual(confidence, "UNSAFE");
+      assert.deepEqual(tests, ["packages/cli/test/arg-parsing.test.ts", "packages/cli/test/index.test.ts"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps a missing exports target that nothing ignores unresolved", async () => {
+    const root = exportsFixture(false);
+    try {
+      const { graph, confidence } = await analyze(root, "packages/cli/src/index.ts");
+      const ref = graph.unresolved.find((item) => item.specifier === "@fixture/dep");
+      assert.ok(ref && !ref.generated, JSON.stringify(graph.unresolved));
+      assert.equal(confidence, "UNSAFE");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
