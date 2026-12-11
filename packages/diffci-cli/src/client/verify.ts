@@ -22,6 +22,7 @@ import { selectedNodeTests, traceNodeTestFiles, unmatchedNodeTests, unstartedNod
 import { outcomeLogPath, readOutcomes, reusablePass } from "./outcome-log.js";
 import { likelyFailures, rankTests, testHistory } from "./test-ranking.js";
 import { estimateRunCost, formatRunCost, fullRunCost, type RunCost, type VerifyTime } from "./run-cost.js";
+import { formatAvoidedCompute, withAvoidedCompute } from "./avoided-compute.js";
 import type { VerifyQueueOutcome } from "./verify-queue.js";
 import { assignShards, type ShardSpec, type TimingsFile } from "./test-shards.js";
 import { mergeTestFileResults } from "./test-results.js";
@@ -182,6 +183,8 @@ interface VerifyOptions {
    * Called once there is something to verify, so a run that finds nothing changed never queues; idempotent,
    * as nested runs call it again. */
   waitForTurn?: (remainingMs: number) => Promise<void>;
+  /** The full test command's usual time, for avoided compute where no outcome log has it (`--full-test-ms`). */
+  fullTestMs?: number;
 }
 
 export interface VerifyChangedOptions extends VerifyOptions {}
@@ -671,11 +674,12 @@ async function executeWithPolicy(
   const fullCompleted = selection === "full" && testsRan && !firstPass && !execution.timedOut && !execution.partsNotRun && execution.exitCode !== null;
   // Selected tests that never ran (a failed or timed-out check) have no selection cost to compare: the
   // receipt then reports verify's own time against the median full run only, as for a stopped FULL run.
-  const cost = selection === "selected" && result && testsRan
+  const measuredCost = selection === "selected" && result && testsRan
     ? selectionCost(options.repoPath, result.selectedTests, outsideTests, execution.wallMs, counts.testsAvailable, verifyTime)
     : selection === "full" || selection === "selected"
       ? fullSelectionCost(options.repoPath, counts.testsAvailable, verifyTime, fullCompleted ? execution.wallMs : undefined)
       : undefined;
+  const cost = measuredCost ? withAvoidedCompute(measuredCost, options.env, options.fullTestMs) : undefined;
   let failureBaseline: FailureBaseline | undefined;
   if (verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha) {
     const baselineCommands = stoppedInFirstPass ? firstPass.parts : commands;
@@ -1252,6 +1256,8 @@ export function formatVerificationSummary(report: VerificationReport): string {
   }
   const cost = report.cost ? formatRunCost(report.cost, report.outside_suite_tests?.length ?? 0) : undefined;
   if (cost) lines.push(cost);
+  const avoided = report.cost ? formatAvoidedCompute(report.cost) : undefined;
+  if (avoided) lines.push(avoided);
   for (const finding of report.companion_findings ?? []) lines.push(formatCompanionFinding(finding));
   if (report.queue) {
     const holder = report.queue.waited_for;

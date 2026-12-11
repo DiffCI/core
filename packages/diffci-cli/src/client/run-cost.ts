@@ -1,3 +1,4 @@
+import type { ModelledEnergy } from "./avoided-compute.js";
 import type { OutcomeRecord } from "./outcome-log.js";
 import { timingsFromOutcomes } from "./test-shards.js";
 
@@ -38,6 +39,12 @@ export interface RunCost {
   /** The selection was FULL and this run's tests ran the whole full test command to completion, so
    * full_wall_ms is this run's own test time rather than a median from the outcome log (#403). */
   full_from_this_run?: boolean;
+  /** full_wall_ms was stated by the caller (`--full-test-ms`), not measured: CI checkouts have no outcome log. */
+  full_wall_stated?: boolean;
+  /** full_wall_ms minus verify_wall_ms: runner time avoided, net of DiffCI's own work. Negative when verify cost more. */
+  avoided_ms?: number;
+  /** Modelled energy and emissions of avoided_ms, on hosted CI runners only (avoided-compute.ts). */
+  modelled_energy?: ModelledEnergy;
 }
 
 /** The parts of one verify's own time. Each may be absent (no analysis timing, checks skipped). */

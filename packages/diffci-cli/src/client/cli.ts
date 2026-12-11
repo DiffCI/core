@@ -61,6 +61,7 @@ import { blockReason, gateSelection, observationSelection, planSelection, verifi
 import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowStarPrompt } from "./feedback-prompt.js";
 import { detectSpecificationConflicts, readSpecificationFile } from "./spec-conflicts.js";
 import { formatVerificationSummary, verificationExitCode, verifyChanged, verifyRange, verifyScoped, type VerificationReport } from "./verify.js";
+import { formatAvoidedComputeMarkdown } from "./avoided-compute.js";
 import { startWatch } from "./watch.js";
 import { captureWorkingTreeSnapshot } from "./working-tree.js";
 import { decideStop, HOOK_AGENTS, maxAttempts, parseStopPayload, sessionAttempts, stopRepoPath, type HookAgent } from "./agent-stop.js";
@@ -798,6 +799,8 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
     }
   }
   const identity = observerIdentity();
+  // For avoided compute in CI, where the checkout has no outcome log to give the full suite's time.
+  const fullTestMs = numberFlag(flags, "full-test-ms") ?? positiveEnvNumber(env.DIFFCI_FULL_TEST_MS);
   const common = {
     repoPath,
     env: env as Record<string, string | undefined>,
@@ -815,6 +818,7 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
     coverage: flags["no-coverage"] !== true && env.DIFFCI_COVERAGE !== "0",
     ...(shard ? { shard } : {}),
     ...(timings ? { timings } : {}),
+    ...(fullTestMs ? { fullTestMs } : {}),
   };
   const queueTimeoutMs = numberFlag(flags, "queue-timeout-ms") ?? DEFAULT_QUEUE_TIMEOUT_MS;
   // Taken only once the run has something to verify (verify.ts calls waitForTurn after its nothing-changed
@@ -873,6 +877,10 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
     else {
       console.log(formatVerificationSummary(report));
       if (reportPath) console.log(`  receipt: ${reportPath}`);
+    }
+    const avoided = report.cost ? formatAvoidedComputeMarkdown(report.cost) : undefined;
+    if (avoided && env.GITHUB_STEP_SUMMARY) {
+      try { writeFileSync(env.GITHUB_STEP_SUMMARY, avoided, { flag: "a" }); } catch { /* the summary is a convenience */ }
     }
     return verificationExitCode(report);
   }
@@ -1562,6 +1570,11 @@ function stringFlag(flags: Record<string, string | boolean>, name: string): stri
   return typeof value === "string" ? value : undefined;
 }
 
+function positiveEnvNumber(value: string | undefined): number | undefined {
+  const parsed = value === undefined || value === "" ? NaN : Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 function numberFlag(flags: Record<string, string | boolean>, name: string): number | undefined {
   const value = stringFlag(flags, name);
   if (value === undefined) return undefined;
@@ -1765,6 +1778,7 @@ Usage:
                 [--redact-paths] [--timeout-ms <ms>] [--baseline-on-failure] [--no-checks | --checks]
                 [--no-send] [--no-log] [--no-reuse] [--no-rank] [--fail-fast] [--submit]
                 [--shard <i/N> [--timings <file>]] [--no-coverage] [--no-queue] [--queue-timeout-ms <ms>]
+                [--full-test-ms <ms>]
   diffci receipt-check [--tree <sha>] [--repo <path>] [--api-url <url>] [--api-token <token>] [--json]
   diffci telemetry [--mode repo|count-only] [--internal-usage]
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
@@ -1883,6 +1897,11 @@ failed before in that log, or that the change edited, run first (--no-rank keeps
 selection in an N-job CI matrix; every job splits it the same way, balanced by --timings (a file from
 diffci outcomes --timings that every job reads) or else by file count. The full suite, test-script phases
 and a selection that cannot be split run in shard 1.
+The receipt's cost.avoided_ms is the full test command's time minus verify's whole time (negative when verify
+cost more). In CI, where the checkout has no outcome log, --full-test-ms or DIFFCI_FULL_TEST_MS states the full
+test step's usual time. On a GitHub-hosted or GitLab.com hosted runner, cost.modelled_energy adds modelled watt-hours
+and grams of CO2e for it and the job summary shows them; modelled, not measured. The Action's fast check gives none,
+as it runs next to the full test job.
 coverage runs the full node:test suite once under a probe and V8 coverage and keeps, per test file, the files
 it loaded, read or listed in .git/diffci/coverage-map.json. verify then also runs tests that map connects to a
 changed file when the dependency graph did not select them; it only ever adds tests (--no-coverage ignores it).
