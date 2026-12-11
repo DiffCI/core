@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { configureTelemetry, normaliseRemote, preferencePath, readTelemetryPreference, recordUsage, repositoryName } from "../../src/client/telemetry.js";
+import { configureTelemetry, normaliseRemote, preferencePath, readTelemetryPreference, recordUsage, repositoryName, telemetryStatus, usageCountingOffReason } from "../../src/client/telemetry.js";
 import { deliverUsageSignal } from "../../src/client/usage-signal.js";
 
 test("counting is on by default with the repository name; only the environment stops it", async () => {
@@ -139,5 +139,69 @@ test("each CI wrapper's surface is counted as itself, and unknown values as cli"
       await recordUsage("observe", "observed", "0.3.54", {}, { ...env, DIFFCI_SURFACE: surface });
     }
     assert.deepEqual(bodies.map((body) => body.surface), ["github-action", "gitlab-component", "azure-devops-task", "cli"]);
+  } finally { globalThis.fetch = originalFetch; console.error = originalError; rmSync(home, { recursive: true, force: true }); }
+});
+
+test("diffci telemetry names the environment setting that turns counting off", () => {
+  const home = mkdtempSync(join(tmpdir(), "diffci-telemetry-"));
+  const env = { DIFFCI_TELEMETRY_HOME: home };
+  try {
+    for (const [off, reason] of [[{ DO_NOT_TRACK: "1" }, "DO_NOT_TRACK is set"], [{ DO_NOT_TRACK: "true" }, "DO_NOT_TRACK is set"],
+      [{ DIFFCI_NO_SEND: "1" }, "DIFFCI_NO_SEND=1 is set"], [{ DIFFCI_SHARE_USAGE: "0" }, "DIFFCI_SHARE_USAGE=0 is set"],
+      [{ NODE_TEST_CONTEXT: "child-v8" }, "NODE_TEST_CONTEXT is set (running under Node's test runner)"]] as const) {
+      assert.equal(usageCountingOffReason({ ...env, ...off }), reason);
+      const lines = telemetryStatus(readTelemetryPreference(env), { ...env, ...off });
+      assert.match(lines[0], /^DiffCI telemetry: off\. .+ in this environment, so no runs are counted or sent\.$/);
+      assert.ok(lines[0].includes(reason));
+      assert.match(lines[1], /^Saved setting: repo; activity: external \(applies when counting is on\)\. Unset [A-Z_]+ to count runs\./);
+      assert.ok(!lines.join("\n").includes("DiffCI counts runs"), "no claim that runs are counted");
+    }
+    assert.match(telemetryStatus(readTelemetryPreference(env), { ...env, DIFFCI_SHARE_USAGE: "0" })[1], /Unset DIFFCI_SHARE_USAGE to count/);
+    assert.equal(usageCountingOffReason({ ...env, DO_NOT_TRACK: "0" }), undefined);
+    assert.equal(usageCountingOffReason({ ...env, DO_NOT_TRACK: "false" }), undefined);
+    const on = telemetryStatus(readTelemetryPreference(env), env);
+    assert.equal(on[0], "DiffCI telemetry: repo; activity: external.");
+    assert.match(on[2], /^Last send: none recorded on this machine yet/);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("each counted run saves the last send's result locally, and diffci telemetry reports it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "diffci-telemetry-"));
+  const env = { DIFFCI_TELEMETRY_HOME: home, CI: "true" };
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  console.error = () => {};
+  const last = () => telemetryStatus(readTelemetryPreference(env), env)[2];
+  try {
+    globalThis.fetch = async () => new Response(null, { status: 200 });
+    await recordUsage("plan", "full", "0.3.9", {}, env);
+    assert.match(last(), /^Last send: delivered \d{4}-\d\d-\d\d \d\d:\d\d UTC\. Runs from this machine reach DiffCI\.$/);
+
+    globalThis.fetch = async () => new Response(null, { status: 400 });
+    await recordUsage("plan", "full", "0.3.9", {}, env);
+    assert.match(last(), /^Last send: failed .+, app\.diffci\.com answered HTTP 400\. Runs from this machine are not being counted\./);
+
+    globalThis.fetch = async () => { throw new DOMException("timeout", "TimeoutError"); };
+    await recordUsage("plan", "full", "0.3.9", {}, env);
+    assert.match(last(), /timed out reaching app\.diffci\.com/);
+
+    globalThis.fetch = async () => { throw new TypeError("fetch failed", { cause: Object.assign(new Error("getaddrinfo ENOTFOUND app.diffci.com"), { code: "ENOTFOUND" }) }); };
+    await recordUsage("plan", "full", "0.3.9", {}, env);
+    assert.match(last(), /could not reach app\.diffci\.com \(ENOTFOUND\)\. .*NODE_USE_ENV_PROXY=1/);
+    const saved = JSON.parse(readFileSync(preferencePath(env), "utf8"));
+    assert.deepEqual(Object.keys(saved.lastSend).sort(), ["at", "errorCode", "status"], "only time, status and code are kept");
+
+    // Choosing a mode keeps the last send; a switched-off run leaves it as it was.
+    configureTelemetry("count-only", false, env);
+    assert.equal(readTelemetryPreference(env).lastSend?.errorCode, "ENOTFOUND");
+    globalThis.fetch = async () => new Response(null, { status: 200 });
+    await recordUsage("plan", "full", "0.3.9", {}, { ...env, DO_NOT_TRACK: "1" });
+    assert.equal(readTelemetryPreference(env).lastSend?.status, "failed");
+
+    // A hand-edited or corrupt lastSend is ignored, not trusted.
+    writeFileSync(preferencePath(env), JSON.stringify({ mode: "repo", lastSend: { at: "yesterday", status: "delivered" } }));
+    assert.equal(readTelemetryPreference(env).lastSend, undefined);
+    writeFileSync(preferencePath(env), JSON.stringify({ mode: "repo", lastSend: { at: "2026-12-11T00:00:00Z", status: "failed", errorCode: "see /home/me" } }));
+    assert.equal(readTelemetryPreference(env).lastSend?.errorCode, undefined);
   } finally { globalThis.fetch = originalFetch; console.error = originalError; rmSync(home, { recursive: true, force: true }); }
 });

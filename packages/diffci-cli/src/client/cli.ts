@@ -56,7 +56,7 @@ import { configureGraphCache } from "./shared-graph-cache.js";
 import { GraphCache } from "@diffci.com/core/cache/graph-cache";
 import { githubDeliveryWarning } from "./delivery-warning.js";
 import { formatJobSummary } from "./job-summary.js";
-import { configureTelemetry, readTelemetryPreference, recordUsage, telemetryNotice } from "./telemetry.js";
+import { configureTelemetry, readTelemetryPreference, recordUsage, telemetryStatus } from "./telemetry.js";
 import { blockReason, gateSelection, observationSelection, planSelection, verificationSelection, type UsageStreak } from "./usage-signal.js";
 import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowStarPrompt } from "./feedback-prompt.js";
 import { detectSpecificationConflicts, readSpecificationFile } from "./spec-conflicts.js";
@@ -1967,8 +1967,7 @@ async function main(): Promise<void> {
     case "telemetry": {
       const mode = stringFlag(flags, "mode");
       const preference = mode ? configureTelemetry(mode, flags["internal-usage"] === true, env) : readTelemetryPreference(env);
-      console.log(`DiffCI telemetry: ${preference.mode}; activity: ${preference.internal ? "internal" : "external"}.`);
-      console.log(telemetryNotice(preference.mode, Boolean(preference.installationId)));
+      for (const line of telemetryStatus(preference, env)) console.log(line);
       process.exitCode = 0;
       return;
     }

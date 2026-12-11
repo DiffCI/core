@@ -84,7 +84,7 @@ export interface UsageSignal {
   endpoint?: string;
   fetchImpl?: typeof fetch;
 }
-export interface DeliveryResult { status: "delivered" | "accepted" | "failed" | "timed-out"; httpStatus?: number }
+export interface DeliveryResult { status: "delivered" | "accepted" | "failed" | "timed-out"; httpStatus?: number; errorCode?: string }
 const count = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 1_000_000;
 
 function selectionFields(selection: UsageSelection | undefined): Record<string, unknown> {
@@ -170,7 +170,10 @@ export async function deliverUsageSignal(input: UsageSignal): Promise<DeliveryRe
     });
     return { status: !response.ok ? "failed" : response.status === 202 ? "accepted" : "delivered", httpStatus: response.status };
   } catch (error) {
-    return { status: error instanceof Error && error.name === "TimeoutError" ? "timed-out" : "failed" };
+    if (error instanceof Error && error.name === "TimeoutError") return { status: "timed-out" };
+    // A network failure names its cause (ENOTFOUND, ECONNREFUSED, ...): a code only, never a message or address.
+    const code = error instanceof Error ? (error.cause as { code?: unknown } | undefined)?.code : undefined;
+    return { status: "failed", ...(typeof code === "string" && /^[A-Z0-9_]{1,40}$/.test(code) ? { errorCode: code } : {}) };
   }
 }
 

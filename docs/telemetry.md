@@ -57,6 +57,20 @@ the notice appears on each run.
 Earlier saved choices carry over: `off` and `anonymous` become `count-only` (they never shared a name),
 and `installations` becomes `repo`.
 
+## Checking whether runs are counted
+
+`diffci telemetry` with no options shows what actually happens on this machine (CLI 0.3.88+):
+
+- **Counting off:** it names the environment setting that stops it (for example `DO_NOT_TRACK is set`) and
+  says no runs are counted or sent. The saved choice is shown too, for when counting is on again.
+- **Counting on:** the saved choice, plus the result of the last send: delivered, or failed with the reason
+  (timed out, an HTTP status from app.diffci.com, or a network error code such as `ENOTFOUND`). A machine
+  that reaches the internet only through a proxy usually fails here: Node's `fetch` ignores `HTTP(S)_PROXY`
+  unless `NODE_USE_ENV_PROXY=1` is set on a Node version that supports it.
+
+The last send is saved as `lastSend` (time, status, HTTP status or error code) in `~/.diffci/telemetry.json`.
+It stays on the machine and is never sent.
+
 ## How the data is used
 
 Counts and repository names are stored by DiffCI to measure adoption: how many repositories use

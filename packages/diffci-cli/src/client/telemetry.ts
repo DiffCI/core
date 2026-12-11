@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { deliverUsageSignal, type BlockReason, type UsageCommand, type UsageOutcome, type UsageSelection, type UsageStreak, type UsageSurface } from "./usage-signal.js";
+import { deliverUsageSignal, type BlockReason, type DeliveryResult, type UsageCommand, type UsageOutcome, type UsageSelection, type UsageStreak, type UsageSurface } from "./usage-signal.js";
 
 /**
  * Usage counting is on by default. "repo" (the default) also names the repository (host/owner/repo from
@@ -19,7 +19,9 @@ import { deliverUsageSignal, type BlockReason, type UsageCommand, type UsageOutc
  * default ID there would be a new one nearly every run (the reason it stayed opt-in on 2026-11-17).
  */
 export type TelemetryMode = "repo" | "count-only";
-interface Preference { mode: TelemetryMode; installationId?: string; internal: boolean; noticeShown: boolean }
+/** The outcome of this machine's most recent usage send, kept locally so `diffci telemetry` can say whether runs reach DiffCI. */
+export interface LastSend { at: string; status: DeliveryResult["status"]; httpStatus?: number; errorCode?: string }
+export interface Preference { mode: TelemetryMode; installationId?: string; internal: boolean; noticeShown: boolean; lastSend?: LastSend }
 type Flags = Record<string, string | boolean>;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -42,9 +44,20 @@ export function readTelemetryPreference(env: NodeJS.ProcessEnv): Preference {
     const mode = normaliseMode(value.mode);
     if (!mode) throw new Error("invalid preference");
     const installationId = typeof value.installationId === "string" && UUID.test(value.installationId) ? value.installationId : undefined;
+    const lastSend = readLastSend(value.lastSend);
     return { mode, internal: value.internal === true, noticeShown: value.noticeShown === true,
-      ...(mode === "repo" && installationId ? { installationId } : {}) };
+      ...(mode === "repo" && installationId ? { installationId } : {}), ...(lastSend ? { lastSend } : {}) };
   } catch { return { mode: "repo", internal: false, noticeShown: false }; }
+}
+
+const SEND_STATUSES: readonly string[] = ["delivered", "accepted", "failed", "timed-out"];
+function readLastSend(value: unknown): LastSend | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const send = value as Record<string, unknown>;
+  if (typeof send.at !== "string" || Number.isNaN(Date.parse(send.at)) || !SEND_STATUSES.includes(String(send.status))) return undefined;
+  return { at: send.at, status: send.status as LastSend["status"],
+    ...(typeof send.httpStatus === "number" && Number.isInteger(send.httpStatus) ? { httpStatus: send.httpStatus } : {}),
+    ...(typeof send.errorCode === "string" && /^[A-Z0-9_]{1,40}$/.test(send.errorCode) ? { errorCode: send.errorCode } : {}) };
 }
 
 function writePreference(value: Preference, env: NodeJS.ProcessEnv): void {
@@ -58,7 +71,8 @@ export function configureTelemetry(mode: string, internal: boolean, env: NodeJS.
   if (!normalised) throw new Error("Choose repo or count-only. DO_NOT_TRACK=1 stops usage counting.");
   const previous = readTelemetryPreference(env);
   const value: Preference = { mode: normalised, internal, noticeShown: true,
-    ...(normalised === "repo" ? { installationId: previous.installationId ?? randomUUID() } : {}) };
+    ...(normalised === "repo" ? { installationId: previous.installationId ?? randomUUID() } : {}),
+    ...(previous.lastSend ? { lastSend: previous.lastSend } : {}) };
   writePreference(value, env);
   return value;
 }
@@ -69,8 +83,40 @@ export function configureTelemetry(mode: string, internal: boolean, env: NodeJS.
  * contributors' local test runs otherwise counted as anonymous external runs.
  */
 export function usageCountingDisabled(env: NodeJS.ProcessEnv): boolean {
+  return usageCountingOffReason(env) !== undefined;
+}
+
+/** Which environment setting turns counting off, worded for `diffci telemetry`; undefined when counting is on. */
+export function usageCountingOffReason(env: NodeJS.ProcessEnv): string | undefined {
   const on = (value: string | undefined) => value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
-  return on(env.DO_NOT_TRACK) || env.DIFFCI_NO_SEND === "1" || env.DIFFCI_SHARE_USAGE === "0" || Boolean(env.NODE_TEST_CONTEXT);
+  if (on(env.DO_NOT_TRACK)) return "DO_NOT_TRACK is set";
+  if (env.DIFFCI_NO_SEND === "1") return "DIFFCI_NO_SEND=1 is set";
+  if (env.DIFFCI_SHARE_USAGE === "0") return "DIFFCI_SHARE_USAGE=0 is set";
+  if (env.NODE_TEST_CONTEXT) return "NODE_TEST_CONTEXT is set (running under Node's test runner)";
+  return undefined;
+}
+
+function describeLastSend(send: LastSend | undefined): string {
+  if (!send) return "Last send: none recorded on this machine yet (it is saved after the next counted run).";
+  const at = `${send.at.slice(0, 16).replace("T", " ")} UTC`;
+  if (send.status === "delivered" || send.status === "accepted") return `Last send: delivered ${at}. Runs from this machine reach DiffCI.`;
+  const why = send.status === "timed-out" ? "timed out reaching app.diffci.com"
+    : send.httpStatus !== undefined ? `app.diffci.com answered HTTP ${send.httpStatus}`
+    : `could not reach app.diffci.com${send.errorCode ? ` (${send.errorCode})` : ""}`;
+  return `Last send: failed ${at}, ${why}. Runs from this machine are not being counted. `
+    + "If it reaches the internet only through a proxy, note that Node's fetch ignores HTTP(S)_PROXY unless NODE_USE_ENV_PROXY=1 on Node versions that support it.";
+}
+
+/** What `diffci telemetry` prints: whether runs are counted at all, the saved choice, and whether the last send got through. */
+export function telemetryStatus(preference: Preference, env: NodeJS.ProcessEnv): string[] {
+  const saved = `${preference.mode}; activity: ${preference.internal ? "internal" : "external"}`;
+  const off = usageCountingOffReason(env);
+  if (off) {
+    const variable = off.split(/[ =]/)[0];
+    return [`DiffCI telemetry: off. ${off} in this environment, so no runs are counted or sent.`,
+      `Saved setting: ${saved} (applies when counting is on). Unset ${variable} to count runs. ${TELEMETRY_DOCS}`];
+  }
+  return [`DiffCI telemetry: ${saved}.`, telemetryNotice(preference.mode, Boolean(preference.installationId)), describeLastSend(preference.lastSend)];
 }
 
 /** host/owner/repo from a Git remote URL, without credentials, scheme or .git; undefined if unrecognised. */
@@ -137,7 +183,7 @@ export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, 
       try { writePreference(next, env); preference = next; } catch { /* keep the unsaved preference */ }
     }
     const repository = preference.mode === "repo" ? repositoryName(repoPath, env) : undefined;
-    await deliverUsageSignal({ command, outcome, version,
+    const result = await deliverUsageSignal({ command, outcome, version,
       surface: surfaceOf(env),
       ci,
       activity: flags["internal-usage"] === true || env.DIFFCI_USAGE_INTERNAL === "1" || preference.internal ? "internal" : "external",
@@ -148,5 +194,9 @@ export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, 
       ...(extra.client ? { client: extra.client } : {}),
       ...(extra.blockReason ? { blockReason: extra.blockReason } : {}),
     });
+    // Kept only on this machine, for `diffci telemetry`; re-read so a concurrent run's other changes are not lost.
+    const lastSend: LastSend = { at: new Date().toISOString(), status: result.status,
+      ...(result.httpStatus !== undefined ? { httpStatus: result.httpStatus } : {}), ...(result.errorCode ? { errorCode: result.errorCode } : {}) };
+    try { writePreference({ ...readTelemetryPreference(env), lastSend }, env); } catch { /* read-only home: nothing to show later */ }
   } catch { /* usage counting never affects a run */ }
 }
