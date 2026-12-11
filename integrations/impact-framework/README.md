@@ -90,3 +90,12 @@ To calibrate the model against your own runners, run [Eco CI](https://github.com
 ```sh
 npm test
 ```
+
+Core CI runs these tests on every push.
+
+## Releasing
+
+[`release-if-plugin.yml`](https://github.com/DiffCI/core/blob/main/.github/workflows/release-if-plugin.yml) publishes with npm trusted publishing and
+provenance. Bump `version` in `package.json`, push to `main`, then push the tag `if-plugin-release-v<version>`. The
+build job tests and packs with a read-only token; the publish job holds the OIDC token and only checks and publishes
+that tarball.

@@ -45,6 +45,7 @@
     ".github/workflows/publish-mcp-registry.yml",
     ".github/workflows/release-consistency.yml",
     ".github/workflows/release-cli.yml",
+    ".github/workflows/release-if-plugin.yml",
     ".github/workflows/rust-replay.yml",
     ".gitignore",
     "CONTRIBUTING.md",
