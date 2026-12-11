@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { commandSpecToString, nodeTestGlobForPath } from "@diffci.com/core/planner/test-command";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -24,6 +25,7 @@ import { likelyFailures, rankTests, testHistory } from "./test-ranking.js";
 import { estimateRunCost, formatRunCost, fullRunCost, type RunCost, type VerifyTime } from "./run-cost.js";
 import { formatAvoidedCompute, withAvoidedCompute } from "./avoided-compute.js";
 import { unknownFileHint } from "./fallback-hint.js";
+import { coveredRangeNote, coveringCandidate, coversNeed, testsOnlyBefore, type CoveredRange, type RangeCommit } from "./covered-range.js";
 import type { VerifyQueueOutcome } from "./verify-queue.js";
 import { assignShards, type ShardSpec, type TimingsFile } from "./test-shards.js";
 import { mergeTestFileResults } from "./test-results.js";
@@ -151,6 +153,8 @@ export interface VerificationReport {
   /** A change that lacks the file it normally needs: a dependency change without its lockfile, a Rails migration
    * without its schema dump (companion-findings.ts, issue #393). Advisory: `safe_to_continue` ignores it. */
   companion_findings?: CompanionFinding[];
+  /** A commit range whose earlier part passed on one of its own commits: only the rest's tests ran (covered-range.ts). */
+  covered_range?: CoveredRange;
 }
 
 interface VerifyOptions {
@@ -186,6 +190,8 @@ interface VerifyOptions {
   waitForTurn?: (remainingMs: number) => Promise<void>;
   /** The full test command's usual time, for avoided compute where no outcome log has it (`--full-test-ms`). */
   fullTestMs?: number;
+  /** Internal: tests come from this narrower analysis (covered-range.ts); checks still cover the whole range. */
+  coveredTail?: NonNullable<ObservationReport["result"]>;
 }
 
 export interface VerifyChangedOptions extends VerifyOptions {}
@@ -401,6 +407,15 @@ async function executeWithPolicy(
     return report;
   }
 
+  // An earlier pass on a commit of this range covers the tests only its first part reaches (covered-range.ts):
+  // the tests come from the narrower analysis, while companions and gate checks still see the whole range.
+  const rangeResult = result;
+  if (options.coveredTail && scope === "commit-range" && !enforcement && result) {
+    result = options.coveredTail;
+    counts.testsSelected = result.selectedTests.length;
+    analysis.fallback_reasons = result.fallbackReasons;
+  }
+
   // Coverage edges, phase A (coverage-map.ts, 2026-11-06): tests the coverage map connects to a changed
   // file and the graph did not select are added. Only ever adds; a selected command that cannot take them
   // runs the full suite instead. Never under enforce or path redaction.
@@ -485,14 +500,14 @@ async function executeWithPolicy(
   const checkBase = scope === "commit-range" ? range?.baseSha : before.baseSha;
   const checkHead = scope === "commit-range" ? range?.headSha : before.commitSha;
   const companionBase = scope === "commit-range" ? range?.baseSha : before.baseSha;
-  const companions = result && companionBase && !enforcedFull
-    ? await collectCompanionFindings({ repoPath: options.repoPath, baseSha: companionBase, head: scope === "commit-range" && range ? { commit: range.headSha } : "worktree", changedPaths: result.changedFiles })
+  const companions = rangeResult && companionBase && !enforcedFull
+    ? await collectCompanionFindings({ repoPath: options.repoPath, baseSha: companionBase, head: scope === "commit-range" && range ? { commit: range.headSha } : "worktree", changedPaths: rangeResult.changedFiles })
     : [];
   const companionField = companions.length ? { companion_findings: companions } : {};
   const planned = options.skipChecks ? [] : plannedChecks(
     options.repoPath,
     checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
-    { globalRiskSignals: globalGateRiskSignals(result?.riskSignals) },
+    { globalRiskSignals: globalGateRiskSignals(rangeResult?.riskSignals) },
   );
   // A documentation-only change the graph selected no tests for, with no gate check to run, has nothing to
   // verify. It used to fall through to the full suite (2026-12-11: Core's pre-push hook ran 677 s of
@@ -1056,10 +1071,54 @@ async function verifyCommitRange(options: VerifyRangeOptions, deadline: VerifyDe
       selectTestPhases: true,
       analysisTimeoutMs: Math.max(1, deadline.remainingMs()),
     });
-    return await executeObservation({ ...options, repoPath }, "commit-range", before, observation, deadline);
+    const covering = options.reuse !== false && !options.policy && !options.shard
+      ? await coveringTail(options, repoPath, observation, temporaryDirectory, deadline)
+      : undefined;
+    if (!covering) return await executeObservation({ ...options, repoPath }, "commit-range", before, observation, deadline);
+    const report = await executeObservation({ ...options, repoPath, coveredTail: covering.tail }, "commit-range", before, observation, deadline);
+    return { ...report, covered_range: covering.covered, reason: `${report.reason}; ${coveredRangeNote(covering.covered)}` };
   } finally {
     rmSync(temporaryDirectory, { recursive: true, force: true });
   }
+}
+
+/** The narrower analysis and the earlier pass that covers the rest of the range, when there is one (covered-range.ts). */
+async function coveringTail(options: VerifyRangeOptions, repoPath: string, observation: ObservationReport, directory: string, deadline: VerifyDeadline): Promise<{ tail: NonNullable<ObservationReport["result"]>; covered: CoveredRange } | undefined> {
+  const range = observation.commitRange;
+  const full = observation.result;
+  if (observation.status !== "OBSERVED" || !full || !range || range.baseSha === range.headSha) return undefined;
+  const path = outcomeLogPath(repoPath);
+  if (!path) return undefined;
+  let commits: RangeCommit[];
+  try {
+    commits = execFileSync("git", ["log", "--format=%H %T", "-n", "200", `${range.baseSha}..${range.headSha}`], { cwd: repoPath, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+      .split("\n").filter(Boolean).map((line) => { const [sha, tree] = line.split(" "); return { sha: sha!, tree: tree! }; })
+      .filter((commit) => commit.sha !== range.headSha);
+  } catch {
+    return undefined;
+  }
+  const candidate = coveringCandidate(readOutcomes(path), commits, process.versions.node);
+  if (!candidate || deadline.expired()) return undefined;
+  const tailObservation = await observe({
+    repoPath, env: options.env, version: options.version, engineSha: options.engineSha,
+    baseOverride: candidate.commit.sha, headOverride: range.headSha,
+    reportPath: join(directory, "observation-tail.json"), selectTestPhases: true,
+    analysisTimeoutMs: Math.max(1, deadline.remainingMs()),
+  });
+  const tail = tailObservation.result;
+  if (tailObservation.status !== "OBSERVED" || !tail || tail.mode !== "SELECTIVE" || tailObservation.timedOut) return undefined;
+  const need = full.mode === "SELECTIVE" ? testsOnlyBefore(full.selectedTests, tail.selectedTests) : "all" as const;
+  const fullCommand = fullSelection(repoPath, "").command;
+  const run = candidate.runs.find((pass) => coversNeed(pass, need, fullCommand));
+  if (!run) return undefined;
+  const testsCovered = need === "all" ? Math.max(0, (full.totalTestCount ?? 0) - tail.selectedTests.length) : need.length;
+  return {
+    tail,
+    covered: {
+      base_sha: range.baseSha, covered_to: candidate.commit.sha, by: run.produced_at,
+      ...(run.diffci_version ? { diffci_version: run.diffci_version } : {}), tests_covered: testsCovered,
+    },
+  };
 }
 
 /**

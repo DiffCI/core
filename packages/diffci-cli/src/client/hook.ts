@@ -148,11 +148,19 @@ cleanup_worktree() {
 
 while read -r local_ref local_sha remote_ref remote_sha; do
   [ "$local_sha" = "$zero" ] && continue
+  # An annotated tag arrives as a tag object: verify the commit it names. Pushing a release tag for a commit
+  # the remote branch already has used to verify it again in a temporary worktree (2026-12-11, DiffCI Core).
+  local_sha=$(git rev-parse -q --verify "$local_sha^{commit}" 2>/dev/null) || continue
   base="$remote_sha"
+  if [ "$base" != "$zero" ]; then base=$(git rev-parse -q --verify "$base^{commit}" 2>/dev/null || echo "$base"); fi
   if [ "$base" = "$zero" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
     base=$(git merge-base "$local_sha" "refs/remotes/$remote/HEAD" 2>/dev/null || true)
   fi
-  if [ -z "$base" ] || [ "$base" = "$local_sha" ]; then
+  if [ "$base" = "$local_sha" ]; then
+    echo "diffci: $local_ref names a commit the remote already has; nothing new to verify" >&2
+    continue
+  fi
+  if [ -z "$base" ]; then
     echo "diffci: no base commit for $local_ref; not verified" >&2
     continue
   fi

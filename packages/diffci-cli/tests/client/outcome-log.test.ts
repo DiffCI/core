@@ -57,7 +57,7 @@ test("verify runs are appended inside .git and summarised, with possible misses"
   }
 });
 
-test("reuses only a covering pass of the same tree under the same versions", () => {
+test("reuses only a covering pass of the same tree under the same Node version", () => {
   const run = (fields: Partial<OutcomeRecord>): OutcomeRecord => ({
     schema: "diffci.outcome.v1", produced_at: "2026-11-06T00:00:00.000Z", diffci_version: "1.0.0", node_version: "24.0.0",
     scope: "working-tree", base_sha: "b", tree_sha: "t1", verification: "passed", selection: "full", tests_selected: 3, tests_available: 3,
@@ -71,7 +71,7 @@ test("reuses only a covering pass of the same tree under the same versions", () 
   assert.equal(reusablePass([run({ tree_sha: "t2" })], query), undefined, "another tree");
   assert.equal(reusablePass([run({ verification: "failed" })], query), undefined, "failures are never reused");
   assert.equal(reusablePass([run({ node_version: "22.0.0" })], query), undefined, "another Node version");
-  assert.equal(reusablePass([run({ diffci_version: "0.9.0" })], query), undefined, "another DiffCI version");
+  assert.ok(reusablePass([run({ diffci_version: "0.9.0" })], query), "another DiffCI version: this run decided what must run");
   assert.equal(reusablePass([run({ command: "npm run test:all" })], query), undefined, "another full command");
   assert.equal(reusablePass([run({ reused_from: "2026-11-05T00:00:00.000Z" })], query), undefined, "a reused run is not a source");
 

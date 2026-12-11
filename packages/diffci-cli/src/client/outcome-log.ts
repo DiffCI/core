@@ -117,7 +117,8 @@ export interface ReuseQuery {
  * rebase that changed nothing, from a second worktree. Running the same tests on the same bytes again
  * learns nothing.
  *
- * WHAT. The newest earlier run that passed on the same tree, under the same DiffCI and Node versions, and
+ * WHAT. The newest earlier run that passed on the same tree, under the same Node version (any DiffCI version
+ * since 2026-12-11: what must run is this run's own decision), and
  * that covers what this run would execute: a full run of the same full command, or a selected run whose
  * tests include every test selected now. Every gate check this run would execute must have passed in it
  * with the identical command, so a check narrowed to other files does not count. Affected tests outside the
@@ -129,7 +130,10 @@ export function reusablePass(records: readonly OutcomeRecord[], query: ReuseQuer
   for (let index = records.length - 1; index >= 0; index -= 1) {
     const run = records[index]!;
     if (run.reused_from || run.verification !== "passed" || run.tree_sha !== query.tree_sha) continue;
-    if (run.diffci_version !== query.diffci_version || run.node_version !== query.node_version) continue;
+    // Any DiffCI version (2026-12-11): this run's own analysis decides what must run, and the earlier run is
+    // evidence of what passed on these exact bytes. Requiring the same version reran a release's whole suite
+    // when @latest moved between pushing the release commit and pushing its tags. Node still has to match.
+    if (run.node_version !== query.node_version) continue;
     const tests = run.selection === "full"
       ? run.command !== undefined && ranCommand(run.command, query.selection === "full" ? query.command : query.full_command)
       : run.selection === "selected" && query.selection === "selected" && run.selected_tests !== undefined

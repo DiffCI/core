@@ -144,4 +144,35 @@ describe("pre-push hook", () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it("verifies nothing for an annotated tag on a commit the remote already has", () => {
+    const { root, work, log } = setup();
+    try {
+      assert.equal(commitAndPush(work, 0).status, 0);
+      const before = readFileSync(log, "utf8");
+      git(work, "tag", "-a", "v1.0.0", "-m", "release");
+      const push = spawnSync("git", ["push", "origin", "refs/tags/v1.0.0"], { cwd: work, encoding: "utf8", windowsHide: true, env: { ...process.env, STUB_EXIT: "1" } });
+      assert.equal(push.status, 0, push.stderr);
+      assert.match(push.stderr, /refs\/tags\/v1\.0\.0 names a commit the remote already has; nothing new to verify/);
+      assert.equal(readFileSync(log, "utf8"), before, "DiffCI did not run");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("verifies an annotated tag's new commits in place, by commit", () => {
+    const { root, work, log } = setup();
+    try {
+      writeFileSync(join(work, "a.txt"), "tagged\n");
+      git(work, "commit", "-q", "-am", "tagged change");
+      const commit = git(work, "rev-parse", "HEAD");
+      git(work, "tag", "-a", "v1.0.1", "-m", "release");
+      const push = spawnSync("git", ["push", "origin", "refs/tags/v1.0.1"], { cwd: work, encoding: "utf8", windowsHide: true, env: { ...process.env, STUB_EXIT: "0" } });
+      assert.equal(push.status, 0, push.stderr);
+      assert.match(push.stderr, /before push/, "in place: the tag's commit is the checked-out HEAD");
+      assert.match(readFileSync(log, "utf8"), new RegExp(`--head ${commit}`));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
