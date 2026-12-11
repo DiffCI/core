@@ -50,6 +50,9 @@ for (const required of [
   "dist-client/src/client/agent-identity.d.ts",
   "dist-client/src/preflight/fingerprint.js",
   "dist-client/src/preflight/taxonomy.js",
+  "impact-framework/index.cjs",
+  "impact-framework/index.d.cts",
+  "impact-framework/package.json",
   "node_modules/@diffci.com/core/dist/index.js",
   "node_modules/@diffci.com/core/dist/repo/impact.js",
 ]) {

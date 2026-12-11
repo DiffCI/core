@@ -7,18 +7,30 @@ emissions, in IF's standard parameters, so the result can feed the `sci` builtin
 The figures are modelled from runner time, not measured. No hosted CI platform publishes per-job power data. Call them
 "modelled", never "measured" or "saved", and publish the method below next to any figure you quote.
 
-No dependencies. MIT licensed.
+It ships inside the DiffCI CLI package, `@diffci.com/diffci`, as the export `@diffci.com/diffci/impact-framework`,
+and is released with the CLI. It has no dependencies of its own. MIT licensed.
 
 ## Install and run
 
 ```sh
-npm install @grnsft/if @diffci.com/if-plugin
-npx if-run --manifest node_modules/@diffci.com/if-plugin/examples/diffci-avoided-compute.yml --output result
+npm install @grnsft/if @diffci.com/diffci
+npx if-run --manifest node_modules/@diffci.com/diffci/impact-framework/example.yml --output result
 ```
 
-Install the plugin in the same project as IF, so IF can resolve it. Tested with `@grnsft/if` 1.1.1. The
-[example manifest](examples/diffci-avoided-compute.yml) uses one plugin instance per runner type and divides by CI runs
-with the `sci` builtin.
+Install the CLI in the same project as IF (not only globally), so IF can resolve the plugin. In a manifest:
+
+```yaml
+initialize:
+  plugins:
+    diffci-github:
+      method: DiffciAvoidedCompute
+      path: '@diffci.com/diffci/impact-framework'
+      config:
+        platform: github
+```
+
+Tested with `@grnsft/if` 1.1.1. The [example manifest](example.yml) uses one plugin instance per runner type and
+divides by CI runs with the `sci` builtin.
 
 ## Input
 
@@ -87,15 +99,4 @@ To calibrate the model against your own runners, run [Eco CI](https://github.com
 
 ## Tests
 
-```sh
-npm test
-```
-
-Core CI runs these tests on every push.
-
-## Releasing
-
-[`release-if-plugin.yml`](https://github.com/DiffCI/core/blob/main/.github/workflows/release-if-plugin.yml) publishes with npm trusted publishing and
-provenance. Bump `version` in `package.json`, push to `main`, then push the tag `if-plugin-release-v<version>`. The
-build job tests and packs with a read-only token; the publish job holds the OIDC token and only checks and publishes
-that tarball.
+The tests are in `packages/diffci-cli/tests/client/impact-framework.test.ts` and run with the CLI's `npm test`.

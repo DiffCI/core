@@ -9,12 +9,12 @@ initialize:
   plugins:
     diffci-github:
       method: DiffciAvoidedCompute
-      path: '@diffci.com/if-plugin'
+      path: '@diffci.com/diffci/impact-framework'
       config:
         platform: github
     diffci-gitlab:
       method: DiffciAvoidedCompute
-      path: '@diffci.com/if-plugin'
+      path: '@diffci.com/diffci/impact-framework'
       config:
         platform: gitlab
     sci:

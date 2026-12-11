@@ -1,0 +1,7 @@
+{
+  "//": "Lets Node load this folder by path on Windows, where the Impact Framework turns / into \\ and the export map no longer matches.",
+  "private": true,
+  "type": "commonjs",
+  "main": "index.cjs",
+  "types": "index.d.cts"
+}

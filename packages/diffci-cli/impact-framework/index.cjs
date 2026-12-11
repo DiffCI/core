@@ -5,6 +5,8 @@
 // Every figure is MODELLED from runner time, not metered: no hosted CI platform publishes per-job power data.
 // Say "modelled", never "measured" or "saved", and publish the method and coefficients with any figure.
 // No dependencies: the Impact Framework loads a plugin as `(config, parameterMetadata, mapping) => { metadata, execute }`.
+// Shipped in @diffci.com/diffci as the export `@diffci.com/diffci/impact-framework`. CommonJS because IF loads plugins
+// with require(). The coefficients mirror the DiffCI CI energy model; change both together.
 
 /** Watts per vCPU at 0% and 100% utilisation. The two sets bracket the CPU term, the model's largest uncertainty. */
 const CPU_COEFFICIENTS = Object.freeze({

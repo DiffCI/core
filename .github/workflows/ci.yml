@@ -79,9 +79,6 @@ jobs:
       - run: npm run build
       - run: npm run audit:boundary
       - run: npm run agent:check
-      - name: Test the Impact Framework plugin
-        working-directory: integrations/impact-framework
-        run: npm test
       - run: npm run benchmark
 
   observer-action:

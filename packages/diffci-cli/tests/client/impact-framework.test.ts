@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-'use strict';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import { DiffciAvoidedCompute, resolveConfig, modelAvoidedCompute, METADATA } from '../../impact-framework/index.cjs';
 
-const { test } = require('node:test');
-const assert = require('node:assert/strict');
-const { DiffciAvoidedCompute, resolveConfig, modelAvoidedCompute, METADATA } = require('..');
-
-const close = (actual, expected, digits = 3) => assert.equal(Number(actual.toFixed(digits)), Number(expected.toFixed(digits)));
+const close = (actual: number, expected: number, digits = 3) => assert.equal(Number(actual.toFixed(digits)), Number(expected.toFixed(digits)));
 
 test('one GitHub runner-hour matches the published method (13-18 Wh, about 5-7 g operational)', async () => {
   const [out] = await DiffciAvoidedCompute({}).execute([{ 'diffci/avoided-runner-seconds': 3600 }]);
@@ -56,8 +56,8 @@ test('a gitlab instance labels its preset', async () => {
 });
 
 test('invalid config and inputs are rejected with IF error names', async () => {
-  assert.throws(() => DiffciAvoidedCompute({ platform: 'azure' }), { name: 'ConfigError' });
-  assert.throws(() => DiffciAvoidedCompute({ vcpus: 4 }), { name: 'ConfigError', message: /unknown config "vcpus"/ });
+  assert.throws(() => DiffciAvoidedCompute({ platform: 'azure' } as any), { name: 'ConfigError' });
+  assert.throws(() => DiffciAvoidedCompute({ vcpus: 4 } as any), { name: 'ConfigError', message: /unknown config "vcpus"/ });
   assert.throws(() => DiffciAvoidedCompute({ pue: 0 }), { name: 'ConfigError' });
   assert.throws(() => DiffciAvoidedCompute({ utilisation: 1.5 }), { name: 'ConfigError' });
   const plugin = DiffciAvoidedCompute();
@@ -73,4 +73,12 @@ test('metadata declares every output with sum aggregation, and parameter-metadat
   const custom = { energy: { description: 'x', unit: 'kWh', 'aggregation-method': { time: 'sum', component: 'sum' } } };
   assert.equal(DiffciAvoidedCompute({}, { outputs: custom }).metadata.outputs, custom);
   assert.ok(Object.isFrozen(METADATA));
+});
+
+test('the Impact Framework can require the plugin by its package export path', () => {
+  // IF loads plugins with require(path); this resolves the export the manifest names, as an installed package would.
+  const require = createRequire(import.meta.url);
+  const resolved = require.resolve('@diffci.com/diffci/impact-framework');
+  assert.equal(resolved, fileURLToPath(new URL('../../impact-framework/index.cjs', import.meta.url)));
+  assert.equal(typeof require('@diffci.com/diffci/impact-framework').DiffciAvoidedCompute, 'function');
 });
