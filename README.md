@@ -27,6 +27,8 @@ Run it in any Git checkout with Node.js 22.5+. [What the output means](docs/usin
 
 This repository's own CI runs only the tests DiffCI selects, with the full suite every night as the safety net. The badge above is the test-step runner time DiffCI has saved on Core and DiffCI.com since November 28, net of DiffCI's own planning and recomputed daily ([how it's measured](https://diffci.com/case-studies/dogfood-record#ci-time-saved)).
 
+**Used in production by [DentalPresence](https://dentalpresence.in)**, our own dental-practice directory, which runs on Cloudflare. Its repository is private, so it doesn't appear in GitHub's dependents list. Every staging build there plans its tests with DiffCI and checks the plan against the full run behind it. Every push to main also runs a paired experiment: DiffCI's selection side by side with all 666 test files. Its results are part of the [dogfood record](https://diffci.com/case-studies/dogfood-record), misses included.
+
 If DiffCI saves you CI time, a ⭐ helps others find it.
 
 **On every pull request, with no workflow file:** [install the DiffCI GitHub App](https://github.com/apps/diffci/installations/new). On each pull request of a public repository it posts one "DiffCI change impact" check listing the affected tests and why. The check is always neutral, so it never blocks a merge. The App reads code and Actions runs and its only write permission is that check run; it never skips tests or changes required checks. [Data handling](https://diffci.com/data-handling).
