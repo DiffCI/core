@@ -1,0 +1,51 @@
+name: diffci-avoided-compute
+description: >-
+  Modelled energy and emissions for CI runner time that DiffCI test selection avoided, per CI run (SCI).
+  Avoided runner seconds come from DiffCI's own reports. Figures are modelled from runner time, not measured.
+  The input numbers below are illustrative.
+tags:
+  kind: ci
+initialize:
+  plugins:
+    diffci-github:
+      method: DiffciAvoidedCompute
+      path: '@diffci.com/if-plugin'
+      config:
+        platform: github
+    diffci-gitlab:
+      method: DiffciAvoidedCompute
+      path: '@diffci.com/if-plugin'
+      config:
+        platform: gitlab
+    sci:
+      method: Sci
+      path: builtin
+      config:
+        functional-unit: diffci/runs
+tree:
+  children:
+    github-actions:
+      pipeline:
+        compute:
+          - diffci-github
+          - sci
+      inputs:
+        # One observation per day. The sci builtin rejects negative carbon, so leave it out where avoided time can be negative.
+        - timestamp: '2026-12-08T00:00:00Z'
+          duration: 86400
+          diffci/avoided-runner-seconds: 21600
+          diffci/runs: 14
+        - timestamp: '2026-12-09T00:00:00Z'
+          duration: 86400
+          diffci/avoided-runner-seconds: 9000
+          diffci/runs: 6
+    gitlab-ci:
+      pipeline:
+        compute:
+          - diffci-gitlab
+          - sci
+      inputs:
+        - timestamp: '2026-12-08T00:00:00Z'
+          duration: 86400
+          diffci/avoided-runner-seconds: 7200
+          diffci/runs: 5
