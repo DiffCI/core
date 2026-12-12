@@ -66,7 +66,7 @@ function orderSensitiveFixture() {
 }
 
 function verify(repo: string, base: string, head: string, baselineOnFailure: boolean) {
-  return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, baseOverride: base, headOverride: head, baselineOnFailure });
+  return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, baseOverride: base, headOverride: head, baselineOnFailure });
 }
 
 test("runs format checks before artifact-producing checks so baseline comparison stays like-for-like (#379)", async () => {
@@ -94,7 +94,7 @@ test("a base-tree preparation that exhausts the deadline does not launch the rer
       baseSha: base,
       headSha: head,
       command: `node -e ${JSON.stringify(`require("node:fs").writeFileSync(${JSON.stringify(marker)}, "")`)}`,
-      timeoutMs: 60_000,
+      timeoutMs: 600_000,
       remainingMs: () => ++deadlineReads <= 9 ? 60_000 : 0,
     });
     assert.deepEqual(result, { status: "unknown", base_sha: base, reason: "the time limit ran out while preparing the base run" });
@@ -106,7 +106,7 @@ test("a session the exported base does not declare has no baseline execution", (
   const { repo, base, head } = fixture("false", 4);
   try {
     let inspected = false;
-    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "nox -s lint", timeoutMs: 60_000,
+    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "nox -s lint", timeoutMs: 600_000,
       canRunSession(directory, command) {
         assert.notEqual(directory, repo);
         assert.equal(command, "nox -s lint");
@@ -131,7 +131,7 @@ test("a baseline check cannot rewrite the checkout's pnpm-style shims", () => {
     writeFileSync(shim, original);
     writeFileSync(windowsShim, originalWindows);
 
-    const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 60_000 });
+    const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 600_000 });
 
     assert.equal(baseline.status, "introduced", baseline.reason);
     assert.equal(readFileSync(shim, "utf8"), original, "the baseline must keep .bin private when a package manager rewrites a shim");
@@ -305,7 +305,7 @@ test("a check rerun at the base resolves workspace packages from the base, not f
     const base = git(repo, "rev-parse", "HEAD");
     writeFileSync(join(repo, "packages/w/index.js"), "module.exports = 3;\n");
     git(repo, "commit", "-q", "-am", "change");
-    const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: git(repo, "rev-parse", "HEAD"), command: "node check.cjs", timeoutMs: 60_000 });
+    const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: git(repo, "rev-parse", "HEAD"), command: "node check.cjs", timeoutMs: 600_000 });
     assert.equal(baseline.status, "introduced", baseline.reason);
     assert.equal(lstatSync(join(repo, "node_modules/w")).isSymbolicLink(), true, "the repository's own links are left alone");
     assert.equal(existsSync(join(repo, "node_modules/dep/index.js")), true);
@@ -321,7 +321,7 @@ test("a check failing the same way at the base is preexisting and keeps the head
   const { repo, base, head } = fixture("true", 4, LINT_SOURCE);
   try {
     const headOutput = { stdoutTail: "", stderrTail: `${repo}/src/a.js:40:2 error no-unused-vars\n` };
-    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 60_000, headOutput });
+    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 600_000, headOutput });
     assert.equal(result.status, "preexisting", result.reason);
     assert.match(result.reason, /with the same output/);
     assert.equal(result.output?.compared, true);
@@ -334,7 +334,7 @@ test("a check whose head output has new lines is not waved through as preexistin
   const { repo, base, head } = fixture("true", 5, LINT_SOURCE);
   try {
     const headOutput = { stdoutTail: "", stderrTail: `${repo}/src/a.js:50:2 error no-unused-vars\nsrc/c.js:1:1 error new-problem\n` };
-    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 60_000, headOutput });
+    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "node scripts/check.js", timeoutMs: 600_000, headOutput });
     assert.equal(result.status, "unknown", result.reason);
     assert.match(result.reason, /1 line\(s\) of its output here do not appear in the base run/);
     assert.equal(result.output?.new_at_head, 1);

@@ -32,7 +32,7 @@ function fixture(testBody: string) {
 }
 
 function verify(repo: string, base: string, head: string) {
-  return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, baseOverride: base, headOverride: head, skipChecks: true });
+  return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, baseOverride: base, headOverride: head, skipChecks: true });
 }
 
 test("snapshotChanges reports added, modified and deleted paths", () => {

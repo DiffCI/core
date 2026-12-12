@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { verifyChanged, verifyRange } from "../../src/client/verify.js";
 
+// Ten minutes of mocked time: a real verify run on a loaded machine must never reach it before the mocked jump
+// does (2026-12-12: at 60 s, analysis under the pre-push hook's parallel load ran out first).
+const BUDGET_MS = 600_000;
+
 function git(repo: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
 }
@@ -67,7 +71,7 @@ function checkUsingBudget(exitCode: number, budgetMs: number) {
 }
 
 test("gate checks that use the whole time limit stop the tests instead of starting them with no limit", async () => {
-  const budgetMs = 60_000;
+  const budgetMs = BUDGET_MS;
   const clock = checkUsingBudget(0, budgetMs);
   const { repo, base, head } = fixture(clock.script);
   try {
@@ -75,7 +79,7 @@ test("gate checks that use the whole time limit stop the tests instead of starti
     assert.equal(report.checks?.[0]?.status, "passed");
     assert.equal(report.verification, "blocked", report.reason);
     assert.equal(report.safe_to_continue, false);
-    assert.match(report.reason, /verification timed out after 60000ms during a gate check \(npm run check\)/);
+    assert.match(report.reason, /verification timed out after 600000ms during a gate check \(npm run check\)/);
     assert.deepEqual(report.timeout, { stage: "gate-check", command: "npm run check" });
     assert.equal(report.execution?.timedOut, true);
   } finally {
@@ -85,7 +89,7 @@ test("gate checks that use the whole time limit stop the tests instead of starti
 });
 
 test("a failed gate check that used the whole time limit is not rerun or followed by unbounded tests", async () => {
-  const budgetMs = 60_000;
+  const budgetMs = BUDGET_MS;
   const clock = checkUsingBudget(1, budgetMs);
   const { repo, base, head } = fixture(clock.script);
   try {
@@ -95,7 +99,7 @@ test("a failed gate check that used the whole time limit is not rerun or followe
     // A failure seen before the time ran out is still a failed verdict.
     assert.equal(report.verification, "failed", report.reason);
     assert.equal(report.execution?.timedOut, true);
-    assert.match(report.reason, /gate check check failed.*selected tests were not run because gate checks used the 60000ms time limit/);
+    assert.match(report.reason, /gate check check failed.*selected tests were not run because gate checks used the 600000ms time limit/);
     assert.deepEqual(report.timeout, { stage: "gate-check", command: "npm run check" });
   } finally {
     clock.cleanup();
@@ -106,20 +110,22 @@ test("a failed gate check that used the whole time limit is not rerun or followe
 test("tests that outlast the time limit without a failure are no verdict, not a failed one (2026-11-30)", async () => {
   const { repo, base, head } = fixture(`import "../src/a.js";\nprocess.exit(0);\n`);
   try {
-    writeFileSync(join(repo, "test", "a.test.js"), `import { test } from "node:test";\nimport { a } from "../src/a.js";\ntest("slow", async () => { await new Promise((done) => setTimeout(done, 30_000)); if (a < 0) throw new Error("a"); });\n`);
+    writeFileSync(join(repo, "test", "a.test.js"), `import { test } from "node:test";\nimport { a } from "../src/a.js";\ntest("slow", async () => { await new Promise((done) => setTimeout(done, 120_000)); if (a < 0) throw new Error("a"); });\n`);
     git(repo, "commit", "-q", "-am", "slow test");
     const slowHead = git(repo, "rev-parse", "HEAD");
     // Without gate checks, so the time runs out in the tests themselves (a timed-out check is the case above).
-    const report = await verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 20_000, tailBytes: 4_000, baseOverride: base, headOverride: slowHead, skipChecks: true });
+    // 60 s, not 20 s: on a loaded machine analysis alone took longer than 20 s and the time ran out there instead
+    // (2026-12-12, the pre-push hook running 29 CLI test files at once). The test sleeps well past it.
+    const report = await verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, baseOverride: base, headOverride: slowHead, skipChecks: true });
     assert.equal(report.execution?.timedOut, true, report.reason);
     assert.equal(report.verification, "blocked", report.reason);
     assert.equal(report.safe_to_continue, false);
-    assert.match(report.reason, /timed out after 20000ms during tests/);
+    assert.match(report.reason, /timed out after 60000ms during tests/);
     assert.equal(report.timeout?.stage, "tests");
     assert.ok(report.timeout?.command);
     assert.notEqual(head, slowHead);
   } finally {
-    // On Windows the timed-out test process can outlive the kill for the rest of its 15 s sleep and hold
+    // On Windows the timed-out test process can outlive the kill for the rest of its sleep and hold
     // the directory open; wait it out instead of failing the test over a temporary folder.
     for (let attempt = 0; attempt < 30; attempt++) {
       try { rmSync(repo, { recursive: true, force: true }); break; } catch { await new Promise((done) => setTimeout(done, 1_000)); }
@@ -128,7 +134,7 @@ test("tests that outlast the time limit without a failure are no verdict, not a 
 });
 
 test("a failed test gets no fresh timeout for its base rerun", async () => {
-  const budgetMs = 60_000;
+  const budgetMs = BUDGET_MS;
   const clock = checkUsingBudget(0, budgetMs);
   const testSource = `import { writeFileSync } from "node:fs";\nimport { test } from "node:test";\nwriteFileSync(${JSON.stringify(clock.marker)}, "");\ntest("fails", () => { throw new Error("head failure"); });\n`;
   const { repo, base, head } = fixture(`process.exit(0);\n`, testSource);
@@ -143,7 +149,7 @@ test("a failed test gets no fresh timeout for its base rerun", async () => {
       failing_at_head: report.execution?.failingTests?.length ?? 0, preexisting: [], introduced: [],
     });
     assert.equal(report.timeout?.stage, "test-baseline");
-    assert.match(report.reason, /verification command failed.*timed out after 60000ms during the base rerun for failing tests/);
+    assert.match(report.reason, /verification command failed.*timed out after 600000ms during the base rerun for failing tests/);
   } finally {
     clock.cleanup();
     rmSync(repo, { recursive: true, force: true });
@@ -175,13 +181,13 @@ test("an expired analysis writes a receipt naming analysis", async () => {
   const { repo } = fixture(`process.exit(0);\n`);
   let graphBuilt = false;
   const realNow = Date.now.bind(Date);
-  mock.method(Date, "now", () => realNow() + (graphBuilt ? 60_000 : 0));
+  mock.method(Date, "now", () => realNow() + (graphBuilt ? BUDGET_MS : 0));
   try {
     writeFileSync(join(repo, "src", "a.js"), "export const a = 3;\n");
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, skipChecks: true, onGraph: () => { graphBuilt = true; } });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: BUDGET_MS, tailBytes: 4_000, skipChecks: true, onGraph: () => { graphBuilt = true; } });
     assert.equal(report.verification, "blocked", report.reason);
     assert.deepEqual(report.timeout, { stage: "analysis" });
-    assert.match(report.reason, /verification timed out after 60000ms during analysis/);
+    assert.match(report.reason, /verification timed out after 600000ms during analysis/);
     assert.equal(report.execution, undefined);
   } finally {
     mock.restoreAll();

@@ -39,7 +39,7 @@ function options(repo: ReturnType<typeof fixture>, failing: (command: string) =>
   const ran: string[] = [];
   const durations: Record<string, number> = { "npm run lint": 4000, "node scripts/docs.mjs": 2000, "npm test": 10_000 };
   const opts: GateOptions = {
-    repoPath: repo.dir, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 0,
+    repoPath: repo.dir, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 0,
     run: (command) => { ran.push(command); return measurement(command, failing(command) ? 1 : 0, durations[command] ?? 1000); },
     analyse: async () => ({
       status: "OBSERVED",

@@ -35,7 +35,7 @@ function fixture() {
 }
 
 const verify = (repo: string, base: string, head: string, reuse = true) =>
-  verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 120_000, tailBytes: 4_000, baseOverride: base, headOverride: head, skipChecks: true, reuse });
+  verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, baseOverride: base, headOverride: head, skipChecks: true, reuse });
 
 test("a range runs only the tests its unverified commits reach when an earlier commit of it passed", async () => {
   const { repo, base, change } = fixture();

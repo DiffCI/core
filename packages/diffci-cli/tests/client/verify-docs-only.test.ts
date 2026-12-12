@@ -29,7 +29,7 @@ function fixture() {
 }
 
 function verify(repo: string, base: string) {
-  return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, baseOverride: base, headOverride: git(repo, "rev-parse", "HEAD"), skipChecks: true, reuse: false });
+  return verifyRange({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, baseOverride: base, headOverride: git(repo, "rev-parse", "HEAD"), skipChecks: true, reuse: false });
 }
 
 test("a README-only change runs no tests", async () => {

@@ -35,7 +35,7 @@ function fixture() {
 test("--redact-paths still runs the selected tests, and the receipt carries only digests of their paths", async () => {
   const repo = fixture();
   try {
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
     assert.equal(report.verification, "passed", report.reason);
     assert.equal(report.selection, "selected", report.reason);
     assert.doesNotMatch(report.reason, /broadened to full verification/);
@@ -53,7 +53,7 @@ test("--redact-paths still runs the selected tests, and the receipt carries only
 test("without --redact-paths the receipt keeps the real paths", async () => {
   const repo = fixture();
   try {
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, skipChecks: true, reuse: false });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, skipChecks: true, reuse: false });
     assert.equal(report.selection, "selected", report.reason);
     assert.deepEqual(report.selected_tests, ["test/a.test.js"]);
     assert.match(report.command ?? "", /test\/a\.test\.js/);
@@ -73,7 +73,7 @@ test("--redact-paths keeps the paths out of gate checks, test results and output
     git(repo, "add", "-A");
     git(repo, "commit", "-q", "-m", "a check, and a test that fails when a is 2");
     writeFileSync(join(repo, "src", "a.js"), "export const a = 2;\n");
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, redactPaths: true, reuse: false });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, redactPaths: true, reuse: false });
     assert.equal(report.verification, "failed", report.reason);
     assert.equal(report.selection, "selected", report.reason);
     assert.ok(report.checks?.length, "the gate check ran");
@@ -99,7 +99,7 @@ test("--redact-paths digests the files the run wrote or changed and the line-end
     git(repo, "commit", "-q", "-m", "a test that writes files");
     writeFileSync(join(repo, "src", "crlf.js"), "export const c = 1;\r\n");
     writeFileSync(join(repo, "src", "a.js"), "export const a = 2;\n");
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
     assert.deepEqual(report.snapshot.written_during_verification, [digest("notes/written-by-run.txt")]);
     assert.deepEqual(report.snapshot.changed_during_verification, [{ path: digest("src/b.js"), status: "modified" }]);
     assert.deepEqual(report.snapshot.line_ending_only_changes, [digest("src/crlf.js")]);
@@ -118,7 +118,7 @@ test("--redact-paths digests a selected path the command passes as a node --test
     git(repo, "add", "-A");
     git(repo, "commit", "-q", "-m", "a bracketed test file");
     writeFileSync(join(repo, "src", "a.js"), "export const a = 3;\n");
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
     assert.equal(report.selection, "selected", report.reason);
     assert.ok(report.selected_tests?.includes(digest("test/a[1].test.js")));
     assert.match(report.command ?? "", new RegExp(digest("test/a[1].test.js")));
@@ -141,7 +141,7 @@ test("--redact-paths digests the separate project an outside-suite reason names"
     git(repo, "add", "-A");
     git(repo, "commit", "-q", "-m", "a separate project");
     writeFileSync(join(repo, "src", "a.js"), "export const a = 3;\n");
-    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 60_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
+    const report = await verifyChanged({ repoPath: repo, env: {}, version: "test", timeoutMs: 600_000, tailBytes: 4_000, redactPaths: true, skipChecks: true, reuse: false });
     assert.match(report.reason, new RegExp(`${digest("apps/desk")} is a separate project with its own lockfile`), report.reason);
     assert.equal(JSON.stringify(report).includes("apps/desk"), false, "the receipt names the separate project");
   } finally {
