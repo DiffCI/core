@@ -168,7 +168,8 @@ export interface CheckBaseline {
 
 export function checkAtBaseline(input: {
   repoPath: string; baseSha: string; headSha: string; command: string; timeoutMs: number;
-  canRunSession?: (directory: string, command: string) => boolean;
+  recursiveMake?: true;
+  canRunSession?: (directory: string, command: string, recursiveMake?: boolean) => boolean;
   /** Remaining time from verify's one deadline, re-read after exporting the base tree. */
   remainingMs?: () => number;
   /** The failed head run's output, held up to CHECK_OUTPUT_COMPARE_BYTES per stream (#407). */
@@ -178,6 +179,9 @@ export function checkAtBaseline(input: {
   const remaining = () => input.remainingMs?.() ?? input.timeoutMs;
   if (remaining() <= 0) return report("unknown", "the time limit ran out before the base run");
   const run = withBaseTree(input, (directory): CheckBaseline => {
+    if (input.recursiveMake && !input.canRunSession?.(directory, input.command, true)) {
+      return report("unknown", "the recursive Make target could not be confirmed at the base commit");
+    }
     if (isPythonSession(input.command)) {
       if (!input.canRunSession?.(directory, input.command)) return report("unknown", "the workflow session could not be confirmed at the base commit");
       const file = input.command.startsWith("tox ") ? "tox.ini" : "noxfile.py";

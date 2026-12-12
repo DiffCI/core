@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { matchesGlob } from "@diffci.com/core/repo/test-discovery";
 import { parse } from "yaml";
 
-import type { PlannedCheck } from "./gate-checks.js";
+import { onPath, type PlannedCheck } from "./gate-checks.js";
 import type { GatePlan } from "./gate.js";
 
 /**
@@ -193,13 +193,16 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     };
   };
 
-  const classify = (line: string): LineDecision | "setup" | undefined => {
+  const classify = (line: string, plainMake: boolean): LineDecision | "setup" | undefined => {
     if (SETUP_LINE.test(line)) return "setup";
     if (!analysed) return undefined;
     if (TEST_LINE.test(line)) return testLine(line);
     const withArguments = SCRIPT_ARGS_LINE.exec(line)?.[1];
     if (withArguments) return declared.has(withArguments) ? testLine(line, `${line} (declared test command: ${declared.get(withArguments)})`) : undefined;
     const exact = all.filter((check) => check.command === line);
+    // Exact matches are shared across jobs. A root Make decision cannot stand in for
+    // another checkout or working directory, nor can a missing local make skip CI.
+    if (exact.some((check) => check.recursiveMake) && (!plainMake || !onPath("make"))) return undefined;
     if (exact.length) return checkLine(exact, line);
     const script = SCRIPT_LINE.exec(line)?.[1];
     if (script === "test") return testLine(line);
@@ -253,8 +256,13 @@ export function planSteps(options: StepPlanOptions): StepPlan {
         if (!lines) { planned({ decision: "unrecognised", reason: "the script needs a shell DiffCI does not model (continuations, expressions or control flow)" }); force(`step ${i + 1} runs a script DiffCI does not model`); return; }
         const decided: LineDecision[] = [];
         const replaced: string[] = [];
+        const plainMake = lines.length === 1 && lines[0]!.startsWith("make ") && ![parsed!, job, step].some((level) =>
+          "env" in level || "defaults" in level || "working-directory" in level || "shell" in level || "container" in level)
+          && rawSteps.slice(0, i).every((prior) => prior && typeof prior === "object" && typeof prior.uses === "string"
+            && /^actions\/checkout@(?:v\d+|[a-f0-9]{40})$/.test(prior.uses)
+            && Object.keys(prior).every((key) => ["uses", "name", "id"].includes(key)));
         for (const line of lines) {
-          const verdict = classify(line);
+          const verdict = classify(line, plainMake);
           if (verdict === undefined) {
             planned({ decision: "unrecognised", reason: `DiffCI does not plan \`${line}\`` });
             force(`step ${i + 1} runs \`${line}\`, which DiffCI does not plan`);

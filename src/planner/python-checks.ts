@@ -29,7 +29,8 @@
  *
  * NARROWING. A check is "Python-only" when it is a direct tool call, or a make target with no
  * prerequisites whose recipe lines are only `echo`, Python tool calls, or repository scripts that call a
- * Python tool and no JavaScript tool. A Python-only check is skipped when no changed path is a Python
+ * Python tool and no JavaScript tool. Literal $(MAKE) calls require a complete, bounded chain of
+ * read-only checks in the same Makefile. A Python-only check is skipped when no changed path is a Python
  * file, Python configuration, the Makefile or a script it runs, or a workflow file. Every other check
  * runs as written.
  */
@@ -47,6 +48,8 @@ export interface PythonCheck extends GateCheck {
   pythonOnly: boolean;
   /** Repository paths besides Python files and configuration whose change runs the check. */
   triggers: string[];
+  /** The outer command depends on a verified chain of Make rules. */
+  recursiveMake?: true;
 }
 
 export interface WorkflowFile {
@@ -136,7 +139,7 @@ export function directToolCall(line: string): { command: string; kind: GateCheck
   return { command, kind };
 }
 
-interface MakeTarget { path: string; prerequisites: string; recipe: string[] }
+interface MakeTarget { path: string; source: string; prerequisites: string; recipe: string[] }
 
 function makeTarget(dir: string, target: string, read: (path: string) => string | undefined): MakeTarget | undefined {
   for (const name of MAKEFILES) {
@@ -148,6 +151,8 @@ function makeTarget(dir: string, target: string, read: (path: string) => string 
     const header = new RegExp(`^(?:[\\w.-]+\\s+)*${escaped}(?:\\s+[\\w.-]+)*\\s*:(?![:=])(.*)$`);
     const at = lines.findIndex((line) => header.test(line));
     if (at < 0) return undefined;
+    // A later definition can replace a direct check with a sub-make.
+    if (/\$\(MAKE\)|\$\{MAKE\}/.test(text) && lines.some((line, i) => i > at && header.test(line.trimStart()))) return undefined;
     const prerequisites = header.exec(lines[at]!)![1]!.replace(/#.*$/, "").trim();
     const recipe: string[] = [];
     for (let i = at + 1; i < lines.length; i++) {
@@ -156,9 +161,110 @@ function makeTarget(dir: string, target: string, read: (path: string) => string 
       if (line.trim() === "" || line.trim().startsWith("#")) continue;
       break;
     }
-    return { path, prerequisites, recipe: recipe.filter((line) => line && !line.startsWith("#")) };
+    return { path, source: text, prerequisites, recipe: recipe.filter((line) => line && !line.startsWith("#")) };
   }
   return undefined;
+}
+
+/** A sub-make reads the file again. Require unique literal rules throughout: even a directive
+ * outside a recipe can override MAKE, change the shell, include rules or run an expansion. */
+function literalRecipes(source: string): Map<string, string[]> | undefined {
+  if (source.length > 64 * 1024 || /[^\t\n\r -~]|\\|\r(?!\n)/.test(source)) return undefined;
+  const rules = new Map<string, string[]>();
+  let recipe: string[] | undefined;
+  for (const line of source.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if (line.startsWith("\t")) {
+      if (!recipe) return undefined;
+      recipe.push(line.trim().replace(/^@\s*/, ""));
+      continue;
+    }
+    if (line.trimStart().startsWith("#")) continue;
+    const header = line.replace(/#.*$/, "").trimEnd();
+    if (/^\.PHONY:\s*[\w. -]*$/.test(header)) { recipe = undefined; continue; }
+    const name = /^([\w][\w.-]*)\s*:$/.exec(header)?.[1];
+    if (!name || rules.has(name) || /^(?:GNU)?makefile$/i.test(name)) return undefined;
+    recipe = [];
+    rules.set(name, recipe);
+  }
+  return rules;
+}
+
+/** Do not strip Make variables or infer safety from a tool name somewhere in a script.
+ * Only literal check arguments and plain Python inputs can contribute to a recursive check. */
+function recursiveTool(line: string, dir: string, read: ReadText, triggers: Set<string>): boolean {
+  const call = directToolCall(line);
+  if (!call) return false;
+  const tool = TOOL.exec(call.command)?.[1];
+  if (!tool) return false;
+  const args = call.command.slice(tool.length).trim().split(" ").filter(Boolean);
+  // An explicitly named executable can be Python without a .py suffix.
+  const paths = args.filter((arg) => PYTHON_TARGET.test(arg));
+  for (const path of paths) triggers.add(posix.join(dir, path));
+  const flags = args.filter((arg) => !PYTHON_TARGET.test(arg));
+  if (tool.startsWith("ruff ")) {
+    // The project can enable fixes or arbitrary extensions in configuration.
+    return flags.includes("--isolated")
+      && flags.every((arg) => ["--check", "--diff", "--isolated", "--no-fix", "--no-fix-only"].includes(arg));
+  }
+  if (tool !== "mypy" || !paths.length) return false;
+  if (!flags.length) {
+    // Mypy can load plugins and write reports. A bare invocation is only understood
+    // when no repository configuration can supply those options.
+    for (let path = dir || "."; ; path = posix.dirname(path)) {
+      if (["mypy.ini", ".mypy.ini", "pyproject.toml", "setup.cfg"].some((name) => read(posix.join(path, name)) !== undefined)) return false;
+      if (path === ".") break;
+    }
+  }
+  return flags.every((arg) => arg === "--config-file=");
+}
+
+function recursiveScript(source: string | undefined, check: (line: string) => boolean): boolean {
+  if (!source || source.length > 64 * 1024 || /[^\t\n\r -~]|\\|\r(?!\n)/.test(source)) return false;
+  const lines = source.split(/\r?\n/);
+  if (lines[0]?.startsWith("#!") && !/^#!(?:\/bin\/|\/usr\/bin\/env )(?:ba)?sh$/.test(lines.shift()!)) return false;
+  const commands = lines.map((line) => line.trim()).filter((line) => line && !line.startsWith("#") && line !== "set -e");
+  return commands.length > 0 && commands.every(check);
+}
+
+/** Keep only the outer command. Bound total visits as well as depth, since a short chain
+ * can branch exponentially. A repeated sibling is valid, a call back to an ancestor is not. */
+function recursiveRecipe(source: string, target: string, dir: string, read: ReadText): string[] | undefined {
+  const rules = literalRecipes(source);
+  const scripts = new Set<string>();
+  const triggers = new Set<string>();
+  const active = new Set<string>();
+  const inputs = new Map<string, string | undefined>();
+  const readOnce = (path: string) => {
+    if (!inputs.has(path)) inputs.set(path, read(path));
+    return inputs.get(path);
+  };
+  const check = (line: string) => recursiveTool(line, dir, readOnce, triggers);
+  let visits = 0;
+  function visit(name: string): boolean {
+    const lines = rules?.get(name);
+    if (!lines || active.has(name) || active.size > 8 || ++visits > 64) return false;
+    active.add(name);
+    let checked = false;
+    for (const line of lines) {
+      if (/^echo (?:[\w .:-]+|"[\w .:-]+")$/.test(line)) continue;
+      const child = /^\$\(MAKE\)\s+([\w][\w.-]*)$/.exec(line)?.[1];
+      if (child) {
+        if (!visit(child)) return false;
+      } else if (!check(line)) {
+        const script = /^(?:(?:ba)?sh )?\.\/([\w-]+(?:[./][\w-]+)*)$/.exec(line)?.[1];
+        if (!script) return false;
+        const path = posix.join(dir, script);
+        if (!scripts.has(path) && (scripts.size >= 64 || !recursiveScript(read(path), check))) return false;
+        scripts.add(path);
+        triggers.add(path);
+      }
+      checked = true;
+    }
+    active.delete(name);
+    return checked;
+  }
+  return visit(target) ? [...triggers] : undefined;
 }
 
 /** Repository scripts read by a Python-only recipe, or undefined when a line cannot be classified. */
@@ -303,12 +409,14 @@ export function discoverPythonChecks(workflows: readonly WorkflowFile[], read: R
           continue;
         }
         const lines = block.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
-        const session = (plainContext || (setupContext && checkedOut)) && rootStep && lines.length === 1
-          && !block.includes("${{") && !/[^\t\n\x20-\x7e]/.test(block) ? sessionCheck(lines[0]!, workflow.path, readSession) : undefined;
+        const singleCheck = (plainContext || (setupContext && checkedOut)) && lines.length === 1
+          && !block.includes("${{") && !/[^\t\n\x20-\x7e]/.test(block);
+        const session = singleCheck && rootStep ? sessionCheck(lines[0]!, workflow.path, readSession) : undefined;
         if (!session) { plainContext = false; setupContext = false; }
         if (dir === undefined || lines.some((line) => CONTEXT_CHANGE.test(line) || line.includes("${{"))) continue;
         for (const line of lines) {
-          const check = session ?? makeCheck(line, dir, workflow.path, read) ?? (dir === "" ? toolCheck(line, workflow.path) : undefined);
+          const check = session ?? makeCheck(line, dir, workflow.path, read, singleCheck && env === undefined && shell === undefined)
+            ?? (dir === "" ? toolCheck(line, workflow.path) : undefined);
           if (!check || seen.has(check.command)) continue;
           seen.add(check.command);
           checks.push(check);
@@ -319,7 +427,7 @@ export function discoverPythonChecks(workflows: readonly WorkflowFile[], read: R
   return checks;
 }
 
-function makeCheck(line: string, stepDir: string, workflowPath: string, read: (path: string) => string | undefined): PythonCheck | undefined {
+function makeCheck(line: string, stepDir: string, workflowPath: string, read: ReadText, plainContext: boolean): PythonCheck | undefined {
   const match = MAKE_LINE.exec(line.replace(/\s+/g, " "));
   if (!match) return undefined;
   const [, cDir, target] = match;
@@ -328,7 +436,16 @@ function makeCheck(line: string, stepDir: string, workflowPath: string, read: (p
   if (dir === undefined) return undefined;
   const found = makeTarget(dir, target!, read);
   if (!found || found.recipe.some(rewrites)) return undefined;
-  const scripts = found.prerequisites ? undefined : pythonOnlyRecipe(found, dir, read);
+  const recursive = [found.prerequisites, ...found.recipe].some((line) => /\$\(MAKE\)|\$\{MAKE\}|(?:^|[\s@+-])make\s/.test(line));
+  let inputs: string[] | undefined;
+  if (recursive) {
+    // An unconditional RUN would still execute a writer hidden in an unresolved child.
+    if (!plainContext || [stepDir, cDir].some((path) => path && (!/^[\w.][\w./-]*$/.test(path) || path.includes("..")))) return undefined;
+    inputs = recursiveRecipe(found.source, target!, dir, read);
+    if (!inputs) return undefined;
+  } else if (!found.prerequisites) {
+    inputs = pythonOnlyRecipe(found, dir, read);
+  }
   const command = dir ? `make -C ${dir} ${target}` : `make ${target}`;
   return {
     id: command,
@@ -338,8 +455,11 @@ function makeCheck(line: string, stepDir: string, workflowPath: string, read: (p
     kind: makeKind(target!, found.recipe),
     decision: "RUN",
     reason: `run by CI workflow ${workflowPath}`,
-    pythonOnly: scripts !== undefined,
-    triggers: [found.path, ...(scripts ?? [])],
+    pythonOnly: inputs !== undefined,
+    ...(recursive ? { recursiveMake: true as const } : {}),
+    // Git records case even when the filesystem resolves Makefile as makefile. A newly
+    // added or deleted higher-priority file also changes what the sub-make will read.
+    triggers: [...(recursive ? MAKEFILES.map((name) => posix.join(dir, name)) : [found.path]), ...(inputs ?? [])],
   };
 }
 
@@ -356,17 +476,20 @@ function pythonRelevant(path: string): boolean {
   return PY_FILE.test(path) || PY_CONFIG.test(posix.basename(path)) || path.startsWith(".github/workflows/");
 }
 
-/** Skip unrelated changes. A session can read the target of a Python symlink under another
- * extension, so it can skip only when the caller has ruled out links in both Git trees. */
-export function narrowPythonChecks(checks: readonly PythonCheck[], changes: readonly ChangedPath[], sessionInputsAreRegular?: () => boolean): PythonCheck[] {
+/** A link can hide a Python input behind a different extension. Consult the caller's
+ * two-tree check for recursive Make rules. Sessions always require that evidence. */
+export function narrowPythonChecks(checks: readonly PythonCheck[], changes: readonly ChangedPath[], inputsAreRegular?: () => boolean): PythonCheck[] {
   return checks.map((check) => {
     if (!check.pythonOnly) return { ...check, reason: `${check.reason}; not read as Python-only, runs as written` };
     // Even isolated Ruff consults nested ignore files when selecting inputs from a directory.
     const session = /^(?:tox -e |nox -s )/.test(check.command);
     const hit = changes.find(({ path }) => pythonRelevant(path) || check.triggers.includes(path)
-      || (session && /(?:^|\/)\.(?:gitignore|ignore)$/.test(path)));
+      || (check.recursiveMake && check.triggers.some((name) => name.toLowerCase() === path.toLowerCase()))
+      || ((session || check.recursiveMake) && /(?:^|\/)\.(?:gitignore|ignore)$/.test(path)));
     if (hit) return { ...check, reason: `${check.reason}; ${hit.path} changed` };
-    if (session && !sessionInputsAreRegular?.()) return { ...check, decision: "RUN", reason: `${check.reason}; cannot rule out symlinked Python inputs` };
+    if ((session || (check.recursiveMake && inputsAreRegular)) && !inputsAreRegular?.()) {
+      return { ...check, decision: "RUN", reason: `${check.reason}; cannot rule out symlinked Python inputs` };
+    }
     return { ...check, decision: "SKIP", reason: `${check.reason}; no changed Python file or Python configuration` };
   });
 }
