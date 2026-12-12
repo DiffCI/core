@@ -13,12 +13,15 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  *
  * WHAT. The import graph comes from Python's own `ast` module, run once over every `.py` file (a short
  * script on stdin; no repository code is imported or executed, unlike `pytest --collect-only`, which runs
- * conftest.py). DiffCI resolves each import against the repository root, `src/`, pytest's `pythonpath`
- * and each file's basedir: its own directory when that has no `__init__.py`, otherwise the first
+ * conftest.py). DiffCI resolves each import against the repository root, `src/`, pytest's `pythonpath`,
+ * every nested project directory (its own `pyproject.toml` or `setup.py`, and its `src/`; #453) and each file's basedir: its own directory when that has no `__init__.py`, otherwise the first
  * directory above its package (pytest's default `prepend` import mode puts the basedir on sys.path). Importing `a.b.c` also reaches `a/__init__.py` and `a/b/__init__.py`,
  * which run on import. Tests follow pytest's `python_files` and `testpaths`; each test also depends on
  * every `conftest.py` from its directory up to the root, which pytest loads before it, and on every
- * plugin module that `addopts` loads with `-p`.
+ * plugin module that `addopts` loads with `-p`. A directory of modules without `__init__.py` is a PEP 420
+ * namespace package (#451); one that only namespace directories provide yields to a declared dependency of
+ * the same name, as an installed regular package does in Python (#452). An import guarded by a runtime check
+ * or an ImportError handler whose module is absent from the tree is internal-only code, not a hole (#454).
  *
  * A computed `importlib.import_module` / `__import__` / `pytest_plugins` entry has no static edge, so it
  * is recorded for the shared computed-import selector: every test that reaches it runs on code changes,
@@ -79,8 +82,14 @@ for path in json.load(sys.stdin):
         return imports
     def is_type_checking(test):
         return exception_name(test) == "TYPE_CHECKING"
+    def is_runtime_check(test):
+        # An environment probe such as is_fbcode(), IS_OSS, config.internal or not is_oss(). A comparison
+        # (sys.version_info >= ...) is left out: its branches are ordinary code paths of the repository.
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return is_runtime_check(test.operand)
+        return isinstance(test, (ast.Call, ast.Name, ast.Attribute))
     def import_options(node):
-        fallback_imports, expected_missing, type_checking = [], False, False
+        fallback_imports, expected_missing, type_checking, guarded = [], False, False, False
         current = node
         while id(current) in parents:
             parent = parents[id(current)]
@@ -88,6 +97,10 @@ for path in json.load(sys.stdin):
                 fallback_imports = fallback_when(parent)
             if isinstance(parent, ast.If) and is_type_checking(parent.test) and any(statement is current for statement in parent.body):
                 type_checking = True
+            elif isinstance(parent, ast.If) and not is_type_checking(parent.test) and is_runtime_check(parent.test) and any(statement is current for statement in parent.body + parent.orelse):
+                guarded = True
+            if isinstance(parent, ast.Try) and any(statement is current for statement in parent.body) and any(handler.type is not None and catches_import_error(handler.type) for handler in parent.handlers):
+                guarded = True
             if isinstance(parent, (ast.With, ast.AsyncWith)) and any(pytest_raises_import_error(item.context_expr) for item in parent.items):
                 expected_missing = True
             current = parent
@@ -98,6 +111,8 @@ for path in json.load(sys.stdin):
             options["expectedMissing"] = True
         if type_checking:
             options["typeChecking"] = True
+        if guarded:
+            options["guarded"] = True
         return options
     def add_import(module, level, names, node):
         options = import_options(node)
@@ -142,6 +157,12 @@ export interface PythonImportOptions {
   expectedMissing?: boolean;
   /** The import is in the body of `if TYPE_CHECKING:` (or `typing.TYPE_CHECKING`), which never runs. */
   typeChecking?: boolean;
+  /**
+   * The import runs only behind a runtime check (`if is_fbcode():`, `if not IS_OSS:`) or inside a `try`
+   * that catches ImportError. Open-source mirrors of internal code guard modules absent from the public
+   * tree this way (#454).
+   */
+  guarded?: boolean;
 }
 
 export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
@@ -387,10 +408,61 @@ export function isPytestFile(path: string, settings: PytestSettings): boolean {
   });
 }
 
+/** Repository layout the import resolver needs beyond the Python files themselves. */
+export interface PythonLayout {
+  /** Directories below the root with their own `pyproject.toml` or `setup.py` (and their `src/`), searched after the root (#453). */
+  projectRoots?: readonly string[];
+  /** Normalised names of declared dependencies (`pyproject.toml`, `setup.py`, `setup.cfg`, `requirements*.txt`), see `normalizeDistribution`. */
+  dependencies?: ReadonlySet<string>;
+}
+
+/** PEP 503 name normalisation, also applied to import names so `ruamel_yaml` meets `ruamel.yaml`. */
+export function normalizeDistribution(name: string): string {
+  return name.toLowerCase().replace(/[-_.]+/g, "_");
+}
+
+/** Project directories: every non-root directory holding `pyproject.toml` or `setup.py`, plus its `src/` when that holds Python files. */
+export function pythonProjectRoots(allFiles: readonly string[]): string[] {
+  const pythonDirs = new Set<string>();
+  for (const file of allFiles) if (isPythonSource(file)) pythonDirs.add(posix.dirname(file));
+  const roots: string[] = [];
+  for (const file of allFiles) {
+    const base = posix.basename(file);
+    if (base !== "pyproject.toml" && base !== "setup.py") continue;
+    const dir = posix.dirname(file);
+    if (dir === "." || dir.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
+    if (!roots.includes(dir)) roots.push(dir);
+    const src = `${dir}/src`;
+    if (!roots.includes(src) && [...pythonDirs].some((d) => d === src || d.startsWith(`${src}/`))) roots.push(src);
+  }
+  return roots.sort();
+}
+
+/**
+ * Distribution names a repository declares. Deliberately loose (any quoted requirement string in the
+ * packaging files, every requirement line): it only decides whether a namespace-only directory yields to
+ * an installed package of the same name, which Python itself always lets win (#452).
+ */
+export function declaredPythonDependencies(allFiles: readonly string[], read: (path: string) => string | undefined): Set<string> {
+  const names = new Set<string>();
+  const add = (name: string | undefined) => { if (name) names.add(normalizeDistribution(name)); };
+  for (const file of allFiles) {
+    if (file.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
+    const base = posix.basename(file);
+    const requirements = /^requirements[^/]*\.(?:txt|in)$/.test(base) || (/\.(?:txt|in)$/.test(base) && posix.basename(posix.dirname(file)) === "requirements");
+    if (!requirements && !["pyproject.toml", "setup.py", "setup.cfg"].includes(base)) continue;
+    const text = read(file);
+    if (text === undefined) continue;
+    if (requirements || base === "setup.cfg") for (const match of text.matchAll(/^[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*(?:\[[^\]]*\])?[ \t]*(?:[<>=!~;@#]|$)/gm)) add(match[1]);
+    if (base !== "setup.cfg") for (const match of text.matchAll(/["']([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*(?:\[[^\]]*\])?[ \t]*(?:[<>=!~;@][^"'\n]*)?["']/g)) add(match[1]);
+  }
+  return names;
+}
+
 /**
  * Turns the `ast` imports into repository edges. Pure, so it is tested without an interpreter.
  */
-export function resolvePythonGraph(files: readonly string[], parsed: Record<string, PythonFileImports>, settings: PytestSettings, tests: ReadonlySet<string>, isIgnored: (path: string) => boolean = () => false): {
+export function resolvePythonGraph(files: readonly string[], parsed: Record<string, PythonFileImports>, settings: PytestSettings, tests: ReadonlySet<string>, isIgnored: (path: string) => boolean = () => false, layout: PythonLayout = {}): {
   edges: Array<{ from: string; to: string }>;
   blockers: string[];
   /** Static missing edges, scoped to their importer's directory by the adapter. */
@@ -409,7 +481,16 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   const blockers: string[] = [];
   const unresolved: Array<{ importer: string; reason: string }> = [];
   const computedImportPaths: string[] = [];
-  const roots = [...new Set(["", "src", ...settings.pythonpath.map((path) => path.replace(/^\.\//, "").replace(/\/$/, "").replace(/^\.$/, ""))])];
+  const roots = [...new Set(["", "src", ...settings.pythonpath.map((path) => path.replace(/^\.\//, "").replace(/\/$/, "").replace(/^\.$/, "")), ...(layout.projectRoots ?? [])])];
+  // Every directory that holds a Python file at any depth: a PEP 420 namespace package when it has no
+  // __init__.py. A directory without Python files (TensorRT's build-script `packaging/`) is never one (#452).
+  const pythonDirs = new Set<string>();
+  for (const file of files) {
+    for (let dir = posix.dirname(file); dir !== "."; dir = posix.dirname(dir)) {
+      if (pythonDirs.has(dir)) break;
+      pythonDirs.add(dir);
+    }
+  }
   const firstParty = new Set<string>();
   for (const file of files) {
     for (const root of roots) {
@@ -423,17 +504,36 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     const dir = [base, ...parts].filter(Boolean).join("/");
     return [`${dir}.py`, `${dir}/__init__.py`];
   };
-  const moduleFiles = (base: string, parts: string[]): string[] | undefined => {
-    const candidate = moduleCandidates(base, parts).find((path) => known.has(path));
-    if (!candidate) return undefined;
+  const parentInits = (base: string, parts: string[]): string[] => {
     // Parent packages run their __init__.py on import.
     const inits: string[] = [];
     for (let depth = 1; depth < parts.length; depth += 1) {
       const init = [base, ...parts.slice(0, depth), "__init__.py"].filter(Boolean).join("/");
       if (known.has(init)) inits.push(init);
     }
-    return [candidate, ...inits];
+    return inits;
   };
+  /** A module file or regular package (`__init__.py`) under one search root. */
+  const moduleFiles = (base: string, parts: string[]): string[] | undefined => {
+    const candidate = moduleCandidates(base, parts).find((path) => known.has(path));
+    return candidate ? [candidate, ...parentInits(base, parts)] : undefined;
+  };
+  const isNamespaceDir = (base: string, parts: string[]) => parts.length > 0 && pythonDirs.has([base, ...parts].filter(Boolean).join("/"));
+  /**
+   * Python's own order: a module or regular package in any search root wins; only when none exists do
+   * namespace directories (PEP 420, no __init__.py) make the package. Importing one runs no code of its
+   * own, so it resolves to the parent packages' __init__.py files alone, possibly none (#451).
+   */
+  const resolveModule = (bases: readonly string[], parts: string[]): string[] | undefined => {
+    for (const base of bases) { const found = moduleFiles(base, parts); if (found) return found; }
+    for (const base of bases) if (isNamespaceDir(base, parts)) return parentInits(base, parts);
+    return undefined;
+  };
+  /** Whether some segment of the module path exists nowhere under any of `bases`: the code is absent, not mis-resolved (#454). */
+  const pathAbsent = (bases: readonly string[], parts: string[]): boolean => bases.every((base) =>
+    parts.some((_, index) => !moduleFiles(base, parts.slice(0, index + 1)) && !isNamespaceDir(base, parts.slice(0, index + 1))));
+  /** A top-level name that only namespace directories provide; an installed regular package of that name wins (#452). */
+  const namespaceOnly = (name: string) => roots.every((root) => !moduleFiles(root, [name])) && roots.some((root) => isNamespaceDir(root, [name]));
   const isPackageDir = (dir: string) => known.has(dir ? `${dir}/__init__.py` : "__init__.py");
   // pytest's default `prepend` import mode puts the basedir on sys.path: the file's own directory when
   // it is not in a package, otherwise the first directory above its package (the nearest ancestor
@@ -465,19 +565,16 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         let base = dir;
         for (let up = 1; up < level; up += 1) base = posix.dirname(base) === "." ? "" : posix.dirname(base);
         const parts = module ? module.split(".") : [];
-        const target = parts.length ? moduleFiles(base, parts) : [base ? `${base}/__init__.py` : "__init__.py"].filter((path) => known.has(path));
+        const target = parts.length ? resolveModule([base], parts) : known.has(base ? `${base}/__init__.py` : "__init__.py") || pythonDirs.has(base) ? [] : undefined;
         // A package alone does not prove `from package import name`: the name can be absent or be
         // conditionally exported. A fallback is suppressible only when every imported name is a
         // concrete sibling module/package (or there are no imported names).
         return names.length
-          ? names.every((name) => Boolean(moduleFiles(base, [...parts, name])?.length))
-          : Boolean(target?.length);
+          ? names.every((name) => Boolean(resolveModule([base], [...parts, name])))
+          : Boolean(target);
       }
       const parts = module.split(".");
-      return fileRoots.some((root) => {
-        const target = moduleFiles(root, parts);
-        return Boolean(target?.length) && (!names.length || names.every((name) => Boolean(moduleFiles(root, [...parts, name])?.length)));
-      });
+      return Boolean(resolveModule(fileRoots, parts)) && (!names.length || names.every((name) => Boolean(resolveModule(fileRoots, [...parts, name]))));
     };
     for (const [module, level, names, options] of entry.imports ?? []) {
       const fallbackIsUnreachable = options?.fallbackWhen?.length
@@ -492,17 +589,23 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       // file that does not exist cannot be changed. An unresolved import under TYPE_CHECKING never runs.
       const optionalFallback = Boolean(options?.fallbackWhen?.length)
         && options!.fallbackWhen!.every(([tryModule, tryLevel, tryNames]) => importResolves(tryModule, tryLevel, tryNames, false));
-      const recordMissing = (reason: string) => { if (!optionalFallback && !options?.typeChecking) unresolved.push({ importer: file, reason }); };
+      // A guarded import of a module whose path is absent from the tree is internal-only code of an
+      // open-source mirror (`if is_fbcode(): from pkg.fb import x`); the guard keeps it from running here.
+      const recordMissing = (reason: string, absent: boolean) => {
+        if (!optionalFallback && !options?.typeChecking && !(options?.guarded && absent)) unresolved.push({ importer: file, reason });
+      };
       if (level > 0) {
         let base = dir;
         for (let up = 1; up < level; up += 1) base = posix.dirname(base) === "." ? "" : posix.dirname(base);
         const parts = module ? module.split(".") : [];
-        const target = parts.length ? moduleFiles(base, parts) : [base ? `${base}/__init__.py` : "__init__.py"].filter((path) => known.has(path));
-        const submodules = names.map((name) => moduleFiles(base, [...parts, name])).filter((found): found is string[] => Boolean(found));
+        const init = base ? `${base}/__init__.py` : "__init__.py";
+        const target = parts.length ? resolveModule([base], parts) : known.has(init) ? [init] : undefined;
+        const submodules = names.map((name) => resolveModule([base], [...parts, name])).filter((found): found is string[] => Boolean(found));
         // `from . import x` in a namespace package has no __init__.py, only the submodule.
-        if (!target?.length && !submodules.length) {
+        if (!target && !submodules.length) {
           const generated = (parts.length ? moduleCandidates(base, parts) : names.flatMap((name) => moduleCandidates(base, [...parts, name]))).some(isIgnored);
-          if (!generated) recordMissing(`Unresolved relative import in ${file}: ${".".repeat(level)}${module}`);
+          const absent = parts.length ? pathAbsent([base], parts) : names.every((name) => pathAbsent([base], [name]));
+          if (!generated) recordMissing(`Unresolved relative import in ${file}: ${".".repeat(level)}${module}`, absent);
           continue;
         }
         add(target);
@@ -510,21 +613,22 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         continue;
       }
       const parts = module.split(".");
-      const target = fileRoots.map((root) => moduleFiles(root, parts)).find(Boolean);
+      const target = resolveModule(fileRoots, parts);
       if (!target) {
         const generated = fileRoots.some((root) => moduleCandidates(root, parts).some(isIgnored));
-        if (!generated && firstParty.has(parts[0]!) && parts.length > 1) recordMissing(`Unresolved first-party Python import in ${file}: ${module}`);
+        const external = namespaceOnly(parts[0]!) && Boolean(layout.dependencies?.has(normalizeDistribution(parts[0]!)));
+        if (!generated && !external && firstParty.has(parts[0]!) && parts.length > 1) recordMissing(`Unresolved first-party Python import in ${file}: ${module}`, pathAbsent(fileRoots, parts));
         continue;
       }
       add(target);
-      for (const name of names) add(fileRoots.map((root) => moduleFiles(root, [...parts, name])).find(Boolean));
+      for (const name of names) add(resolveModule(fileRoots, [...parts, name]));
     }
     // pytest loads every conftest.py from the rootdir down to the test's directory first.
     if (tests.has(file)) {
       // Plugins named by `-p` in addopts are imported before any test is collected.
       for (const plugin of settings.plugins ?? []) {
         const parts = plugin.split(".");
-        const target = roots.map((root) => moduleFiles(root, parts)).find(Boolean);
+        const target = resolveModule(roots, parts);
         if (target) add(target);
         else if (!plugin || firstParty.has(parts[0]!)) {
           const blocker = `Unresolved pytest plugin in addopts: -p ${plugin}`;
@@ -550,7 +654,9 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   const parsed = parse(files);
   if (typeof parsed === "string") { result.blockers.push(parsed); return result; }
   const tests = new Set(files.filter((file) => isPytestFile(file, settings)));
-  const graph = resolvePythonGraph(files, parsed, settings, tests, rootGitIgnoreMatcher(read));
+  const graph = resolvePythonGraph(files, parsed, settings, tests, rootGitIgnoreMatcher(read), {
+    projectRoots: pythonProjectRoots(context.files), dependencies: declaredPythonDependencies(context.files, read),
+  });
   result.sourcePaths.push(...files);
   result.testFiles.push(...tests);
   for (const test of tests) result.testPackages[test] = ".";

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { isPytestFile, PYTHON_INTERPRETER_CANDIDATES, pythonAdapter, pythonInterpreter, readPytestSettings, resolvePythonGraph, type PythonFileImports, type PythonImportTarget } from "../../src/repo/adapters/python.js";
+import { declaredPythonDependencies, isPytestFile, PYTHON_INTERPRETER_CANDIDATES, pythonAdapter, pythonInterpreter, readPytestSettings, pythonProjectRoots, resolvePythonGraph, type PythonFileImports, type PythonImportTarget } from "../../src/repo/adapters/python.js";
 import { computeAnalysis } from "../../src/git/git-diff.js";
 import type { ChangedFile, GitDelta } from "../../src/git/types.js";
 import { buildDependencyGraph, classifyRepositoryProject } from "../../src/repo/graph.js";
@@ -426,5 +426,139 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
 
   it("does not claim a JavaScript repository with a stray Python script", () => {
     assert.equal(pythonAdapter.detect({ repoPath: ".", files: ["package.json", "tsconfig.json", "src/a.ts", "scripts/train.py"], profile: {} as never }), false);
+  });
+});
+
+describe("Python layouts from the GPU-CI study (#451-#454)", () => {
+  const graphOf = (parsed: Record<string, PythonFileImports>, tests: string[] = [], layout = {}) =>
+    resolvePythonGraph(Object.keys(parsed), parsed, defaults, new Set(tests), () => false, layout);
+  const targets = (edges: Array<{ from: string; to: string }>, from: string) => edges.filter((edge) => edge.from === from).map((edge) => edge.to).sort();
+
+  it("resolves PEP 420 namespace packages, absolute and relative (#451)", () => {
+    const { edges, unresolved } = graphOf({
+      // LlamaFactory: parallelization/ has modules and no __init__.py.
+      "src/llamafactory/__init__.py": { imports: [] },
+      "src/llamafactory/v1/__init__.py": { imports: [] },
+      "src/llamafactory/v1/plugins/parallelization/hook.py": { imports: [] },
+      "src/llamafactory/v1/plugins/parallelization/ulysses.py": { imports: [["hook", 1, ["x"]]] },
+      "src/llamafactory/v1/trainer.py": { imports: [["llamafactory.v1.plugins.parallelization", 0, ["hook"]]] },
+      // TritonBench: tools/ is a package, tools/mslk/ is not.
+      "tools/__init__.py": { imports: [] },
+      "tools/mslk/install.py": { imports: [] },
+      // Helion: no __init__.py anywhere under benchmarks/.
+      "benchmarks/cute/better_benchmark/common.py": { imports: [] },
+      "benchmarks/run.py": { imports: [["tools.mslk", 0, ["install"]], ["benchmarks.cute.better_benchmark", 0, ["common"]], ["benchmarks.cute", 0, []]] },
+    });
+    assert.deepEqual(unresolved, []);
+    assert.deepEqual(targets(edges, "src/llamafactory/v1/trainer.py"), ["src/llamafactory/__init__.py", "src/llamafactory/v1/__init__.py", "src/llamafactory/v1/plugins/parallelization/hook.py"]);
+    assert.deepEqual(targets(edges, "src/llamafactory/v1/plugins/parallelization/ulysses.py"), ["src/llamafactory/v1/plugins/parallelization/hook.py"]);
+    assert.deepEqual(targets(edges, "benchmarks/run.py"), ["benchmarks/cute/better_benchmark/common.py", "tools/__init__.py", "tools/mslk/install.py"]);
+  });
+
+  it("still reports a module missing from a namespace package (#451)", () => {
+    const { unresolved } = graphOf({
+      "benchmarks/cute/common.py": { imports: [] },
+      "benchmarks/run.py": { imports: [["benchmarks.cute.missing", 0, []]] },
+    });
+    assert.deepEqual(unresolved.map((entry) => entry.reason), ["Unresolved first-party Python import in benchmarks/run.py: benchmarks.cute.missing"]);
+  });
+
+  it("lets a declared dependency win over a namespace-only directory of the same name (#452)", () => {
+    const parsed: Record<string, PythonFileImports> = {
+      // TensorRT: packaging/ holds build scripts, the PyPI `packaging` is a dependency.
+      "packaging/smoke_test_windows.py": { imports: [] },
+      "py/torch_tensorrt/__init__.py": { imports: [] },
+      "py/torch_tensorrt/_utils.py": { imports: [["packaging.version", 0, ["Version"]]] },
+    };
+    assert.equal(graphOf(parsed).unresolved.length, 1, "undeclared: still a hole");
+    assert.deepEqual(graphOf(parsed, [], { dependencies: new Set(["packaging"]) }).unresolved, []);
+    // A regular first-party package of that name is not overridden.
+    const regular = graphOf({ ...parsed, "packaging/__init__.py": { imports: [] } }, [], { dependencies: new Set(["packaging"]) });
+    assert.equal(regular.unresolved.length, 1);
+  });
+
+  it("reads declared dependencies from pyproject.toml, setup.py and requirements files (#452)", () => {
+    const files: Record<string, string> = {
+      "pyproject.toml": "[project]\ndependencies = [\n  \"packaging>=23.1\",\n  \"Ruamel.Yaml[jinja2] ; python_version<'3.13'\",\n]\n",
+      "setup.py": "setup(install_requires=['numpy', 'torch>=2.0'])\n",
+      "requirements/dev.txt": "# tools\npytest==8.0\n-r base.txt\n",
+      "requirements-docs.txt": "sphinx\n",
+    };
+    const names = declaredPythonDependencies(Object.keys(files), (path) => files[path]);
+    for (const name of ["packaging", "ruamel_yaml", "numpy", "torch", "pytest", "sphinx"]) assert.ok(names.has(name), name);
+  });
+
+  it("treats nested project directories as import roots (#453)", () => {
+    const all = [
+      "pyproject.toml", "src/holosoma/pyproject.toml", "src/holosoma/holosoma/__init__.py", "src/holosoma/holosoma/utils/name_tags.py",
+      "src/holosoma/holosoma/config_types/action.py", "packages/lib/setup.py", "packages/lib/src/lib/core.py", "node_modules/x/setup.py",
+    ];
+    const roots = pythonProjectRoots(all);
+    assert.deepEqual(roots, ["packages/lib", "packages/lib/src", "src/holosoma"]);
+    const { edges, unresolved } = graphOf({
+      "src/holosoma/holosoma/__init__.py": { imports: [] },
+      "src/holosoma/holosoma/utils/name_tags.py": { imports: [] },
+      "src/holosoma/holosoma/config_types/action.py": { imports: [["holosoma.utils.name_tags", 0, []]] },
+    }, [], { projectRoots: roots });
+    assert.deepEqual(unresolved, []);
+    assert.deepEqual(targets(edges, "src/holosoma/holosoma/config_types/action.py"), ["src/holosoma/holosoma/__init__.py", "src/holosoma/holosoma/utils/name_tags.py"]);
+  });
+
+  it("skips a guarded import only when its module is absent from the tree (#454)", () => {
+    const { unresolved } = graphOf({
+      "tritonbench/__init__.py": { imports: [] },
+      "tritonbench/utils/__init__.py": { imports: [] },
+      "tritonbench/utils/env.py": { imports: [] },
+      "tritonbench/run.py": { imports: [
+        ["tritonbench.utils.fb.rocm_utils", 0, ["LIBS"], { guarded: true }],
+        // Present directory, missing module, guarded: utils/ exists, env2 does not. Still absent.
+        ["tritonbench.utils.env2", 0, [], { guarded: true }],
+        // Unguarded: still a hole.
+        ["tritonbench.utils.fb.other", 0, []],
+      ] },
+      "helion/__init__.py": { imports: [] },
+      "helion/_compat.py": { imports: [["fb.mtia_tunables", 1, ["x"], { guarded: true }]] },
+    });
+    assert.deepEqual(unresolved.map((entry) => entry.reason), ["Unresolved first-party Python import in tritonbench/run.py: tritonbench.utils.fb.other"]);
+  });
+});
+
+describe("Python guards end to end (#454)", { skip: pythonAvailable ? false : "no Python 3 interpreter on PATH" }, () => {
+  it("parses runtime checks and ImportError-protected try bodies as guards, comparisons and TYPE_CHECKING else not", async () => {
+    const root = mkdtempSync(join(tmpdir(), "diffci-python-"));
+    const files: Record<string, string> = {
+      "pyproject.toml": "[project]\nname = \"guards\"\ndependencies = [\"packaging\"]\n",
+      "packaging/build_helper.py": "",
+      "pkg/__init__.py": "",
+      "pkg/core.py": [
+        "import sys",
+        "from packaging.version import Version",
+        "if is_fbcode():",
+        "    from pkg.fb import internal",
+        "if not IS_OSS:",
+        "    from pkg.fb import other",
+        "def probe():",
+        "    try:",
+        "        from .fb.mtia import tunables",
+        "        return tunables()",
+        "    except ImportError:",
+        "        return None",
+        "if sys.version_info >= (3, 99):",
+        "    from pkg.compat_future import thing",
+        "",
+      ].join("\n"),
+      "tests/test_core.py": "from pkg.core import probe\n\ndef test_probe():\n    assert probe() is None\n",
+    };
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), content);
+    }
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
+      assert.deepEqual((graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason), ["Unresolved first-party Python import in pkg/core.py: pkg.compat_future"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
