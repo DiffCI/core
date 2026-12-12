@@ -127,23 +127,49 @@ export interface ReuseQuery {
  * install with an unchanged lockfile is the one thing reuse cannot see; `--no-reuse` runs everything.
  */
 export function reusablePass(records: readonly OutcomeRecord[], query: ReuseQuery): OutcomeRecord | undefined {
-  for (let index = records.length - 1; index >= 0; index -= 1) {
-    const run = records[index]!;
-    if (run.reused_from || run.verification !== "passed" || run.tree_sha !== query.tree_sha) continue;
-    // Any DiffCI version (2026-12-11): this run's own analysis decides what must run, and the earlier run is
-    // evidence of what passed on these exact bytes. Requiring the same version reran a release's whole suite
-    // when @latest moved between pushing the release commit and pushing its tags. Node still has to match.
-    if (run.node_version !== query.node_version) continue;
+  const cover = treeCover(records, query);
+  return cover && cover.uncoveredOutside.length === 0 && cover.uncoveredChecks.length === 0 ? cover.main : undefined;
+}
+
+/** What the passes of one exact tree cover of a run (treeCover). */
+export interface TreeCover {
+  /** The newest pass that ran this run's tests: its full command, or every test it selects. */
+  main: OutcomeRecord;
+  /** Outside-suite tests and gate checks that no pass of the tree ran. */
+  uncoveredOutside: string[];
+  uncoveredChecks: Array<{ id: string; command: string }>;
+}
+
+/**
+ * The passes of `query`'s exact tree taken together (2026-12-12). Each pass is evidence of what passed on these
+ * bytes, so a test or check any of them passed is covered, not only one the run that covers the suite passed.
+ * Requiring a single run to cover everything made Core's v0 push rerun all 142 test files after a full pass of
+ * the same tree, for want of four CLI tests outside the full command. verify runs only what is left.
+ */
+export function treeCover(records: readonly OutcomeRecord[], query: ReuseQuery): TreeCover | undefined {
+  // Any DiffCI version (2026-12-11): this run's own analysis decides what must run, and the earlier run is
+  // evidence of what passed on these exact bytes. Requiring the same version reran a release's whole suite
+  // when @latest moved between pushing the release commit and pushing its tags. Node still has to match.
+  const passes = records.filter((run) => !run.reused_from && run.verification === "passed" && run.tree_sha === query.tree_sha
+    && run.node_version === query.node_version);
+  let main: OutcomeRecord | undefined;
+  for (let index = passes.length - 1; index >= 0 && !main; index -= 1) {
+    const run = passes[index]!;
     const tests = run.selection === "full"
       ? run.command !== undefined && ranCommand(run.command, query.selection === "full" ? query.command : query.full_command)
       : run.selection === "selected" && query.selection === "selected" && run.selected_tests !== undefined
         && query.selected_tests.every((test) => run.selected_tests!.includes(test));
-    if (!tests) continue;
-    if (!(query.outside_tests ?? []).every((test) => run.outside_suite_tests?.includes(test))) continue;
-    const passedChecks = new Set((run.checks ?? []).filter((check) => check.status === "passed" && check.command).map((check) => `${check.id}\n${check.command}`));
-    if (query.checks.every((check) => passedChecks.has(`${check.id}\n${check.command}`))) return run;
+    if (tests) main = run;
   }
-  return undefined;
+  if (!main) return undefined;
+  const ranOutside = new Set(passes.flatMap((run) => run.outside_suite_tests ?? []));
+  const passedChecks = new Set(passes.flatMap((run) => (run.checks ?? []).filter((check) => check.status === "passed" && check.command)
+    .map((check) => `${check.id}\n${check.command}`)));
+  return {
+    main,
+    uncoveredOutside: (query.outside_tests ?? []).filter((test) => !ranOutside.has(test)),
+    uncoveredChecks: query.checks.filter((check) => !passedChecks.has(`${check.id}\n${check.command}`)).map((check) => ({ ...check })),
+  };
 }
 
 /**

@@ -20,7 +20,7 @@ import { makeGitRunner, observe, separateProjectReason } from "./observe.js";
 import { delegationReason, redactPath, type ObservationCommitRange, type ObservationReport, type SelectionReason } from "./report.js";
 import { createIsolatedWorktree } from "./isolated-worktree.js";
 import { selectedNodeTests, traceNodeTestFiles, unmatchedNodeTests, unstartedNodeTests } from "./selected-coverage.js";
-import { outcomeLogPath, readOutcomes, reusablePass } from "./outcome-log.js";
+import { outcomeLogPath, readOutcomes, treeCover, type TreeCover } from "./outcome-log.js";
 import { likelyFailures, rankTests, testHistory } from "./test-ranking.js";
 import { estimateRunCost, formatRunCost, fullRunCost, type RunCost, type VerifyTime } from "./run-cost.js";
 import { formatAvoidedCompute, withAvoidedCompute } from "./avoided-compute.js";
@@ -136,6 +136,9 @@ export interface VerificationReport {
   enforcement?: EnforcementDecision & { applied: boolean };
   /** Present when nothing ran because an earlier pass of this exact tree covered it (outcome-log.ts, reusablePass). */
   reused_from?: { produced_at: string; selection: "selected" | "full"; command?: string };
+  /** Present when only the affected tests outside the full suite that no pass of this exact tree ran were run:
+   * the pass that covers the rest (outcome-log.ts, treeCover). */
+  tree_covered_by?: { produced_at: string; selection: "selected" | "full"; command?: string; outside_tests_run: number };
   /** Present under `--shard i/N`: this job's share of the selection (test-shards.ts). */
   shard?: { index: number; total: number; timings: "file" | "equal" };
   /** A full run that first ran the tests the dependency graph found affected (firstPassParts). */
@@ -448,12 +451,12 @@ async function executeWithPolicy(
   const executable = enforcedFull || !result
     ? fullSelection(options.repoPath, `enforce fallback (${enforcement?.fired_fallback}): ${enforcement?.detail}`)
     : executableSelection(options.repoPath, result, rankedOrdering(options, result), shard && shardTests ? { tests: new Set(shardTests), first: shard.index === 1 } : undefined);
-  const { selection, command, commands, outsideSuite, outsideTests } = executable;
+  let { selection, command, commands, outsideSuite, outsideTests } = executable;
   // A full run first runs the tests the graph did find, and stops if one fails (2026-11-06 LobeHub catch
   // study: both test-only failures were lost when the full suite reached the time limit first).
-  const firstPass = selection === "full" && !enforcedFull && !shard && !options.redactPaths && result ? firstPassParts(options.repoPath, result) : undefined;
-  const runCommands = firstPass ? [...firstPass.parts, ...commands] : commands;
-  const reason = coverageAdded.length && selection === "selected"
+  let firstPass = selection === "full" && !enforcedFull && !shard && !options.redactPaths && result ? firstPassParts(options.repoPath, result) : undefined;
+  let runCommands = firstPass ? [...firstPass.parts, ...commands] : commands;
+  let reason = coverageAdded.length && selection === "selected"
     ? `${executable.reason}; the coverage map added ${coverageAdded.length} test file(s) the dependency graph did not select (${coverageAdded.slice(0, 3).join(", ")})`
     : executable.reason;
   const coverageField = coverageAdded.length && selection === "selected" ? { coverage_added: coverageAdded } : {};
@@ -533,9 +536,10 @@ async function executeWithPolicy(
   // Never under enforce, whose receipt must show the decision it applied. Tests outside the full suite are
   // covered only by a pass that ran them too (2026-11-26: refusing reuse for any of them made the pre-push
   // hook rerun a whole selection the agent had just passed on the same tree).
-  const reusable = options.reuse !== false && !enforcement
-    ? findReusablePass(options, before.treeSha, selection, result?.selectedTests ?? [], commands.join(" && "), planned, outsideTests)
+  const cover = options.reuse !== false && !enforcement
+    ? findTreeCover(options, before.treeSha, selection, result?.selectedTests ?? [], commands.join(" && "), planned, outsideTests)
     : undefined;
+  const reusable = cover && cover.uncoveredOutside.length === 0 && cover.uncoveredChecks.length === 0 ? cover.main : undefined;
   // Planning gate checks and looking up an old receipt are still analysis work. Do not turn an expired
   // deadline into a passing reuse receipt just because no child process had started yet.
   if (deadline.expired()) return timedOut(before, scope, deadline, analysis, counts, boundRange);
@@ -563,6 +567,27 @@ async function executeWithPolicy(
       ...coverageField,
       ...companionField,
     };
+  }
+  // Passes of this exact tree cover its tests but not every affected test outside the full suite: run only
+  // those, after the gate checks as usual (2026-12-12, outcome-log.ts treeCover). Not under --shard, whose
+  // jobs split one selection, and only when a single command can run the remaining files.
+  let treeCoveredBy: VerificationReport["tree_covered_by"];
+  const remainingOutside = cover && !reusable && !shard && result && outsideTests.length ? cover.uncoveredOutside : [];
+  const remainingCommand = remainingOutside.length && result?.outsideSuiteCommands?.length === 1
+    ? inferSelectedCommand(options.repoPath, result.outsideSuiteCommands[0]!, remainingOutside).command : undefined;
+  if (cover && remainingCommand && result) {
+    const main = cover.main;
+    treeCoveredBy = { produced_at: main.produced_at, selection: main.selection as "selected" | "full", ...(main.command ? { command: main.command } : {}), outside_tests_run: remainingOutside.length };
+    reason = `the passing ${main.selection} run of this exact tree from ${main.produced_at} covers its tests; ran only the ${remainingOutside.length} affected test file(s) outside the full test command that no pass of this tree ran (--no-reuse runs everything)`;
+    result = { ...result, selectedTests: [], selectionReasons: {}, testsOutsideFullSuite: remainingOutside };
+    counts.testsSelected = 0;
+    selection = "selected";
+    commands = batchCommand(remainingCommand, remainingOutside);
+    command = commands.join(" && ");
+    runCommands = commands;
+    firstPass = undefined;
+    outsideSuite = remainingOutside.length;
+    outsideTests = remainingOutside;
   }
   const checkBaseline = options.baselineOnFailure && checkBase && checkHead
     // With no time left the base rerun would get a 0ms limit, which means none: report it as unknown instead.
@@ -633,7 +658,7 @@ async function executeWithPolicy(
   }
   const stoppedInFirstPass = firstPass && execution.partsNotRun !== undefined && runCommands.length - execution.partsNotRun <= firstPass.parts.length;
   const failFastNote = stoppedInFirstPass
-    ? `; ${firstPass.tests} test file(s) the dependency graph found affected ran before the full suite and failed, so the full suite was not run`
+    ? `; ${firstPass!.tests} test file(s) the dependency graph found affected ran before the full suite and failed, so the full suite was not run`
     : execution.partsNotRun
     ? `; --fail-fast stopped at the first failing part, so ${execution.partsNotRun} later part(s) of the selection did not run`
     : "";
@@ -698,7 +723,7 @@ async function executeWithPolicy(
   const cost = measuredCost ? withAvoidedCompute(measuredCost, options.env, options.fullTestMs) : undefined;
   let failureBaseline: FailureBaseline | undefined;
   if (verification === "failed" && !failedCheck && !testsOutOfTime && !execution.timedOut && options.baselineOnFailure && baselineSha) {
-    const baselineCommands = stoppedInFirstPass ? firstPass.parts : commands;
+    const baselineCommands = stoppedInFirstPass ? firstPass!.parts : commands;
     deadline.mark("test-baseline", baselineCommands.join(" && "));
     const limitMs = baselineRerunLimitMs(execution.wallMs);
     const timeoutMs = Math.min(deadline.remainingMs(), limitMs);
@@ -773,6 +798,7 @@ async function executeWithPolicy(
     command: firstPass ? runCommands.join(" && ") : command,
     ...(runCommands.length > 1 ? { commands: runCommands } : {}),
     ...(firstPass ? { first_pass: { tests: firstPass.tests, commands: firstPass.parts, stopped_full_suite: Boolean(stoppedInFirstPass) } } : {}),
+    ...(treeCoveredBy ? { tree_covered_by: treeCoveredBy } : {}),
     execution,
     ...(timeout ? { timeout } : {}),
     ...(gateFailure ? { failed_gate_check: { id: gateFailure.check.id, ...(gateFailure.check.origin ? { origin: gateFailure.check.origin } : {}), execution: gateFailure.measurement } } : {}),
@@ -1456,11 +1482,11 @@ function rankedOrdering(options: VerifyOptions, result: NonNullable<ObservationR
   return { order, ...(options.failFast ? { first: order.filter((test) => likely.includes(test)) } : {}) };
 }
 
-/** The earlier pass in this repository's outcome log that covers this run, if any (reusablePass). */
-function findReusablePass(options: VerifyOptions, treeSha: string, selection: "selected" | "full", selectedTests: readonly string[], command: string, planned: readonly PlannedCheck[], outsideTests: readonly string[]) {
+/** What the earlier passes of this exact tree in the outcome log cover of this run, if any (treeCover). */
+function findTreeCover(options: VerifyOptions, treeSha: string, selection: "selected" | "full", selectedTests: readonly string[], command: string, planned: readonly PlannedCheck[], outsideTests: readonly string[]): TreeCover | undefined {
   const path = outcomeLogPath(options.repoPath);
   if (!path) return undefined;
-  return reusablePass(readOutcomes(path), {
+  return treeCover(readOutcomes(path), {
     tree_sha: treeSha,
     diffci_version: options.version,
     node_version: process.versions.node,

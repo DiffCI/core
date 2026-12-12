@@ -190,6 +190,44 @@ describe("verify --changed", () => {
     }
   });
 
+  it("runs only the outside-suite tests no pass of the tree ran (2026-12-12)", () => {
+    const dir = fixture();
+    try {
+      write(dir, "package.json", JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test test/" } }));
+      write(dir, "tsconfig.json", JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", allowJs: true }, include: ["src", "test", "tools"] }));
+      write(dir, "tools/x.test.js", "import test from 'node:test'; import assert from 'node:assert/strict'; import {alpha} from '../src/alpha.js'; test('x', () => assert.equal(typeof alpha(), 'number'));\n");
+      git(dir, "add", "-A");
+      git(dir, "commit", "--quiet", "-m", "outside-suite test");
+      write(dir, "src/alpha.js", "export const alpha = () => 1; // touched\n");
+
+      const first = JSON.parse(runVerify(dir).stdout);
+      assert.equal(first.verification, "passed", first.reason);
+      // As Core's v0 push found it: a pass of this tree that ran the suite's tests but not the outside one.
+      const log = join(dir, ".git", "diffci", "outcomes.jsonl");
+      const record = JSON.parse(readFileSync(log, "utf8").trim());
+      delete record.outside_suite_tests;
+      writeFileSync(log, `${JSON.stringify(record)}\n`);
+
+      const partial = JSON.parse(runVerify(dir).stdout);
+      assert.equal(partial.verification, "passed", partial.reason);
+      assert.equal(partial.reused_from, undefined);
+      assert.equal(partial.tree_covered_by?.produced_at, first.produced_at);
+      assert.equal(partial.tree_covered_by?.outside_tests_run, 1);
+      assert.deepEqual(partial.outside_suite_tests, ["tools/x.test.js"]);
+      assert.equal(partial.selected_tests?.length ?? 0, 0, "the covered tests are not run again");
+      assert.match(partial.command, /tools\/x\.test\.js/);
+      assert.doesNotMatch(partial.command, /alpha\.test\.js/);
+      assert.match(partial.reason, /ran only the 1 affected test file\(s\) outside the full test command/);
+
+      // Together the two passes cover everything: nothing runs.
+      const reused = JSON.parse(runVerify(dir).stdout);
+      assert.equal(reused.reused_from?.produced_at, first.produced_at, reused.reason);
+      assert.equal(reused.execution, undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs a test that failed before first, and --fail-fast stops after it", () => {
     const dir = fixture();
     try {

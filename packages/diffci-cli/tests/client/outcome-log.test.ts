@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { appendOutcome, outcomeLogPath, outcomeRecord, readOutcomes, reusablePass, summarizeOutcomes, verifyStreak, type OutcomeRecord, type ReuseQuery } from "../../src/client/outcome-log.js";
+import { appendOutcome, outcomeLogPath, outcomeRecord, readOutcomes, reusablePass, treeCover, summarizeOutcomes, verifyStreak, type OutcomeRecord, type ReuseQuery } from "../../src/client/outcome-log.js";
 import type { VerificationReport } from "../../src/client/verify.js";
 
 function report(fields: Partial<VerificationReport> & { tree: string; failing?: string[]; wallMs?: number }): VerificationReport {
@@ -93,6 +93,19 @@ test("reuses only a covering pass of the same tree under the same Node version",
   assert.ok(reusablePass([run({ ...selected(["a.test.js"]), outside_suite_tests: ["tools/x.test.ts"] })], withOutside), "a selected pass that also ran the outside-suite test");
   assert.equal(reusablePass([selected(["a.test.js"])], withOutside), undefined, "a pass that did not run it");
   assert.equal(reusablePass([run({})], withOutside), undefined, "a full run never runs tests outside the full suite");
+
+  // 2026-12-12: the passes of one tree count together. Core's v0 push reran all 142 files after a full pass
+  // of the same tree, because four CLI tests outside the full command had run in a different pass or none.
+  const outsidePass = run({ ...selected([]), produced_at: "2026-11-06T02:00:00.000Z", outside_suite_tests: ["tools/x.test.ts"] });
+  assert.equal(reusablePass([run({}), outsidePass], withOutside)?.command, "npm test", "the suite from one pass, the outside test from another");
+  const lintPass = run({ ...selected([]), checks: [{ id: "lint", decision: "RUN", status: "passed", command: "eslint src/a.js" }] });
+  assert.ok(reusablePass([run({}), lintPass], withChecks), "a check another pass of the tree passed");
+  assert.equal(reusablePass([run({ tree_sha: "t2", outside_suite_tests: ["tools/x.test.ts"] }), run({})], withOutside), undefined, "another tree's pass covers nothing");
+  const partial = treeCover([run({})], { ...withOutside, outside_tests: ["tools/x.test.ts", "tools/y.test.ts"], checks: [lint] });
+  assert.equal(partial?.main.command, "npm test");
+  assert.deepEqual(partial?.uncoveredOutside, ["tools/x.test.ts", "tools/y.test.ts"], "what is left to run");
+  assert.deepEqual(partial?.uncoveredChecks, [lint]);
+  assert.equal(treeCover([selected(["b.test.js"]), outsidePass], withOutside), undefined, "no pass covers the suite: nothing is covered");
 
   // 2026-11-27: a full run records its first pass before the suite; the next run asks about the suite alone.
   const firstPass = run({ command: "node --test a.test.js && npm test" });
