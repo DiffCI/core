@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
@@ -109,6 +109,7 @@ describe("refreshing an installed DiffCI pre-push hook", () => {
       const refresh = `import(${JSON.stringify(new URL("../../src/client/hook.ts", import.meta.url).href)}).then((hook) => console.error(hook.refreshPrePushHook(process.argv[1])));`;
       const script = `#!/bin/sh\nnode --import "${import.meta.resolve("tsx")}" -e '${refresh}' "$(pwd)" </dev/null\necho "the old hook finished"\nexit 0\n${OLD_HOOK}`;
       writeFileSync(hookPath(dir), script);
+      chmodSync(hookPath(dir), 0o755); // Git ignores a hook that is not executable, except on Windows.
       const push = spawnSync("git", ["push", "-q", "origin", "main"], { cwd: dir, encoding: "utf8", windowsHide: true,
         env: { ...process.env, NODE_OPTIONS: "" } });
       assert.equal(push.status, 0, push.stderr);
