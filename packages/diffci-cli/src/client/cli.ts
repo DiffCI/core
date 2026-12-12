@@ -857,8 +857,10 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
         console.error(`diffci: ${outside} changed file(s) here are not staged and were verified too. If other sessions share this checkout, stage your own files and run \`diffci verify --staged\` (or \`diffci verify --paths <file...>\`) to verify HEAD plus only those, in a temporary worktree.`);
       }
     }
-    // Never from the hook's own `verify --base/--head`, and never in CI, where no hook is installed.
-    if ((changed || staged || paths) && env.DIFFCI_HOOK_REFRESH !== "0" && !(Boolean(env.CI) && env.CI !== "false")) {
+    // Never in CI, where no hook is installed. Since 2026-12-12 also from the hook's own `verify --base/--head`:
+    // repositories that only push never ran the others, so Core's own hook stayed the 30 Nov one and missed the
+    // 0.3.90 tag fix. The refresh renames a new file over the hook, so the running hook keeps reading its own.
+    if (env.DIFFCI_HOOK_REFRESH !== "0" && !(Boolean(env.CI) && env.CI !== "false")) {
       try {
         const refreshed = refreshPrePushHook(repoPath);
         if (refreshed) console.error(refreshed);
@@ -1837,8 +1839,8 @@ enabledPlugins) so teammates are offered it; each still installs it once with
 claude plugin install diffci@diffci-marketplace --scope project. A plugin set to false stays off.
 The pre-push hook runs diffci verify on the commits being pushed and blocks the push
 when verification fails (git push --no-verify skips it; DIFFCI_HOOK_STRICT=1 also blocks when it cannot verify).
-verify --changed, --staged and --paths replace an outdated DiffCI-written hook with this version's, same
-command (DIFFCI_HOOK_REFRESH=0 turns it off; a hook DiffCI did not write is never touched).
+verify (including the hook's own run) replaces an outdated DiffCI-written hook with this version's, same
+command (DIFFCI_HOOK_REFRESH=0 turns it off; a hook DiffCI did not write is never touched; never in CI).
 mcp runs the stdio MCP server for native agent integrations.
 verify --changed snapshots staged, unstaged, and non-ignored untracked changes, runs the minimum
 executable verification (or full fallback), and exits zero only when that exact snapshot passes.

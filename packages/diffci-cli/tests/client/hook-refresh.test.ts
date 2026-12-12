@@ -81,15 +81,55 @@ describe("refreshing an installed DiffCI pre-push hook", () => {
     }
   });
 
-  it("refreshes from verify of the working tree, never from the hook's own range verify or when turned off", () => {
+  it("refreshes from the hook's own range verify too, outside CI (2026-12-12)", () => {
     const dir = repository();
     try {
       writeFileSync(hookPath(dir), OLD_HOOK);
       const head = git(dir, "rev-parse", "HEAD");
-      const range = verify(dir, ["--base", `${head}`, "--head", head]);
-      assert.doesNotMatch(range.stderr, /updated the DiffCI pre-push hook/);
-      assert.equal(readFileSync(hookPath(dir), "utf8"), OLD_HOOK);
+      const ci = verify(dir, ["--base", head, "--head", head], { CI: "true" });
+      assert.doesNotMatch(ci.stderr, /updated the DiffCI pre-push hook/);
+      assert.equal(readFileSync(hookPath(dir), "utf8"), OLD_HOOK, "never in CI");
+      const range = verify(dir, ["--base", head, "--head", head]);
+      assert.match(range.stderr, /updated the DiffCI pre-push hook/);
+      assert.equal(readFileSync(hookPath(dir), "utf8"), prePushHook("npx --no-install diffci"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 
+  it("a hook that is replaced while it runs finishes as the script it started as", async () => {
+    const dir = repository();
+    const remote = mkdtempSync(join(tmpdir(), "diffci-hook-refresh-remote-"));
+    try {
+      git(remote, "init", "-q", "--bare");
+      git(dir, "remote", "add", "origin", remote);
+      // The old hook's marker and command are below `exit 0`, so only the lines above it run: refresh the hook
+      // (as verify would), then say so. A shell that read the replaced file from its old offset would run the
+      // new hook's bytes instead.
+      const refresh = `import(${JSON.stringify(new URL("../../src/client/hook.ts", import.meta.url).href)}).then((hook) => console.error(hook.refreshPrePushHook(process.argv[1])));`;
+      const script = `#!/bin/sh\nnode --import "${import.meta.resolve("tsx")}" -e '${refresh}' "$(pwd)" </dev/null\necho "the old hook finished"\nexit 0\n${OLD_HOOK}`;
+      writeFileSync(hookPath(dir), script);
+      const push = spawnSync("git", ["push", "-q", "origin", "main"], { cwd: dir, encoding: "utf8", windowsHide: true,
+        env: { ...process.env, NODE_OPTIONS: "" } });
+      assert.equal(push.status, 0, push.stderr);
+      // Linux and macOS replace it at once; Windows hands it to a waiter that replaces it once the hook exits.
+      assert.match(push.stderr, /updated the DiffCI pre-push hook|DiffCI pre-push hook .* is running; it is replaced with this version's when it exits/);
+      assert.match(push.stderr + push.stdout, /the old hook finished/);
+      const current = prePushHook("npx --no-install diffci");
+      for (let attempt = 0; attempt < 60 && readFileSync(hookPath(dir), "utf8") !== current; attempt += 1) await new Promise((done) => setTimeout(done, 500));
+      assert.equal(readFileSync(hookPath(dir), "utf8"), current);
+      assert.deepEqual(readdirSync(dirname(hookPath(dir))).filter((name) => name.startsWith("pre-push.diffci-")), [], "no temporary file is left");
+      assert.equal(git(remote, "rev-parse", "main"), git(dir, "rev-parse", "HEAD"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(remote, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes from verify of the working tree, unless turned off", () => {
+    const dir = repository();
+    try {
+      writeFileSync(hookPath(dir), OLD_HOOK);
       const off = verify(dir, ["--changed"], { DIFFCI_HOOK_REFRESH: "0" });
       assert.equal(off.status, 0, off.stdout + off.stderr);
       assert.equal(readFileSync(hookPath(dir), "utf8"), OLD_HOOK);

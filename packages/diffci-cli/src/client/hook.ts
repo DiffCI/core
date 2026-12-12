@@ -1,4 +1,5 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
 
@@ -265,9 +266,9 @@ export function hookCommandOf(hook: string): string | undefined {
  *
  * WHAT. When it differs from the hook this version writes for the same command, a hook with DiffCI's marker is
  * replaced; any other hook is never touched. The new file is written beside it and renamed over it, so a
- * hook another push is running keeps reading the old file. Callers run it only outside the hook's own
- * commands (verify of the working tree, the index or paths, never `verify --base/--head`) and ignore any
- * error. `DIFFCI_HOOK_REFRESH=0` turns it off.
+ * hook another push is running keeps reading the old file. Every verify outside CI runs it, the hook's own
+ * `verify --base/--head` included since 2026-12-12 (the running hook keeps its open file, so it finishes as
+ * the version it started as), and ignores any error. `DIFFCI_HOOK_REFRESH=0` turns it off.
  */
 export function refreshPrePushHook(repoPath: string): string | undefined {
   const hooksDir = execFileSync("git", ["rev-parse", "--git-path", "hooks"], { cwd: repoPath, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
@@ -282,12 +283,50 @@ export function refreshPrePushHook(repoPath: string): string | undefined {
   const temporary = `${hookPath}.diffci-${process.pid}`;
   writeFileSync(temporary, content, "utf8");
   try { chmodSync(temporary, 0o755); } catch { /* Git for Windows runs hooks through sh regardless of mode. */ }
+  const shown = relative(repoPath, hookPath).replace(/\\/g, "/") || hookPath;
   try {
     renameSync(temporary, hookPath);
   } catch (error) {
+    // Windows will not replace a file a running process holds open, and the hook's own verify runs while Git's
+    // shell has the hook open: EPERM every time (2026-12-12). A detached waiter renames it once that push ends.
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform === "win32" && (code === "EPERM" || code === "EACCES" || code === "EBUSY") && replaceWhenFree(temporary, hookPath, existing)) {
+      return `diffci: the DiffCI pre-push hook ${shown} is running; it is replaced with this version's when it exits (same command: ${command}); DIFFCI_HOOK_REFRESH=0 turns this off`;
+    }
     try { unlinkSync(temporary); } catch { /* nothing left to clean */ }
     throw error;
   }
-  const shown = relative(repoPath, hookPath).replace(/\\/g, "/") || hookPath;
   return `diffci: updated the DiffCI pre-push hook ${shown} to this version's (same command: ${command}); DIFFCI_HOOK_REFRESH=0 turns this off`;
+}
+
+/** How long the waiter tries, at what interval. Exported for the test. */
+export const HOOK_WAITER = { intervalMs: 500, attempts: 240 };
+
+/**
+ * Renames `temporary` over `hookPath` from a detached process once nothing holds the hook open, for up to two
+ * minutes, and only while the hook still holds `expected`: a hook rewritten meanwhile (by `diffci init --force`,
+ * or by hand) is kept and the new copy dropped. It writes nothing to the push's output, so Git does not wait for it.
+ */
+function replaceWhenFree(temporary: string, hookPath: string, expected: string): boolean {
+  const digest = createHash("sha256").update(expected).digest("hex");
+  const waiter = `const fs = require("node:fs"), crypto = require("node:crypto");
+const [temporary, hookPath, digest, intervalMs, attempts] = process.argv.slice(1);
+let tries = 0;
+const drop = () => { try { fs.unlinkSync(temporary); } catch {} };
+const timer = setInterval(() => {
+  tries += 1;
+  let current;
+  try { current = fs.readFileSync(hookPath, "utf8"); } catch { clearInterval(timer); drop(); return; }
+  if (crypto.createHash("sha256").update(current).digest("hex") !== digest) { clearInterval(timer); drop(); return; }
+  try { fs.renameSync(temporary, hookPath); clearInterval(timer); }
+  catch { if (tries >= Number(attempts)) { clearInterval(timer); drop(); } }
+}, Number(intervalMs));`;
+  try {
+    const child = spawn(process.execPath, ["-e", waiter, temporary, hookPath, digest, String(HOOK_WAITER.intervalMs), String(HOOK_WAITER.attempts)],
+      { detached: true, stdio: "ignore", windowsHide: true });
+    child.unref();
+    return child.pid !== undefined;
+  } catch {
+    return false;
+  }
 }
