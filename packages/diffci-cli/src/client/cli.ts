@@ -1939,8 +1939,9 @@ path, test name, report, content or machine details are sent. Only DO_NOT_TRACK=
 --no-send stops report uploads only.
 Interactive check and observe runs print feedback links to stderr at most weekly; they send nothing.
 The first passing interactive verify on a machine prints one star link, once.
-When an interactive plan, check or observe runs the full suite (FULL), it prints at most weekly where to report
-a layout DiffCI should have narrowed (GitHub issue or Discord).
+When a plan, check or observe runs the full suite (FULL), it prints at most weekly where to report a layout
+DiffCI should have narrowed (GitHub issue, Discord or email); outside a terminal (an agent's shell, a script) this
+is one plain stderr line.
 Interactive plan, check, observe and verify runs look up the latest @diffci.com/diffci version on the npm registry
 at most once a day (one anonymous GET, 1.5 s timeout, cached in ~/.diffci/update-check.json) and print one stderr
 line with the upgrade command when this version is older. A failed lookup is silent.
@@ -1965,8 +1966,9 @@ function maybeShowStarPrompt(flags: Record<string, string | boolean>, env: NodeJ
 let lastResultMode: string | undefined;
 
 function maybeShowFullResultPrompt(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): void {
-  if (!shouldShowFullResultPrompt(lastResultMode, flags, env, process.stderr.isTTY === true)) return;
-  console.error(formatFullResultPrompt());
+  const interactive = process.stderr.isTTY === true;
+  if (!shouldShowFullResultPrompt(lastResultMode, flags, env, interactive)) return;
+  console.error(formatFullResultPrompt(interactive));
   markFullResultPromptShown(env);
 }
 

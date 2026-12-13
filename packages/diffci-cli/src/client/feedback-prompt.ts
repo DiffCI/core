@@ -74,11 +74,16 @@ function fullResultStampPath(env: NodeJS.ProcessEnv): string {
   return join(dirname(preferencePath(env)), "full-result-prompt.json");
 }
 
-/** After an interactive plan, check or observe that ran everything (FULL); the weekly prompt's gates and interval. */
+/**
+ * After a plan, check or observe that ran everything (FULL), at most weekly. Unlike the other prompts it also shows
+ * when stderr is not a terminal (an agent's shell tool, a script), as one plain line: those runs otherwise leave
+ * nowhere to report an unsupported layout. CI, MCP, --json, --quiet and Node's test runner still never see it.
+ */
 export function shouldShowFullResultPrompt(mode: string | undefined, flags: Flags, env: NodeJS.ProcessEnv, interactive: boolean, now = Date.now()): boolean {
   if (mode !== "FULL") return false;
-  if (!interactive || flags.json === true || flags.quiet === true) return false;
+  if (flags.json === true || flags.quiet === true) return false;
   if (env.CI || env.GITHUB_ACTIONS || env.DIFFCI_MCP === "1" || env.DIFFCI_NO_FEEDBACK_PROMPT === "1") return false;
+  if (!interactive && env.NODE_TEST_CONTEXT) return false;
   try {
     const last = (JSON.parse(readFileSync(fullResultStampPath(env), "utf8")) as { shownAt?: number }).shownAt;
     if (typeof last === "number" && now - last < INTERVAL_MS) return false;
@@ -86,7 +91,12 @@ export function shouldShowFullResultPrompt(mode: string | undefined, flags: Flag
   return true;
 }
 
-export function formatFullResultPrompt(): string {
+export function formatFullResultPrompt(interactive = true): string {
+  if (!interactive) {
+    return "DiffCI ran the full suite (FULL). If you expected it to narrow, report the layout at "
+      + "https://github.com/DiffCI/core/issues/new/choose or email aditya@diffci.com "
+      + "(shown at most weekly; DIFFCI_NO_FEEDBACK_PROMPT=1 hides it).";
+  }
   return [
     "",
     "This change ran the full suite (FULL). If you expected DiffCI to narrow it, your layout may be unsupported; tell us:",

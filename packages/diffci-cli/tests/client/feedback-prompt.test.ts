@@ -56,7 +56,11 @@ test("FULL-result prompt shows only after an interactive FULL result, at most we
     assert.equal(shouldShowFullResultPrompt("FULL", {}, env, true, now), true);
     assert.equal(shouldShowFullResultPrompt("SELECTIVE", {}, env, true, now), false);
     assert.equal(shouldShowFullResultPrompt(undefined, {}, env, true, now), false);
-    assert.equal(shouldShowFullResultPrompt("FULL", {}, env, false, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, env, false, now), true, "an agent's shell or a script still gets the line");
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, NODE_TEST_CONTEXT: "child-v8" }, false, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", { json: true }, env, false, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, CI: "true" }, false, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, DIFFCI_MCP: "1" }, false, now), false);
     assert.equal(shouldShowFullResultPrompt("FULL", { json: true }, env, true, now), false);
     assert.equal(shouldShowFullResultPrompt("FULL", { quiet: true }, env, true, now), false);
     assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, CI: "true" }, true, now), false);
@@ -70,6 +74,12 @@ test("FULL-result prompt shows only after an interactive FULL result, at most we
     assert.match(text, /discord\.gg\//);
     assert.match(text, /aditya@diffci\.com/);
     assert.match(text, /DIFFCI_NO_FEEDBACK_PROMPT=1/);
+    const line = formatFullResultPrompt(false);
+    assert.equal(line.includes("\n"), false, "one line outside a terminal");
+    assert.match(line, /\(FULL\)/);
+    assert.match(line, /github\.com\/DiffCI\/core\/issues\/new\/choose/);
+    assert.match(line, /aditya@diffci\.com/);
+    assert.match(line, /DIFFCI_NO_FEEDBACK_PROMPT=1/);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

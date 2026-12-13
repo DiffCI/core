@@ -84,11 +84,13 @@ These send nothing to DiffCI and are separate from usage counting.
   or slow lookup prints nothing and never changes a run's outcome; it waits a day before trying again.
 - **Feedback links:** interactive `check` and `observe` runs print feedback links to stderr at most weekly, and the
   first passing interactive `verify` prints one star link, once.
-- **FULL result:** when an interactive `plan`, `check` or `observe` runs the full suite, it prints at most weekly
-  where to report a layout DiffCI should have narrowed (a GitHub issue or the Discord).
+- **FULL result:** when a `plan`, `check` or `observe` runs the full suite, it prints at most weekly
+  where to report a layout DiffCI should have narrowed (a GitHub issue or the Discord). This one also appears when
+  stderr is not a terminal, such as an AI agent's shell tool or a script, as a single plain line with the issue link
+  and email, so agent-run trials have somewhere to report too.
 - Both weekly prompts also name aditya@diffci.com for product improvements.
 
-None of these appear in CI, MCP runs, or with `--json` or `--quiet`. `DIFFCI_NO_FEEDBACK_PROMPT=1` hides them all;
+None of these appear in CI, MCP runs, under Node's test runner, or with `--json` or `--quiet`. `DIFFCI_NO_FEEDBACK_PROMPT=1` hides them all;
 `DO_NOT_TRACK=1` and `DIFFCI_NO_SEND=1` also stop the version lookup.
 
 ## How the data is used
