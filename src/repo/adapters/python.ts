@@ -429,11 +429,16 @@ export function normalizeDistribution(name: string): string {
 export function pythonProjectRoots(allFiles: readonly string[]): string[] {
   const pythonDirs = new Set<string>();
   for (const file of allFiles) if (isPythonSource(file)) pythonDirs.add(posix.dirname(file));
+  const fileSet = new Set(allFiles);
   const roots: string[] = [];
   for (const file of allFiles) {
     const base = posix.basename(file);
     if (base !== "pyproject.toml" && base !== "setup.py") continue;
     const dir = posix.dirname(file);
+    // A `setup.py` inside a regular package is a module of that package (dify's Flask
+    // `api/controllers/console/setup.py`), not a project: as a root it made `controllers/console/socketio/`
+    // a first-party `socketio` that hid the installed python-socketio (#460).
+    if (base === "setup.py" && fileSet.has(`${dir}/__init__.py`)) continue;
     if (dir === "." || dir.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
     if (!roots.includes(dir)) roots.push(dir);
     const src = `${dir}/src`;
@@ -619,9 +624,12 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       const parts = module.split(".");
       const target = resolveModule(fileRoots, parts);
       if (!target) {
+        // Only a first-party submodule can be missing, so the costlier checks wait for one: asking the
+        // gitignore about every third-party import under every search root took minutes on dify (#460).
+        if (!firstParty.has(parts[0]!) || parts.length <= 1) continue;
         const generated = fileRoots.some((root) => moduleCandidates(root, parts).some(isIgnored));
         const external = namespaceOnly(parts[0]!) && Boolean(layout.dependencies?.has(normalizeDistribution(parts[0]!)));
-        if (!generated && !external && firstParty.has(parts[0]!) && parts.length > 1) recordMissing(`Unresolved first-party Python import in ${file}: ${module}`, pathAbsent(fileRoots, parts));
+        if (!generated && !external) recordMissing(`Unresolved first-party Python import in ${file}: ${module}`, pathAbsent(fileRoots, parts));
         continue;
       }
       add(target);
@@ -649,16 +657,72 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   return { edges, blockers, unresolved, computedImportPaths };
 }
 
+const PYTEST_FILES = ["pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"];
+const PYTEST_SECTION = /^[ \t]*\[(?:tool\.pytest(?:\.ini_options)?|pytest|tool:pytest)\][ \t]*(?:[#;].*)?$/m;
+
+/** Whether `dir` ("" for the root) holds a file pytest would take its configuration from. */
+function hasPytestConfig(dir: string, fileSet: ReadonlySet<string>, read: (path: string) => string | undefined): boolean {
+  const at = (name: string) => dir ? `${dir}/${name}` : name;
+  if (PYTEST_FILES.some((name) => fileSet.has(at(name)))) return true;
+  return ["pyproject.toml", "tox.ini", "setup.cfg"].some((name) => fileSet.has(at(name)) && PYTEST_SECTION.test(read(at(name)) ?? ""));
+}
+
+/**
+ * Directories below the root with their own pytest configuration, deepest last, when the root has none:
+ * dify keeps `pyproject.toml`, `pytest.ini` and `conftest.py` in `api/` beside a TypeScript app, so the adapter
+ * was never detected and every `.py` change was an unknown file (#460). Empty when the root is configured,
+ * which keeps the root's settings for the whole repository as before.
+ */
+export function nestedPytestProjects(allFiles: readonly string[], read: (path: string) => string | undefined): string[] {
+  const fileSet = new Set(allFiles);
+  if (hasPytestConfig("", fileSet, read)) return [];
+  const dirs = new Set<string>();
+  for (const file of allFiles) {
+    const dir = posix.dirname(file);
+    if (dir === "." || dirs.has(dir) || dir.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
+    if (![...PYTEST_FILES, "pyproject.toml", "tox.ini", "setup.cfg"].includes(posix.basename(file))) continue;
+    if (hasPytestConfig(dir, fileSet, read)) dirs.add(dir);
+  }
+  return [...dirs].sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
+}
+
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
   const result = contribution(pythonAdapter);
   const read = (path: string) => { const full = join(context.repoPath, path); return existsSync(full) ? readFileSync(full, "utf8") : undefined; };
   const settings = readPytestSettings(read);
   if (settings.unreadable) { result.blockers.push(`pytest configuration DiffCI cannot read: ${settings.unreadable}`); return result; }
+  // pytest takes its settings from the nearest configured directory above the test paths it is given, so a
+  // test under a nested project follows that project's file, and its `pythonpath` is relative to it (#460).
+  const projects = nestedPytestProjects(context.files, read).map((dir) => {
+    const own = readPytestSettings((path) => read(`${dir}/${path}`));
+    return { dir, settings: own };
+  });
+  for (const project of projects) {
+    if (project.settings.unreadable) { result.blockers.push(`pytest configuration DiffCI cannot read: ${project.dir}/${project.settings.unreadable}`); return result; }
+  }
   const files = context.files.filter(isPythonSource);
   const parsed = parse(files);
-  if (typeof parsed === "string") { result.blockers.push(parsed); return result; }
-  const tests = new Set(files.filter((file) => isPytestFile(file, settings)));
-  const graph = resolvePythonGraph(files, parsed, settings, tests, rootGitIgnoreMatcher(read), {
+  if (typeof parsed === "string") {
+    // Only the nested projects need the interpreter; a repository whose root is not a Python project keeps
+    // its other changes narrow when none is installed.
+    if (projects.length && !PROJECT_FILES.some((file) => context.files.includes(file))) result.directoryBlockers = projects.map(({ dir }) => ({ directory: dir, reason: parsed }));
+    else result.blockers.push(parsed);
+    return result;
+  }
+  const projectOf = (file: string) => projects.filter(({ dir }) => file.startsWith(`${dir}/`)).pop();
+  const tests = new Set(files.filter((file) => {
+    const project = projectOf(file);
+    return project ? isPytestFile(file.slice(project.dir.length + 1), project.settings) : isPytestFile(file, settings);
+  }));
+  const combined: PytestSettings = projects.length ? {
+    ...settings,
+    pythonpath: [...settings.pythonpath, ...projects.flatMap(({ dir, settings: own }) => own.pythonpath.map((path) => posix.join(dir, path)))],
+    plugins: [...new Set([...(settings.plugins ?? []), ...projects.flatMap(({ settings: own }) => own.plugins ?? [])])],
+  } : settings;
+  const ignores = rootGitIgnoreMatcher(read);
+  const ignoredPaths = new Map<string, boolean>();
+  const isIgnored = (path: string) => { let ignored = ignoredPaths.get(path); if (ignored === undefined) ignoredPaths.set(path, ignored = ignores(path)); return ignored; };
+  const graph = resolvePythonGraph(files, parsed, combined, tests, isIgnored, {
     projectRoots: pythonProjectRoots(context.files), dependencies: declaredPythonDependencies(context.files, read),
   });
   result.sourcePaths.push(...files);
@@ -678,8 +742,9 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
 }
 
 export const pythonAdapter: RepositoryAdapter = {
-  id: "python", version: "1", kind: "language",
-  detect: ({ files }) => PROJECT_FILES.some((file) => files.includes(file)) && files.some(isPythonSource),
+  id: "python", version: "2", kind: "language",
+  detect: ({ files, repoPath }) => files.some(isPythonSource) && (PROJECT_FILES.some((file) => files.includes(file))
+    || nestedPytestProjects(files, (path) => { const full = join(repoPath, path); return existsSync(full) ? readFileSync(full, "utf8") : undefined; }).length > 0),
   analyze(context) {
     const interpreter = pythonInterpreter(context.repoPath);
     const result = analyzePythonRepository(context, (files) => {

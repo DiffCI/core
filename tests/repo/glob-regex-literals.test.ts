@@ -39,6 +39,18 @@ describe("matchesGlob keeps regex metacharacters literal", () => {
     assert.equal(matchesGlob("src/a/b.ts", "src[^x]a/b.ts"), false);
   });
 
+  it("reads an unclosed `[` or `(` as a literal and never throws (DiffCI/core#459)", () => {
+    // A Python f-string cut at its quote, read as a glob by the file-reference scan.
+    const word = "console/api/api-based-extension/{create_response.json[";
+    assert.equal(matchesGlob("console/api/api-based-extension/{create_response.json[", word), true);
+    assert.equal(matchesGlob("console/api/api-based-extension/x.json", word), false);
+    assert.equal(matchesGlob("a/[b/c.ts", "a/[b/*.ts"), true);
+    assert.equal(matchesGlob("src/a.ts", "src/[ab].ts"), true);
+    assert.equal(matchesGlob("x1/[y", "x[0-9]/[y"), true);
+    assert.equal(matchesGlob("a(b/c.ts", "a(b/*.ts"), true);
+    assert.equal(matchesGlob("ab/c.ts", "a(b/*.ts"), false);
+  });
+
   it("matches every path with a bare **", () => {
     assert.equal(matchesGlob("a.ts", "**"), true);
     assert.equal(matchesGlob("a/b/c.ts", "**"), true);

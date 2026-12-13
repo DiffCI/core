@@ -355,3 +355,76 @@ describe("implementation files outside every tsconfig", () => {
     }
   });
 });
+
+/**
+ * langgenius/dify (2026-12-13, DiffCI/core#458): the root tsconfig includes only `*.ts` at the root and references
+ * nothing, so `web/tsconfig.json` was never loaded. Web files were parsed only as imports reached them, the follow
+ * budget ran out on the 7,483-file app, and every commit was UNSAFE.
+ */
+describe("a root tsconfig that reaches no nested project", () => {
+  it("loads the nested project's own inputs, but not a test fixture's", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-narrow-root-"));
+    try {
+      writeJson(join(dir, "package.json"), { name: "narrow-root", version: "1.0.0", devDependencies: { vitest: "^3.0.0" } });
+      writeJson(join(dir, "tsconfig.json"), { compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler", noEmit: true }, include: ["*.ts"] });
+      writeFileSync(join(dir, "vite.config.ts"), "export default {};\n");
+      writeJson(join(dir, "web/tsconfig.json"), {
+        compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler", noEmit: true, paths: { "@/*": ["./*"] } },
+        include: ["**/*.ts"],
+      });
+      mkdirSync(join(dir, "web/lib"), { recursive: true });
+      writeFileSync(join(dir, "web/lib/x.ts"), "export const x = 1;\n");
+      writeFileSync(join(dir, "web/lib/unused.ts"), "export const unused = 2;\n");
+      writeFileSync(join(dir, "web/lib/x.test.ts"), "import { x } from '@/lib/x';\nexport const t = x;\n");
+      writeJson(join(dir, "tools/fixtures/broken/tsconfig.json"), { include: ["*.ts"] });
+      writeFileSync(join(dir, "tools/fixtures/broken/a.ts"), "export const a = 1;\n");
+
+      const result = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules"] });
+      const paths = result.graph.nodes.map((n) => n.path);
+
+      assert.ok(paths.includes("web/lib/unused.ts"), "a file no import reaches is in the nested project's inventory");
+      assert.ok(!paths.includes("tools/fixtures/broken/a.ts"), "a fixture project is not loaded");
+      assert.deepEqual(result.graph.dependenciesOf("web/lib/x.test.ts"), ["web/lib/x.ts"]);
+      // Each file resolves with its own nearest tsconfig, so nothing is merged and enforce mode stays possible.
+      assert.strictEqual(result.resolvedViaProjectReferences, false);
+      assert.strictEqual(result.confidence, "COMPLETE");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves out a directory the root excludes by name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-excluding-root-"));
+    try {
+      writeJson(join(dir, "package.json"), { name: "excluding-root", version: "1.0.0" });
+      writeJson(join(dir, "tsconfig.json"), { compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler", noEmit: true }, include: ["**/*.ts"], exclude: ["node_modules", "devvit"] });
+      writeFileSync(join(dir, "a.ts"), "export const a = 1;\n");
+      writeJson(join(dir, "devvit/quiz/tsconfig.json"), { include: ["src"] });
+      mkdirSync(join(dir, "devvit/quiz/src"), { recursive: true });
+      writeFileSync(join(dir, "devvit/quiz/src/server.ts"), "export const s = 1;\n");
+
+      const result = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules"] });
+
+      assert.ok(!result.graph.nodes.map((n) => n.path).includes("devvit/quiz/src/server.ts"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a root that already reaches the nested directory alone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-covering-root-"));
+    try {
+      writeJson(join(dir, "package.json"), { name: "covering-root", version: "1.0.0" });
+      writeJson(join(dir, "tsconfig.json"), { compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler", noEmit: true }, include: ["src/**/*.ts"] });
+      writeJson(join(dir, "src/pkg/tsconfig.json"), { include: ["**/*.ts"] });
+      mkdirSync(join(dir, "src/pkg"), { recursive: true });
+      writeFileSync(join(dir, "src/pkg/a.ts"), "export const a = 1;\n");
+
+      const result = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules"] });
+
+      assert.strictEqual(result.resolvedViaProjectReferences, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

@@ -850,7 +850,7 @@ _Module resource and dependency impact contributed by [@FredApps](https://github
 
 ### Python
 
-These appear only in Python projects (a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
+These appear only in Python projects: a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`, or, when the root has no pytest configuration, a subdirectory that has one (such as `api/pytest.ini` beside a TypeScript app). A test under such a directory follows that directory's pytest settings, as pytest does when it is given the test's path. Parsing uses the `python3` on PATH, so an interpreter older than the project's `requires-python` can fail on newer syntax (`Python file could not be parsed`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
 
 When a change to `uv.toml`, `poetry.toml`, `pdm.toml` or `hatch.toml` already requires the full suite, DiffCI reports `Tool configuration changed: Python packaging settings`. For `.coveragerc`, it reports `Tool configuration changed: coverage settings`.
 

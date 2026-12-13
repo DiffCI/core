@@ -390,6 +390,8 @@ const NESTED_TSCONFIG_IGNORED_DIRS = FALLBACK_SCAN_IGNORED_DIRS;
 /** Defensive cap on how many tsconfig files the nested walk will ever collect, mirroring the
  * source-file fallback's own bound - real monorepos have one per package, nowhere near this. */
 const NESTED_TSCONFIG_MAX_FILES = 1_000;
+/** Directory names whose nested tsconfigs describe test fixtures, not projects of the repository (#458). */
+const FIXTURE_DIRECTORY = /^(?:__)?(?:test-?)?fixtures?(?:__)?$|^testdata$/i;
 
 export function discoverNestedTsconfigPaths(repoPath: string): string[] {
   const found: string[] = [];
@@ -503,6 +505,34 @@ function createProgram(
         options = { ...mergedReferences, ...options };
         resolvedViaProjectReferences = true;
       }
+    } else {
+      // A root project that references nothing and reaches no file in a nested project's directory does not
+      // describe that project: dify's root tsconfig includes only `*.ts` at the root, so `web/tsconfig.json`
+      // (7,483 files) was never loaded, imports pulled web files in one at a time until the follow budget
+      // ran out, and every commit was UNSAFE on ~247 "scoped source inventory" blockers (DiffCI/core#458).
+      // Their inputs join the inventory only: every importer already resolves with its own nearest tsconfig
+      // (optionsFor), so the root's options stay as they are and confidence is not capped, which would end
+      // enforce mode for a repository whose root simply leaves a package to its own tsconfig.
+      const rootDirectory = dirname(configPath);
+      const reached = fileNames.map((file) => toPosix(relative(rootDirectory, file)));
+      // A directory the root excludes by name was left out on purpose (DentalPresence excludes `devvit`).
+      const rootExcludes = (Array.isArray(config.exclude) ? config.exclude : []).filter((entry: unknown): entry is string => typeof entry === "string")
+        .map((entry: string) => entry.replace(/^\.\//, "").replace(/\/+$/, "")).filter((entry: string) => entry && !/[*?[{]/.test(entry));
+      const uncovered = discoverNestedTsconfigPaths(repoPath).filter((nestedPath) => {
+        const directory = toPosix(relative(rootDirectory, dirname(nestedPath)));
+        // Test fixtures hold deliberately partial projects; a file there an import reaches is still followed.
+        if (directory.split("/").some((part) => FIXTURE_DIRECTORY.test(part))) return false;
+        if (rootExcludes.some((entry: string) => directory === entry || directory.startsWith(`${entry}/`))) return false;
+        return directory !== "" && !directory.startsWith("..") && !reached.some((file) => file.startsWith(`${directory}/`));
+      });
+      const visited = new Set<string>([ts.sys.resolvePath ? ts.sys.resolvePath(configPath) : configPath]);
+      const collected: { fileNames: string[]; optionsList: ts.CompilerOptions[] } = { fileNames: [], optionsList: [] };
+      for (const nestedPath of uncovered) {
+        const nested = resolveProjectReferenceInputs(nestedPath, visited);
+        collected.fileNames.push(...nested.fileNames);
+        collected.optionsList.push(...nested.optionsList);
+      }
+      if (collected.fileNames.length > 0) fileNames = Array.from(new Set([...fileNames, ...collected.fileNames]));
     }
   } else {
     // No root tsconfig.json. Instead of throwing (which previously crashed the whole analysis for

@@ -1497,6 +1497,20 @@ function translateExtglobBody(body: string): string {
   return body.replace(/\\/g, "\\\\").replace(/\./g, "\\.").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]");
 }
 
+/** Marks each `[` that no later `]` closes, so globToRegex restores it as a literal `\[`. */
+function literalUnclosedBrackets(pattern: string): string {
+  let out = "";
+  for (let index = 0; index < pattern.length; index++) {
+    const character = pattern[index]!;
+    if (character !== "[") { out += character; continue; }
+    const close = pattern.indexOf("]", index + 1);
+    if (close < 0) { out += "\0LB\0"; continue; }
+    out += pattern.slice(index, close + 1);
+    index = close;
+  }
+  return out;
+}
+
 function globToRegex(pattern: string): RegExp {
   // Runner globs are relative to their configured root; a leading ./ is not a directory.
   pattern = pattern.replace(/^(?:\.\/)+/, "");
@@ -1512,6 +1526,11 @@ function globToRegex(pattern: string): RegExp {
     groups.push(source);
     return `\0X${groups.length - 1}\0`;
   });
+
+  // A `[` with no closing `]` is a literal character, as in picomatch. Passed through, it made `new RegExp`
+  // throw and failed the whole analysis: a Python f-string `.../{create_response.json['id']}` read as a glob
+  // (DiffCI/core#459).
+  working = literalUnclosedBrackets(working);
 
   // `[!...]` negates a class as `[^...]` does, and neither matches `/` (picomatch). Read as a regex, `[!d]`
   // meant "! or d", so DentalPresence's `scripts/[!d]*.test.ts` took in the very d1-* files it excludes
@@ -1529,8 +1548,15 @@ function globToRegex(pattern: string): RegExp {
     .replace(/\?/g, "[^/]")
     .replace(/\0GS\0/g, "(?:.*/)?")
     .replace(/\0SG\0/g, "(?:/.*)?");
-  working = working.replace(/\0X(\d+)\0/g, (_match, index: string) => groups[Number(index)]!);
-  return new RegExp(`^${working}$`);
+  working = working.replace(/\0X(\d+)\0/g, (_match, index: string) => groups[Number(index)]!).replace(/\0LB\0/g, "\\[");
+  try {
+    return new RegExp(`^${working}$`);
+  } catch {
+    // Anything else the regex engine rejects (an unbalanced `(`) is matched as literal text with `*` and `?`
+    // wildcards, so one odd word in a file can never fail the analysis (DiffCI/core#459).
+    const literal = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\0A").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/\0A/g, ".*");
+    return new RegExp(`^${literal}$`);
+  }
 }
 
 /** Matches a repo-relative posix path against one glob, with brace and extglob support. Exported so
