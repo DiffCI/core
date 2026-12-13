@@ -86,6 +86,7 @@ These send nothing to DiffCI and are separate from usage counting.
   first passing interactive `verify` prints one star link, once.
 - **FULL result:** when an interactive `plan`, `check` or `observe` runs the full suite, it prints at most weekly
   where to report a layout DiffCI should have narrowed (a GitHub issue or the Discord).
+- Both weekly prompts also name aditya@diffci.com for product improvements.
 
 None of these appear in CI, MCP runs, or with `--json` or `--quiet`. `DIFFCI_NO_FEEDBACK_PROMPT=1` hides them all;
 `DO_NOT_TRACK=1` and `DIFFCI_NO_SEND=1` also stop the version lookup.

@@ -733,6 +733,7 @@ To stop counting entirely, set `DO_NOT_TRACK=1`, `DIFFCI_NO_SEND=1` or `DIFFCI_S
 - A selected command is evidence about the analyzed revision. It does not authorize skipping required CI tests.
 - `REFUSED` and `ERROR` mean analysis did not succeed. Use the normal test commands and inspect the reported reason.
 - One paired timing is preliminary. Repeat measurements and account for cache and setup costs before claiming savings.
+- Expected a smaller selection, or have an idea that would make DiffCI more useful? Open an [issue](https://github.com/DiffCI/core/issues/new/choose), or for product improvements email [aditya@diffci.com](mailto:aditya@diffci.com).
 
 ## Fallback reasons
 

@@ -22,7 +22,7 @@ JS/TS, Vue, Go, Maven and Python (pytest) are supported today, and Rust (Cargo) 
 
 Go is supported, but many real Go repositories still fall back to the full suite (mixed Go/TypeScript, `go:generate`, `go.work`, build tags and more). [The Go tracking issue](https://github.com/DiffCI/core/issues/76) lists the steps to close those fallbacks, each one PR. [The Maven tracking issue](https://github.com/DiffCI/core/issues/89) does the same for custom source roots, external parent POMs and unresolved `${property}` versions.
 
-Want another language? 👍 an existing tracking issue or open one with the `adapter` label. Reactions decide what comes next.
+Want another language? 👍 an existing tracking issue or open one with the `adapter` label. Reactions decide what comes next. For other product improvements, email [aditya@diffci.com](mailto:aditya@diffci.com).
 
 Watch → Custom → Releases and Discussions to follow published results and support changes. Release notes should state changed support boundaries, new fallback cases, and measured improvements only when artifacts exist. Aim to publish a monthly benchmark report; a month with no new measurements should say so explicitly.
 
