@@ -82,6 +82,8 @@ export interface GpuGateJob {
   name: string;
   labels: string[];
   attempt: number;
+  /** 0 when no runner ever picked the job up: it waited in the queue until GitHub cancelled it. Absent in older data. */
+  runnerId?: number | null;
   startedAt: string | null;
   completedAt: string | null;
   conclusion: string | null;
@@ -224,6 +226,8 @@ export interface GpuGateReport {
   read: { gpuWorkflows: string[]; runsSampled: number; runsInWindow: number; commits: number; stoppedEarly: string | null };
   gpuHours: number;
   usd: [number, number];
+  /** GPU jobs no runner picked up: queue time, not GPU time. Scaled to the window. */
+  neverRan: { jobs: number; queuedHours: number; lastRanAt: string | null };
   hung: { hours: number; share: number; usd: [number, number]; rows: LimitRow[] };
   failFast: {
     hours: number;
@@ -252,6 +256,12 @@ interface GpuRecord {
   hung: boolean;
 }
 
+/** A job's usual time: the median of its runs that passed or failed, or of all its runs when none did. */
+function baseline(group: GpuRecord[]): { med: number; finished: number[] } {
+  const finished = group.filter((r) => r.job.conclusion === "success" || r.job.conclusion === "failure").map((r) => r.minutes);
+  return { med: median(finished.length ? finished : group.map((r) => r.minutes)), finished };
+}
+
 const round = (value: number, digits = 1) => Math.round(value * 10 ** digits) / 10 ** digits;
 const ceilTo5 = (value: number) => Math.ceil(value / 5) * 5;
 
@@ -272,9 +282,15 @@ export function analyseGpuGate(data: GpuGateData): GpuGateReport {
 
   // GPU jobs of the sampled runs, every attempt.
   const records: GpuRecord[] = [];
+  const neverRan: Array<{ run: GpuGateRun; job: GpuGateJob; waited: number }> = [];
   for (const run of runs) {
     for (const job of data.jobs[run.id]!) {
       if (!isGpuRunner(job.labels) || job.conclusion === "skipped") continue;
+      if (job.runnerId === 0) {
+        // Queued for a GPU runner that never took it (LlamaFactory, 2026-12-13): no GPU ran, and the GPU CI is not running.
+        neverRan.push({ run, job, waited: minutesBetween(ms(job.startedAt), ms(job.completedAt)) });
+        continue;
+      }
       const start = ms(job.startedAt);
       const end = ms(job.completedAt);
       const minutes = minutesBetween(start, end);
@@ -289,7 +305,7 @@ export function analyseGpuGate(data: GpuGateData): GpuGateReport {
     byName.set(key, [...(byName.get(key) ?? []), record]);
   }
   for (const group of byName.values()) {
-    const med = median(group.map((r) => r.minutes));
+    const med = baseline(group).med;
     for (const r of group) {
       r.hung = (r.job.conclusion === "cancelled" || r.job.conclusion === "timed_out") && r.minutes >= HUNG_MIN && (r.minutes > HUNG_FACTOR * med || r.minutes >= RUNAWAY_MIN);
     }
@@ -310,10 +326,9 @@ export function analyseGpuGate(data: GpuGateData): GpuGateReport {
   for (const group of byName.values()) {
     const first = group[0]!;
     const minutes = group.map((r) => r.minutes);
-    const med = median(minutes);
-    // The limit comes from runs that ended normally: one hung run must not set it.
-    const normal = group.filter((r) => !r.hung).map((r) => r.minutes);
-    const p99 = quantile(normal.length ? normal : minutes, 0.99);
+    const { med, finished } = baseline(group);
+    // The limit comes from runs that finished (passed or failed): a cancelled run says nothing about how long the job needs.
+    const p99 = quantile(finished, 0.99);
     const declared = files.has(first.run.workflowPath) ? findJob(files.get(first.run.workflowPath)!, first.job.name) : undefined;
     const timeoutNow: LimitRow["timeoutNow"] = declared === undefined || declared.timeoutMinutes === "expression" ? "unknown" : declared.timeoutMinutes;
     const hung = group.filter((r) => r.hung);
@@ -322,7 +337,7 @@ export function analyseGpuGate(data: GpuGateData): GpuGateReport {
     for (const r of hung) hungUsd = add(hungUsd, dollars(r));
     let suggested: number | null = null;
     let note = "";
-    if (group.length < MIN_RUNS_FOR_LIMIT) note = `only ${group.length} runs sampled: too few to suggest a limit`;
+    if (finished.length < MIN_RUNS_FOR_LIMIT) note = finished.length ? `only ${finished.length} of its ${group.length} sampled runs finished: too few to suggest a limit` : `none of its ${group.length} sampled runs finished (all cancelled or timed out): too few to suggest a limit`;
     else {
       const candidate = Math.max(15, ceilTo5(Math.max(HUNG_FACTOR * med, p99 + 15)));
       if (timeoutNow === null && candidate < DEFAULT_TIMEOUT) suggested = candidate;
@@ -473,6 +488,11 @@ export function analyseGpuGate(data: GpuGateData): GpuGateReport {
       stoppedEarly: data.stoppedEarly,
     },
     gpuHours: round(gpuHours),
+    neverRan: {
+      jobs: Math.round(neverRan.reduce((sum, n) => sum + scaleOf(n.run.workflowId), 0)),
+      queuedHours: round(neverRan.reduce((sum, n) => sum + (n.waited * scaleOf(n.run.workflowId)) / 60, 0)),
+      lastRanAt: records.map((r) => r.job.completedAt ?? "").sort().at(-1) || null,
+    },
     usd: roundUsd(usd),
     hung: { hours: round(hungHours), share: share(hungHours), usd: roundUsd(hungUsd), rows },
     failFast: {
@@ -512,6 +532,11 @@ export function formatGpuGateReport(report: GpuGateReport): string {
   lines.push(`Read ${read.runsSampled} of ${read.runsInWindow} runs of ${read.gpuWorkflows.join(", ")}, on ${read.commits} commits. Figures are scaled to all ${read.runsInWindow} runs.`);
   if (read.stoppedEarly) lines.push(`Reading stopped early (${read.stoppedEarly}); the figures cover what was read.`);
   lines.push(`GPU-job time: ${hoursText(report.gpuHours)}, about ${usdText(report.usd)} at modelled list prices for the runner labels.`);
+  if (report.neverRan.jobs) {
+    lines.push(`${report.neverRan.jobs} GPU job${report.neverRan.jobs === 1 ? "" : "s"} never got a runner: ${report.neverRan.jobs === 1 ? "it" : "they"} waited ${hoursText(report.neverRan.queuedHours)} in the queue until GitHub cancelled ${report.neverRan.jobs === 1 ? "it" : "them"}. ` +
+      `That is not GPU time, but the GPU CI is not running: check that the runner is online and its labels match \`runs-on\`.` +
+      (report.neverRan.lastRanAt ? ` The last sampled GPU job that ran ended ${report.neverRan.lastRanAt.slice(0, 10)}.` : " No sampled GPU job ran at all."));
+  }
 
   const { hung, failFast } = report;
   lines.push("", `1. Hung GPU jobs: ${hoursText(hung.hours)} (${pctText(hung.share)}), ${usdText(hung.usd)}`);
@@ -522,7 +547,7 @@ export function formatGpuGateReport(report: GpuGateReport): string {
     if (row.hungJobs) lines.push(`     ${row.hungJobs} hung, ${hoursText(row.hungHours)}`);
     if (row.suggestedMinutes !== null) {
       const verb = typeof row.timeoutNow === "number" ? `Lower \`timeout-minutes\` from ${row.timeoutNow} to ${row.suggestedMinutes}` : `Add \`timeout-minutes: ${row.suggestedMinutes}\``;
-      lines.push(`     ${verb} (the larger of 3x the median and the p99 + 15 min): it would have cut ${hoursText(row.savedHours)} of hung time` +
+      lines.push(`     ${verb} (the larger of 3x the median and the p99 + 15 min of runs that finished): it would have cut ${hoursText(row.savedHours)} of hung time` +
         (row.wronglyCut ? `, and ${row.wronglyCut} run${row.wronglyCut === 1 ? "" : "s"} that finished normally` : ", and no run that finished normally"));
     }
     if (row.note) lines.push(`     ${row.note}`);
@@ -585,7 +610,7 @@ async function pages<T>(get: GitHubGet, path: string, key: string, cap: number):
 
 function toJob(j: any): GpuGateJob {
   return {
-    id: j.id, name: String(j.name ?? ""), labels: Array.isArray(j.labels) ? j.labels.map(String) : [], attempt: j.run_attempt ?? 1,
+    id: j.id, name: String(j.name ?? ""), labels: Array.isArray(j.labels) ? j.labels.map(String) : [], attempt: j.run_attempt ?? 1, runnerId: typeof j.runner_id === "number" ? j.runner_id : null,
     startedAt: j.started_at ?? null, completedAt: j.completed_at ?? null, conclusion: j.conclusion ?? null,
   };
 }

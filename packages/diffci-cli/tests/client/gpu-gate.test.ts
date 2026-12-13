@@ -136,6 +136,18 @@ describe("analyseGpuGate", () => {
     assert.equal(tests.overLimit, 0);
   });
 
+  it("counts a GPU job no runner picked up as queue time, not as a hung GPU job", () => {
+    // LlamaFactory's self-hosted GPU runner took no job from April 2026: every job sat queued 24 h, runner_id 0 (2026-12-13).
+    const data = fixture();
+    const job = data.jobs[106]![1]!;
+    job.runnerId = 0;
+    const report = analyseGpuGate(data);
+    assert.equal(report.neverRan.jobs, 2, "one sampled job, scaled x2");
+    assert.equal(report.neverRan.queuedHours, 10);
+    assert.equal(report.hung.hours, 0);
+    assert.match(formatGpuGateReport(report), /2 GPU jobs never got a runner: they waited 10 h in the queue/);
+  });
+
   it("asks for an explicit limit when a job with none ran past 6 hours", () => {
     // LlamaFactory's self-hosted GPU tests ran up to 24 h with no timeout-minutes (2026-12-13).
     const data = fixture();

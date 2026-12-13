@@ -35,12 +35,16 @@ come from the sample and are scaled to every pull request run of the GPU workflo
 
 ### 1. Hung GPU jobs
 
+A GPU job that no runner ever picked up (it waited in the queue until GitHub cancelled it, usually after 24 hours)
+is not counted here: no GPU ran, and `timeout-minutes` does not cover queue time. The report counts those jobs
+separately and says the GPU runner may be offline, or that its labels do not match `runs-on`.
+
 A GPU job is hung when it was cancelled or timed out after at least 60 minutes, and ran more than three times
 its usual (median) time, or over six hours. In DiffCI's 22-repository study these were 14% of GPU-job hours.
 
 For each GPU job with no `timeout-minutes`, and for each GPU job that hung under a looser limit than this one, it
 suggests a limit: the larger of three times the median and the p99
-of runs that didn't hang, plus 15 minutes. It then shows the hung time that limit would have cut. It also
+of runs that passed or failed, plus 15 minutes. It then shows the hung time that limit would have cut. It also
 counts the runs that finished normally but took longer than the suggested limit, so you can see whether the
 limit would have killed a good run. When a job ran more than 10 minutes past a limit it already has, the
 limit didn't stop it. That happens on some self-hosted runners, and the fix is a watchdog on the runner.
