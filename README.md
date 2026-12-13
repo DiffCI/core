@@ -195,6 +195,8 @@ Each study is a replay on real repositories, with its method, raw data and limit
 | [deepseek-harness](https://diffci.com/case-studies/deepseek-harness) | Five merges on a dirty baseline: 79.5–89.5% job-level reduction; one result withheld because the selection was not honored |
 | [DiffCI's own CI](https://diffci.com/case-studies/diffci-own-ci) | Cost per job on ephemeral containers, and the bug our own green CI was hiding |
 
+Write-ups on the [DiffCI blog](https://diffci.hashnode.dev/): [70% of our failing commits only inherited a broken main](https://diffci.hashnode.dev/70-of-our-red-ci-builds-were-ai-agents-pushing-onto-an-already-broken-main) · [AMD's CI spent ~500 datacenter GPU-hours in two weeks on jobs that failed every run](https://diffci.hashnode.dev/amd-s-ci-spent-500-datacenter-gpu-hours-in-two-weeks-on-jobs-that-failed-every-run).
+
 [Star Core](https://github.com/DiffCI/core) · [Volunteer a pilot repository](https://diffci.com/#pilot) · [Find a first contribution](https://github.com/DiffCI/core/issues?q=is%3Aopen+label%3A%22good+first+issue%22).
 Watch → Custom → Releases and Discussions for benchmark results and support updates. [Public roadmap](docs/roadmap.md). Quick questions and CI/CD talk: [DiffCI Discord](https://discord.gg/vAftSVeYgk). For product improvements, email [aditya@diffci.com](mailto:aditya@diffci.com).
 
