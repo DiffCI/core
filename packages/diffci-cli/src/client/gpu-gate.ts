@@ -575,8 +575,8 @@ export function formatGpuGateReport(report: GpuGateReport): string {
   const missed = failFast.missed.rare + failFast.missed.flaky + failFast.missed.late;
   if (missed) lines.push(`   Failed-for-good checks not on the list: ${failFast.missed.rare} too rare, ${failFast.missed.flaky} too flaky, ${failFast.missed.late} usually done too late.`);
 
-  lines.push("", "This report changes nothing. Across 22 repositories, stopping GPU jobs automatically on a watch list saved 5.5% of GPU-job hours,",
-    "with 17% of stops wrong (DiffCI study 11c), so DiffCI suggests and you decide. Dollar figures are modelled list prices, not your bill.");
+  lines.push("", "This report changes nothing. Across 22 repositories, stopping GPU jobs automatically on a watch list saved 4.0% of GPU-job hours,",
+    "with 18% of stops wrong (DiffCI study 11c), so DiffCI suggests and you decide. Dollar figures are modelled list prices, not your bill.");
   return lines.join("\n");
 }
 

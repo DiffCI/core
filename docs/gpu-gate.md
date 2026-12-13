@@ -11,7 +11,7 @@ checkout. It only needs a GitHub token (`GITHUB_TOKEN`, `GH_TOKEN`, or a signed-
 unauthenticated access allows 60 calls an hour.
 
 DiffCI does not hold or cancel GPU jobs. Across 22 repositories, stopping GPU jobs automatically on a watch list
-of CPU checks saved 5.5% of GPU-job hours, but 17% of the stopped jobs were stopped wrongly, because the check
+of CPU checks saved 4.0% of GPU-job hours, but 18% of the stopped jobs were stopped wrongly, because the check
 passed on a rerun ([study 11c](https://diffci.com/research/gpu-ci-actions/)). So this command suggests, and you
 decide what to change.
 
@@ -40,7 +40,8 @@ is not counted here: no GPU ran, and `timeout-minutes` does not cover queue time
 separately and says the GPU runner may be offline, or that its labels do not match `runs-on`.
 
 A GPU job is hung when it was cancelled or timed out after at least 60 minutes, and ran more than three times
-its usual (median) time, or over six hours. In DiffCI's 22-repository study these were 14% of GPU-job hours.
+its usual (median) time, or over six hours. In DiffCI's 22-repository study these were rare (0.2% of GPU-job
+hours) once jobs that never got a runner were left out; at first they looked like 14%.
 
 For each GPU job with no `timeout-minutes`, and for each GPU job that hung under a looser limit than this one, it
 suggests a limit: the larger of three times the median and the p99
