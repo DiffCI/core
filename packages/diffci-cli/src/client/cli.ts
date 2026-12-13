@@ -21,6 +21,7 @@
  *   check-plan         compare a saved test selection with one full-suite JUnit result
  *   check-rust-selection  compare a Rust selection's targets with the binaries nextest will run
  *   red-builds         count a repository's red PR builds a check before the push could have prevented
+ *   gpu-gate suggest   report a repository's GPU CI waste on pull requests and the workflow changes that cut it
  *   observe            analyse the checkout and write an observation report
  *   verify-savings     run a paired full-versus-selected timing check
  *   pilot              run observation and verification savings
@@ -82,6 +83,7 @@ import { assessReceipts, formatCoverage, lookupReceipts, minimalLocalReceipt, su
 import { appendOutcome, formatOutcomeSummary, outcomeLogPath, outcomeRecord, readOutcomes, summarizeOutcomes, verifyStreak } from "./outcome-log.js";
 import { checkPlan } from "./check-plan.js";
 import { runRedBuildsCommand } from "./red-builds.js";
+import { runGpuGateCommand } from "./gpu-gate.js";
 import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
 import { confidenceCurve, formatConfidenceCurve } from "./test-ranking.js";
 import { parseShard, readTimings, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
@@ -1799,6 +1801,7 @@ Usage:
   diffci check-plan --plan <plan.json> --results <junit.xml>
   diffci check-rust-selection --selection <selection.json> --nextest-list <list.json>
   diffci red-builds <owner/repo> [--runs <n>] [--workflow <id|file>] [--json <file>] [--check-jobs <regex>] [--ci-only-jobs <regex>]
+  diffci gpu-gate suggest <owner/repo> [--days <n>] [--runs <n>] [--workflow <file>] [--json <file>] [--out <file>]
   diffci pilot --full <command> [--selected <command>] [--repo <path>] [--out-dir <dir>] [--label <name>]
   diffci pilot-packet [--repo <path>] [--out-dir <dir>] [--base <sha> --head <sha>]
                       [--label <name>] [--repository-url <https-url>] [--redact-paths]
@@ -2010,6 +2013,10 @@ async function main(): Promise<void> {
   // Stateless and read-only like check-plan: no shared flags, telemetry or feedback prompt.
   if (process.argv[2] === "red-builds") {
     process.exitCode = await runRedBuildsCommand(process.argv.slice(3));
+    return;
+  }
+  if (process.argv[2] === "gpu-gate") {
+    process.exitCode = await runGpuGateCommand(process.argv.slice(3));
     return;
   }
   const { command, flags } = parseArgs(process.argv);

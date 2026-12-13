@@ -14,6 +14,7 @@ const COMMANDS = [
   "check-plan",
   "plan",
   "red-builds",
+  "gpu-gate",
   "telemetry",
   "init",
   "mcp",

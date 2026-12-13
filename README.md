@@ -70,6 +70,12 @@ Coding agents pass the narrow check they picked and miss wider breakage, then re
 npx "@diffci.com/diffci@latest" red-builds owner/repo
 ```
 
+**Running GPU jobs on pull requests?** See how much GPU time went to hung jobs, and to jobs that ran after a CPU check had already failed, with the `timeout-minutes` and `needs:` lines that would cut it. Read-only, like `red-builds` ([method](docs/gpu-gate.md)):
+
+```sh
+npx "@diffci.com/diffci@latest" gpu-gate suggest owner/repo
+```
+
 ## MCP server
 
 This repository contains DiffCI's MCP server. It is implemented in
