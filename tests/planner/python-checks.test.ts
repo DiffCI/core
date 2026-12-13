@@ -158,14 +158,91 @@ describe("discoverPythonChecks", () => {
     assert.equal(check?.pythonOnly, false);
   });
 
-  it("does not read a recipe that calls make again as Python-only", () => {
+  it("keeps the original command when a literal sub-make runs a Python check", () => {
     const files = { Makefile: "check:\n\t$(MAKE) mypy\nmypy:\n\tmypy src\n" };
     const [check] = discoverPythonChecks(workflow("jobs:\n  a:\n    steps:\n      - run: make check\n"), reader(files));
-    assert.equal(check?.pythonOnly, false);
+    assert.equal(check?.command, "make check");
+    assert.equal(check?.pythonOnly, true);
+    assert.equal(narrowPythonChecks([check!], [{ path: "web/page.tsx", status: "modified" }])[0]!.decision, "SKIP");
   });
 
   it("returns nothing for a workflow that does not parse", () => {
     assert.deepEqual(discoverPythonChecks(workflow("jobs: [unclosed"), reader({})), []);
+  });
+});
+
+describe("literal sub-makes", () => {
+  // langgenius/dify's style.yml calls make -C dify-agent check. Its root Makefile uses
+  // @$(MAKE) api-contract-lint. Combine those two shapes in a synthetic Python-only chain.
+  const text = "jobs:\n  style:\n    steps:\n      - run: make -C dify-agent check\n";
+  const entry = "check:\n\t@$(MAKE) api-contract-lint\n";
+  const leaf = "api-contract-lint:\n\tmypy src\n";
+  const discover = (source: string, files: Record<string, string> = {}, yaml = text) =>
+    discoverPythonChecks(workflow(yaml), reader({ "dify-agent/Makefile": source, ...files }));
+
+  it("follows branches, reuses a child and keeps nested script triggers relative to the Makefile", () => {
+    const makefile = ".PHONY: check api-contract-lint types\n" + entry + "\t$(MAKE) types\n"
+      + "api-contract-lint:\n\truff format --isolated --check .\n\t$(MAKE) types\ntypes:\n\t./scripts/types.sh\n";
+    const files = { "dify-agent/scripts/types.sh": "#!/bin/sh\nset -e\nmypy --config-file= src\n" };
+    for (const yaml of [text, text.replace("run: make -C dify-agent check", "working-directory: ./dify-agent\n        run: make check")]) {
+      const checks = discover(makefile, files, yaml);
+      assert.deepEqual(checks.map((c) => [c.command, c.pythonOnly]), [["make -C dify-agent check", true]]);
+      const decision = (path: string) => narrowPythonChecks(checks, [{ path, status: "modified" }])[0]!.decision;
+      for (const path of ["dify-agent/Makefile", "dify-agent/makefile", "dify-agent/GNUmakefile",
+        "dify-agent/scripts/types.sh", "api/file.py", "api/pyproject.toml", ".github/workflows/style.yml"]) {
+        assert.equal(decision(path), "RUN", path);
+      }
+      for (const path of ["README.md", "web/Makefile", "web/scripts/types.sh"]) assert.equal(decision(path), "SKIP", path);
+      assert.equal(decision("dify-agent/.gitignore"), "RUN");
+      assert.equal(narrowPythonChecks(checks, [{ path: "README.md", status: "modified" }], () => false)[0]!.decision, "RUN");
+    }
+  });
+
+  it("tracks explicit inputs without a Python extension in recipes and scripts", () => {
+    const checks = discover(entry + "api-contract-lint:\n\tmypy --config-file= bin/tool\n\t./scripts/types.sh\n",
+      { "dify-agent/scripts/types.sh": "ruff check --isolated ./bin/helper\n" });
+    const decision = (path: string) => narrowPythonChecks(checks, [{ path, status: "modified" }])[0]?.decision;
+    assert.equal(decision("dify-agent/bin/tool"), "RUN");
+    assert.equal(decision("dify-agent/bin/helper"), "RUN");
+    assert.equal(decision("web/bin/tool"), "SKIP");
+  });
+
+  it("leaves unresolved or potentially writing chains to CI, even with another safe command", () => {
+    for (const line of ["ruff check --fix .", "ruff format .", "mypy --junit-xml out.xml src", "ruff check -oout .",
+      "npm test", "echo ok && npm test", "mypy $(ARGS) src", "mypy src > log", "$(MAKE) check", "$(MAKE) missing",
+      "ruff check .", "pdm run mypy src", "uv run --directory ../web mypy src",
+      "$(MAKE) -C web types", "$(MAKE) types X=y", "$(MAKE) types other", "$(MAKE) $(TARGET)", "$(MAKE) types && node x"]) {
+      assert.deepEqual(discover(entry + leaf + "\t" + line + "\ntypes:\n\tmypy src\n"), [], line);
+    }
+    for (const body of ["mypy src\nnpm test", "ruff check --fix .", "echo mypy", "mypy src\n$(MAKE) check"]) {
+      assert.deepEqual(discover(entry + leaf + "\t./types.sh\n", { "dify-agent/types.sh": body }), [], body);
+    }
+  });
+
+  it("requires a single unambiguous rule per target in the selected file and a plain workflow context", () => {
+    for (const source of [entry, entry + leaf + leaf, "MAKE = other\n" + entry + leaf, "include other.mk\n" + entry + leaf,
+      entry + "ifdef TOOL\n" + leaf + "endif\n", entry + "api-contract-lint: build\n\tmypy src\n",
+      "check: build\n\t$(MAKE) api-contract-lint\n" + leaf, entry + "api-contract-lint: ; mypy src\n",
+      entry + leaf + "Makefile:\n\techo changed\n", entry + leaf + "\t# $(shell other)\n"]) {
+      assert.deepEqual(discover(source), [], source);
+    }
+    assert.deepEqual(discover("check:\n\tmypy src\n" + entry + leaf), []);
+    assert.deepEqual(discover(leaf, { "dify-agent/GNUmakefile": entry }), []);
+    assert.deepEqual(discover(entry + leaf, { "mypy.ini": "[mypy]\nhtml_report = out\n" }), []);
+    assert.deepEqual(discover(entry + leaf, {}, text.replace("steps:", "env: { MAKEFLAGS: -B }\n    steps:")), []);
+    assert.deepEqual(discover(entry + leaf, {}, text.replace("- run:", "- uses: actions/checkout@v4\n        with: { ref: other }\n      - run:")), []);
+    assert.deepEqual(discover(entry + leaf, {}, text.replace("run: make", "run: |\n          MAKEFLAGS=-B\n          make")), []);
+    for (const command of ["@make api-contract-lint", "${MAKE} api-contract-lint", "$(MAKE) -f other.mk check"]) {
+      assert.deepEqual(discover("check:\n\t" + command + "\n" + leaf), []);
+    }
+  });
+
+  it("bounds both call depth and fan-out", () => {
+    const chain = (depth: number, repeat = 1) => Array.from({ length: depth }, (_, i) =>
+      (i ? "t" + i : "check") + ":\n" + ("\t$(MAKE) t" + (i + 1) + "\n").repeat(repeat)).join("") + "t" + depth + ":\n\tmypy src\n";
+    assert.equal(discover(chain(8))[0]?.pythonOnly, true);
+    assert.deepEqual(discover(chain(9)), []);
+    assert.deepEqual(discover(chain(8, 2)), []);
   });
 });
 

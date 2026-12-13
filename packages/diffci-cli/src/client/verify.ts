@@ -592,12 +592,13 @@ async function executeWithPolicy(
   const checkBaseline = options.baselineOnFailure && checkBase && checkHead
     // With no time left the base rerun would get a 0ms limit, which means none: report it as unknown instead.
     // The rerun is capped relative to the head run (#406); verify's own deadline still applies on top.
-    ? (check: { command: string }, remainingMs: number, headWallMs: number, headOutput: CheckOutput): CheckBaseline => {
+    ? (check: PlannedCheck, remainingMs: number, headWallMs: number, headOutput: CheckOutput): CheckBaseline => {
       const limitMs = baselineRerunLimitMs(headWallMs);
       const timeoutMs = Math.min(remainingMs, deadline.remainingMs(), limitMs);
       if (timeoutMs <= 0) return { status: "unknown", base_sha: checkBase, reason: "the time limit ran out before the base run" };
       const started = Date.now();
       const baseline = checkAtBaseline({ repoPath: options.repoPath, baseSha: checkBase, headSha: checkHead, command: check.command,
+        recursiveMake: check.recursiveMake,
         timeoutMs, canRunSession: canRunPythonSession, headOutput, remainingMs: () => Math.min(deadline.remainingMs(), limitMs - (Date.now() - started)) });
       const capped = limitMs < Math.min(remainingMs, deadline.remainingMs() + (Date.now() - started));
       return baseline.base_execution?.timed_out && capped ? { ...baseline, reason: baselineCapReason(limitMs) } : baseline;

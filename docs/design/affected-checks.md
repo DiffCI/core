@@ -117,6 +117,24 @@ recipe only calls Python tools, directly or through a repository script) is skip
 Python configuration, the Makefile or one of its scripts, or a workflow changed. Every other check runs
 as written. The CLI skips a check whose program is not installed and says so: CI still runs it.
 
+### Literal sub-makes
+
+For `make check` with a recipe such as `@$(MAKE) types`, DiffCI follows the named target in the
+same directory and keeps one check, `make check`. It reads the Makefile as text. Each rule must
+have a single literal name and no prerequisites. The reader allows `.PHONY` declarations and
+stops at eight calls deep or 64 target visits in total.
+
+Every branch must end in a supported Python check. These include `mypy --config-file= src`,
+`ruff check --isolated .` and `ruff format --isolated --check .`. A plain `mypy src` also works
+when no repository mypy configuration is present. A literal `./scripts/types.sh` can contain
+the same commands. DiffCI tracks the script and explicitly named inputs, including files
+without a `.py` extension. Changes to a Makefile search name in the directory, an ignore
+file or a Python or workflow input also keep the check active.
+
+If a call changes directory, passes options, expands a variable or leads to a missing target,
+cycle, writer or unknown command, DiffCI leaves the chain to CI. Verification checks the chain
+again before running it, including when comparing a failure against the base revision.
+
 ### Named tox environments and nox sessions
 
 A single root-level Actions command such as `tox -e lint,type` or `nox -s lint types` can contribute

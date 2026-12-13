@@ -102,6 +102,22 @@ test("a base-tree preparation that exhausts the deadline does not launch the rer
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
 
+test("a recursive Make check must be confirmed again in the exported base", () => {
+  const { repo, base, head } = fixture("false", 4);
+  try {
+    let inspected = false;
+    const result = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "make check", timeoutMs: 600_000,
+      recursiveMake: true, canRunSession(directory, command, recursiveMake) {
+        inspected = directory !== repo && command === "make check" && recursiveMake === true;
+        return false;
+      },
+    });
+    assert.equal(inspected, true);
+    assert.equal(result.status, "unknown");
+    assert.equal(result.base_execution, undefined);
+  } finally { rmSync(repo, { recursive: true, force: true }); }
+});
+
 test("a session the exported base does not declare has no baseline execution", () => {
   const { repo, base, head } = fixture("false", 4);
   try {

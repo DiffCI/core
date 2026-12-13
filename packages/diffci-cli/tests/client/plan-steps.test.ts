@@ -108,6 +108,37 @@ function plan(dir: string, options: { checks: PlannedCheck[]; gate?: GatePlan; m
 const job = (result: StepPlan, id: string) => result.jobs.find((entry) => entry.job === id)!;
 
 describe("planSteps", () => {
+  it("does not reuse a recursive Make skip in another directory or environment", () => {
+    const dir = repo();
+    const saved = process.env.PATH;
+    try {
+      write(dir, process.platform === "win32" ? "bin/make.CMD" : "bin/make", "");
+      write(dir, ".github/workflows/make.yml", `jobs:
+  root:
+    steps:
+      - run: make check
+  web:
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - run: make check
+  other:
+    steps:
+      - run: make check
+        env: { MAKEFLAGS: -B }
+`);
+      process.env.PATH = join(dir, "bin");
+      const options = { checks: [{ ...check("make check", "SKIP", "make check"), recursiveMake: true as const }], workflow: "make.yml" };
+      assert.deepEqual(plan(dir, options).jobs.map((j) => j.decision), ["skip", "run", "run"]);
+      process.env.PATH = "";
+      assert.ok(plan(dir, options).jobs.every((j) => j.decision === "run"));
+    } finally {
+      if (saved === undefined) delete process.env.PATH; else process.env.PATH = saved;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("skips jobs whose every check and test step DiffCI would skip, and runs the rest", () => {
     const dir = repo();
     try {

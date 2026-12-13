@@ -22,6 +22,8 @@ export interface PlannedCheck {
   origin?: "package-gate" | "workspace-gate" | "workflow-only" | "ci-config";
   /** A non-shell CI reference resolver check (#361). */
   ciUses?: ChangedUsesReference[];
+  /** Recheck the whole chain before running the outer Make command. */
+  recursiveMake?: true;
 }
 
 export interface CheckResult extends PlannedCheck {
@@ -179,6 +181,23 @@ function readRepositoryFile(repoPath: string, path: string): string | undefined 
   try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; }
 }
 
+/** Only an absent file lets Make try the next name. Treat unreadable and linked
+ * entries as an empty definition, including links in a script's parent path. */
+function readMakeInput(repoPath: string, file: string): string | undefined {
+  let path = repoPath;
+  try {
+    const parts = file.split("/");
+    for (const [index, part] of parts.entries()) {
+      if (part === "..") return "";
+      path = join(path, part);
+      const entry = lstatSync(path, { throwIfNoEntry: false });
+      if (!entry) return undefined;
+      if (index === parts.length - 1 ? !entry.isFile() : !entry.isDirectory()) return "";
+    }
+    return readFileSync(path, "utf8");
+  } catch { return ""; }
+}
+
 function regularWorkflow(repoPath: string, path: string): boolean {
   try {
     return lstatSync(join(repoPath, ".github")).isDirectory()
@@ -283,13 +302,20 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
  * program is not installed here is skipped with that reason rather than failed: CI still runs it.
  */
 function pythonChecks(repoPath: string, change: CheckChange | undefined, globalRiskSignals?: readonly string[]): PlannedCheck[] {
-  const read = (file: string) => readRepositoryFile(repoPath, file);
+  const read = (file: string) => readMakeInput(repoPath, file);
   // The released Core pin ignores the extra setup reader and retains its own session rules.
   const discover: (files: WorkflowFile[], readFile: typeof read, readSession: typeof read,
     readSetup: (file: string) => string | null | undefined) => ReturnType<typeof discoverPythonChecks> = discoverPythonChecks;
   // Exclude linked session declarations before Core keeps the first occurrence of each command.
   const files = workflowFiles(repoPath).map((file) => ({ ...file, canDeclareSessions: regularWorkflow(repoPath, file.path) }));
   let checks = discover(files, read, (file) => readPythonSessionFile(repoPath, file), pythonSetupInputReader(repoPath));
+  // Older Core pins have no recursive checks. Make's environment can load extra
+  // files or override the command even when the workflow itself is literal.
+  const recursive = (check: typeof checks[number]) => "recursiveMake" in check && check.recursiveMake === true;
+  if (["MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS", "MAKE", "RUFF_OUTPUT_FILE", "RUFF_CACHE_DIR", "MYPY_CACHE_DIR", "MYPYPATH"]
+    .some((key) => process.env[key] !== undefined)) {
+    checks = checks.filter((check) => !recursive(check));
+  }
   if (checks.length === 0) return [];
   if (change && !globalRiskSignals?.length) {
     // Older Core releases accept only the first two arguments and discover no sessions.
@@ -307,16 +333,18 @@ function pythonChecks(repoPath: string, change: CheckChange | undefined, globalR
       decision: missing ? "SKIP" : check.decision,
       command: check.command,
       reason: missing ? `${check.reason}; \`${program}\` is not installed here, so CI runs it` : check.reason,
+      ...(recursive(check) ? { recursiveMake: true as const } : {}),
       origin: "workflow-only" as const,
     };
   });
 }
 
 /** An earlier gate check, or a different commit in a baseline export, can
- * change what a session name runs. Read its actual workflow and config again. */
-export function canRunPythonSession(repoPath: string, command: string): boolean {
-  if (!isPythonSession(command)) return true;
-  try { return pythonChecks(repoPath, undefined).some((check) => check.command === command && check.decision === "RUN"); }
+ * change what a session or Make target runs. Read the workflow and config again. */
+export function canRunPythonSession(repoPath: string, command: string, recursiveMake = false): boolean {
+  if (!recursiveMake && !isPythonSession(command)) return true;
+  try { return pythonChecks(repoPath, undefined).some((check) => check.command === command && check.decision === "RUN"
+    && (!recursiveMake || check.recursiveMake)); }
   catch { return false; }
 }
 
@@ -354,8 +382,9 @@ export function runChecks(
       results.push({ ...check, status: "not_run" });
       continue;
     }
-    if (!check.ciUses && !canRunPythonSession(options.cwd, check.command)) {
-      results.push({ ...check, decision: "SKIP", status: "skipped", reason: "the workflow session could not be confirmed before execution; CI runs it" });
+    if (!check.ciUses && !canRunPythonSession(options.cwd, check.command, check.recursiveMake)) {
+      const subject = check.recursiveMake ? "Make target" : "workflow session";
+      results.push({ ...check, decision: "SKIP", status: "skipped", reason: `the ${subject} could not be confirmed before execution; CI runs it` });
       continue;
     }
     const launchRemaining = remainingMs();
