@@ -537,6 +537,11 @@ describe("Python guards end to end (#454)", { skip: pythonAvailable ? false : "n
         "    from pkg.fb import internal",
         "if not IS_OSS:",
         "    from pkg.fb import other",
+        "def load(loader):",
+        "    if loader == \"jagged\" and is_fbcode():",
+        "        from .input_loaders.fb.jagged import InputLoader",
+        "    if loader == \"x\" or is_fbcode():",
+        "        from pkg.missing_or import thing",
         "def probe():",
         "    try:",
         "        from .fb.mtia import tunables",
@@ -556,7 +561,7 @@ describe("Python guards end to end (#454)", { skip: pythonAvailable ? false : "n
     try {
       const graph = await buildDependencyGraph({ repoPath: root });
       assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
-      assert.deepEqual((graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason), ["Unresolved first-party Python import in pkg/core.py: pkg.compat_future"]);
+      assert.deepEqual((graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason).sort(), ["Unresolved first-party Python import in pkg/core.py: pkg.compat_future", "Unresolved first-party Python import in pkg/core.py: pkg.missing_or"]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

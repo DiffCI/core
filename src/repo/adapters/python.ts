@@ -87,6 +87,10 @@ for path in json.load(sys.stdin):
         # (sys.version_info >= ...) is left out: its branches are ordinary code paths of the repository.
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             return is_runtime_check(test.operand)
+        # loader == "jagged" and is_fbcode(): the branch runs only when the probe holds. An "or" needs every side to be one.
+        if isinstance(test, ast.BoolOp):
+            checks = [is_runtime_check(value) for value in test.values]
+            return any(checks) if isinstance(test.op, ast.And) else all(checks)
         return isinstance(test, (ast.Call, ast.Name, ast.Attribute))
     def import_options(node):
         fallback_imports, expected_missing, type_checking, guarded = [], False, False, False
