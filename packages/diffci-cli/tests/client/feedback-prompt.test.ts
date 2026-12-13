@@ -26,6 +26,7 @@ test("feedback prompt is interactive-only, suppressible and at most weekly", () 
 
 test("feedback prompt names the count-only choice only while repository names are sent", () => {
   assert.match(formatFeedbackPrompt("repo"), /diffci telemetry --mode count-only/);
+  assert.match(formatFeedbackPrompt("repo"), /aditya@diffci\.com/);
   assert.doesNotMatch(formatFeedbackPrompt("count-only"), /diffci telemetry/);
   assert.match(formatFeedbackPrompt("count-only"), /diffci\.com\/#pilot/);
 });
@@ -67,6 +68,7 @@ test("FULL-result prompt shows only after an interactive FULL result, at most we
     const text = formatFullResultPrompt();
     assert.match(text, /github\.com\/DiffCI\/core\/issues\/new\/choose/);
     assert.match(text, /discord\.gg\//);
+    assert.match(text, /aditya@diffci\.com/);
     assert.match(text, /DIFFCI_NO_FEEDBACK_PROMPT=1/);
   } finally {
     rmSync(home, { recursive: true, force: true });

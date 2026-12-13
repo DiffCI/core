@@ -27,6 +27,7 @@ export function formatFeedbackPrompt(telemetry: TelemetryMode): string {
     "  star the engine:     https://github.com/DiffCI/core (helps others find it)",
     "  tell us how it went: https://github.com/DiffCI/core/discussions",
     "  volunteer a pilot:   https://diffci.com/#pilot",
+    "  product ideas:       email aditya@diffci.com",
   ];
   if (telemetry === "repo") lines.push("  run counts include this repository name; diffci telemetry --mode count-only drops it");
   lines.push("Shown at most weekly; DIFFCI_NO_FEEDBACK_PROMPT=1 hides it.");
@@ -91,6 +92,7 @@ export function formatFullResultPrompt(): string {
     "This change ran the full suite (FULL). If you expected DiffCI to narrow it, your layout may be unsupported; tell us:",
     "  open an issue: https://github.com/DiffCI/core/issues/new/choose (language/runner request or bug report)",
     "  or ask on Discord: https://discord.gg/vAftSVeYgk",
+    "  product improvements: email aditya@diffci.com",
     "Shown at most weekly; DIFFCI_NO_FEEDBACK_PROMPT=1 hides it.",
   ].join("\n");
 }
