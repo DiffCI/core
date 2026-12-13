@@ -31,6 +31,10 @@ In scope: the CLI, the MCP server, the GitHub Action, the agent plugins and the 
 
 Out of scope: DiffCI Cloud and diffci.com (report those to the same channel; they're handled separately), and vulnerabilities in a repository that DiffCI merely runs the tests of.
 
+## Not a vulnerability?
+
+For product improvements and feature ideas, email [aditya@diffci.com](mailto:aditya@diffci.com). Bugs go to [GitHub Issues](https://github.com/DiffCI/core/issues/new/choose). Report vulnerabilities only through the private advisory above, not by email or in an issue.
+
 ## How releases are protected
 
 Packages are published from GitHub Actions with npm provenance. Third-party Actions in this repository's workflows are pinned to full commit SHAs.
