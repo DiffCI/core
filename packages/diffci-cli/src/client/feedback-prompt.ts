@@ -68,3 +68,37 @@ export function markFeedbackPromptShown(env: NodeJS.ProcessEnv, now = Date.now()
     writeFileSync(path, `${JSON.stringify({ shownAt: now })}\n`, { encoding: "utf8", mode: 0o600 });
   } catch { /* A read-only home only means the prompt may repeat. */ }
 }
+
+function fullResultStampPath(env: NodeJS.ProcessEnv): string {
+  return join(dirname(preferencePath(env)), "full-result-prompt.json");
+}
+
+/** After an interactive plan, check or observe that ran everything (FULL); the weekly prompt's gates and interval. */
+export function shouldShowFullResultPrompt(mode: string | undefined, flags: Flags, env: NodeJS.ProcessEnv, interactive: boolean, now = Date.now()): boolean {
+  if (mode !== "FULL") return false;
+  if (!interactive || flags.json === true || flags.quiet === true) return false;
+  if (env.CI || env.GITHUB_ACTIONS || env.DIFFCI_MCP === "1" || env.DIFFCI_NO_FEEDBACK_PROMPT === "1") return false;
+  try {
+    const last = (JSON.parse(readFileSync(fullResultStampPath(env), "utf8")) as { shownAt?: number }).shownAt;
+    if (typeof last === "number" && now - last < INTERVAL_MS) return false;
+  } catch { /* Never shown, or unreadable: show it. */ }
+  return true;
+}
+
+export function formatFullResultPrompt(): string {
+  return [
+    "",
+    "This change ran the full suite (FULL). If you expected DiffCI to narrow it, your layout may be unsupported; tell us:",
+    "  open an issue: https://github.com/DiffCI/core/issues/new/choose (language/runner request or bug report)",
+    "  or ask on Discord: https://discord.gg/vAftSVeYgk",
+    "Shown at most weekly; DIFFCI_NO_FEEDBACK_PROMPT=1 hides it.",
+  ].join("\n");
+}
+
+export function markFullResultPromptShown(env: NodeJS.ProcessEnv, now = Date.now()): void {
+  try {
+    const path = fullResultStampPath(env);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ shownAt: now })}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch { /* A read-only home only means the prompt may repeat. */ }
+}

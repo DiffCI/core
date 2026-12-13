@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowStarPrompt } from "../../src/client/feedback-prompt.js";
+import { formatFeedbackPrompt, formatFullResultPrompt, formatStarPrompt, markFeedbackPromptShown, markFullResultPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowFullResultPrompt, shouldShowStarPrompt } from "../../src/client/feedback-prompt.js";
 
 test("feedback prompt is interactive-only, suppressible and at most weekly", () => {
   const home = mkdtempSync(join(tmpdir(), "diffci-feedback-"));
@@ -45,4 +45,30 @@ test("star prompt shows once per machine, interactive-only and suppressible", ()
     markStarPromptShown(env);
     assert.equal(shouldShowStarPrompt({}, env, true), false);
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("FULL-result prompt shows only after an interactive FULL result, at most weekly", () => {
+  const home = mkdtempSync(join(tmpdir(), "diffci-full-prompt-"));
+  const env = { DIFFCI_TELEMETRY_HOME: home };
+  const now = Date.UTC(2026, 11, 13);
+  try {
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, env, true, now), true);
+    assert.equal(shouldShowFullResultPrompt("SELECTIVE", {}, env, true, now), false);
+    assert.equal(shouldShowFullResultPrompt(undefined, {}, env, true, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, env, false, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", { json: true }, env, true, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", { quiet: true }, env, true, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, CI: "true" }, true, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, DIFFCI_MCP: "1" }, true, now), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, { ...env, DIFFCI_NO_FEEDBACK_PROMPT: "1" }, true, now), false);
+    markFullResultPromptShown(env, now);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, env, true, now + 6 * 24 * 3600 * 1000), false);
+    assert.equal(shouldShowFullResultPrompt("FULL", {}, env, true, now + 8 * 24 * 3600 * 1000), true);
+    const text = formatFullResultPrompt();
+    assert.match(text, /github\.com\/DiffCI\/core\/issues\/new\/choose/);
+    assert.match(text, /discord\.gg\//);
+    assert.match(text, /DIFFCI_NO_FEEDBACK_PROMPT=1/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

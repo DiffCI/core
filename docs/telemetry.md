@@ -71,6 +71,25 @@ and `installations` becomes `repo`.
 The last send is saved as `lastSend` (time, status, HTTP status or error code) in `~/.diffci/telemetry.json`.
 It stays on the machine and is never sent.
 
+## Update check and prompts
+
+These send nothing to DiffCI and are separate from usage counting.
+
+- **Newer version notice:** interactive `plan`, `check`, `observe` and `verify` runs look up the latest
+  `@diffci.com/diffci` version at most once a day per machine. The lookup is one anonymous `GET` of
+  `https://registry.npmjs.org/@diffci.com%2Fdiffci/latest` with a 1.5-second timeout: no repository name,
+  installation ID or other data goes with it. When the running version is older, one stderr line names the newer
+  version and the upgrade command (`npx @diffci.com/diffci@latest <command>` or `npm i -g @diffci.com/diffci@latest`).
+  The check time and the latest version are saved in `~/.diffci/update-check.json`, next to `telemetry.json`. A failed
+  or slow lookup prints nothing and never changes a run's outcome; it waits a day before trying again.
+- **Feedback links:** interactive `check` and `observe` runs print feedback links to stderr at most weekly, and the
+  first passing interactive `verify` prints one star link, once.
+- **FULL result:** when an interactive `plan`, `check` or `observe` runs the full suite, it prints at most weekly
+  where to report a layout DiffCI should have narrowed (a GitHub issue or the Discord).
+
+None of these appear in CI, MCP runs, or with `--json` or `--quiet`. `DIFFCI_NO_FEEDBACK_PROMPT=1` hides them all;
+`DO_NOT_TRACK=1` and `DIFFCI_NO_SEND=1` also stop the version lookup.
+
 ## How the data is used
 
 Counts and repository names are stored by DiffCI to measure adoption: how many repositories use

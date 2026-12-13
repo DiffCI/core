@@ -58,7 +58,8 @@ import { githubDeliveryWarning } from "./delivery-warning.js";
 import { formatJobSummary } from "./job-summary.js";
 import { configureTelemetry, readTelemetryPreference, recordUsage, telemetryStatus } from "./telemetry.js";
 import { blockReason, gateSelection, observationSelection, planSelection, verificationSelection, type UsageStreak } from "./usage-signal.js";
-import { formatFeedbackPrompt, formatStarPrompt, markFeedbackPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowStarPrompt } from "./feedback-prompt.js";
+import { formatFeedbackPrompt, formatFullResultPrompt, formatStarPrompt, markFeedbackPromptShown, markFullResultPromptShown, markStarPromptShown, shouldShowFeedbackPrompt, shouldShowFullResultPrompt, shouldShowStarPrompt } from "./feedback-prompt.js";
+import { checkForUpdate } from "./update-notice.js";
 import { detectSpecificationConflicts, readSpecificationFile } from "./spec-conflicts.js";
 import { formatVerificationSummary, verificationExitCode, verifyChanged, verifyRange, verifyScoped, type VerificationReport } from "./verify.js";
 import { formatAvoidedComputeMarkdown } from "./avoided-compute.js";
@@ -176,6 +177,7 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
     if (!["json", "rust-selection"].includes(format)) throw new Error(`Unsupported plan --format: ${format} (json or rust-selection)`);
     repoPath = values.get("--repo") ?? process.cwd();
     const plan = await analyzePlanIsolated({ repoPath, base, head: values.get("--head") ?? "HEAD" });
+    lastResultMode = plan.plan.mode;
     console.log(JSON.stringify(format === "rust-selection" ? rustSelectionHandoff(plan.plan) : plan, null, 2));
     await recordUsage("plan", plan.plan.mode === "SELECTIVE" ? "selective" : "full", observerIdentity().version, {}, process.env, repoPath, planSelection(plan.plan));
     return 0;
@@ -1340,6 +1342,7 @@ async function runObserve(flags: Record<string, string | boolean>, env: NodeJS.P
     vueAnalysisCacheDir: typeof flags["vue-analysis-cache"] === "string" ? flags["vue-analysis-cache"] : undefined,
     agent: resolveObservationAgent(flags.agent, env as Record<string, string | undefined>),
   });
+  lastResultMode = report.result?.mode;
 
   mkdirSync(dirname(reportPath), { recursive: true });
   writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
@@ -1936,7 +1939,13 @@ path, test name, report, content or machine details are sent. Only DO_NOT_TRACK=
 --no-send stops report uploads only.
 Interactive check and observe runs print feedback links to stderr at most weekly; they send nothing.
 The first passing interactive verify on a machine prints one star link, once.
-CI, MCP, --json and --quiet never show them; DIFFCI_NO_FEEDBACK_PROMPT=1 hides them.
+When an interactive plan, check or observe runs the full suite (FULL), it prints at most weekly where to report
+a layout DiffCI should have narrowed (GitHub issue or Discord).
+Interactive plan, check, observe and verify runs look up the latest @diffci.com/diffci version on the npm registry
+at most once a day (one anonymous GET, 1.5 s timeout, cached in ~/.diffci/update-check.json) and print one stderr
+line with the upgrade command when this version is older. A failed lookup is silent.
+CI, MCP, --json and --quiet never show any of these; DIFFCI_NO_FEEDBACK_PROMPT=1 hides them. DO_NOT_TRACK=1 and
+DIFFCI_NO_SEND=1 also stop the version lookup.
 `;
 
 function maybeShowFeedbackPrompt(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): void {
@@ -1950,6 +1959,25 @@ function maybeShowStarPrompt(flags: Record<string, string | boolean>, env: NodeJ
   if (!shouldShowStarPrompt(flags, env, process.stderr.isTTY === true)) return;
   console.error(formatStarPrompt());
   markStarPromptShown(env);
+}
+
+/** The mode (FULL or SELECTIVE) of this process's last plan or observation, for the FULL-result prompt. */
+let lastResultMode: string | undefined;
+
+function maybeShowFullResultPrompt(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): void {
+  if (!shouldShowFullResultPrompt(lastResultMode, flags, env, process.stderr.isTTY === true)) return;
+  console.error(formatFullResultPrompt());
+  markFullResultPromptShown(env);
+}
+
+/** Started before a command and awaited after it, so the daily npm lookup overlaps the command's own work. */
+function startUpdateCheck(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  return checkForUpdate({ flags, env, interactive: process.stderr.isTTY === true, currentVersion: observerIdentity().version });
+}
+
+async function finishUpdateCheck(pending: Promise<string | undefined>): Promise<void> {
+  const line = await pending;
+  if (line) console.error(line);
 }
 
 async function main(): Promise<void> {
@@ -1966,7 +1994,11 @@ async function main(): Promise<void> {
     return;
   }
   if (process.argv[2] === "plan") {
+    // plan has no --json or --quiet: its JSON is stdout, and both notices go to stderr.
+    const update = startUpdateCheck({}, process.env);
     process.exitCode = await runPlanCommand(process.argv.slice(3));
+    maybeShowFullResultPrompt({}, process.env);
+    await finishUpdateCheck(update);
     return;
   }
   if (process.argv[2] === "deploy-plan") {
@@ -2001,30 +2033,41 @@ async function main(): Promise<void> {
     case "mcp":
       process.exitCode = runMcp();
       return;
-    case "verify":
+    case "verify": {
+      const update = startUpdateCheck(flags, env);
       process.exitCode = await runVerifyCommand(flags, env);
       if (process.exitCode === 0) maybeShowStarPrompt(flags, env);
+      await finishUpdateCheck(update);
       return;
+    }
     case "watch":
       process.exitCode = await runWatchCommand(flags, env);
       return;
     case "agent-stop":
       process.exitCode = await runAgentStopCommand(flags, env);
       return;
-    case "check":
+    case "check": {
+      const update = startUpdateCheck(flags, env);
       process.exitCode = await runCheck(flags, env);
+      maybeShowFullResultPrompt(flags, env);
       maybeShowFeedbackPrompt(flags, env);
+      await finishUpdateCheck(update);
       return;
+    }
     case "pilot":
       process.exitCode = await runPilot(flags, env);
       return;
     case "pilot-packet":
       process.exitCode = await runPilotPacket(flags, env);
       return;
-    case "observe":
+    case "observe": {
+      const update = startUpdateCheck(flags, env);
       process.exitCode = await runObserve(flags, env);
+      maybeShowFullResultPrompt(flags, env);
       maybeShowFeedbackPrompt(flags, env);
+      await finishUpdateCheck(update);
       return;
+    }
     case "receipt-check":
       process.exitCode = await runReceiptCheckCommand(flags, env);
       return;
