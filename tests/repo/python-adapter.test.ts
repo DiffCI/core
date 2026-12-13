@@ -523,7 +523,7 @@ describe("Python layouts from the GPU-CI study (#451-#454)", () => {
   });
 });
 
-describe("Python guards end to end (#454)", { skip: pythonAvailable ? false : "no Python 3 interpreter on PATH" }, () => {
+describe("Python guards end to end (#454, #462)", { skip: pythonAvailable ? false : "no Python 3 interpreter on PATH" }, () => {
   it("parses runtime checks and ImportError-protected try bodies as guards, comparisons and TYPE_CHECKING else not", async () => {
     const root = mkdtempSync(join(tmpdir(), "diffci-python-"));
     const files: Record<string, string> = {
@@ -562,6 +562,62 @@ describe("Python guards end to end (#454)", { skip: pythonAvailable ? false : "n
       const graph = await buildDependencyGraph({ repoPath: root });
       assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
       assert.deepEqual((graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason).sort(), ["Unresolved first-party Python import in pkg/core.py: pkg.compat_future", "Unresolved first-party Python import in pkg/core.py: pkg.missing_or"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("treats a guard clause on a probe and a helper only called under one as guards (#462)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "diffci-python-"));
+    const files: Record<string, string> = {
+      "pyproject.toml": "[project]\nname = \"ops\"\n",
+      "pkg/__init__.py": "",
+      "pkg/triton_op.py": [
+        "def gemm_shapes(prefill=False):",
+        "    if not is_fbcode():",
+        "        return",
+        "    from .fb.fp8_gemm_rowwise_shapes import read_shapes",
+        "    return read_shapes(prefill)",
+        "def compared(loader):",
+        "    if loader != \"x\":",
+        "        return",
+        "    from pkg.missing_clause import thing",
+        "def too_early():",
+        "    from pkg.missing_before import thing",
+        "    if not is_fbcode():",
+        "        return",
+        "class Op:",
+        "    def hw_roofline(self):",
+        "        def _get_mtia_device_name():",
+        "            from pkg.fb.mtia_utils import get_mtia_device_name",
+        "            return get_mtia_device_name()",
+        "        return (\"AMD\" if torch.version.hip else _get_mtia_device_name() if is_mtia() else \"cuda\")",
+        "    def always(self):",
+        "        def _helper():",
+        "            from pkg.missing_helper import thing",
+        "        return _helper()",
+        "    def callback(self):",
+        "        def _cb():",
+        "            from pkg.missing_callback import thing",
+        "        register(_cb)",
+        "        return _cb() if is_mtia() else None",
+        "",
+      ].join("\n"),
+      "tests/test_op.py": "from pkg.triton_op import gemm_shapes\n\ndef test_shapes():\n    assert gemm_shapes() is None\n",
+    };
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), content);
+    }
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.adapterBlockers ?? [], [], JSON.stringify(graph.adapterBlockers));
+      assert.deepEqual((graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason).sort(), [
+        "Unresolved first-party Python import in pkg/triton_op.py: pkg.missing_before",
+        "Unresolved first-party Python import in pkg/triton_op.py: pkg.missing_callback",
+        "Unresolved first-party Python import in pkg/triton_op.py: pkg.missing_clause",
+        "Unresolved first-party Python import in pkg/triton_op.py: pkg.missing_helper",
+      ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

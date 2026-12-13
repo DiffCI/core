@@ -21,7 +21,8 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * plugin module that `addopts` loads with `-p`. A directory of modules without `__init__.py` is a PEP 420
  * namespace package (#451); one that only namespace directories provide yields to a declared dependency of
  * the same name, as an installed regular package does in Python (#452). An import guarded by a runtime check
- * or an ImportError handler whose module is absent from the tree is internal-only code, not a hole (#454).
+ * or an ImportError handler whose module is absent from the tree is internal-only code, not a hole (#454); so is one
+ * after a guard clause on such a check, or in a local helper its function only calls under one (#462).
  *
  * A computed `importlib.import_module` / `__import__` / `pytest_plugins` entry has no static edge, so it
  * is recorded for the shared computed-import selector: every test that reaches it runs on code changes,
@@ -92,11 +93,53 @@ for path in json.load(sys.stdin):
             checks = [is_runtime_check(value) for value in test.values]
             return any(checks) if isinstance(test.op, ast.And) else all(checks)
         return isinstance(test, (ast.Call, ast.Name, ast.Attribute))
+    def runtime_guard(test):
+        return not is_type_checking(test) and is_runtime_check(test)
+    def exits(statements):
+        return bool(statements) and isinstance(statements[-1], (ast.Return, ast.Raise, ast.Continue, ast.Break))
+    def after_guard_clause(parent, current):
+        # if not is_fbcode(): return  ... then the import: it runs only when the probe holds (#462).
+        for value in ast.iter_fields(parent):
+            block = value[1]
+            if isinstance(block, list) and any(statement is current for statement in block):
+                for statement in block:
+                    if statement is current:
+                        return False
+                    if isinstance(statement, ast.If) and not statement.orelse and runtime_guard(statement.test) and exits(statement.body):
+                        return True
+        return False
+    def gated_step(parent, current):
+        if isinstance(parent, ast.If) and runtime_guard(parent.test) and any(statement is current for statement in parent.body + parent.orelse):
+            return True
+        if isinstance(parent, ast.IfExp) and current is not parent.test and runtime_guard(parent.test):
+            return True
+        return after_guard_clause(parent, current)
+    def gated_within(node, scope):
+        current = node
+        while current is not scope and id(current) in parents:
+            parent = parents[id(current)]
+            if gated_step(parent, current):
+                return True
+            current = parent
+        return False
+    def probe_gated_helper(function):
+        # A local helper that its enclosing function only calls under a probe, such as
+        # "_get_mtia_device_name() if is_mtia() else ...": its body runs only when the probe holds (#462).
+        scope = parents.get(id(function))
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module, ast.ClassDef)):
+            scope = parents.get(id(scope))
+        if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        uses = [name for name in ast.walk(scope) if isinstance(name, ast.Name) and name.id == function.name]
+        calls = [use for use in uses if isinstance(parents.get(id(use)), ast.Call) and parents[id(use)].func is use]
+        return bool(calls) and len(calls) == len(uses) and all(gated_within(parents[id(call)], scope) for call in calls)
     def import_options(node):
         fallback_imports, expected_missing, type_checking, guarded = [], False, False, False
         current = node
         while id(current) in parents:
             parent = parents[id(current)]
+            if after_guard_clause(parent, current) or (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and probe_gated_helper(parent)):
+                guarded = True
             if isinstance(parent, ast.ExceptHandler) and catches_import_error(parent.type):
                 fallback_imports = fallback_when(parent)
             if isinstance(parent, ast.If) and is_type_checking(parent.test) and any(statement is current for statement in parent.body):
