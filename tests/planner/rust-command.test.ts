@@ -151,10 +151,50 @@ describe("Rust selective command synthesis", () => {
     const together = planSelectiveTestCommands(p, ["crates/core/src/lib.rs", "cli/src/main.rs"]);
     assert.equal(together.refusalReason, undefined);
     assert.deepEqual(together.commands, [{ executable: "cargo", args: ["test", "-p", "actual-core", "-p", "cli"] }]);
-    // An integration target runs as its own `cargo test -p actual-core --test …`, which the unit does not cover.
-    refuses(p, ["cli/src/main.rs", "crates/core/tests/one.rs"]);
+    // An integration target runs as its own `cargo test -p actual-core --test …`; it widens the same way.
+    const mixed = planSelectiveTestCommands(p, ["cli/src/main.rs", "crates/core/tests/one.rs"]);
+    assert.equal(mixed.refusalReason, undefined);
+    assert.deepEqual(mixed.commands, [
+      { executable: "cargo", args: ["test", "-p", "cli"] },
+      { executable: "cargo", args: ["test", "-p", "actual-core", "-p", "cli", "--test", "custom-integration"] },
+    ]);
     const cli = planSelectiveTestCommands(p, ["cli/src/main.rs"]);
     assert.equal(cli.refusalReason, undefined);
+  });
+
+  it("widens commands that name targets, DiffCI/core#465", () => {
+    // PhotoCraft: an integration-only crate cannot reproduce the full run's features alone, but a
+    // unit that can exists. The named target stays literal; the extra crate only supplies features.
+    const p = profile();
+    p.rustFeatureCoverage = { deficits: { "actual-core": ["accesskit v0.25.2"] }, units: [{ crates: ["cli"], covers: ["accesskit v0.25.2"] }] };
+    const integration = planSelectiveTestCommands(p, ["crates/core/tests/one.rs", "crates/core/tests/two.rs"]);
+    assert.equal(integration.refusalReason, undefined);
+    assert.deepEqual(integration.commands, [{ executable: "cargo", args: ["test", "-p", "actual-core", "-p", "cli", "--test", "custom-integration", "--test", "second"] }]);
+    assert.equal(integration.groups[0]?.label, "Cargo tests (actual-core, with cli for the full run's features)");
+    assert.deepEqual(integration.groups[0]?.paths, ["crates/core/tests/one.rs", "crates/core/tests/two.rs"]);
+    // Bench and example commands widen the same way.
+    const example = profile();
+    example.rustTestPackages!["crates/core/examples/demo.rs"] = "actual-core";
+    example.rustTestTargets!["crates/core/examples/demo.rs"] = { name: "demo", kind: "example" };
+    example.testFilePaths.push("crates/core/examples/demo.rs");
+    example.rustFeatureCoverage = p.rustFeatureCoverage;
+    assert.deepEqual(planSelectiveTestCommands(example, ["crates/core/examples/demo.rs"]).commands,
+      [{ executable: "cargo", args: ["test", "-p", "actual-core", "-p", "cli", "--example", "demo"] }]);
+    // The nextest hand-off names only the selected target, not the crate added for features.
+    const handoff = profile(); delete handoff.rustTestInvocation;
+    handoff.rustFeatureCoverage = p.rustFeatureCoverage;
+    const selection = planSelectiveTestCommands(handoff, ["crates/core/tests/one.rs"]).rustSelection!;
+    assert.equal(selection.groups[0]?.nextestFilter, "binary_id(=actual-core::custom-integration)");
+    // A crate with a same-named target gated by required-features would make Cargo fail on the name.
+    const gated = profile();
+    gated.rustFeatureCoverage = p.rustFeatureCoverage;
+    gated.rustTestPackages!["cli/tests/one.rs"] = "cli";
+    gated.rustTestTargets!["cli/tests/one.rs"] = { name: "custom-integration", kind: "test", requiredFeatures: ["extra"] };
+    refuses(gated, ["crates/core/tests/one.rs"]);
+    // Without any covering unit the command is still refused.
+    const uncovered = profile();
+    uncovered.rustFeatureCoverage = { deficits: { "actual-core": ["accesskit v0.25.2"] }, units: [] };
+    refuses(uncovered, ["crates/core/tests/one.rs"]);
   });
 
   it("adds the smallest covering units, repeatedly, until every selected crate has the full run's features", () => {

@@ -130,26 +130,49 @@ export function planRustTestCommands(profile: RepositoryProfile, selectedPaths: 
   if (!coverage) return refuse("Rust tests require verified Cargo feature resolution");
   const uncovered = (selected: ReadonlySet<string>) => [...selected].sort().flatMap(pkg => coverage.deficits[pkg] ?? [])
     .find(dependency => !coverage.units.some(unit => unit.covers.includes(dependency) && unit.crates.every(name => selected.has(name))));
-  const packageGroup = groups.find(group => group.runnerId === "cargo:test:packages");
-  if (packageGroup) {
-    // When testing only the selected crates would build a shared dependency with fewer features than
-    // the full run, add the tested crates of the smallest unit Cargo resolved with the full run's
-    // features. Features only grow with the crates selected and never exceed the full run's, so the
-    // larger command still builds that dependency exactly as the full run does; it runs more tests
-    // than selected, but fewer than the full run. Each round adds a crate, so this ends.
-    const selected = new Set(cratePackages);
+  // When testing only the selected crates would build a shared dependency with fewer features than
+  // the full run, add the tested crates of the smallest unit Cargo resolved with the full run's
+  // features. Features only grow with the crates selected and never exceed the full run's, so the
+  // larger command still builds that dependency exactly as the full run does; it runs more tests
+  // than selected, but fewer than the full run. Each round adds a crate, so this ends.
+  const widen = (start: readonly string[], usable: (unit: { crates: string[] }) => boolean): Set<string> => {
+    const selected = new Set(start);
     for (let missing = uncovered(selected); missing !== undefined; missing = uncovered(selected)) {
       const extra = (unit: { crates: string[] }) => unit.crates.filter(name => !selected.has(name)).length;
-      const unit = coverage.units.filter(candidate => candidate.covers.includes(missing!) && candidate.crates.every(name => packageSpec.test(name)))
+      const unit = coverage.units.filter(candidate => candidate.covers.includes(missing!) && candidate.crates.every(name => packageSpec.test(name)) && usable(candidate))
         .sort((a, b) => extra(a) - extra(b) || a.crates.join(" ").localeCompare(b.crates.join(" ")))[0];
       if (!unit) break;
       for (const name of unit.crates) selected.add(name);
     }
+    return selected;
+  };
+  const packageGroup = groups.find(group => group.runnerId === "cargo:test:packages");
+  if (packageGroup) {
+    const selected = widen(cratePackages, () => true);
     const added = [...selected].filter(name => !cratePackages.includes(name)).sort();
     if (added.length) {
       packageGroup.commandSpec = { executable: "cargo", args: ["test", ...[...selected].sort().flatMap(pkg => ["-p", pkg])] };
       packageGroup.label = `Cargo package tests (with ${added.join(", ")} for the full run's features)`;
     }
+  }
+  // Commands that name targets (`-p crate --test it`) face the same feature check, so they widen
+  // the same way. Extra crates join the `-p` list after the selected crate and only supply features:
+  // Cargo resolves features for every `-p` crate before it filters targets, and a target name that
+  // no extra crate has is simply not run there. An extra crate with a same-named target gated by
+  // `required-features` would make Cargo fail on that name, so units with one are not used.
+  const gatedNames = (crate: string, flagged: ReadonlyArray<readonly [string, string]>) => Object.entries(targets).some(([path, target]) =>
+    packages[path] === crate && target.requiredFeatures !== undefined && flagged.some(([kind, name]) => target.kind === kind && target.name === name));
+  for (const group of groups) {
+    if (group === packageGroup) continue;
+    const args = group.commandSpec.args;
+    const own = args.flatMap((arg, index) => args[index - 1] === "-p" ? [arg] : []);
+    const flagged = args.flatMap((arg, index) => /^--(?:test|bench|example)$/.test(args[index - 1] ?? "") ? [[args[index - 1]!.slice(2), arg] as const] : []);
+    const selected = widen(own, unit => unit.crates.every(name => own.includes(name) || !gatedNames(name, flagged)));
+    const added = [...selected].filter(name => !own.includes(name)).sort();
+    if (!added.length) continue;
+    const rest = args.filter((arg, index) => index > 0 && arg !== "-p" && args[index - 1] !== "-p");
+    group.commandSpec = { executable: "cargo", args: ["test", ...[...own, ...added].flatMap(pkg => ["-p", pkg]), ...rest] };
+    group.label = group.label.replace(/\)$/, `, with ${added.join(", ")} for the full run's features)`);
   }
   for (const group of groups) {
     const args = group.commandSpec.args;
