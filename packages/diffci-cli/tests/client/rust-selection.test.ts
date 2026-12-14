@@ -29,6 +29,19 @@ test("the targets a selection runs pass through, and malformed ones make it FULL
   assert.equal(rustSelectionHandoff(plan({ rustSelection: { ...selection, targets: "xtask" } })).mode, "FULL");
 });
 
+test("forwards `reached`, and an unreadable one makes the hand-off FULL", () => {
+  const targets = [{ package: "xtask", kind: "bin", name: "xtask", src: "xtask/src/main.rs", nextestBinaryId: "xtask::bin/xtask" }];
+  const reached = { packages: ["xtask"], targets: [targets[0]], nextestFilter: "package(=xtask)", doctestPackages: [] };
+  const handoff = rustSelectionHandoff(plan({ rustSelection: { ...selection, reached } }));
+  assert.deepEqual(handoff.mode === "SELECTIVE" && handoff.reached, reached);
+  // A Core that predates it simply has none.
+  assert.equal(rustSelectionHandoff(plan({ rustSelection: selection })).mode === "SELECTIVE" && (rustSelectionHandoff(plan({ rustSelection: selection })) as { reached?: unknown }).reached, undefined);
+  for (const bad of [null, [], { ...reached, packages: "xtask" }, { ...reached, targets: ["xtask"] }, { ...reached, nextestFilter: 3 }, { ...reached, doctestPackages: undefined }]) {
+    assert.deepEqual(rustSelectionHandoff(plan({ rustSelection: { ...selection, reached: bad } })),
+      { schema: RUST_SELECTION_SCHEMA, mode: "FULL", reason: "The plan's Rust selection is malformed" }, JSON.stringify(bad));
+  }
+});
+
 test("an empty Rust selection stays selective: no test target is reached", () => {
   const handoff = rustSelectionHandoff(plan({ selectedTests: [], rustSelection: { packages: [], groups: [], nextestFilter: "none()", doctestPackages: [] } }));
   assert.equal(handoff.mode, "SELECTIVE");

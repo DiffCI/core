@@ -50,6 +50,10 @@ npx @diffci.com/diffci plan --base "$BASE_SHA" --head "$HEAD_SHA" --format rust-
 - `packages` may include crates the change does not reach: when testing only the reached crates would
   build a shared dependency with fewer features than your full run, DiffCI adds the crates that keep those
   features, so every selected test is built as your full run builds it.
+- **`reached`** is the same selection (`packages`, `targets`, `nextestFilter`, `doctestPackages`) without those
+  added crates: only what the change reaches. If your wrapper builds every test in one Cargo command, it
+  already has your full run's features, so run `reached` and skip the added crates. If it builds only the
+  selected crates, use the top-level fields.
 - A package named `NAME@VERSION` (a dependency shares its name) has no `nextestFilter`; use `cargoTestArgs`.
 
 DiffCI vouches for what to test: the same graph, blockers and feature checks as its own commands. How the

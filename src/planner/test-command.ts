@@ -94,6 +94,10 @@ export interface RustTestSelection {
   nextestFilter?: string;
   /** Libraries tested whole, whose doctests `cargo test -p` runs and nextest does not. */
   doctestPackages: string[];
+  /** The same selection without the crates added so shared dependencies build with the full run's
+   * features: only what the change reaches. A wrapper that builds every test in one Cargo command
+   * already has those features and can run this instead of the larger one above. */
+  reached: { packages: string[]; targets: RustTestSelectionTarget[]; nextestFilter?: string; doctestPackages: string[] };
 }
 
 interface RunnerInvocation {

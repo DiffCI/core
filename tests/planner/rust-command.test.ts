@@ -240,14 +240,17 @@ describe("Rust selection for a repository's own test wrapper", () => {
       "actual-core test second crates/core/tests/two.rs actual-core::second",
       "cli bin cli cli/src/main.rs cli::bin/cli",
     ]);
-    assert.deepEqual({ ...plan.rustSelection, targets: undefined }, {
+    assert.deepEqual({ ...plan.rustSelection, targets: undefined, reached: undefined }, {
       packages: ["actual-core", "cli"],
       groups: [{ label: "Cargo package tests", packages: ["actual-core", "cli"], cargoTestArgs: ["test", "-p", "actual-core", "-p", "cli"],
         nextestFilter: "package(=actual-core) | package(=cli)", paths: ["cli/src/main.rs", "crates/core/src/lib.rs", "crates/core/tests/one.rs"] }],
       nextestFilter: "package(=actual-core) | package(=cli)",
       doctestPackages: ["actual-core"],
       targets: undefined,
+      reached: undefined,
     });
+    // Nothing was added for features, so `reached` is the same selection.
+    assert.deepEqual(plan.rustSelection?.reached, { packages: plan.rustSelection?.packages, targets: plan.rustSelection?.targets, nextestFilter: plan.rustSelection?.nextestFilter, doctestPackages: plan.rustSelection?.doctestPackages });
     const wrapped = profile(); wrapped.packageJson.scripts.test = "cargo xtask ci";
     const viaScript = planSelectiveTestCommands(wrapped, ["crates/core/src/lib.rs"]);
     assert.equal(viaScript.refusalReason, "Rust test wrappers, scripts and Cargo options require full validation");
@@ -286,6 +289,28 @@ describe("Rust selection for a repository's own test wrapper", () => {
     assert.deepEqual(selection.packages, ["actual-core@0.2.0"]);
     assert.equal(selection.nextestFilter, undefined);
     assert.equal(selection.groups[0]?.nextestFilter, undefined);
+  });
+
+  it("keeps `reached` free of the crates added for the full run's features", () => {
+    const p = profile(); delete p.rustTestInvocation;
+    p.rustFeatureCoverage = { deficits: { "actual-core": ["actual-core v0.1.0"] }, units: [{ crates: ["actual-core", "cli"], covers: ["actual-core v0.1.0"] }] };
+    const selection = planSelectiveTestCommands(p, ["crates/core/src/lib.rs"]).rustSelection!;
+    assert.deepEqual(selection.packages, ["actual-core", "cli"]);
+    assert.equal(selection.nextestFilter, "package(=actual-core) | package(=cli)");
+    assert.deepEqual(selection.reached.packages, ["actual-core"]);
+    assert.equal(selection.reached.nextestFilter, "package(=actual-core)");
+    // A package named whole lists all its lib, bin and integration targets, as `targets` does.
+    assert.deepEqual(selection.reached.targets.map(target => target.package), ["actual-core", "actual-core", "actual-core"]);
+    assert.deepEqual(selection.reached.doctestPackages, ["actual-core"]);
+    // A named-target command that was widened keeps its own target only.
+    const named = planSelectiveTestCommands(p, ["crates/core/tests/one.rs"]).rustSelection!;
+    assert.deepEqual(named.packages, ["actual-core", "cli"]);
+    assert.deepEqual(named.reached.packages, ["actual-core"]);
+    assert.equal(named.reached.nextestFilter, "binary_id(=actual-core::custom-integration)");
+    // With nothing added, `reached` is the selection itself.
+    const plain = planSelectiveTestCommands(profile(), ["crates/core/src/lib.rs"]);
+    const same = { ...(plain.rustSelection ?? {}) } as { packages?: string[]; reached?: { packages: string[] } };
+    assert.deepEqual(same.reached?.packages, same.packages);
   });
 
   it("hands nothing over when any other Rust check refuses", () => {

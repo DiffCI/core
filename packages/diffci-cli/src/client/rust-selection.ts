@@ -34,6 +34,13 @@ export interface RustSelectionTarget {
   nextestBinaryId: string;
 }
 
+export interface RustSelectionReached {
+  packages: string[];
+  targets: RustSelectionTarget[];
+  nextestFilter?: string;
+  doctestPackages: string[];
+}
+
 export type RustSelectionHandoff =
   | { schema: typeof RUST_SELECTION_SCHEMA; mode: "FULL"; reason: string }
   | {
@@ -46,6 +53,8 @@ export type RustSelectionHandoff =
     targets?: RustSelectionTarget[];
     nextestFilter?: string;
     doctestPackages: string[];
+    /** The selection without crates added for the full run's features; absent from a Core that predates it. */
+    reached?: RustSelectionReached;
   };
 
 const strings = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -87,6 +96,12 @@ export function rustSelectionHandoff(plan: AdvisoryPlanResult["plan"]): RustSele
   }
   const targets = Array.isArray(selection.targets) ? selection.targets.map(target) : undefined;
   if (selection.targets !== undefined && (!targets || targets.some((item) => item === undefined))) return full("The plan's Rust selection is malformed");
+  const reachedTargets = record(selection.reached) && Array.isArray(selection.reached.targets) ? selection.reached.targets.map(target) : undefined;
+  const reached = selection.reached === undefined ? undefined : record(selection.reached) && strings(selection.reached.packages) && strings(selection.reached.doctestPackages)
+    && optionalString(selection.reached.nextestFilter) && reachedTargets && reachedTargets.every((item) => item !== undefined)
+    ? { packages: selection.reached.packages, targets: reachedTargets as RustSelectionTarget[], ...(selection.reached.nextestFilter !== undefined ? { nextestFilter: selection.reached.nextestFilter } : {}), doctestPackages: selection.reached.doctestPackages }
+    : null;
+  if (reached === null) return full("The plan's Rust selection is malformed");
   return {
     schema: RUST_SELECTION_SCHEMA,
     mode: "SELECTIVE",
@@ -96,6 +111,7 @@ export function rustSelectionHandoff(plan: AdvisoryPlanResult["plan"]): RustSele
     ...(targets ? { targets: targets as RustSelectionTarget[] } : {}),
     ...(selection.nextestFilter !== undefined ? { nextestFilter: selection.nextestFilter } : {}),
     doctestPackages: selection.doctestPackages,
+    ...(reached ? { reached } : {}),
   };
 }
 

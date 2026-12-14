@@ -17,7 +17,7 @@ function binaryId(pkg: string, kind: string, name: string): string {
 /** The selection a repository's own test wrapper runs (DiffCI/core#412: Storytold tests through
  * `cargo xtask ci` and nextest archives). A whole-package group is `package(=name)`, which runs that
  * package's lib, bin and integration tests; named targets are `binary_id(=...)`. */
-function rustSelectionOf(groups: readonly SelectiveTestCommandGroup[], targets: NonNullable<RepositoryProfile["rustTestTargets"]>, packages: NonNullable<RepositoryProfile["rustTestPackages"]>): RustTestSelection {
+function describeSelection(groups: readonly SelectiveTestCommandGroup[], targets: NonNullable<RepositoryProfile["rustTestTargets"]>, packages: NonNullable<RepositoryProfile["rustTestPackages"]>): Omit<RustTestSelection, "reached"> {
   const named = (spec: string) => !spec.includes("@");
   const selectionGroups = groups.map(group => {
     const args = group.commandSpec.args;
@@ -50,6 +50,16 @@ function rustSelectionOf(groups: readonly SelectiveTestCommandGroup[], targets: 
     targets: [...ran.values()].sort((a, b) => a.package.localeCompare(b.package) || a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name) || a.src.localeCompare(b.src)),
     ...(filters.every(filter => filter !== undefined) ? { nextestFilter: filters.map(filter => filters.length > 1 ? `(${filter})` : filter).join(" | ") } : {}),
     doctestPackages,
+  };
+}
+
+/** The selection with and without the crates added for the full run's features (`reached`): a wrapper
+ * that builds every test in one Cargo command already has those features and can run just `reached`. */
+function rustSelectionOf(groups: readonly SelectiveTestCommandGroup[], reachedGroups: readonly SelectiveTestCommandGroup[], targets: NonNullable<RepositoryProfile["rustTestTargets"]>, packages: NonNullable<RepositoryProfile["rustTestPackages"]>): RustTestSelection {
+  const reached = describeSelection(reachedGroups, targets, packages);
+  return {
+    ...describeSelection(groups, targets, packages),
+    reached: { packages: reached.packages, targets: reached.targets, ...(reached.nextestFilter !== undefined ? { nextestFilter: reached.nextestFilter } : {}), doctestPackages: reached.doctestPackages },
   };
 }
 
@@ -124,6 +134,8 @@ export function planRustTestCommands(profile: RepositoryProfile, selectedPaths: 
     const commandSpec = { executable: "cargo", args: ["test", ...cratePackages.flatMap(pkg => ["-p", pkg])] };
     groups.unshift({ runnerId: "cargo:test:packages", label: "Cargo package tests", paths: cratePaths.sort(), commandSpec });
   }
+  // What the change reaches, before crates are added for features.
+  const reachedGroups = groups.map(group => ({ ...group, commandSpec: { ...group.commandSpec, args: [...group.commandSpec.args] } }));
   // Each command is its own Cargo invocation, so each must resolve every package's features exactly
   // as the full `cargo test` does (see rustFeatureCoverage in adapters/rust.ts).
   const coverage = profile.rustFeatureCoverage;
@@ -185,7 +197,7 @@ export function planRustTestCommands(profile: RepositoryProfile, selectedPaths: 
       }
     }
   }
-  const rustSelection = rustSelectionOf(groups, targets, packages);
+  const rustSelection = rustSelectionOf(groups, reachedGroups, targets, packages);
   // The commands themselves stand in for the repository's own invocation, so they need its evidence.
   if (profile.rustTestInvocation !== "cargo test") return refuse("Rust tests require verified plain cargo test invocation evidence", rustSelection);
   // A wrapper or lifecycle phase cannot be replaced by Cargo just because Cargo also appears in CI.

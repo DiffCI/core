@@ -689,7 +689,7 @@ test("a repository testing through its own wrapper gets the Rust selection in th
     const docs = plan("docs/notes.md");
     assert.equal(docs.mode, "SELECTIVE", docs.fallbackReasons.join("; "));
     assert.deepEqual(docs.selectedTests, []);
-    assert.deepEqual(docs.rustSelection, { packages: [], groups: [], targets: [], nextestFilter: "none()", doctestPackages: [] });
+    assert.deepEqual(docs.rustSelection, { packages: [], groups: [], targets: [], nextestFilter: "none()", doctestPackages: [], reached: { packages: [], targets: [], nextestFilter: "none()", doctestPackages: [] } });
     // A full fallback hands nothing over: the wrapper runs everything.
     const workspace = plan("Cargo.toml");
     assert.equal(workspace.mode, "FULL");
