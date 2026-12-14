@@ -60,6 +60,10 @@ DiffCI vouches for what to test: the same graph, blockers and feature checks as 
 tests run is your wrapper's. If your wrapper adds tests of its own (a lint pass, a corpus, a second build
 with other features), decide for each whether it belongs to the selection or always runs.
 
+`diffci observe` reports the hand-off too: when no runnable command exists because the repository tests through
+a wrapper, its summary and the CI job summary say how many packages and test targets the change reaches
+(`rustHandoff` in the JSON report: counts only, no names), instead of only "no runnable command".
+
 ## Checking that the runner applied it
 
 `cargo nextest list --message-format json` (also on an archive, `--archive-file`) names every binary the

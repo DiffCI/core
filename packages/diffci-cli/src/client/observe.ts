@@ -109,6 +109,16 @@ export interface ObserveOptions {
   analysisHeapLimitMb?: number;
 }
 
+/** Counts of the Rust selection handed to a repository's own test wrapper. A bundled Core that predates `reached` has the selection itself only. */
+export function rustHandoffCounts(selection: unknown): { rustHandoff?: NonNullable<ObservationReport["result"]>["rustHandoff"] } {
+  const list = (value: unknown): unknown[] | undefined => Array.isArray(value) ? value : undefined;
+  if (typeof selection !== "object" || selection === null) return {};
+  const whole = selection as { packages?: unknown; targets?: unknown; reached?: { packages?: unknown; targets?: unknown } };
+  const packages = list(whole.packages), targets = list(whole.targets);
+  if (!packages || !targets) return {};
+  return { rustHandoff: { packages: packages.length, reachedPackages: (list(whole.reached?.packages) ?? packages).length, targets: targets.length, reachedTargets: (list(whole.reached?.targets) ?? targets).length } };
+}
+
 export function makeGitRunner(repoPath: string): GitRunner {
   return (args) => {
     try {
@@ -526,6 +536,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
         vueScope: profile.vueScope ? { packageRoot: hashPath(profile.vueScope.packageRoot), testConfig: hashPath(profile.vueScope.testConfig) } : undefined,
         scopedTestFiles: profile.vueScope ? profile.testFilePaths.map(hashPath) : undefined,
         commandRefusalReason: workflowTestCommands.length ? undefined : commandPlan?.refusalReason,
+        ...(!workflowTestCommands.length && commandPlan?.refusalReason ? rustHandoffCounts(commandPlan.rustSelection) : {}),
         unroutedTestPaths: (commandPlan?.unroutedPaths ?? []).map(hashPath),
         blindSpot: profile.testUniverse?.blindSpot === true,
         riskSignals: impact.riskSignals.map((signal) => ({ level: signal.level, reason: signal.reason })),

@@ -65,6 +65,7 @@ export function formatJobSummary(report: ObservationReport, textSummary: string,
       for (const command of result.proposedCommands) lines.push("```", command, "```");
     } else if (result.commandRefusalReason) {
       lines.push("", `No runnable command: ${result.commandRefusalReason}`);
+      if (result.rustHandoff) lines.push("", `A Rust selection for your own test wrapper is available: ${result.rustHandoff.reachedPackages} package(s), ${result.rustHandoff.reachedTargets} test target(s) reached. Print it with \`diffci plan --format rust-selection\`.`);
     }
   }
 

@@ -72,3 +72,15 @@ test("a refusal with no checkout to compare does not warn that the working tree 
   } as Partial<ObservationReport>), "raw");
   assert.doesNotMatch(text, /The working tree changed/);
 });
+
+test("a Rust repository that tests through its own wrapper is pointed at the selection hand-off", () => {
+  const text = formatJobSummary(withResult({
+    proposedCommands: [], commandRefusalReason: "Rust tests require verified plain cargo test invocation evidence",
+    rustHandoff: { packages: 19, reachedPackages: 4, targets: 83, reachedTargets: 22 },
+  }), "raw");
+  assert.match(text, /No runnable command: Rust tests require verified plain cargo test invocation evidence/);
+  assert.match(text, /A Rust selection for your own test wrapper is available: 4 package\(s\), 22 test target\(s\) reached\./);
+  assert.match(text, /diffci plan --format rust-selection/);
+  // Without a hand-off the refusal stands alone.
+  assert.doesNotMatch(formatJobSummary(withResult({ proposedCommands: [], commandRefusalReason: "x" }), "raw"), /own test wrapper/);
+});

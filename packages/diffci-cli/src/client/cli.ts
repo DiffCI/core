@@ -1147,6 +1147,10 @@ function summarise(report: ObservationReport, executionFollows = false): string 
     );
     if (result.mode === "FULL") {
       lines.push("  planned reduction: 0% test files (full validation required); runtime savings unmeasured");
+    } else if (result.commandRefusalReason && result.rustHandoff) {
+      const { reachedPackages, reachedTargets } = result.rustHandoff;
+      lines.push(`  planned reduction: unavailable (no runnable selected command); runtime savings unmeasured`);
+      lines.push(`  Rust selection for your own test wrapper: ${reachedPackages} package(s), ${reachedTargets} test target(s) reached (diffci plan --format rust-selection)`);
     } else if (result.commandRefusalReason || result.proposedCommands.length === 0) {
       lines.push("  planned reduction: unavailable (no runnable selected command); runtime savings unmeasured");
     } else if (result.workspaceCommands) {

@@ -278,6 +278,10 @@ export interface ObservationResult {
   scopedTestFiles?: string[];
   /** Set when a selection was made but no runnable command could be built for it. */
   commandRefusalReason?: string;
+  /** A Rust selection exists for a repository that runs its tests through its own wrapper, so no command
+   * was built: counts only (`diffci plan --format rust-selection` has the packages and targets).
+   * `reached*` leave out crates added so shared dependencies build with the full run's features. */
+  rustHandoff?: { packages: number; reachedPackages: number; targets: number; reachedTargets: number };
   /** Selected paths no runner claimed. Non-empty means the command does not cover the selection. */
   unroutedTestPaths: string[];
   /**

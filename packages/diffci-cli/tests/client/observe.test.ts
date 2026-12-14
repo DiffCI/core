@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { analysisHeapLimitMb, isInsideRepository, observe, separateProjectReason } from "../../src/client/observe.js";
+import { analysisHeapLimitMb, isInsideRepository, observe, rustHandoffCounts, separateProjectReason } from "../../src/client/observe.js";
 import { validateObservationReport, worktreeChangeSuspected } from "../../src/client/report.js";
 import { formatJobSummary } from "../../src/client/job-summary.js";
 
@@ -245,6 +245,18 @@ describe("client-side observation", () => {
     assert.equal(isInsideRepository(repoPath, join(repoPath, "nested", "report.json")), true);
     assert.equal(isInsideRepository(repoPath, join(tmpdir(), "report.json")), false);
     assert.equal(isInsideRepository(repoPath, repoPath), false);
+  });
+});
+
+describe("rustHandoffCounts", () => {
+  const target = { package: "a", kind: "lib", name: "a", src: "a/src/lib.rs", nextestBinaryId: "a" };
+  it("counts the selection and what it reaches, without names", () => {
+    const selection = { packages: ["a", "b", "c"], targets: [target, target, target], reached: { packages: ["a"], targets: [target] } };
+    assert.deepEqual(rustHandoffCounts(selection), { rustHandoff: { packages: 3, reachedPackages: 1, targets: 3, reachedTargets: 1 } });
+  });
+  it("falls back to the whole selection for a Core without `reached`, and to nothing for anything else", () => {
+    assert.deepEqual(rustHandoffCounts({ packages: ["a"], targets: [target] }), { rustHandoff: { packages: 1, reachedPackages: 1, targets: 1, reachedTargets: 1 } });
+    for (const bad of [undefined, null, "x", {}, { packages: ["a"] }, { packages: "a", targets: [] }]) assert.deepEqual(rustHandoffCounts(bad), {}, JSON.stringify(bad));
   });
 });
 
