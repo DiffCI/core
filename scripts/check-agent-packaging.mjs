@@ -40,8 +40,9 @@ for (const [name, manifest] of Object.entries({ portable, claude, cursor, codex 
 }
 
 const agentMcp = readText("integrations/agent-plugin/mcp.json");
-const hiddenAgentMcp = readText("integrations/agent-plugin/.mcp.json");
-for (const [name, launcher] of Object.entries({ agentMcp, hiddenAgentMcp })) {
+const codexMcp = readText("integrations/agent-plugin/codex.mcp.json");
+const claudeLauncher = readText("integrations/agent-plugin/scripts/launch-diffci-mcp.cjs");
+for (const [name, launcher] of Object.entries({ agentMcp, codexMcp, claudeLauncher })) {
   assert(launcher.includes(`@diffci.com/diffci@${version}`), `${name} must pin the CLI package version.`);
 }
 
@@ -61,6 +62,10 @@ assert(stepPlanExample.includes(`DIFFCI_CLI_VERSION: "${version}"`), "step-plan 
 assert([...stepPlanExample.matchAll(/DIFFCI_CLI_VERSION: "([^"]+)"/g)].every((match) => match[1] === version), "step-plan example: every job (plan and report) must pin the CLI package version.");
 assert(gitlabComponent.includes("--no-send"), "GitLab component must not send reports while Cloud is GitHub-only.");
 assert(readText("integrations/gitlab/README.md").includes(`observe@${version}`), "GitLab component README must show the CLI package version.");
+
+const claudeMcp = readJson("integrations/agent-plugin/.mcp.json");
+assert(JSON.stringify(claudeMcp.mcpServers?.diffci) === JSON.stringify({ command: "node", args: ["${CLAUDE_PLUGIN_ROOT}/scripts/launch-diffci-mcp.cjs"] }), "Claude Code's .mcp.json must run the packaged launcher file.");
+assert(codex.mcpServers === "./codex.mcp.json", "Codex plugin manifest must use codex.mcp.json.");
 
 const codexMarketplace = readJson(".agents/plugins/marketplace.json");
 const codexCatalogEntry = codexMarketplace.plugins?.find((entry) => entry.name === "diffci");
@@ -110,6 +115,7 @@ for (const relativePath of [
   "docs/agent-installation.md",
   "integrations/muse-plugin/.muse-plugin/plugin.json",
   "integrations/muse-plugin/scripts/launch-diffci-mcp.cjs",
+  "integrations/agent-plugin/scripts/launch-diffci-mcp.cjs",
   "integrations/muse-plugin/skills/diffci-verify/SKILL.md",
 ]) {
   assert(existsSync(resolve(root, relativePath)), `Missing cross-agent distribution file: ${relativePath}`);

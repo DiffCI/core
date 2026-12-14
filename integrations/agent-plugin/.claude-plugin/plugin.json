@@ -9,8 +9,12 @@
     "url": "https://diffci.com/"
   },
   "homepage": "https://diffci.com/",
+  "icon": "./assets/icon.png",
   "repository": "https://github.com/DiffCI/core",
   "license": "MIT",
+  "network": {
+    "hosts": ["registry.npmjs.org", "app.diffci.com"]
+  },
   "keywords": [
     "ci",
     "test-selection",

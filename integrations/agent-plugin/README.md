@@ -6,9 +6,39 @@ a local stdio MCP server, so the agent can inspect the checkout selected by the
 client and run conservative affected-test or full-fallback verification.
 
 The package intentionally contains only public plugin metadata, skills, and a
-pinned launcher. The CLI itself is installed from npm at the exact version in
-`mcp.json`. The launcher handles the Windows `npx.cmd` shim as well as POSIX
-shells, so it can be started directly by native MCP hosts.
+pinned launcher. The CLI itself is installed from npm at one exact version.
+Claude Code starts [`scripts/launch-diffci-mcp.cjs`](scripts/launch-diffci-mcp.cjs)
+(configured in `.mcp.json`), which runs npm's `npx` script with the same Node,
+without a shell. Codex (`codex.mcp.json`) and Cursor (`mcp.json`) start an
+equivalent inline launcher that handles the Windows `npx.cmd` shim.
+
+## What this plugin runs and sends
+
+- **Runs:** the published `@diffci.com/diffci` CLI from npm, at the exact
+  version pinned in the launcher, as a local MCP server. When the agent asks,
+  the server reads the checkout it is pointed at, chooses the affected tests,
+  and runs the repository's own test and check commands on your machine. It
+  writes receipts and an outcome log under the repository's `.git/diffci/`.
+- **Stays on your machine:** source code, file paths, commit SHAs, branch
+  names, test names, test output and reports. The one exception is opt-in:
+  if you set a DiffCI Cloud ingest token (`DIFFCI_API_URL` and `DIFFCI_TOKEN`),
+  `observe` and `verify --submit` upload their reports there. The plugin sets
+  neither.
+- **Sends: usage counts, on by default.** One small HTTPS request to
+  `https://app.diffci.com/v1/usage-events` after each run and when the MCP
+  server starts. It carries the command and outcome, CLI version, surface
+  (`local-mcp`), whether it ran in CI, a random installation ID, the
+  repository's host/owner/name (from the `origin` remote, credentials
+  removed), test-file counts, and the agent client's name. No user names,
+  email addresses or machine details. A failed request never changes a result.
+- **Turning it off:** `diffci telemetry --mode count-only` drops the repository
+  name and installation ID; `DO_NOT_TRACK=1` (or `DIFFCI_NO_SEND=1`) in the
+  environment stops counting entirely. The full field list is in
+  [usage counting](../../docs/telemetry.md); see also
+  [data handling](https://diffci.com/data-handling).
+- **Changes nothing on its own:** the plugin installs no hooks and edits no
+  files. `diffci init` (below) writes files only when you or the agent run it,
+  and lists them for review.
 
 ## Usage
 
@@ -74,8 +104,8 @@ Cursor uses the repository-root `.cursor-plugin/marketplace.json` for public
 Marketplace review. Before that listing is approved, add the local server in
 [`mcp.json`](mcp.json) to the repository you want to verify.
 
-Grok Build can reuse the Claude Code marketplace and supports this same local
-MCP launcher. Meta Muse Code uses the separate native
+Grok Build can reuse the Claude Code marketplace; if its MCP server does not
+start there, use the local server in [`mcp.json`](mcp.json) instead. Meta Muse Code uses the separate native
 [`integrations/muse-plugin`](../muse-plugin) package so its local MCP server
 can be reviewed and enabled. See the [cross-agent installation guide](../../docs/agent-installation.md)
 for Grok, Muse, Cursor, and generic MCP-host setup. The hosted endpoint at

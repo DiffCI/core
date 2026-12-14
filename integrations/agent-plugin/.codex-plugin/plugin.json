@@ -18,7 +18,7 @@
     "github-actions"
   ],
   "skills": "./skills/",
-  "mcpServers": "./.mcp.json",
+  "mcpServers": "./codex.mcp.json",
   "interface": {
     "displayName": "DiffCI",
     "shortDescription": "Verify an agent's change before push",
