@@ -108,7 +108,7 @@ describe("agent-facing CLI commands", () => {
       assert.deepEqual(claudeConfig.mcpServers.other, { command: "other-server" });
       assert.equal(claudeConfig.mcpServers.diffci?.command, "node");
       assert.match(claudeConfig.mcpServers.diffci?.args?.[1] ?? "", new RegExp(`'@diffci\\.com/diffci@${PACKAGE_VERSION.replaceAll(".", "\\.")}', 'diffci-mcp'`));
-      const pluginConfig = JSON.parse(readFileSync(join(ROOT, "..", "..", "integrations", "agent-plugin", ".mcp.json"), "utf8")) as { mcpServers: Record<string, unknown> };
+      const pluginConfig = JSON.parse(readFileSync(join(ROOT, "..", "..", "integrations", "agent-plugin", "codex.mcp.json"), "utf8")) as { mcpServers: Record<string, unknown> };
       assert.deepEqual(JSON.parse(readFileSync(join(dir, ".cursor", "mcp.json"), "utf8")), pluginConfig, "init must launch MCP exactly like the portable plugin");
       const pluginSkill = readFileSync(join(ROOT, "..", "..", "integrations", "agent-plugin", "skills", "diffci-verify", "SKILL.md"), "utf8").replace(/\r\n/g, "\n");
       for (const skillDir of [".claude", ".agents", ".kiro"]) assert.equal(readFileSync(join(dir, skillDir, "skills", "diffci-verify", "SKILL.md"), "utf8"), pluginSkill);
