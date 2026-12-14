@@ -199,12 +199,28 @@ export function planRustTestCommands(profile: RepositoryProfile, selectedPaths: 
   }
   const rustSelection = rustSelectionOf(groups, reachedGroups, targets, packages);
   // The commands themselves stand in for the repository's own invocation, so they need its evidence.
-  if (profile.rustTestInvocation !== "cargo test") return refuse("Rust tests require verified plain cargo test invocation evidence", rustSelection);
+  const invocation = profile.rustTestInvocation;
+  if (invocation === undefined) return refuse("Rust tests require verified plain cargo test invocation evidence", rustSelection);
   // A wrapper or lifecycle phase cannot be replaced by Cargo just because Cargo also appears in CI.
   const scripts = Object.entries(profile.packageJson.scripts).filter(([name, command]) =>
     /^(?:pretest|posttest|test)(?::|$)/.test(name) || /\b(?:cargo|nextest|just)\b/.test(command));
-  if (scripts.some(([, command]) => command.trim() !== "cargo test")) {
+  // Each script must be one of the commands the evidence was built from, nothing else.
+  const own = invocation === "cargo test" ? ["cargo test"] : invocation === "cargo nextest" ? ["cargo nextest run"] : ["cargo nextest run", "cargo test --doc"];
+  if (scripts.some(([, command]) => !own.includes(command.trim()))) {
     return refuse("Rust test wrappers, scripts and Cargo options require full validation", rustSelection);
   }
-  return { commands: groups.map(group => group.commandSpec), groups, unroutedPaths: [], rustSelection };
+  if (invocation === "cargo test") return { commands: groups.map(group => group.commandSpec), groups, unroutedPaths: [], rustSelection };
+  // The repository runs `cargo nextest run`: the same package and target selection, run by nextest. It
+  // runs no doctests, so they come back only when the repository runs them (`cargo test --doc`), for the
+  // libraries the selection tests whole.
+  const nextestGroups = groups.map(group => ({ ...group, commandSpec: { executable: "cargo", args: ["nextest", "run", ...group.commandSpec.args.slice(1)] } }));
+  if (invocation === "cargo nextest and doctests" && rustSelection.doctestPackages.length) {
+    const libraries = new Set(rustSelection.doctestPackages);
+    nextestGroups.push({
+      runnerId: "cargo:doctest", label: "Cargo doctests",
+      paths: paths.filter(path => targets[path]?.kind === "lib" && libraries.has(packages[path]!)),
+      commandSpec: { executable: "cargo", args: ["test", "--doc", ...rustSelection.doctestPackages.flatMap(pkg => ["-p", pkg])] },
+    });
+  }
+  return { commands: nextestGroups.map(group => group.commandSpec), groups: nextestGroups, unroutedPaths: [], rustSelection };
 }

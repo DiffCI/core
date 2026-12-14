@@ -1,7 +1,7 @@
 # Rust selection for your own test wrapper
 
-DiffCI emits a runnable Rust command only when your CI runs plain `cargo test`: that is the one invocation
-whose flags, features and environment it can reproduce. Many Rust repositories test through their own
+DiffCI emits a runnable Rust command only when your CI runs plain `cargo test` or plain `cargo nextest run`: those are the
+invocations whose flags, features and environment it can reproduce. Many Rust repositories test through their own
 wrapper instead: a `cargo xtask ci` step, cargo-make, nextest archives split into shards. DiffCI does not
 guess a command for those. It hands your wrapper the selection, and your wrapper runs it its own way.
 

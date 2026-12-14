@@ -38,6 +38,10 @@ export interface EntryPoint {
     | "unknown";
 }
 
+/** The one invocation whose flags and context DiffCI can reproduce: plain `cargo test`, plain `cargo nextest run`,
+ * or `cargo nextest run` with `cargo test --doc` for the doctests nextest does not run (DiffCI/core#436). */
+export type RustTestInvocation = "cargo test" | "cargo nextest" | "cargo nextest and doctests";
+
 export interface RepositoryProfile {
   /** Declared package ownership; child profiles retain package-local runner configuration. */
   workspaceTestPackages?: { packageRoot: string; profile: RepositoryProfile }[];
@@ -72,7 +76,7 @@ export interface RepositoryProfile {
   /** Rust sources that may read the root Cargo.lock or Cargo.toml as data, keyed by that file (#445). */
   rustRootFileReaders?: Record<string, string[]>;
   /** Set only when the repository's test invocation is supported and reproducible. */
-  rustTestInvocation?: "cargo test";
+  rustTestInvocation?: RustTestInvocation;
   /** Python files and pytest test files the Python adapter modelled (adapters/python.ts), and the
    * interpreter it found. Only these `.py` files are code; other `.py` files stay unknown files. */
   pythonSources?: string[];

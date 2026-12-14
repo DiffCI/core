@@ -226,6 +226,45 @@ describe("Rust selective command synthesis", () => {
   });
 });
 
+describe("Rust commands for a repository that runs cargo nextest run (DiffCI/core#436)", () => {
+  const nextest = (invocation: "cargo nextest" | "cargo nextest and doctests") => { const p = profile(); p.rustTestInvocation = invocation; return p; };
+  it("runs the same package and target selection through nextest", () => {
+    const plan = planSelectiveTestCommands(nextest("cargo nextest"), ["cli/src/main.rs", "crates/core/src/lib.rs", "crates/core/tests/one.rs"]);
+    assert.equal(plan.refusalReason, undefined);
+    assert.deepEqual(plan.commands, [{ executable: "cargo", args: ["nextest", "run", "-p", "actual-core", "-p", "cli"] }]);
+    // The hand-off still speaks cargo test, as documented, and nextest runs no doctests here.
+    assert.deepEqual(plan.rustSelection?.groups[0]?.cargoTestArgs, ["test", "-p", "actual-core", "-p", "cli"]);
+    const named = planSelectiveTestCommands(nextest("cargo nextest"), ["crates/core/tests/one.rs", "crates/core/tests/two.rs"]);
+    assert.deepEqual(named.commands, [{ executable: "cargo", args: ["nextest", "run", "-p", "actual-core", "--test", "custom-integration", "--test", "second"] }]);
+  });
+  it("adds the doctests only when the repository runs them, for the libraries tested whole", () => {
+    const plan = planSelectiveTestCommands(nextest("cargo nextest and doctests"), ["cli/src/main.rs", "crates/core/src/lib.rs"]);
+    assert.deepEqual(plan.commands, [
+      { executable: "cargo", args: ["nextest", "run", "-p", "actual-core", "-p", "cli"] },
+      { executable: "cargo", args: ["test", "--doc", "-p", "actual-core"] },
+    ]);
+    assert.deepEqual(plan.groups[1]?.paths, ["crates/core/src/lib.rs"]);
+    // No library tested whole, no doctest command.
+    assert.deepEqual(planSelectiveTestCommands(nextest("cargo nextest and doctests"), ["crates/core/tests/one.rs"]).commands,
+      [{ executable: "cargo", args: ["nextest", "run", "-p", "actual-core", "--test", "custom-integration"] }]);
+  });
+  it("widens for the full run's features like cargo test does", () => {
+    const p = nextest("cargo nextest");
+    p.rustFeatureCoverage = { deficits: { "actual-core": ["shared v1.0.0"] }, units: [{ crates: ["actual-core", "cli"], covers: ["shared v1.0.0"] }] };
+    assert.deepEqual(planSelectiveTestCommands(p, ["crates/core/src/lib.rs"]).commands, [{ executable: "cargo", args: ["nextest", "run", "-p", "actual-core", "-p", "cli"] }]);
+  });
+  it("accepts only the scripts the evidence was built from", () => {
+    const p = nextest("cargo nextest"); p.packageJson.scripts.test = "cargo nextest run";
+    assert.equal(planSelectiveTestCommands(p, ["crates/core/src/lib.rs"]).refusalReason, undefined);
+    p.packageJson.scripts.test = "cargo test";
+    assert.match(planSelectiveTestCommands(p, ["crates/core/src/lib.rs"]).refusalReason ?? "", /wrappers, scripts and Cargo options/);
+    const doc = nextest("cargo nextest and doctests"); doc.packageJson.scripts.test = "cargo nextest run"; doc.packageJson.scripts.doc = "cargo test --doc";
+    assert.equal(planSelectiveTestCommands(doc, ["crates/core/src/lib.rs"]).refusalReason, undefined);
+    const plain = profile(); plain.packageJson.scripts.test = "cargo nextest run";
+    assert.match(planSelectiveTestCommands(plain, ["crates/core/src/lib.rs"]).refusalReason ?? "", /wrappers, scripts and Cargo options/);
+  });
+});
+
 describe("Rust selection for a repository's own test wrapper", () => {
   it("hands the selection to a wrapper DiffCI cannot reproduce, beside the refusal", () => {
     // DiffCI/core#412: Storytold runs its tests through `cargo xtask ci` and nextest archives.

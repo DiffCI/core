@@ -696,3 +696,43 @@ test("a repository testing through its own wrapper gets the Rust selection in th
     assert.equal(workspace.rustSelection, undefined);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("Rust CI evidence accepts a plain `cargo nextest run`, with `cargo test --doc` beside it (DiffCI/core#436)", () => {
+  const steps = (...lines: string[]) => `name: test\non: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n${lines.map(line => `      ${line}\n`).join("")}`;
+  const install = "- uses: taiki-e/install-action@v2\n        with:\n          tool: nextest";
+  const cases: Array<[string, string | undefined]> = [
+    [steps(install, "- run: cargo nextest run"), "cargo nextest"],
+    [steps("- uses: taiki-e/install-action@v2\n        with:\n          tool: cargo-nextest@0.9.150", "- run: cargo nextest run"), "cargo nextest"],
+    [steps("- run: cargo install --locked cargo-nextest", "- run: cargo nextest run"), "cargo nextest"],
+    [steps(install, "- run: cargo nextest run", "- run: cargo test --doc"), "cargo nextest and doctests"],
+    // Not one invocation: both harnesses, doctests alone, or doctests twice.
+    [steps(install, "- run: cargo nextest run", "- run: cargo test"), undefined],
+    [steps("- run: cargo test --doc"), undefined],
+    [steps(install, "- run: cargo test", "- run: cargo test --doc"), undefined],
+    // Anything that changes which tests run, or what the install step does, stays advisory.
+    ...["cargo nextest run --profile ci", "cargo nextest run -E 'package(a)'", "cargo nextest run --partition count:1/2", "cargo nextest run --archive-file x.tar.zst",
+      "cargo nextest run --workspace", "cargo nextest run --no-fail-fast", "cargo nextest archive", "cargo nextest run && echo done"].map(run => [steps(install, `- run: ${run}`), undefined] as [string, undefined]),
+    [steps("- uses: taiki-e/install-action@v2\n        with:\n          tool: nextest\n          fallback: none", "- run: cargo nextest run"), undefined],
+    [steps("- uses: taiki-e/install-action@v2\n        with:\n          tool: just", "- run: cargo nextest run"), undefined],
+    [steps("- uses: taiki-e/install-action@v2", "- run: cargo nextest run"), undefined],
+    [steps("- run: cargo install cargo-nextest --features extra", "- run: cargo nextest run"), undefined],
+  ];
+  for (const [contents, expected] of cases) {
+    const root = fixture({ ".github/workflows/ci.yml": contents });
+    try { assert.equal(rustTestInvocation(root, [".github/workflows/ci.yml"]), expected, contents); }
+    finally { rmSync(root, { recursive: true, force: true }); }
+  }
+  // `--workspace` is plain exactly when plain already covers every member, as for `cargo test`.
+  const workspace = fixture({ ".github/workflows/ci.yml": steps(install, "- run: cargo nextest run --workspace") });
+  try {
+    assert.equal(rustTestInvocation(workspace, [".github/workflows/ci.yml"]), undefined);
+    assert.equal(rustTestInvocation(workspace, [".github/workflows/ci.yml"], { allMembersTested: true }), "cargo nextest");
+  } finally { rmSync(workspace, { recursive: true, force: true }); }
+  // A package.json script counts too, and a script of another kind next to it does not.
+  for (const [scripts, expected] of [[{ test: "cargo nextest run" }, "cargo nextest"], [{ test: "cargo nextest run", doc: "cargo test --doc" }, "cargo nextest and doctests"],
+    [{ test: "cargo nextest run", other: "cargo test" }, undefined], [{ test: "cargo test --doc" }, undefined]] as const) {
+    const root = fixture({ "package.json": JSON.stringify({ scripts }) });
+    try { assert.equal(rustTestInvocation(root, ["package.json"]), expected, JSON.stringify(scripts)); }
+    finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});
