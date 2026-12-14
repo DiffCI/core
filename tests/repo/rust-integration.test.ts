@@ -407,6 +407,102 @@ test("helper scripts and native sources in a Cargo-only workspace are confined t
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a file outside every Cargo package selects the sources naming it, and none when nothing names it (#463)", async t => {
+  // PhotoCraft: a change to packaging/nightly-archive-tests.py and packaging/web/package.sh ran the full suite.
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["core", "app", "solo"]\nexclude=["fixtures/crate"]\n', ".github/workflows/test.yml": workflow(),
+    "packaging/web/package.sh": "trunk build\n", "packaging/nightly-archive-tests.py": "print('ok')\n", "packaging/linux/flatpak/app.yml": "id: app\n",
+    "packaging/notes.txt": "", "packaging/web/README.md": "# Web", ".github/scripts/ci.py": "", "fixtures/crate/Cargo.toml": '[package]\nname="fixture"\nversion="0.1.0"\n', "fixtures/crate/data.txt": "" };
+  for (const name of ["core", "app", "solo"]) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+  }
+  // Prose and comments name nothing; a literal directory or a joined file name does.
+  files["core/src/lib.rs"] = '// packaging/web/package.sh builds the web app\npub fn hint() { eprintln!("run packaging/web/package.sh first"); }\n#[test] fn script() { let _ = std::path::Path::new("packaging/web").join("package.sh"); }';
+  files["solo/src/lib.rs"] = '#[test] fn flatpak() { let _ = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packaging/linux/flatpak").join("app.yml")); }';
+  const root = fixture(files);
+  const repositoryFiles = new Set(Object.keys(files));
+  const packages = ["core", "app", "solo"].map(name => ({ id: name, name, version: "0.1.0", manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root, resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: p.id === "app" ? ["core"] : [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    let graph = await buildDependencyGraph({ repoPath: root });
+    const analyze = (change: GitDelta) => new ImpactAnalyzer().analyze(change, graph, graph.profile, { repositoryFiles });
+    const selects = (path: string) => {
+      const impact = analyze(delta(path));
+      assert.equal(impact.fallbackRequired, false, `${path}: ${impact.fallbackReasons}`);
+      return impact.affectedTests.map(test => test.path).sort();
+    };
+    assert.deepEqual(graph.profile.rustManifestDirectories, ["app", "core", "fixtures/crate", "solo"]);
+    // No source names it: Cargo never builds or runs it, so no Rust test and no full suite.
+    assert.deepEqual(selects("packaging/nightly-archive-tests.py"), []);
+    assert.deepEqual(selects("packaging/notes.txt"), []);
+    // A joined file name selects the crate naming it and its dependents; a named directory, what lies below it.
+    assert.deepEqual(selects("packaging/web/package.sh"), ["app/src/lib.rs", "core/src/lib.rs"]);
+    assert.deepEqual(selects("packaging/linux/flatpak/app.yml"), ["solo/src/lib.rs"]);
+    // A bare top-level folder name (`root.join("packaging").join(name)`) may reach any file below it.
+    writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn any() { let _ = std::path::Path::new("packaging"); }');
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(selects("packaging/notes.txt"), ["app/src/lib.rs"]);
+    writeFileSync(join(root, "app/src/lib.rs"), "pub fn value() {}");
+    graph = await buildDependencyGraph({ repoPath: root });
+    // Row 02's shape: both scripts and a README beside one in one change.
+    const both = analyze({ ...delta("packaging/nightly-archive-tests.py"), files: ["packaging/nightly-archive-tests.py", "packaging/web/package.sh", "packaging/web/README.md"].map(path => ({ path, changeType: "modified" as const })) });
+    assert.equal(both.fallbackRequired, false, String(both.fallbackReasons));
+    // Deleted files (their readers are gone at HEAD), hidden directories (CI and Cargo configuration),
+    // files inside any Cargo package (a non-member fixture crate too) and an analysis without the HEAD
+    // inventory keep the full suite.
+    assert.ok(analyze(delta("packaging/nightly-archive-tests.py", { changeType: "deleted" })).fallbackRequired);
+    assert.ok(analyze(delta(".github/scripts/ci.py")).fallbackRequired);
+    assert.ok(analyze(delta("fixtures/crate/data.txt")).fallbackRequired);
+    assert.ok(new ImpactAnalyzer().analyze(delta("packaging/nightly-archive-tests.py"), graph, graph.profile).fallbackRequired);
+    // A build script that declares no inputs may read any file: every such change keeps the full suite.
+    writeFileSync(join(root, "solo/build.rs"), "fn main() {}");
+    packages[2]!.targets.push({ name: "build-script-build", kind: ["custom-build"], src_path: join(root, "solo/build.rs"), test: false, doctest: false });
+    const withBuild = JSON.stringify({ ...JSON.parse(metadata), packages });
+    t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, withBuild));
+    graph = await buildDependencyGraph({ repoPath: root });
+    assert.ok(graph.profile.rustDocumentationReaders?.length);
+    assert.ok(new ImpactAnalyzer().analyze(delta("packaging/nightly-archive-tests.py"), graph, graph.profile, { repositoryFiles: new Set([...repositoryFiles, "solo/build.rs"]) }).fallbackRequired);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("a modelled Cargo.lock or pin-only Cargo.toml change selects the crates whose dependencies moved (#445)", async t => {
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["core", "app", "other", "xtask"]\n', "Cargo.lock": "", ".github/workflows/test.yml": workflow() };
+  for (const name of ["core", "app", "other", "xtask"]) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+  }
+  // A pin check reading the lockfile as data.
+  files["xtask/src/lib.rs"] = '#[test] fn pins() { let _ = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("Cargo.lock")); }';
+  const root = fixture(files);
+  const packages = ["core", "app", "other", "xtask"].map(name => ({ id: name, name, version: "0.1.0", manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root, resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: p.id === "app" ? ["core"] : [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.profile.rustLockPackages, { "app 0.1.0": "app/Cargo.toml", "core 0.1.0": "core/Cargo.toml", "other 0.1.0": "other/Cargo.toml", "xtask 0.1.0": "xtask/Cargo.toml" });
+    assert.deepEqual(graph.profile.rustRootFileReaders?.["Cargo.lock"], ["xtask/src/lib.rs"]);
+    const change = (paths: string[], analysis: Partial<GitDelta["analysis"]>) => {
+      const base = delta(paths[0]!);
+      return new ImpactAnalyzer().analyze({ ...base, files: paths.map(path => ({ path, changeType: "modified" as const })), analysis: { ...base.analysis, ...analysis } }, graph, graph.profile);
+    };
+    const tests = (impact: ReturnType<typeof change>) => { assert.equal(impact.fallbackRequired, false, String(impact.fallbackReasons)); return impact.affectedTests.map(test => test.path).sort(); };
+    // core's dependencies moved: core, its dependent app, and the lockfile reader.
+    assert.deepEqual(tests(change(["Cargo.lock"], { cargoLockChangedPackages: ["core 0.1.0"] })), ["app/src/lib.rs", "core/src/lib.rs", "xtask/src/lib.rs"]);
+    assert.deepEqual(tests(change(["Cargo.lock"], { cargoLockChangedPackages: [] })), ["xtask/src/lib.rs"]);
+    assert.deepEqual(tests(change(["Cargo.toml", "Cargo.lock"], { cargoLockChangedPackages: ["other 0.1.0"], cargoManifestPinsOnly: true })), ["other/src/lib.rs", "xtask/src/lib.rs"]);
+    // Not modelled (no analysis, an unknown package, a root Cargo.toml beyond pins): the full suite.
+    assert.ok(change(["Cargo.lock"], {}).fallbackRequired);
+    assert.ok(change(["Cargo.lock"], { cargoLockChangedPackages: ["fixture 0.1.0"] }).fallbackRequired);
+    assert.ok(change(["Cargo.toml", "Cargo.lock"], { cargoLockChangedPackages: ["other 0.1.0"] }).fallbackRequired);
+    assert.ok(change(["app/Cargo.lock"], { cargoLockChangedPackages: [] }).fallbackRequired);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("documentation Rust code may read selects only the crates that read it, and excluded fixture crates are confined", async t => {
   const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["core", "app"]\nexclude=["tests/fixtures"]\n', ".github/workflows/test.yml": workflow(),
     "tests/fixtures/sample/Cargo.toml": '[package]\nname="sample"\nversion="0.1.0"\n', "tests/fixtures/sample/src/lib.rs": "pub fn sample() {}", "README.md": "# Readme", "docs/guide.md": "# Guide" };

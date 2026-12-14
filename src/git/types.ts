@@ -102,6 +102,13 @@ export interface GitDeltaAnalysis {
   /** A modeled lockfile whose raw readers must still be resolved, including for semantic no-ops.
    * Its dependency effects are covered by changedDependencies. */
   dependencyLockfile?: "yarn.lock" | "pnpm-lock.yaml";
+  /** #445: a root Cargo.lock change was modelled. The local packages (`name version`) whose resolved
+   * closure changed; ImpactAnalyzer routes each to its manifest, or keeps the full suite when one is not
+   * a workspace member it knows. Absent when the change was not modelled. */
+  cargoLockChangedPackages?: string[];
+  /** With cargoLockChangedPackages: the root Cargo.toml changed only dependency pins, which the
+   * lockfile diff covers (cargoManifestPinsOnly). */
+  cargoManifestPinsOnly?: boolean;
   /** pnpm workspaces only (2026-11-27): each lockfile importer directory ("." for the root) and every
    * name its package.json declares, workspace links included. ImpactAnalyzer accepts an import of a
    * package only when the importing file's own workspace package or an enclosing one declares it. */

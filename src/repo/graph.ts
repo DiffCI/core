@@ -884,6 +884,9 @@ export async function buildDependencyGraph(
     profile.rustTestTargets = { ...rustContribution.rustTestTargets };
     profile.rustSources = [...new Set(rustContribution.sourcePaths)].sort();
     profile.rustAssets = [...new Set(rustContribution.assetPaths)].sort();
+    if (rustContribution.rustManifestDirectories) profile.rustManifestDirectories = rustContribution.rustManifestDirectories;
+    if (rustContribution.rustLockPackages) profile.rustLockPackages = rustContribution.rustLockPackages;
+    if (rustContribution.rustRootFileReaders) profile.rustRootFileReaders = rustContribution.rustRootFileReaders;
     profile.rustTestInvocation = rustTestInvocation(repoPath, files, { allMembersTested: rustContribution.rustAllMembersTested });
     if (rustContribution.rustFeatureCoverage) profile.rustFeatureCoverage = rustContribution.rustFeatureCoverage;
     profile.rustDocumentationReaders = [...new Set(rustContribution.rustDocumentationReaders ?? [])].sort();

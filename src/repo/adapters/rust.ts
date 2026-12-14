@@ -167,6 +167,16 @@ function repositoryPath(root: string, path: string, known: ReadonlySet<string>):
   return rel && known.has(rel) ? rel : undefined;
 }
 
+/** A tracked file outside every Cargo package of a virtual workspace (#463): below a top-level
+ * directory that is not hidden (`.github`, `.cargo`, `.config` configure CI and builds), not Rust or a
+ * Cargo file, and not documentation (routed by its own rules) unless `documentation` is set.
+ * `manifestDirectories` are the directories of every tracked Cargo.toml but the root one. */
+export function outsideRustPackages(path: string, manifestDirectories: readonly string[], options: { documentation?: boolean } = {}): boolean {
+  if (!path.includes("/") || path.startsWith(".") || /\.rs$/i.test(path) || /(?:^|\/)Cargo\.(?:toml|lock)$/.test(path)) return false;
+  if (!options.documentation && (/\.mdx?$/i.test(path) || /^(?:docs|documentation)\//i.test(path))) return false;
+  return !manifestDirectories.some(directory => path.startsWith(`${directory}/`));
+}
+
 function under(path: string, directory: string): boolean {
   return directory === "" || path.startsWith(`${directory}/`);
 }
@@ -306,7 +316,7 @@ function rustMacroRules(tokens: readonly RustToken[]): Array<{ name: string; exp
  * `macroCalls` is false for a macro name some call passes anything but plain OUT_DIR-safe string
  * literals; `uses` holds every name a `use` mentions (a macro re-exported under another name). */
 function rustInputs(source: string, options: { library?: boolean } = {}): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; docNames: string[]; docWalk: boolean; macroCalls: Record<string, boolean>; uses: string[];
-  climbCalls: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; declaresInputs: boolean } | undefined {
+  climbCalls: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; declaresInputs: boolean; words: string[] } | undefined {
   const lexed = rustTokens(source);
   const tokens = lexed && options.library ? withoutTestItems(lexed) : lexed;
   if (!tokens) return undefined;
@@ -430,8 +440,12 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
   }
   const docNames: string[] = [];
   let docWalk = false;
+  // Every string literal without whitespace: a file or directory name a path may be joined from
+  // (`root.join("packaging").join("package.sh")`). Prose (any literal with a space) names nothing (#463).
+  const words = new Set<string>();
   tokens.forEach((token, index) => {
     if (token.literal === undefined || includeArguments.has(index)) return;
+    if (token.literal && token.literal.length <= 512 && !/\s/.test(token.literal)) words.add(token.literal);
     // `.`/`..`-only strings are climbs, judged by rustNavigation; any other path literal names its target.
     // A formatted path whose fixed start is only `..` segments (`"/../{}"`, `"{}/../{name}"`) is a climb
     // too: cut at the placeholder it would name the whole parent directory (every crate under `crates/`).
@@ -465,7 +479,7 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
   const declaresInputs = tokens.some(token => /^cargo::?rerun-if-changed=/.test(token.literal ?? ""));
   // Code that climbs out of its crate can walk to README or docs without naming them.
   return { inputs, paths, compiles, navigates, documentation: docNames.length > 0 || docWalk || navigates, docNames, docWalk, macroCalls, uses: [...uses],
-    climbCalls: navigation.calls, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs };
+    climbCalls: navigation.calls, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs, words: [...words] };
 }
 
 /** The tokens a build without `--test` compiles: items marked exactly `#[test]` or `#[cfg(test)]`
@@ -948,6 +962,7 @@ function rustSourceInputs(source: string, options: { library?: boolean } = {}): 
   // rustInputs gains later (such as one #250 adds), instead of silently dropping the doctests' value.
   for (const [key, value] of Object.entries(docs)) if (typeof value === "boolean") merged[key] = merged[key] === true || value;
   merged.climbCalls = [...new Set([...code.climbCalls, ...docs.climbCalls])];
+  merged.words = [...new Set([...code.words, ...docs.words])];
   merged.anchorFunctions = [...new Set([...code.anchorFunctions, ...docs.anchorFunctions])];
   merged.functionCalls = Object.assign(Object.create(null) as Record<string, string[]>, docs.functionCalls, code.functionCalls);
   return merged as NonNullable<ReturnType<typeof rustInputs>>;
@@ -1200,7 +1215,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
       }
     }
     // Registry and Git dependencies are locked and immutable unless Cargo.lock changes, and a
-    // Cargo.lock change keeps the full suite. Their build scripts and procedural macros run the same
+    // Cargo.lock change selects the crates whose resolved closure it changed (cargo-lockfile.ts, #445). Their build scripts and procedural macros run the same
     // code for the selected and the full invocation; anything they read from this repository outside
     // modelled Rust sources is a changed path that keeps the full suite. A local path dependency that
     // is not a workspace member and lives outside the repository can change without the diff showing it,
@@ -1365,6 +1380,21 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     if (pathModuleTrees.length && !completeRustInventory(root, known, pathModuleTrees)) result.blockers.push("Incomplete Rust source inventory or symlinked inputs require full validation");
     result.assetPaths = [...new Set(result.assetPaths)].sort();
     result.rustCrateDirectories = [...new Set(packages.map(({ directory }) => directory))].sort();
+    // Cargo.lock names a local package `name version`; two members alike leave the key out, so a change
+    // to either keeps the full suite (#445).
+    const lockKeys = new Map<string, string[]>();
+    for (const { pkg, manifest } of packages) if (pkg.version) (lockKeys.get(`${pkg.name} ${pkg.version}`) ?? lockKeys.set(`${pkg.name} ${pkg.version}`, []).get(`${pkg.name} ${pkg.version}`)!).push(manifest);
+    // Sources that may read the root Cargo.lock or Cargo.toml as data (a pin check in xtask): a modelled
+    // change to either selects them as well as the crates whose dependencies moved.
+    const rootReaders: Record<string, string[]> = { "Cargo.lock": [], "Cargo.toml": [] };
+    for (const [source, scanned] of scans) {
+      if (!scanned) { rootReaders["Cargo.lock"]!.push(source); rootReaders["Cargo.toml"]!.push(source); continue; }
+      const names = scanned.words.map(word => word.replace(/\\/g, "/"));
+      if (names.some(name => /(?:^|\/)Cargo\.lock$/.test(name))) rootReaders["Cargo.lock"]!.push(source);
+      if (names.some(name => name === "Cargo.toml" || /^(?:\.{1,2}\/)*\.\.\/Cargo\.toml$|^\/Cargo\.toml$/.test(name))) rootReaders["Cargo.toml"]!.push(source);
+    }
+    result.rustRootFileReaders = rootReaders;
+    result.rustLockPackages = Object.fromEntries([...lockKeys].filter(([, manifests]) => manifests.length === 1).map(([key, [manifest]]) => [key, manifest!]));
     const { testOnly, testCompilers } = rustTestOnlyFiles(root, known, packages, result.rustTestTargets, result.edges, new Set(result.assetPaths), pathModuleEdges);
     // What a source compiled only into test targets reads can change only those tests: no other code
     // builds it (Storytold: ui-egui's i18n unit test walks the repository, and neither ui-egui's
@@ -1445,6 +1475,46 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         }
       }
       result.assetPaths = [...new Set([...result.assetPaths, ...docAssets])].sort();
+    }
+    // #463 (Storytold, PhotoCraft packaging scripts): a file outside every Cargo package (any tracked
+    // Cargo.toml, member or not) is never compiled, and Cargo never runs it. Rust sees it only by
+    // reading it, so it changes what the sources that name it test: by its path or a path suffix, a
+    // directory above it, its file name, or its top-level directory (paths joined from parts). Those
+    // become asset edges like the docs reads above. One no source names selects no Rust tests
+    // (impact.ts); `rustManifestDirectories` tells impact.ts which files this covers. Accepted risk,
+    // as for docs: code that climbs or walks to a file without naming any part of its path.
+    const manifestDirectories = [...new Set([...known].filter(path => /(?:^|\/)Cargo\.toml$/.test(path) && path !== "Cargo.toml").map(path => dirname(path)))];
+    if (!packages.some(({ directory }) => directory === "")) {
+      result.rustManifestDirectories = manifestDirectories.sort();
+      const outside = [...known].filter(path => outsideRustPackages(path, manifestDirectories) && !result.assetPaths.includes(path));
+      const byName = new Map<string, string[]>(), byTop = new Map<string, string[]>();
+      for (const path of outside) {
+        const name = path.slice(path.lastIndexOf("/") + 1), top = path.slice(0, path.indexOf("/"));
+        (byName.get(name) ?? byName.set(name, []).get(name)!).push(path);
+        (byTop.get(top) ?? byTop.set(top, []).get(top)!).push(path);
+      }
+      const named = new Set<string>();
+      for (const [source, scanned] of scans) {
+        if (!scanned) continue;
+        const files = new Set<string>();
+        for (const word of scanned.words) {
+          const clean = word.replace(/\\/g, "/").split(/[*?[{]/)[0]!.replace(/^(?:\.{1,2}\/+)+/, "").replace(/^\/+/, "").replace(/\/+$/, "");
+          if (!clean || clean === "." || clean === "..") continue;
+          if (clean.includes("/")) {
+            for (const path of outside) if (path === clean || path.endsWith(`/${clean}`) || path.startsWith(`${clean}/`) || path.includes(`/${clean}/`)) files.add(path);
+          } else {
+            for (const path of byName.get(clean) ?? []) files.add(path);
+            for (const path of byTop.get(clean) ?? []) files.add(path);
+          }
+        }
+        const tests = testOnly[source]?.tests;
+        for (const path of files) {
+          named.add(path);
+          if (tests?.length) for (const test of tests) readerEdge(test, path, "test-reads");
+          else result.edges.push({ from: source, to: path, kind: "asset" });
+        }
+      }
+      result.assetPaths = [...new Set([...result.assetPaths, ...named])].sort();
     }
     const readersInto = new Map<string, Array<{ from: string; kind: "reads" | "test-reads" }>>();
     for (const [key, kind] of readerEdges) {

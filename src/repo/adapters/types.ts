@@ -28,6 +28,13 @@ export interface AdapterContribution {
   /** Directories of the workspace's Cargo packages ("" for a root package), for confining blockers on
    * non-Rust files to the crate that owns them. */
   rustCrateDirectories?: string[];
+  /** Directories of every tracked Cargo.toml but the root one, set for a virtual workspace only. Files
+   * outside them (and outside hidden top-level directories) are routed to the sources naming them (#463). */
+  rustManifestDirectories?: string[];
+  /** Workspace members by Cargo.lock key (`name version`) to their manifests, for the lockfile diff (#445). */
+  rustLockPackages?: Record<string, string>;
+  /** Rust sources that may read the root Cargo.lock or Cargo.toml as data, keyed by that file (#445). */
+  rustRootFileReaders?: Record<string, string[]>;
   /** Rust files compiled only into test targets, with those targets and the crates that read the owning
    * crate's files without depending on it. A change to one selects only these (Storytold, 2026-12-07). */
   rustTestOnlyFiles?: Record<string, { tests: string[]; readers: string[]; readerTests?: string[] }>;

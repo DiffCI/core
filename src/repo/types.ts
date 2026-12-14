@@ -64,6 +64,13 @@ export interface RepositoryProfile {
    * cannot be shown to keep the full invocation's features. */
   rustFeatureCoverage?: { deficits: Record<string, string[]>; units: Array<{ crates: string[]; covers: string[] }> };
   rustAssets?: string[];
+  /** Virtual Cargo workspaces only (#463): the directories of every tracked Cargo.toml but the root one.
+   * A changed file outside them that no Rust source names (not in rustAssets) selects no Rust tests. */
+  rustManifestDirectories?: string[];
+  /** Workspace members by Cargo.lock key (`name version`) to their manifests (#445). */
+  rustLockPackages?: Record<string, string>;
+  /** Rust sources that may read the root Cargo.lock or Cargo.toml as data, keyed by that file (#445). */
+  rustRootFileReaders?: Record<string, string[]>;
   /** Set only when the repository's test invocation is supported and reproducible. */
   rustTestInvocation?: "cargo test";
   /** Python files and pytest test files the Python adapter modelled (adapters/python.ts), and the

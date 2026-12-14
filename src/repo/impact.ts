@@ -1,5 +1,6 @@
 import { extname, posix } from "node:path";
 import { isGoDiscoveryIgnoredPath } from "./adapters/go.js";
+import { outsideRustPackages } from "./adapters/rust.js";
 import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
@@ -383,6 +384,15 @@ export class ImpactAnalyzer {
   private sortedRepositoryFiles: string[] = [];
   private compiledProjectCache: CompiledProject[] | undefined;
   private goEmbedPaths = new Set<string>();
+  /** Cargo-only repositories (#463): changed files outside every Cargo package that no Rust source
+   * names. Cargo never compiles or runs them, so they select no Rust tests. */
+  private rustUnnamedFiles = new Set<string>();
+  /** Those files, the ones Rust sources name (assets) and documentation there: Cargo runs none of the
+   * scripts beside them, so none reaches its folder's script blockers. */
+  private rustOutsideFiles = new Set<string>();
+  /** #445: the manifests of the workspace members a modelled root Cargo.lock change reaches, and the root
+   * files (Cargo.lock, and Cargo.toml for a pins-only edit) it stands for. Undefined: not modelled. */
+  private cargoLock: { manifests: string[]; paths: Set<string> } | undefined;
   private selectTestPhases = false;
   private testPhases = new Set<string>();
   private workersOutsideSuite: boolean | undefined;
@@ -940,14 +950,34 @@ export class ImpactAnalyzer {
         fallbackReasons.push(message);
       }
     }
+    this.rustUnnamedFiles = new Set();
+    this.rustOutsideFiles = new Set();
+    this.cargoLock = undefined;
+    const lockChanged = delta.analysis.cargoLockChangedPackages;
+    const lockPackages = profile.rustLockPackages;
+    if (lockChanged && lockPackages && profile.rustRootFileReaders && profile.adapters?.some(adapter => adapter.id === "rust") && lockChanged.every(key => Object.hasOwn(lockPackages, key))) {
+      this.cargoLock = { manifests: lockChanged.map(key => lockPackages[key]!), paths: new Set(["Cargo.lock", ...(delta.analysis.cargoManifestPinsOnly ? ["Cargo.toml"] : [])]) };
+    }
+    if (profile.adapters?.length === 1 && profile.adapters[0]!.id === "rust" && profile.rustManifestDirectories && !profile.rustDocumentationReaders?.length) {
+      // A build script that declares no inputs, or code DiffCI could not scan, may read any file: then
+      // every such file keeps the full suite, as before. A deleted file's former readers are not
+      // visible at HEAD, so it does too.
+      const assets = new Set(profile.rustAssets ?? []);
+      for (const file of delta.files) for (const path of allChangePaths(file)) {
+        const present = file.changeType !== "deleted" && !(path === file.oldPath && file.changeType === "renamed") && (options.repositoryFiles?.has(path) ?? false);
+        if (!present || !outsideRustPackages(path, profile.rustManifestDirectories, { documentation: true })) continue;
+        this.rustOutsideFiles.add(path);
+        if (!assets.has(path) && outsideRustPackages(path, profile.rustManifestDirectories)) this.rustUnnamedFiles.add(path);
+      }
+    }
     if (profile.adapters?.some(adapter => adapter.id === "rust")) {
-      const modeledPaths = new Set([...(profile.rustSources ?? []), ...(profile.rustAssets ?? [])]);
+      const modeledPaths = new Set([...(profile.rustSources ?? []), ...(profile.rustAssets ?? []), ...this.rustUnnamedFiles]);
       // Documentation follows the shared classification (as for the other adapters) unless Rust code
       // includes it (then it is a modelled asset), names it, or a workspace build script could read it.
       const documentation = (path: string) => !profile.rustDocumentationReaders?.length
         && (this.layout.isDocumentationPath(path) || isAgentConfigurationPath(path));
       const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
-        .filter(path => path === "Cargo.toml" || /(?:^|\/)Cargo\.lock$/.test(path) || (!modeledPaths.has(path) && !documentation(path)));
+        .filter(path => !this.cargoLock?.paths.has(path) && (path === "Cargo.toml" || /(?:^|\/)Cargo\.lock$/.test(path) || (!modeledPaths.has(path) && !documentation(path))));
       if (unmodeledPaths.length) fallbackReasons.push(`Rust runtime inputs outside crate metadata or workspace configuration require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
     }
     const hasGoAdapter = profile.adapters?.some(adapter => adapter.id === "go");
@@ -1002,7 +1032,11 @@ export class ImpactAnalyzer {
     // delta-independent confidence to THIS delta's changed files - see refineConfidenceForDelta()'s doc
     // comment in graph.ts for the full reasoning and what is (and is deliberately NOT) narrowed.
     // A blocker confined to package directories names itself only when this delta reaches one of them.
-    const reachedScopedBlockers = relevantScopedAdapterBlockers(graphResult, changedPaths);
+    // A script outside every Cargo package is confined to its top-level folder (graph.ts): a change to it
+    // reaches Rust only through the sources naming it, which are selected above (#463). Asset routing
+    // covers named ones; changed files of other kinds still reach their folder's blockers.
+    const blockerPaths = changedPaths.filter((path) => !this.rustOutsideFiles.has(path));
+    const reachedScopedBlockers = relevantScopedAdapterBlockers(graphResult, blockerPaths);
     for (const blocker of reachedScopedBlockers) {
       if (!fallbackReasons.includes(blocker.reason)) fallbackReasons.push(blocker.reason);
     }
@@ -1015,10 +1049,10 @@ export class ImpactAnalyzer {
         paths,
       });
     }
-    const effectiveGraphConfidence = refineConfidenceForDelta(graphResult, changedPaths);
+    const effectiveGraphConfidence = refineConfidenceForDelta(graphResult, blockerPaths);
 
     if (effectiveGraphConfidence === "UNSAFE") {
-      const messages = explainUnsafeConfidenceForDelta(graphResult, changedPaths);
+      const messages = explainUnsafeConfidenceForDelta(graphResult, blockerPaths);
       const message = messages.join("; ");
       riskSignals.push({ level: "critical", reason: "GRAPH_CONFIDENCE_UNSAFE", message });
       for (const reason of messages) if (!fallbackReasons.includes(reason)) fallbackReasons.push(reason);
@@ -1469,6 +1503,23 @@ export class ImpactAnalyzer {
         riskSignals.push({ level: "critical", reason: "DEPENDENCY_MANIFEST", message, paths: [changedPath] });
         if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
       }
+    }
+    if (this.cargoLock?.paths.has(changedPath)) {
+      if (!this.cargoLock.manifests.length) evidence.push(makeEvidence("DEPENDENCY_MANIFEST", changedPath, `${changedPath} changes no workspace crate's resolved dependencies`));
+      for (const manifest of this.cargoLock.manifests) {
+        evidence.push(makeEvidence("DEPENDENCY_MANIFEST", changedPath, `${changedPath} changes the resolved dependencies of ${manifest}`, manifest));
+        this.processSourceChange(manifest, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+      }
+      for (const reader of profile.rustRootFileReaders?.[changedPath] ?? []) {
+        evidence.push(makeEvidence("FILE_REFERENCE", changedPath, `${reader} may read ${changedPath}`, reader));
+        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+        if (this.isTestFile(reader)) this.addAffectedTest(changedPath, reader, graph, affectedTests, "FILE_REFERENCE", evidence);
+      }
+      return;
+    }
+    if (this.rustUnnamedFiles.has(changedPath)) {
+      evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is outside every Cargo package and no Rust source names it: Cargo never builds or runs it, so it selects no Rust tests`));
+      return;
     }
     if (profile.rustAssets?.includes(changedPath)) {
       this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);

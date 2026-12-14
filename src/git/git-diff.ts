@@ -15,6 +15,7 @@ import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
 import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
+import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
@@ -1154,6 +1155,22 @@ export async function analyzeGitDelta(
       narrowed.add(file);
       referenceResolvedPaths.push(file.path);
       (analysis.selectionNeutralPaths ??= []).push(file.path);
+    }
+    // #445: a root Cargo.lock change, alone or with a root Cargo.toml edit that only moves dependency pins,
+    // reaches only the local crates whose resolved closure it changed (src/repo/cargo-lockfile.ts).
+    // ImpactAnalyzer routes them through the Rust graph; without this field both files keep the full suite.
+    const changedCargoLock = filesWithBinary.find((f) => f.path === "Cargo.lock" && f.changeType === "modified");
+    if (changedCargoLock) {
+      const rootManifest = filesWithBinary.find((f) => f.path === "Cargo.toml" || f.oldPath === "Cargo.toml");
+      const pinsOnly = rootManifest?.changeType === "modified" && rootManifest.path === "Cargo.toml"
+        && cargoManifestPinsOnly(readFileAtSha(baseSha, "Cargo.toml", repoPath), readFileAtSha(headSha, "Cargo.toml", repoPath));
+      if (!rootManifest || pinsOnly) {
+        const changed = cargoLockChangedPackages(readFileAtSha(baseSha, "Cargo.lock", repoPath), readFileAtSha(headSha, "Cargo.lock", repoPath));
+        if (changed) {
+          analysis.cargoLockChangedPackages = changed;
+          if (pinsOnly) analysis.cargoManifestPinsOnly = true;
+        }
+      }
     }
     if (narrowed.size > 0) {
       // Do not let the generic path rules undo the content-level narrowing. Other changes in the same
