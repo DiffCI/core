@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
+import { readStyleImports, resolveStyleImport } from "../style-imports.js";
 const loadCompiler = createRequire(import.meta.url);
 let previousSession: object | undefined;
 const compilerConfigs = new Set<string>();
@@ -83,6 +84,7 @@ export const vueAdapter: RepositoryAdapter = {
       result.blockers.push(reason);
       (result.subjectBlockers ??= []).push({ path: config, reason });
     }
+    const repositoryFiles = new Set(context.files);
     for (const path of context.vueComponentPaths ?? context.files.filter((file) => file.endsWith(".vue"))) {
       counts.components++;
       result.sourcePaths.push(path);
@@ -113,7 +115,12 @@ export const vueAdapter: RepositoryAdapter = {
         const blocks = [descriptor.script, descriptor.scriptSetup, descriptor.template, ...descriptor.styles].filter((b) => b !== null);
         for (const b of blocks) {
           if (b.src) block("external SFC blocks are not yet modeled");
-          if (b.lang && !["js", "ts", "jsx", "tsx", "html", "css"].includes(b.lang)) block(`unsupported preprocessor ${b.lang}`);
+          // A `<style>` block's Sass, Less or Stylus cannot change what a unit test imports unless it
+          // pulls in other files; those are followed below (#479). Script and template preprocessors
+          // (pug, coffee, tsx) still change the code itself.
+          const styleLanguages = ["css", "scss", "sass", "less", "stylus", "styl"];
+          const isStyle = descriptor.styles.includes(b as (typeof descriptor.styles)[number]);
+          if (b.lang && !["js", "ts", "jsx", "tsx", "html", ...(isStyle ? styleLanguages : ["css"])].includes(b.lang)) block(`unsupported preprocessor ${b.lang}`);
         }
         const script = descriptor.script || descriptor.scriptSetup
           ? measure("scriptCompile", () => compileScript(descriptor, { id: path, sourceMap: false, fs: {
@@ -153,7 +160,19 @@ export const vueAdapter: RepositoryAdapter = {
         } else if (descriptor.template) block("external or preprocessed template requires full validation");
         for (const style of descriptor.styles) {
           // CSS imports/URLs may be rewritten by arbitrary bundler plugins. Do not guess.
-          if (/@import\b|url\s*\(/i.test(style.content)) block("style imports or URLs require full validation");
+          if (/url\s*\(/i.test(style.content)) block("style imports or URLs require full validation");
+          // `@import`, `@use` and `@forward` of repository stylesheets become asset dependencies of the
+          // component; a computed target or one that names no repository file (a package, an alias) blocks.
+          const imports = readStyleImports(style.content, `${path}.${style.lang ?? "css"}`);
+          if (imports.dynamic) block("style imports or URLs require full validation");
+          for (const specifier of imports.specifiers) {
+            if (specifier.startsWith("sass:")) continue;
+            const target = resolveStyleImport(path, specifier, (candidate) => repositoryFiles.has(candidate));
+            if (target === undefined) { block("style imports or URLs require full validation"); continue; }
+            recordRead(join(context.repoPath, target));
+            result.assetPaths.push(target);
+            result.edges.push({ from: path, to: target, kind: "asset" });
+          }
         }
         result.virtualSources.push({ path, source });
       } catch (error) {

@@ -16,6 +16,7 @@ import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
 import { WorkspaceSources } from "./workspace-sources.js";
 import { gitIgnoreMatcher } from "./gitignore.js";
+import { isStylesheetPath, readStyleImports, resolveStyleImport } from "./style-imports.js";
 import type {
   DependencyEdge,
   ModuleBindings,
@@ -1632,6 +1633,29 @@ export async function buildDependencyGraph(
   // matched by the JS/TS test-file patterns; a `.rs` test is never in it and stays "unknown" as before.
   for (const testPath of profile.testFilePaths) {
     if (!internalSourcePaths.has(testPath) && !assetPaths.has(testPath)) internalSourcePaths.add(testPath);
+  }
+
+  // A stylesheet an imported stylesheet `@import`s, `@use`s or `@forward`s is part of what the importer
+  // loads (#476). Only stylesheets some module already reaches are followed, so one nothing imports
+  // stays an unknown file, and a specifier that names no repository file is ignored here (a package
+  // such as `tailwindcss`; Vue blocks on it separately, #479).
+  {
+    const stylesheetFiles = new Set(files);
+    const queue = [...assetPaths].filter(isStylesheetPath);
+    const visited = new Set<string>();
+    for (let path = queue.pop(); path !== undefined; path = queue.pop()) {
+      if (visited.has(path) || !stylesheetFiles.has(path)) continue;
+      visited.add(path);
+      let source: string;
+      try { source = readFileSync(join(repoPath, path), "utf8"); } catch { continue; }
+      for (const specifier of readStyleImports(source, path).specifiers) {
+        const target = resolveStyleImport(path, specifier, (candidate) => stylesheetFiles.has(candidate));
+        if (!target || target === path) continue;
+        assetPaths.add(target);
+        addEdge(path, target, "asset");
+        queue.push(target);
+      }
+    }
   }
 
   const graph = new DependencyGraphImpl(internalSourcePaths, assetPaths, edges, repoPath, testFileMatcherForProfile(profile));

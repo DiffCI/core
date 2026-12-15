@@ -1630,6 +1630,13 @@ export class ImpactAnalyzer {
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, options)
         && subject === undefined) return;
       if (covered) return;
+      if (posix.basename(changedPath) === ".gitignore" && !this.testsNameGitignore()) {
+        // Git reads it, no test runner does. The one effect on a test is which imports count as
+        // generated output (#411, #442, #448), and those loads are selected by their package's change
+        // paths (collectComputedImportTests), which include this file.
+        evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is read by git, and no test names it`));
+        return;
+      }
       const message = toolConfigurationReason(changedPath, subject) ?? `Unknown changed file: ${changedPath}`;
       evidence.push(makeEvidence("UNKNOWN_FILE", changedPath, message));
       riskSignals.push({ level: "critical", reason: "UNKNOWN_FILE", message, paths: [changedPath] });
@@ -1652,6 +1659,12 @@ export class ImpactAnalyzer {
         { allowNoReaders: isAppPublicLlmDocument(changedPath) })
         && subject === undefined) return;
       if (covered) return;
+      if (subject === undefined && this.isNamedWorkerConfig(changedPath)) {
+        // Wrangler discovers only `wrangler.toml|json|jsonc`; a differently named config is loaded only
+        // when a command or test names it, and the readers above found no test that does (#477).
+        evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is a Wrangler config that Wrangler loads only when named, and no test names it`));
+        return;
+      }
       // `.mocharc.json` is an asset by extension; it is still a runner configuration, so it keeps the
       // reason that says so (issue #142).
       const message = toolConfigurationReason(changedPath, subject) ?? `Unknown changed file: ${changedPath}`;
@@ -1676,6 +1689,13 @@ export class ImpactAnalyzer {
     if (category === "infrastructure" && isWorkerConfig(changedPath) && this.workerConfigsOutsideSuite()) {
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence)) return;
       if (covered) return;
+      // Wrangler discovers only `wrangler.toml|json|jsonc` on its own. A config with another name
+      // (`defaultWrangler.jsonc`) is loaded only when a command names it, and none that a test runs
+      // does (the readers above were resolved), so the edit changes no test result (#477).
+      if (this.isNamedWorkerConfig(changedPath)) {
+        evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is a Wrangler config that Wrangler loads only when named, and no test names it`));
+        return;
+      }
       const message = `Unknown changed file: ${changedPath}`;
       evidence.push(makeEvidence("UNKNOWN_FILE", changedPath, message));
       riskSignals.push({ level: "critical", reason: "UNKNOWN_FILE", message, paths: [changedPath] });
@@ -1877,6 +1897,55 @@ export class ImpactAnalyzer {
    * place, when the inputs are unavailable, the file is loaded implicitly by tooling, or any reader
    * cannot be resolved.
    */
+  /**
+   * A Worker config Wrangler cannot find by itself (not `wrangler.toml|json|jsonc`) that some file names,
+   * typically a `--config` argument. Reaching a test needs one of those names, and the readers that are
+   * tests were resolved already. A custom-named config nothing names stays unknown: how it is loaded is
+   * not visible (#378, #477).
+   */
+  private isNamedWorkerConfig(path: string): boolean {
+    if (!isWorkerConfig(path) || /^wrangler\.(?:toml|jsonc?)$/i.test(posix.basename(path))) return false;
+    const read = this.readRepositoryFile;
+    if (!read) return false;
+    const name = posix.basename(path);
+    // Every line naming it must run a Wrangler command that serves or ships a Worker (`wrangler dev --config X`,
+    // `wrangler deploy --dry-run --config X`): none of those runs a test. `wrangler test`, a test runner or
+    // an unrecognised tool naming it could, so such a line keeps the config unknown (a workspace
+    // `unit` script, #378).
+    const serves = /wrangler[^\w-]+(?:dev|deploy|publish|versions\s+upload|types)\b/i;
+    const runsTests = /\b(?:test|vitest|miniflare|unstable_dev|startWorker|getPlatformProxy)\b/i;
+    let named = false;
+    for (const file of this.sortedRepositoryFiles) {
+      if (file === path || isLockfile(file)) continue;
+      const content = read(file);
+      if (content === undefined || !content.includes(name)) continue;
+      let units: string[] = content.split(/\r?\n/);
+      if (posix.basename(file) === "package.json") {
+        // One script is one command line, however the manifest is formatted.
+        try {
+          const scripts = (JSON.parse(content) as { scripts?: Record<string, unknown> }).scripts;
+          units = Object.values(scripts ?? {}).filter((value): value is string => typeof value === "string");
+          if (content.includes(name) && !units.some((unit) => unit.includes(name))) return false;
+        } catch { /* unparsable: judge it line by line */ }
+      }
+      for (const line of units) {
+        if (!line.includes(name)) continue;
+        if (!serves.test(line) || runsTests.test(line)) return false;
+        named = true;
+      }
+    }
+    return named;
+  }
+
+  private gitignoreNamedByTests: boolean | undefined;
+  /** Whether any test file mentions `.gitignore`, so an edit could change what a test sees. */
+  private testsNameGitignore(): boolean {
+    const read = this.readRepositoryFile;
+    if (!read) return true;
+    this.gitignoreNamedByTests ??= this.sortedRepositoryFiles.some((path) => this.isTestFile(path) && (read(path) ?? "").includes(".gitignore"));
+    return this.gitignoreNamedByTests;
+  }
+
   private resolveByReference(
     changedPath: string,
     graph: DependencyGraph,
