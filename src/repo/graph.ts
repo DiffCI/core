@@ -380,6 +380,26 @@ function discoverFallbackSourceFiles(repoPath: string, sourceRoots: SourceRoot[]
   return found;
 }
 
+/**
+ * The source files of a repository that has a `package.json` but no tsconfig anywhere (#478). Such a
+ * project is analysed with the options a minimal `{ "allowJs": true }` tsconfig would give, so it needs
+ * no configuration file of its own. A repository without a manifest is not treated as a project.
+ */
+function plainJavaScriptFiles(repoPath: string): string[] {
+  if (!existsSync(join(repoPath, "package.json"))) return [];
+  // JavaScript only: TypeScript needs its configuration's paths and options to resolve imports, so a
+  // lone .ts file without a tsconfig stays unmodelled. Deployment code under ops/ and similar stays out,
+  // as a tsconfig scoped to src and test would leave it.
+  return discoverFallbackSourceFiles(repoPath, [{ path: ".", kind: "source" }]).filter((file) => {
+    const rel = relative(repoPath, file).replace(/\\/g, "/");
+    return /\.(?:[cm]?js|jsx)$/i.test(rel) && infrastructureRole(rel) !== "code";
+  });
+}
+
+const PLAIN_JAVASCRIPT_OPTIONS: ts.CompilerOptions = {
+  allowJs: true, noEmit: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,
+};
+
 /** Monorepo layouts without a root `tsconfig.json` (a `tsconfig.json` per package under per-package
  * subdirectories such as `packages/`, `apps/`, or `crates/` - e.g. biomejs/biome, calcom/cal.diy) are
  * never seen by `ts.findConfigFile()`, which starts at the repository root and walks UP, never DOWN
@@ -557,6 +577,12 @@ function createProgram(
         fileNames = Array.from(new Set(collected.fileNames));
         options = collected.optionsList.reduce((merged, opts) => ({ ...merged, ...opts }), {} as ts.CompilerOptions);
         resolvedViaProjectReferences = true;
+      }
+    } else {
+      const plain = plainJavaScriptFiles(repoPath);
+      if (plain.length > 0) {
+        fileNames = plain;
+        options = { ...PLAIN_JAVASCRIPT_OPTIONS };
       }
     }
   }
@@ -1745,7 +1771,7 @@ export async function buildDependencyGraph(
   };
 }
 
-export type TypeScriptProjectKind = "root" | "nested" | "none";
+export type TypeScriptProjectKind = "root" | "nested" | "javascript" | "none";
 
 /** Product eligibility includes native adapters; legacy TS corpus classification stays separate. */
 export function classifyRepositoryProject(repoPath: string): { capable: boolean; reason: string } {
@@ -1796,6 +1822,9 @@ export function classifyTypeScriptProject(repoPath: string): TypeScriptProjectCa
       nestedCount: nested.length,
       reason: `no root tsconfig.json, but ${nested.length} per-package tsconfig.json file(s) the graph builder merges`,
     };
+  }
+  if (plainJavaScriptFiles(repoPath).length > 0) {
+    return { capable: true, kind: "javascript", nestedCount: 0, reason: "package.json and JavaScript files without a tsconfig.json (analysed as allowJs)" };
   }
   return {
     capable: false,

@@ -216,3 +216,49 @@ test("a custom-named Wrangler config that a `wrangler test` script names keeps t
   const plan = await planForChange(files, path, "{ \"name\": \"b\" }\n");
   assert.equal(plan.mode, "FULL");
 });
+
+import { classifyRepositoryProject } from "../../src/repo/graph.js";
+
+function plainJs(extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    "package.json": JSON.stringify({ name: "plain", type: "module", scripts: { test: "node --test" } }),
+    "src/a.js": "export const a = 1;\n",
+    "src/b.js": "export const b = 2;\n",
+    "test/a.test.js": "import { a } from '../src/a.js';\nexport const t = a;\n",
+    "test/b.test.js": "import { b } from '../src/b.js';\nexport const t = b;\n",
+    "test/c.test.mjs": "export const c = 3;\n",
+    ...extra,
+  };
+}
+
+test("a plain JavaScript project with a package.json and no tsconfig is eligible and narrows (#478)", async () => {
+  const plan = await planForChange(plainJs(), "src/a.js", "export const a = 10;\n");
+  assert.equal(plan.mode, "SELECTIVE");
+  assert.deepEqual([...plan.selectedTests].sort(), ["test/a.test.js"]);
+});
+
+test("a plain JavaScript project still refuses what it cannot model (#478)", () => {
+  const root = mkRoot(join(tmpdir(), "diffci-plainjs-"));
+  try {
+    write(root, "a.js", "export const a = 1;\n");
+    assert.equal(classifyRepositoryProject(root).capable, false, "no package.json");
+    write(root, "package.json", "{}");
+    assert.equal(classifyRepositoryProject(root).capable, true);
+    rmSync(join(root, "a.js"));
+    write(root, "a.ts", "export const a = 1;\n");
+    assert.equal(classifyRepositoryProject(root).capable, false, "TypeScript alone needs its tsconfig");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a script that names a bumped CLI and no test reaches still falls back (#478)", async () => {
+  const files = plainJs({
+    "package.json": JSON.stringify({ name: "plain", type: "module", scripts: { test: "node --test" }, devDependencies: { "@acme/cli": "^1" } }),
+    "package-lock.json": JSON.stringify({ name: "plain", lockfileVersion: 3, packages: { "": { devDependencies: { "@acme/cli": "^1" } }, "node_modules/@acme/cli": { version: "1.0.0", bin: { acme: "bin/acme.js" } } } }),
+    "scripts/bump.mjs": "export default '@acme/cli';\n",
+    ".github/workflows/bump.yml": "on: schedule\njobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node scripts/bump.mjs\n",
+  });
+  const plan = await planForChange(files, "package.json", JSON.stringify({ name: "plain", type: "module", scripts: { test: "node --test" }, devDependencies: { "@acme/cli": "^1.1.0" } }));
+  assert.equal(plan.mode, "FULL");
+});

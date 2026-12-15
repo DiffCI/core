@@ -1457,7 +1457,15 @@ export class ImpactAnalyzer {
         this.addAffectedTest(changedFile, path, graph, affectedTests, "DEPENDENCY", evidence);
       } else if (isSourceFilePath(path) && hasNode(graph, path)) {
         evidence.push(makeEvidence("DEPENDENCY", changedFile, `${path} names ${name}`, path));
+        const testsBefore = affectedTests.size;
         this.processSourceChange(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+        // A script no test imports can still be run by a workflow or another command. Reaching no test
+        // through the graph does not show that it is not run, so its readers must resolve as for a file
+        // outside the graph.
+        if (affectedTests.size === testsBefore
+          && !this.resolveByReference(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true })) {
+          return `${path} names it, reaches no test through the graph, and its own readers could not be resolved`;
+        }
       } else if (isSourceFilePath(path) || DIRECTING_EXTENSIONS.test(path)) {
         if (!this.resolveByReference(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true })) {
           return `${path} names it and its own readers could not be resolved`;
