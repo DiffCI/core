@@ -879,7 +879,7 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
       mkdirSync(dirname(reportPath), { recursive: true });
       writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
     }
-    if (flags.submit === true) await submitReceiptIfConfigured(report, flags, env);
+    if (flags.submit === true || env.DIFFCI_SUBMIT === "1") await submitReceiptIfConfigured(report, flags, env);
     if (flags.json === true) console.log(JSON.stringify(report, null, 2));
     else {
       console.log(formatVerificationSummary(report));
@@ -896,11 +896,14 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
 /**
  * `verify --submit`: send a summary of this run's receipt to DiffCI Cloud so a CI step can ask whether a passing run
  * already covered the tree (receipt-reuse.ts). Opt-in, never fails the run, writes only to stderr so --json stays clean.
+ * DIFFCI_SUBMIT=1 opts in without the flag (so hook-run verifies submit too); without a token that is a silent skip,
+ * where the explicit flag explains what is missing.
  */
 async function submitReceiptIfConfigured(report: VerificationReport, flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<void> {
   const apiUrl = stringFlag(flags, "api-url") ?? env.DIFFCI_API_URL;
   const token = stringFlag(flags, "api-token") ?? env.DIFFCI_TOKEN;
   if (!apiUrl || !token) {
+    if (flags.submit !== true) return;
     console.error("diffci: --submit needs an api url and an ingest token (DIFFCI_API_URL and DIFFCI_TOKEN); the receipt was not sent.");
     return;
   }

@@ -508,6 +508,7 @@
     "packages/diffci-cli/src/client/receipt-reuse.ts",
     "packages/diffci-cli/tests/client/outcome-log.test.ts",
     "packages/diffci-cli/tests/client/receipt-reuse.test.ts",
+    "packages/diffci-cli/tests/client/verify-submit-env.test.ts",
     "packages/diffci-cli/src/client/test-results.ts",
     "packages/diffci-cli/tests/client/test-results.test.ts",
     "packages/diffci-cli/tests/client/python-full-command.test.ts",
