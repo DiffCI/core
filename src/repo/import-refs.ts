@@ -38,6 +38,12 @@ export interface ImportRef {
   /** A computed load outside any function body (or in an immediately invoked one): it runs when the
    * module loads, so a test that merely loads the module may run it. */
   atLoad?: boolean;
+  /** A computed `require`/`import` whose path is built from a `.json` file name (`join(dir, "package.json")`,
+   * possibly through a resolver call): what it loads is data, so only a changed `.json` file can alter it (#482). */
+  jsonOnly?: boolean;
+  /** A computed load whose specifier is `process.env.X || "package-name"` (or `??`): the default names a
+   * node_modules package, and the environment override is not source a change can touch (#482). */
+  bareDefault?: boolean;
 }
 
 /** Test-runner calls whose literal first argument names a module the test depends on. */
@@ -307,8 +313,95 @@ function scopeShadowsRequire(scope: ts.Node): boolean {
   return ts.isFunctionLike(scope) && scope.parameters.some((p) => declares(p.name));
 }
 
+
+/** Every expression assigned to each identifier name in the file: declarations with an initializer and
+ * `name = expr`. Scopes are ignored on purpose: a shadowing name only adds more expressions, and a load
+ * counts as JSON-only or defaulted only when every one of them qualifies. */
+function nameAssignments(sourceFile: ts.SourceFile): Map<string, ts.Expression[]> {
+  const found = new Map<string, ts.Expression[]>();
+  const add = (name: string, expression: ts.Expression) => {
+    const list = found.get(name);
+    if (list) list.push(expression);
+    else found.set(name, [expression]);
+  };
+  const walk = (node: ts.Node) => {
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) add(node.name.text, node.initializer);
+    else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) add(node.left.text, node.right);
+    ts.forEachChild(node, walk);
+  };
+  walk(sourceFile);
+  return found;
+}
+
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (ts.isParenthesizedExpression(current) || ts.isAsExpression(current) || ts.isNonNullExpression(current) || ts.isSatisfiesExpression(current)) current = current.expression;
+  return current;
+}
+
+/** `join`, `path.join`, `path.posix.join`: the dotted name of a plain identifier or property chain. Program
+ * source files have no parent pointers, so `getText()` is unavailable here. */
+function calleeName(expression: ts.Expression): string {
+  const node = unwrapExpression(expression);
+  if (ts.isIdentifier(node)) return node.text;
+  if (ts.isPropertyAccessExpression(node)) return `${calleeName(node.expression)}.${node.name.text}`;
+  return "";
+}
+
+const PATH_BUILDERS = new Set(["join", "resolve", "path.join", "path.resolve", "posix.join", "path.posix.join"]);
+
+/** Whether a path expression ends in a literal `.json` file name. A call that receives such a path is
+ * treated as returning it (a workspace resolver such as `ResolveFromWorkspace(join(name, "package.json"))`),
+ * which is the one judgement here that cannot be proved from the call site. */
+function jsonPathExpression(expression: ts.Expression, assignments: Map<string, ts.Expression[]>, seen = new Set<string>(), depth = 0): boolean {
+  if (depth > 8) return false;
+  const node = unwrapExpression(expression);
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return node.text.endsWith(".json");
+  if (ts.isTemplateExpression(node)) return node.templateSpans.length > 0 && node.templateSpans[node.templateSpans.length - 1]!.literal.text.endsWith(".json");
+  if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) return jsonPathExpression(node.right, assignments, seen, depth + 1);
+  if (ts.isCallExpression(node)) {
+    const args = node.arguments;
+    if (args.length === 0) return false;
+    const callee = calleeName(node.expression);
+    if (PATH_BUILDERS.has(callee)) return jsonPathExpression(args[args.length - 1]!, assignments, seen, depth + 1);
+    return args.some((arg) => jsonPathExpression(arg, assignments, seen, depth + 1));
+  }
+  if (ts.isIdentifier(node)) {
+    if (seen.has(node.text)) return true;
+    const list = assignments.get(node.text);
+    if (!list || list.length === 0) return false;
+    const next = new Set(seen).add(node.text);
+    return list.every((item) => jsonPathExpression(item, assignments, next, depth + 1));
+  }
+  return false;
+}
+
+const BARE_PACKAGE_NAME = /^(?:@[a-z0-9][\w.-]*\/)?[a-z0-9][\w.-]*(?:\/[\w.-]+)*$/i;
+
+function isProcessEnvAccess(node: ts.Expression): boolean {
+  const target = unwrapExpression(node);
+  const base = ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target) ? unwrapExpression(target.expression) : undefined;
+  return !!base && ts.isPropertyAccessExpression(base) && ts.isIdentifier(base.expression) && base.expression.text === "process" && base.name.text === "env";
+}
+
+/** `process.env.X || "pkg"` or `process.env[NAME] ?? "pkg"`, directly or through a variable. */
+function envOrBarePackage(expression: ts.Expression, assignments: Map<string, ts.Expression[]>, seen = new Set<string>()): boolean {
+  const node = unwrapExpression(expression);
+  if (ts.isBinaryExpression(node) && (node.operatorToken.kind === ts.SyntaxKind.BarBarToken || node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)) {
+    const fallback = unwrapExpression(node.right);
+    return isProcessEnvAccess(node.left) && (ts.isStringLiteral(fallback) || ts.isNoSubstitutionTemplateLiteral(fallback)) && BARE_PACKAGE_NAME.test(fallback.text);
+  }
+  if (ts.isIdentifier(node) && !seen.has(node.text)) {
+    const list = assignments.get(node.text);
+    const next = new Set(seen).add(node.text);
+    return !!list && list.length > 0 && list.every((item) => envOrBarePackage(item, assignments, next));
+  }
+  return false;
+}
+
 export function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
   const refs: ImportRef[] = [];
+  let assignments: Map<string, ts.Expression[]> | undefined;
   const astroGlobBindings = astroContentGlobBindings(sourceFile);
   let shadowDepth = 0;
   let consts: Map<string, ts.Expression> | undefined;
@@ -373,6 +466,8 @@ export function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
           computed: !literal,
           ...(patterns ? { patterns } : {}),
           ...(!literal && functionDepth === 0 ? { atLoad: true } : {}),
+          ...(!literal && !patterns && jsonPathExpression(firstArg, assignments ??= nameAssignments(sourceFile)) ? { jsonOnly: true } : {}),
+          ...(!literal && !patterns && envOrBarePackage(firstArg, assignments ??= nameAssignments(sourceFile)) ? { bareDefault: true } : {}),
         });
       } else if (firstArg && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
         && MOCK_MODULE_CALLS.has(`${node.expression.expression.text}.${node.expression.name.text}`)

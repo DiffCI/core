@@ -2310,7 +2310,8 @@ export class ImpactAnalyzer {
     }
     if (computedByImporter.size === 0) return;
     const changedPaths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
-    for (const [importer, refs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
+    for (const [importer, allRefs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
+      let refs = allRefs;
       if (!hasNode(graph, importer)) {
         const message = `Computed module load in ${importer} is outside the dependency graph; full validation required`;
         evidence.push(makeEvidence("COMPUTED_IMPORT", importer, message));
@@ -2318,6 +2319,16 @@ export class ImpactAnalyzer {
         if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
         continue;
       }
+      // A JSON-path load can only observe a changed .json file, and `process.env.X || "pkg"` loads a
+      // node_modules package unless the environment says otherwise (#482). Neither can be reached by a
+      // change to source, so such a loader selects tests only for the references that remain.
+      const jsonChanged = changedPaths.some((path) => path.toLowerCase().endsWith(".json"));
+      const liveRefs = refs.filter((ref) => !ref.bareDefault && !(ref.jsonOnly && !jsonChanged));
+      if (liveRefs.length === 0) {
+        evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads only a JSON path or an environment-selected package; no changed file can be its target`));
+        continue;
+      }
+      refs = liveRefs;
       const generated = refs.every((ref) => ref.generated);
       const anyGenerated = generated || refs.some((ref) => ref.generated);
       // follow-path-literals describes computed specifiers; a generated file names no path string.

@@ -1058,6 +1058,8 @@ export async function buildDependencyGraph(
       ...(generatedIn ? { generated: true } : {}),
       ...(workspaceRoot ? { workspaceRoot } : {}),
       ...(ref.astroContentGlob ? { astroContentGlob: true } : {}),
+      ...(ref.computed && ref.jsonOnly ? { jsonOnly: true } : {}),
+      ...(ref.computed && ref.bareDefault ? { bareDefault: true } : {}),
       typeOnly: ref.kind === "type-import",
     });
   }

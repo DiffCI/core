@@ -150,9 +150,9 @@ test("load", () => load("x"));
 ` }, loader);
     assert.deepEqual(tests, ["tests/c.test.ts", "tests/load.test.ts"]);
   });
-  for (const [label, body] of [["at module top level", `const mod = await import(process.env.X ?? "x");
+  for (const [label, body] of [["at module top level", `const mod = await import(process.env.X ?? "./x.js");
 export const load = () => mod;
-`], ["in an immediately invoked function", `export const load = (() => import(process.env.X ?? "x"))();
+`], ["in an immediately invoked function", `export const load = (() => import(process.env.X ?? "./x.js"))();
 `]] as const) {
     it(`keeps every importer of a module with a computed load ${label}`, async () => {
       const loader = {

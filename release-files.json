@@ -525,6 +525,7 @@
     "tests/repo/python-adapter.test.ts",
     "tests/repo/python-declared-inputs.test.ts",
     "tests/repo/computed-import-workspace.test.ts",
+    "tests/repo/computed-json-and-env-defaults.test.ts",
     "tests/repo/generated-import-workspace.test.ts",
     "tests/scripts/check-reuse-replay.test.ts",
     "packages/diffci-cli/src/client/coverage-map.ts",

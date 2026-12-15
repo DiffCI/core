@@ -242,6 +242,10 @@ export interface UnresolvedDependency {
   workspaceRoot?: string;
   /** An Astro content-collection glob loader whose pattern or base could not be read statically. */
   astroContentGlob?: boolean;
+  /** A computed load of a path built from a `.json` file name: only a changed `.json` file can alter it (#482). */
+  jsonOnly?: boolean;
+  /** A computed load of `process.env.X || "package"`: the default is a node_modules package (#482). */
+  bareDefault?: boolean;
   typeOnly: boolean;
 }
 
