@@ -13,6 +13,27 @@ include:
 Keep every existing test, build, lint and security job unchanged. The observer adds one job beside
 them.
 
+## What you get
+
+On each merge request, a "DiffCI change impact" link opens a summary like this (a real run on DiffCI's
+own repository):
+
+> ### DiffCI: what this change affects
+>
+> **72 of 144 test files** are affected by 8 changed files.
+> A simple path-rule CI would have run everything.
+>
+> | Test | Because |
+> | --- | --- |
+> | `tests/planner/rust-command.test.ts` | dependency from `src/planner/rust-command.ts` (static) |
+> | `tests/repo/rust-adapter.test.ts` | dependency from `src/repo/adapters/rust-invocation.ts` (static) |
+> | and 70 more | see the report artifact |
+>
+> Would run: `node --test tests/planner/rust-command.test.ts tests/repo/rust-adapter.test.ts ...`
+
+When DiffCI cannot narrow a change safely, the summary says the full suite is needed and why, instead
+of guessing.
+
 ## What the job does
 
 - Runs on merge request pipelines and on pushes to the default branch, where a commit range exists.
@@ -41,6 +62,12 @@ creates.
 | `redact-paths` | `false` | Replace every path in the report with a stable 12-character digest |
 | `artifact-expire-in` | `7 days` | How long the report artifact is kept |
 
+## From observing to saving CI time
+
+The component only observes, so you can add it with no risk and read a few merge requests' summaries
+first. To act on the selection (run only the affected tests locally or in your own jobs), use the
+[DiffCI CLI](https://diffci.com/test-impact-analysis/gitlab).
+
 ## Not yet
 
 - Sending reports to DiffCI Cloud. Cloud accepts GitHub repositories only today, so this component
@@ -48,4 +75,6 @@ creates.
 - Reading `.gitlab-ci.yml` to plan which jobs a change affects. Changes to GitLab pipeline files,
   and to files they `include`, already make the observer report a full run.
 
+More: [DiffCI for GitLab](https://diffci.com/test-impact-analysis/gitlab).
+Issues and questions: [github.com/DiffCI/core/issues](https://github.com/DiffCI/core/issues).
 Source: [DiffCI/core](https://github.com/DiffCI/core/tree/main/integrations/gitlab), MIT.
