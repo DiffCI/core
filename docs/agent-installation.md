@@ -109,6 +109,13 @@ make DiffCI the default:
    The pre-push hook then reuses that pass when the pushed commit has the same tree.
    `npm run diffci:verify:staged` is the package script `diffci init` adds for it.
 
+### Pull requests opened by the agent's own workflow
+
+If the agent opens pull requests from a GitHub Actions workflow with the built-in `GITHUB_TOKEN`, GitHub can hold
+the resulting runs at `action_required` until a maintainer approves them, so the DiffCI checks never appear and a
+required check blocks the merge. Have someone approve the run, or open the pull request as the agent's own app or a
+dedicated token. Details: [agent-actions.md](agent-actions.md#when-the-agent-opens-the-pull-request-with-the-built-in-token).
+
 ### Short snippet
 
 If you only want the essentials, paste these lines instead:

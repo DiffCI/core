@@ -216,6 +216,10 @@ request's commits and from an agent-prefixed head branch (`claude/`, `codex/`,
 such as `claude` is written, never a name, email or branch; with no marker it
 says "none detected", which does not mean a person wrote it.
 
+When an agent's own workflow opens the pull request with the built-in `GITHUB_TOKEN`, GitHub can hold the
+workflow runs at `action_required` until a maintainer approves them, so no check appears. See
+[the token hold](agent-actions.md#when-the-agent-opens-the-pull-request-with-the-built-in-token).
+
 ```yaml
     permissions:
       contents: read

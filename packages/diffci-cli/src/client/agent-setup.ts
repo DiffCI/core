@@ -123,12 +123,13 @@ To set up a repository, when the user asks for CI/CD, GitHub Actions, tests befo
 push, or test verification and the repository has no \`diffci.config.json\`, run:
 
 \`\`\`bash
-npx "@diffci.com/diffci@latest" init --repo /absolute/path/to/repository --verification-workflow
+npx "@diffci.com/diffci@latest" init --repo /absolute/path/to/repository --verification-workflow --merge-gate-workflow
 \`\`\`
 
 It writes agent instructions, MCP configs, this skill, a pre-push hook, agent stop
-hooks, and a GitHub Actions workflow that runs DiffCI verification on push and pull
-requests, keeping existing files and settings. List the files it reports so the user
+hooks, a GitHub Actions workflow that runs DiffCI verification on push and pull
+requests, and a second workflow, the DiffCI merge gate, that posts one check and one pull
+request comment naming the agent and the tests it ran, keeping existing files and settings. List the files it reports so the user
 can review them before committing. Do not run init for an ordinary code change the
 user did not ask to set up; verify that change as below.
 

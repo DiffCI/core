@@ -47,8 +47,9 @@ finishes a code change or when you ask it to set up CI. Example prompts:
 
 - "Verify my changes with DiffCI before I push."
 - "Set up tests before push and CI for this project." The agent runs
-  `diffci init --verification-workflow`, which adds agent instructions, a
-  pre-push hook, agent stop hooks, and a GitHub Actions workflow, then lists
+  `diffci init --verification-workflow --merge-gate-workflow`, which adds agent
+  instructions, a pre-push hook, agent stop hooks, and two GitHub Actions workflows
+  (verification and the merge gate), then lists
   the files for you to review.
 - "Which tests does this change affect, and why?"
 
