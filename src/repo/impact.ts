@@ -132,6 +132,13 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       subject = "type-check settings";
     } else if ([".editorconfig", ".gitattributes"].includes(base)) {
       subject = "text and line-ending settings";
+    } else if (["CODEOWNERS", ".github/CODEOWNERS"].includes(filePath)) {
+      subject = "code owners";
+    } else if (filePath === ".gitmodules") {
+      // Submodules change what is checked out, so this keeps the full run; only the reason is named.
+      subject = "submodule settings";
+    } else if (filePath === ".vscode/settings.json") {
+      subject = "editor settings";
     }
   }
   return subject && `Tool configuration changed: ${subject} (${filePath}); full validation required`;
