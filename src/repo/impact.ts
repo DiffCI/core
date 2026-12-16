@@ -1407,6 +1407,13 @@ export class ImpactAnalyzer {
       // Code outside the graph that loads the package reaches the suite only if something runs it.
       for (const path of this.sortedRepositoryFiles) {
         if (!isSourceFilePath(path) || hasNode(graph, path) || !quoted.test(this.readRepositoryFile(path) ?? "")) continue;
+        // A file the repository declares affects no tests (selectsNoTests) is not a way the package reaches them
+        // (2026-12-16: DentalPresence-style release scripts kept every CLI version pin bump at the full suite).
+        const declared = declaredNoTests(path, profile);
+        if (declared) {
+          evidence.push(makeEvidence("DECLARED_INPUT", changedFile, `${path} names ${name} but selects no tests: ${declared.because} (diffci.json selectsNoTests)`, path));
+          continue;
+        }
         if (!this.resolveByReference(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence)) {
           fail(`${dependencyChange(name)} and ${path}, which loads it, is outside the dependency graph; full validation required`);
           break;
