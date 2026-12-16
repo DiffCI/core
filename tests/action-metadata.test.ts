@@ -86,7 +86,7 @@ test("public observer Action preserves the reviewed observer contract", async ()
     "agent"
   ]);
   assert.match(raw, /cd "\$RUNNER_TEMP"/);
-  assert.match(raw, /uses: actions\/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1/);
+  assert.match(raw, /uses: actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce/);
   assert.equal(action.inputs["cli-version"]?.default, await cliVersion());
   assert.match(raw, /DIFFCI_CLI_VERSION: \$\{\{ inputs\.cli-version \}\}/);
   assert.match(raw, /DIFFCI_CLI_VERSION" =~ \^\(0\|\[1-9\]\[0-9\]\*\)\\\./);

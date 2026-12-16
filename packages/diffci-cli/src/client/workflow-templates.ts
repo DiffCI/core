@@ -6,7 +6,7 @@ import { detectPackageManager, type SupportedPackageManager } from "./install.js
 /** GitHub-hosted runner and Node 24 action pins shared by every workflow the CLI generates. */
 export const RUNNER = "ubuntu-26.04";
 export const CHECKOUT_SHA = "3d3c42e5aac5ba805825da76410c181273ba90b1"; // actions/checkout v7.0.1
-export const SETUP_NODE_SHA = "949feb2413d6458794dcd2491c4babbbce0c15c1"; // actions/setup-node v7.1.0
+export const SETUP_NODE_SHA = "8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"; // actions/setup-node v7.2.0
 export const UPLOAD_ARTIFACT_SHA = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"; // actions/upload-artifact v7.0.2
 
 export function diffciWorkflow(version: string): string {
