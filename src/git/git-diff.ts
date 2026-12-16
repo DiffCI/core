@@ -13,7 +13,7 @@ import {
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
-import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
+import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
 import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
@@ -960,14 +960,18 @@ export async function analyzeGitDelta(
       }
       const unsupportedLayout = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb"]
         .some((path) => [baseSha, headSha].some((sha) => readFileAtSha(sha, path, repoPath) !== undefined));
+      const oldLock = modelled && !unsupportedLayout ? readFileAtSha(baseSha, "pnpm-lock.yaml", repoPath) : undefined;
+      const newLock = modelled && !unsupportedLayout ? readFileAtSha(headSha, "pnpm-lock.yaml", repoPath) : undefined;
       const affected = modelled && !unsupportedLayout
-        ? pnpmLockAffectedDependencies(readFileAtSha(baseSha, "pnpm-lock.yaml", repoPath), readFileAtSha(headSha, "pnpm-lock.yaml", repoPath), [...direct], packageChange?.pnpmOverrides)
+        ? pnpmLockAffectedDependencies(oldLock, newLock, [...direct], packageChange?.pnpmOverrides)
         : undefined;
       if (affected && (packageChange?.changedDependencies ?? []).every((name) => affected.includes(name))) {
         analysis.dependencyManifestChanged = false;
         analysis.lockfileChanged = false;
         analysis.changedDependencies = affected;
         analysis.dependencyLockfile = "pnpm-lock.yaml";
+        const trees = pnpmChangedTrees(oldLock, newLock);
+        if (trees) analysis.pnpmChangedTrees = trees;
         narrowed.add(changedPnpmLock);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);
@@ -1033,6 +1037,8 @@ export async function analyzeGitDelta(
           analysis.changedDependencies = impact.dependencies;
           analysis.dependencyLockfile = "pnpm-lock.yaml";
           analysis.dependencyImporters = impact.declared;
+          const trees = pnpmChangedTrees(oldLock, newLock);
+          if (trees) analysis.pnpmChangedTrees = trees;
           narrowed.add(changedPnpmLock);
           if (changedPackageJson) {
             narrowed.add(changedPackageJson);

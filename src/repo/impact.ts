@@ -1342,8 +1342,11 @@ export class ImpactAnalyzer {
       const declaredFor = (file: string) => importers
         ? new Set(Object.entries(importers).filter(([dir]) => dir === "." || file.startsWith(`${dir}/`)).flatMap(([, names]) => names))
         : rootDeclared;
+      // Only an undeclared package whose installed tree this change may have moved can behave differently
+      // (pnpmChangedTrees, #439); one the lockfile left alone, or never installed, loads the same files.
+      const moved = delta.analysis.pnpmChangedTrees ? new Set(delta.analysis.pnpmChangedTrees) : undefined;
       const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref) && !declaredFor(ref.importer).has(packageRoot(ref.specifier)))
-        .map((ref) => packageRoot(ref.specifier)))].sort();
+        .map((ref) => packageRoot(ref.specifier)).filter((name) => !moved || moved.has(name)))].sort();
       if (undeclared.length) fail(`pnpm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
     if (!delta.analysis.dependencyLockfile && delta.files.some((file) => file.path === "package-lock.json")) {

@@ -73,6 +73,26 @@ function commandRunsTests(text: string, scripts: Readonly<Record<string, string>
   return false;
 }
 
+/** Inputs that only choose a cache entry: actions/cache's `key` and `restore-keys`, setup-node's
+ * `cache-dependency-path`. A file named there (`hashFiles('pnpm-lock.yaml')`) decides which cached
+ * store is restored, and the install that follows still installs what the lockfile says, so it does
+ * not reach the tests. A cache `path` is different: restoring into it can replace the file. */
+const CACHE_KEY_INPUTS: Record<string, readonly string[]> = {
+  "actions/cache": ["key", "restore-keys"],
+  "actions/cache/restore": ["key", "restore-keys"],
+  "actions/setup-node": ["cache-dependency-path"],
+};
+
+/** A step as text, for asking whether it names a file, without the inputs that only pick a cache entry (#350). */
+function stepText(step: unknown): string {
+  if (!step || typeof step !== "object") return JSON.stringify(step);
+  const { uses, with: inputs } = step as { uses?: unknown; with?: unknown };
+  const keys = typeof uses === "string" ? CACHE_KEY_INPUTS[uses.split("@")[0]!.toLowerCase()] : undefined;
+  if (!keys || !inputs || typeof inputs !== "object" || Array.isArray(inputs)) return JSON.stringify(step);
+  const kept = Object.fromEntries(Object.entries(inputs).filter(([name]) => !keys.includes(name)));
+  return JSON.stringify({ ...step, with: kept });
+}
+
 /**
  * Can something a workflow names reach the test suite through that workflow? (2026-10-21.)
  *
@@ -109,7 +129,7 @@ export function workflowFeedsTests(workflowText: string, names: RegExp | ((text:
     const { steps, uses, ...configuration } = job as { steps?: unknown; uses?: unknown };
     if (uses !== undefined) { if (named(JSON.stringify(job))) return true; continue; }
     if (!Array.isArray(steps)) return true;
-    const firstNaming = steps.findIndex((step) => named(JSON.stringify(step)));
+    const firstNaming = steps.findIndex((step) => named(stepText(step)));
     const jobRunsTests = steps.some(testStep);
     if (jobRunsTests && named(JSON.stringify(configuration))) return true;
     if (firstNaming !== -1 && steps.slice(firstNaming).some(testStep)) return true;

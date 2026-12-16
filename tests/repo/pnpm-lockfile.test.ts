@@ -12,7 +12,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
-import { pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../../src/repo/pnpm-lockfile.js";
+import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../../src/repo/pnpm-lockfile.js";
 
 type Versions = Record<string, string>;
 const integrity = (key: string) => ({ resolution: { integrity: `sha512-${key}` } });
@@ -82,6 +82,33 @@ describe("pnpmLockAffectedDependencies", () => {
     assert.equal(pnpmLockAffectedDependencies(lock().replace("lockfileVersion: \"9.0\"", "lockfileVersion: \"6.0\""), lock(), direct), undefined, "format 6.0");
     assert.equal(pnpmLockAffectedDependencies("importers: [", lock(), direct), undefined, "unparseable");
     assert.equal(pnpmLockAffectedDependencies(undefined, lock(), direct), undefined, "missing");
+  });
+});
+
+describe("pnpmChangedTrees (#439)", () => {
+  it("lists a bumped package and every package that reaches it, and nothing else", () => {
+    assert.deepEqual(pnpmChangedTrees(lock(), lock({ shared: "1.0.1" })), ["a", "shared"]);
+    assert.deepEqual(pnpmChangedTrees(lock(), lock({ b: "1.1.0" })), ["b", "c"]);
+    assert.deepEqual(pnpmChangedTrees(lock(), lock() + "\n"), []);
+  });
+  it("counts an alias edge's installed name", () => {
+    const aliased = lock().replace("shared: 1.0.0\n", "shared-alias: shared@1.0.0\n");
+    const bumped = aliased.replaceAll("shared@1.0.0", "shared@1.0.1").replaceAll("shared@1.0.0:", "shared@1.0.1:").replace("sha512-shared1.0.0", "sha512-shared1.0.1");
+    assert.ok(pnpmChangedTrees(aliased, bumped)?.includes("shared-alias"));
+  });
+  it("counts a name with more than one snapshot as changed, since pnpm picks which one it hoists", () => {
+    const twoShared = (b: string) => stringify({
+      lockfileVersion: "9.0",
+      importers: { ".": { dependencies: { a: { specifier: "^1.0.0", version: "1.0.0" }, b: { specifier: "^1.0.0", version: b } } } },
+      packages: { "a@1.0.0": integrity("a"), [`b@${b}`]: integrity(`b${b}`), "shared@1.0.0": integrity("s1"), "shared@2.0.0": integrity("s2") },
+      snapshots: { "a@1.0.0": { dependencies: { shared: "1.0.0" } }, [`b@${b}`]: { dependencies: { shared: "2.0.0" } }, "shared@1.0.0": {}, "shared@2.0.0": {} },
+    });
+    // Only b moved, but which shared version a hoisting install exposes may follow it.
+    assert.deepEqual(pnpmChangedTrees(twoShared("1.0.0"), twoShared("1.1.0")), ["b", "shared"]);
+  });
+  it("treats a workspace link name as changed and returns undefined for an unreadable lockfile", () => {
+    assert.ok(pnpmChangedTrees(workspaceLock(), workspaceLock({ b: "1.1.0" }))?.includes("@fx/lib"));
+    assert.equal(pnpmChangedTrees("importers: [", lock()), undefined);
   });
 });
 
@@ -181,6 +208,29 @@ describe("pnpm dependency bumps end to end", () => {
     await inRepo({ "src/uses-astro.test.js": `import { getCollection } from "astro:content";\nimport test from "node:test";\ntest("c", () => getCollection);\n` }, async (dir) => {
       const bump = await analyze(dir, { "pnpm-lock.yaml": lock({ shared: "1.0.1" }) });
       assert.deepEqual(bump.impact.fallbackReasons, []);
+    });
+  });
+
+  it("narrows past an undeclared import the lockfile change did not move, or that is not installed (#439)", async () => {
+    const extra = {
+      "src/uses-shared.test.js": `import shared from "shared";\nimport test from "node:test";\ntest("s", () => shared);\n`,
+      "src/instrumentation.ts": `import type { Integration } from "@sentry/types";\nexport const list: Integration[] = [];\n`,
+    };
+    await inRepo(extra, async (dir) => {
+      const bump = await analyze(dir, { "pnpm-lock.yaml": lock({ b: "1.1.0" }) });
+      assert.deepEqual(bump.delta.analysis.changedDependencies, ["b", "c"]);
+      assert.deepEqual(bump.delta.analysis.pnpmChangedTrees, ["b", "c"]);
+      assert.deepEqual(bump.impact.fallbackReasons, []);
+      assert.deepEqual(bump.impact.affectedTests.map((t) => t.path), ["src/uses-b.test.js", "src/uses-c.test.js"]);
+    });
+  });
+
+  it("does not let a workflow that names the lockfile only in a cache key hold a bump at the full suite (#350)", async () => {
+    const workflow = (key: string) => ({ ".github/workflows/build.yml": `on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v6\n      - uses: actions/cache@v4\n        with:\n          path: ~/.pnpm-store\n          key: ${key}\n      - run: pnpm install\n      - run: pnpm test\n` });
+    await inRepo(workflow("${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}"), async (dir) => {
+      const bump = await analyze(dir, { "pnpm-lock.yaml": lock({ b: "1.1.0" }) });
+      assert.deepEqual(bump.impact.fallbackReasons, []);
+      assert.deepEqual(bump.impact.affectedTests.map((t) => t.path), ["src/uses-b.test.js", "src/uses-c.test.js"]);
     });
   });
 
@@ -312,6 +362,19 @@ describe("pnpm workspace dependency bumps end to end", () => {
     });
   });
 
+  it("does not let a Dockerfile that only copies from the package's directory hold its bump at the full suite (#439)", async () => {
+    // spotlight's shape: the COPY source carries a build argument, so it counts as naming the package directory.
+    await inRepo({ Dockerfile: "FROM debian:bookworm-slim\nARG TARGETARCH\nCOPY --chmod=555 packages/lib/dist-bin/lib-linux-$TARGETARCH /app/lib\nENTRYPOINT [\"/app/lib\"]\n" }, async (dir) => {
+      const bump = await analyze(dir, bumpB);
+      assert.deepEqual(bump.impact.fallbackReasons, []);
+      assert.deepEqual(bump.impact.affectedTests.map((t) => t.path), ["packages/lib/src/uses-b.test.js"]);
+    });
+    await inRepo({ Dockerfile: "FROM node:22\nARG TARGETARCH\nCOPY packages/lib/dist-bin/lib-$TARGETARCH /app/lib\nRUN jq .version packages/lib/package.json\n" }, async (dir) => {
+      const runs = await analyze(dir, bumpB);
+      assert.deepEqual(runs.impact.fallbackReasons, ["Unknown changed file: packages/lib/package.json"]);
+    });
+  });
+
   it("attributes a root pnpm.overrides pin through the workspace lockfile (#350)", async () => {
     const overrides = { shared: ">=1.0.1" };
     const pinned = stringify({ ...(parse(workspaceLock({ shared: "1.0.1" })) as Record<string, unknown>), overrides });
@@ -343,6 +406,12 @@ describe("pnpm workspace dependency bumps end to end", () => {
       const runs = await analyze(dir, { ...bumpB, "packages/lib/package.json": libManifest("^1.1.0", { scripts: { lint: "b --check" } }) });
       assert.deepEqual(runs.delta.analysis.changedDependencies, ["b"]);
       assert.deepEqual(runs.impact.fallbackReasons, ["Dependency b changed and a workspace package script runs it; full validation required"]);
+    });
+    // `shared` is declared by no importer, but the bump of `b` leaves its installed tree alone (#439).
+    await inRepo({ "packages/web/src/uses-shared.test.js": `import shared from "shared";\nimport test from "node:test";\ntest("s", () => shared);\n` }, async (dir) => {
+      const unmoved = await analyze(dir, bumpB);
+      assert.deepEqual(unmoved.impact.fallbackReasons, []);
+      assert.deepEqual(unmoved.impact.affectedTests.map((t) => t.path), ["packages/lib/src/uses-b.test.js"]);
     });
     // `b` is declared by packages/lib only; packages/web resolving it relies on hoisting.
     await inRepo({ "packages/web/src/uses-b.test.js": `import b from "b";\nimport test from "node:test";\ntest("b", () => b);\n` }, async (dir) => {

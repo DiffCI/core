@@ -867,15 +867,20 @@ export function loadsWithoutNaming(path: string): boolean {
   return RUNS_FILES_WITHOUT_NAMING.test(posix.basename(path));
 }
 
-/** A root dependency manifest that a Dockerfile names only in `COPY`/`ADD` instructions, which put it
+/** A dependency manifest that a Dockerfile names only in `COPY`/`ADD` instructions, which put it
  * into the image for a package manager to install from. Any other instruction naming it (a `RUN` that
  * reads it) does not qualify. Comment lines execute nothing and are ignored, so a Dockerfile that names
  * the file only in comments qualifies too (2026-11-05: two dogfood-repository Dockerfiles' `# ... pinned in
- * package.json` comments blocked every dependency bump). */
+ * package.json` comments blocked every dependency bump). A workspace package's manifest is judged the same way. */
 function copiesOnly(content: string, target: string): boolean {
-  if (target.includes("/") || !["package.json", ...LOCKFILES].includes(target)) return false;
+  const base = posix.basename(target);
+  if (!["package.json", ...LOCKFILES].includes(base)) return false;
   // Any mention at all, so an unusual boundary (`RUN jq .version<package.json`) still counts as a read.
-  const lines = content.split(/\r?\n/).filter((line) => !/^\s*#/.test(line) && line.includes(target));
+  // A workspace package's manifest (`packages/web/package.json`) qualifies too (#439): a Dockerfile
+  // reaches the repository only through COPY and ADD sources, and every other instruction names paths
+  // in the image, so a directory mention such as spotlight's `ENTRYPOINT ["/app/spotlight"]` beside
+  // `COPY packages/spotlight/dist-bin/... /app/spotlight` reads nothing of the package's manifest.
+  const lines = content.split(/\r?\n/).filter((line) => !/^\s*#/.test(line) && line.includes(base));
   return lines.every((line) => /^\s*(?:COPY|ADD)\s/i.test(line));
 }
 

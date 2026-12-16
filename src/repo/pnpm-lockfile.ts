@@ -229,6 +229,73 @@ export function pnpmLockAffectedDependencies(oldContent: string | undefined, new
   return before && after ? attribute(before, after, { ".": directDependencies }, overrides) : undefined;
 }
 
+/** The package name of a snapshot or packages key: `@scope/name@1.0.0(peer@2)` is `@scope/name`. */
+function packageName(key: string): string {
+  const resolution = packageKey(key);
+  const at = resolution.indexOf("@", 1);
+  return at === -1 ? resolution : resolution.slice(0, at);
+}
+
+/**
+ * The installed package names that may load different files after the change (#439), or undefined when
+ * the change cannot be read. pnpm can expose a package to code that does not declare it
+ * (`public-hoist-pattern`, a hoisted node-linker), and which version it exposes is pnpm's choice, so a
+ * name counts as unchanged only when both lockfiles hold at most one snapshot of it, the same one,
+ * and nothing that snapshot reaches changed. A name both lockfiles lack is not installed by either, so
+ * the change cannot alter what an import of it loads (a type-only import of an uninstalled
+ * `@sentry/types`, a framework virtual module). Installed names include alias edges
+ * (`string-width-cjs: string-width@4.2.3`), and a workspace link name always counts as changed, since
+ * it is the linked package's own source and requests.
+ */
+export function pnpmChangedTrees(oldContent: string | undefined, newContent: string | undefined): string[] | undefined {
+  const before = parseLockfile(oldContent, true);
+  const after = parseLockfile(newContent, true);
+  if (!before || !after) return undefined;
+  const changedPackages = new Set<string>();
+  for (const key of new Set([...Object.keys(before.packages), ...Object.keys(after.packages)])) {
+    if (JSON.stringify(before.packages[key]) !== JSON.stringify(after.packages[key])) changedPackages.add(key);
+  }
+  const changed = new Set<string>();
+  for (const key of new Set([...Object.keys(before.snapshots), ...Object.keys(after.snapshots)])) {
+    if (changedPackages.has(packageKey(key)) || JSON.stringify(before.snapshots[key]) !== JSON.stringify(after.snapshots[key])) changed.add(key);
+  }
+  // Installed name -> the snapshot keys it can point at, over both lockfiles.
+  const installed = new Map<string, Set<string>>();
+  const links = new Set<string>();
+  const note = (name: string, key: string | undefined) => {
+    if (key === undefined) return;
+    let keys = installed.get(name);
+    if (!keys) installed.set(name, keys = new Set());
+    keys.add(key);
+  };
+  for (const lock of [before, after]) {
+    for (const key of Object.keys(lock.snapshots)) note(packageName(key), key);
+    for (const importer of Object.values(lock.importers)) {
+      for (const [name, request] of Object.entries(importer.requests)) note(name, snapshotKey(name, request.version));
+      for (const name of Object.keys(importer.links)) links.add(name);
+    }
+    for (const entry of Object.values(lock.snapshots)) {
+      for (const field of SNAPSHOT_EDGE_FIELDS) {
+        const edges = entry[field];
+        if (edges === undefined) continue;
+        if (!isRecord(edges)) return undefined;
+        for (const [name, reference] of Object.entries(edges)) if (typeof reference === "string") note(name, snapshotKey(name, reference));
+      }
+    }
+  }
+  const moved = new Set(links);
+  for (const [name, keys] of installed) {
+    if (keys.size !== 1) { moved.add(name); continue; }
+    const key = [...keys][0]!;
+    for (const lock of [before, after]) {
+      if (!lock.snapshots[key]) { moved.add(name); break; }
+      const reached = closure(lock, key);
+      if (!reached || [...reached].some((k) => changed.has(k))) { moved.add(name); break; }
+    }
+  }
+  return [...moved].sort();
+}
+
 /** The importer directories of a pnpm-lock.yaml, "." included, or undefined when it is not modelled. */
 export function pnpmLockImporters(content: string | undefined): string[] | undefined {
   const lock = parseLockfile(content, true);

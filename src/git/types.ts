@@ -99,6 +99,10 @@ export interface GitDeltaAnalysis {
    * and what it loads) differs between the two package-lock.json contents. An undeclared import of a
    * package outside this list resolves to the same files before and after. Absent when not computed. */
   npmChangedTrees?: string[];
+  /** pnpm only (#439): installed package names that may load different files after the change
+   * (pnpmChangedTrees). An undeclared import of any other name loads the same files before and after.
+   * Absent when not computed. */
+  pnpmChangedTrees?: string[];
   /** A modeled lockfile whose raw readers must still be resolved, including for semantic no-ops.
    * Its dependency effects are covered by changedDependencies. */
   dependencyLockfile?: "yarn.lock" | "pnpm-lock.yaml";

@@ -41,3 +41,22 @@ describe("lockfiles in reference resolution", () => {
     assert.deepEqual(result.readers.map((reader) => reader.path), ["notes/lock.txt"]);
   });
 });
+
+describe("workflow cache keys (#350)", () => {
+  const job = (cacheStep: string) => `jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v6\n${cacheStep}      - run: pnpm install\n      - run: pnpm -r test\n`;
+  const names = /pnpm-lock\.yaml/;
+  it("does not count a lockfile named only in a cache key as feeding the tests", () => {
+    const cache = "      - uses: actions/cache@v4\n        with:\n          path: ~/.pnpm-store\n          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('**/pnpm-lock.yaml') }}\n          restore-keys: |\n            ${{ runner.os }}-pnpm-lock.yaml-\n";
+    assert.equal(workflowFeedsTests(job(cache), names), false);
+    const setupNode = "      - uses: actions/setup-node@v6\n        with:\n          cache: pnpm\n          cache-dependency-path: pnpm-lock.yaml\n";
+    assert.equal(workflowFeedsTests(job(setupNode), names), false);
+  });
+  it("still counts a cache path, any other step and any other action that names it", () => {
+    const path = "      - uses: actions/cache@v4\n        with:\n          path: pnpm-lock.yaml\n          key: lock\n";
+    assert.equal(workflowFeedsTests(job(path), names), true);
+    const run = "      - run: cp pnpm-lock.yaml /tmp/lock\n";
+    assert.equal(workflowFeedsTests(job(run), names), true);
+    const other = "      - uses: some/action@v1\n        with:\n          key: ${{ hashFiles('pnpm-lock.yaml') }}\n";
+    assert.equal(workflowFeedsTests(job(other), names), true);
+  });
+});
