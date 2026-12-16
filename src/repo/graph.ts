@@ -880,7 +880,30 @@ export async function buildDependencyGraph(
     if (cargoOnly) dependentsOnly.add(reason);
   }
   const pythonModeled = contributions.some((item) => item.id === "python");
-  const unmodeledLanguageFiles = contributions.length ? files.filter((file) => (!pythonModeled && /\.py$/.test(file)) || (!rustModeled && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) : [];
+  // A component under a test directory that only modeled test files import is a fixture (#495): the tests
+  // that import it are modeled, so it hides nothing the planner cannot see. Sentry's one Dummy.svelte made
+  // every change in packages/core plan the full suite. A component imported by anything else, or by nothing,
+  // keeps the blocker; so does a change to the fixture itself (an unknown file falls back).
+  const testFileSet = new Set([...profile.testFilePaths, ...contributions.flatMap((item) => item.testFiles)]);
+  const fixtureOnly = (file: string): boolean => {
+    if (!/\.(?:svelte|astro)$/.test(file) || !/(?:^|\/)(?:tests?|__tests__|__fixtures__|fixtures)\//.test(file)) return false;
+    const directory = packageScope(file);
+    if (!directory) return false;
+    const name = posix.basename(file);
+    let tested = false;
+    for (const candidate of files) {
+      if (candidate === file || !candidate.startsWith(`${directory}/`) || !/\.(?:[cm]?[jt]sx?|svelte|vue|astro)$/.test(candidate)) continue;
+      let text: string;
+      try { text = readFileSync(join(repoPath, candidate), "utf8"); } catch { return false; }
+      if (!text.includes(name)) continue;
+      const importers = [...text.matchAll(/["'`]([^"'`\n]*?)["'`]/g)].some((match) => /^\.\.?\//.test(match[1]!) && posix.normalize(posix.join(posix.dirname(candidate), match[1]!.replace(/[?#].*$/, ""))) === file);
+      if (!importers) continue;
+      if (!testFileSet.has(candidate)) return false;
+      tested = true;
+    }
+    return tested;
+  };
+  const unmodeledLanguageFiles = contributions.length ? files.filter((file) => ((!pythonModeled && /\.py$/.test(file)) || (!rustModeled && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) && !fixtureOnly(file)) : [];
   if (unmodeledLanguageFiles.length) {
     const reason = "Unmodeled languages alongside an adapter require full validation";
     adapterBlockers.push(reason);

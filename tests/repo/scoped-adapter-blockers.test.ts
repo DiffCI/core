@@ -200,6 +200,35 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  // Sentry (2026-12-16, #495): one .svelte component under packages/svelte/test, imported only by that
+  // package's own Vitest test, made every change in a package it depends on plan the full suite.
+  it("treats an unmodeled component that only tests import as a fixture", async () => {
+    const root = sdkRepo();
+    const reason = "Unmodeled languages alongside an adapter require full validation";
+    try {
+      write(root, "packages/svelte/package.json", JSON.stringify({ name: "@sdk/svelte", version: "1.0.0", scripts: { test: "vitest run" }, dependencies: { "@sdk/utils": "workspace:*" }, devDependencies: { vitest: "4.1.8" } }));
+      write(root, "packages/svelte/src/index.ts", "export const init = () => 1;");
+      write(root, "packages/svelte/test/components/Dummy.svelte", "<div>dummy</div>\n");
+      write(root, "packages/svelte/test/init.test.ts", "import { it } from 'vitest'; import Dummy from './components/Dummy.svelte'; import { init } from '../src/index'; it('works', () => { init(); void Dummy; });");
+      const fixture = await planFor(root, "packages/svelte/src/index.ts");
+      assert.ok(!(fixture.graph.adapterBlockers ?? []).includes(reason), JSON.stringify(fixture.graph.adapterBlockers));
+      assert.equal(fixture.graph.scopedAdapterBlockers?.find((b) => b.reason === reason), undefined);
+      assert.equal(fixture.plan.mode, "SELECTIVE", JSON.stringify(fixture.plan));
+      assert.ok(fixture.plan.selectedTests.includes("packages/svelte/test/init.test.ts"), JSON.stringify(fixture.plan.selectedTests));
+      // The fixture itself is not tracked: changing it falls back.
+      assert.equal((await planFor(root, "packages/svelte/test/components/Dummy.svelte")).plan.mode, "FULL");
+      // Imported by source code as well: not a fixture, so the dependency reach falls back as before.
+      write(root, "packages/svelte/src/view.ts", "import Dummy from '../test/components/Dummy.svelte'; export default Dummy;");
+      const source = await planFor(root, "packages/svelte/src/index.ts");
+      assert.deepEqual(source.graph.scopedAdapterBlockers?.find((b) => b.reason === reason)?.directories, ["packages/svelte"]);
+      assert.equal(source.plan.mode, "FULL");
+      rmSync(join(root, "packages/svelte/src/view.ts"));
+      // Imported by no test: nothing shows the tests run it, so it keeps the blocker.
+      write(root, "packages/svelte/test/init.test.ts", "import { it } from 'vitest'; import { init } from '../src/index'; it('works', () => { init(); });");
+      assert.equal((await planFor(root, "packages/svelte/src/index.ts")).plan.mode, "FULL");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   // xamops (2026-11-26): a Maven reactor with a root package.json, a frontend, and Python services and
   // tooling in their own top-level directories. A Java change in one module must not reach the scripts.
   it("confines unmodeled-language files in plain top-level directories beside a Maven reactor", async () => {
