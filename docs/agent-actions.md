@@ -42,6 +42,10 @@ jobs:
 Then require **DiffCI merge gate** in branch protection or a ruleset, next to your own full test job. The
 [Action page](github-action-observer.md#merge-gate) explains each input and how the check's conclusion is chosen.
 
+`npx @diffci.com/diffci init --merge-gate-workflow` writes the same job to `.github/workflows/diffci-merge-gate.yml`,
+with your package manager's install step filled in and the Action pinned to the CLI's release tag. It never overwrites an
+existing file unless you pass `--force`.
+
 ## What the check shows
 
 The merge gate names the agent from the pull request's `Co-authored-by` trailers, its "Generated with" lines and the

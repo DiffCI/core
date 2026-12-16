@@ -11,7 +11,7 @@ const BOOLEAN_FLAGS = new Set([
   "internal-usage", "json", "measure-selected", "no-agent-hooks", "no-checks", "no-coverage",
   "no-hook", "no-log", "no-mcp", "no-queue", "no-rank", "no-reuse", "no-send", "no-skill",
   "open-issue", "quiet", "redact-paths", "shared-graph-cache", "skip-usage", "staged",
-  "verification-workflow",
+  "merge-gate-workflow", "verification-workflow",
 ]);
 
 function isBooleanFlag(key: string, command: string | undefined): boolean {

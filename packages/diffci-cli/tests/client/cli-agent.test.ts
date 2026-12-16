@@ -20,7 +20,7 @@ describe("agent-facing CLI commands", () => {
   it("prints check and init as first-class commands", () => {
     const result = runCli(["help"], ROOT);
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /diffci init \[--repo <path>\] \[--workflow\] \[--verification-workflow\] \[--install\] \[--claude-plugin\] \[--no-hook\] \[--no-mcp\]\s+\[--no-skill\] \[--no-agent-hooks\] \[--force\]/);
+    assert.match(result.stdout, /diffci init \[--repo <path>\] \[--workflow\] \[--verification-workflow\] \[--merge-gate-workflow\] \[--install\] \[--claude-plugin\] \[--no-hook\] \[--no-mcp\]\s+\[--no-skill\] \[--no-agent-hooks\] \[--force\]/);
     assert.match(result.stdout, /diffci agent-stop --agent claude\|codex\|cursor/);
     assert.match(result.stdout, /diffci mcp/);
     assert.match(result.stdout, /diffci verify \[--changed \| --staged \| --paths <file\.\.\.> \| --paths-from <file\|-> \| --base <sha> --head <sha>\]/);
@@ -33,12 +33,20 @@ describe("agent-facing CLI commands", () => {
     try {
       writeFileSync(join(dir, "AGENTS.md"), "# Existing agent policy\n", "utf8");
 
-      const result = runCli(["init", "--repo", dir, "--workflow", "--verification-workflow"], ROOT);
+      const result = runCli(["init", "--repo", dir, "--workflow", "--verification-workflow", "--merge-gate-workflow"], ROOT);
       assert.equal(result.status, 0, result.stderr);
       assert.match(result.stdout, /updated AGENTS\.md \(DiffCI managed section\)/);
       assert.match(result.stdout, /wrote CLAUDE\.md/);
       assert.match(result.stdout, /wrote \.github\/workflows\/diffci\.yml/);
       assert.match(result.stdout, /wrote \.github\/workflows\/diffci-verify\.yml/);
+      assert.match(result.stdout, /wrote \.github\/workflows\/diffci-merge-gate\.yml/);
+      const gateWorkflow = readFileSync(join(dir, ".github", "workflows", "diffci-merge-gate.yml"), "utf8");
+      assert.match(gateWorkflow, new RegExp(`uses: DiffCI/core@v${PACKAGE_VERSION.replaceAll(".", "\\.")} # immutable release tag`));
+      assert.match(gateWorkflow, /check-run: "true"/);
+      assert.match(gateWorkflow, /checks: write/);
+      assert.match(gateWorkflow, /fetch-depth: 0/);
+      assert.match(gateWorkflow, /actions\/checkout@[0-9a-f]{40} # immutable checkout pin/);
+      assert.doesNotMatch(gateWorkflow, /continue-on-error/);
       const agents = readFileSync(join(dir, "AGENTS.md"), "utf8");
       assert.match(agents, /^# Existing agent policy/);
       assert.match(agents, /<!-- diffci:managed:start -->/);

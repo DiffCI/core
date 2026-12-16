@@ -93,6 +93,52 @@ ${installStep(installCommands)}      - name: Verify changed code
 `;
 }
 
+/**
+ * The pull request merge gate: DiffCI/core's Action runs the affected tests, names the coding agent that
+ * wrote the change, and posts the "DiffCI merge gate" check that branch protection can require. The Action
+ * is pinned to this release's tag (release tags are immutable); the other actions are pinned to SHAs.
+ */
+export function diffciMergeGateWorkflow(version: string, installCommands: readonly string[] = []): string {
+  return `# A DiffCI job for every pull request, including pull requests written by coding agents. It runs the
+# tests and checks the change affects, names the agent that wrote it, and posts a "DiffCI merge gate" check
+# that branch protection can require. Keep your full test job and make it required as well: the check is
+# neutral, which GitHub counts as passing, whenever DiffCI cannot narrow or verify a change.
+#
+# Pull requests opened with the built-in GITHUB_TOKEN wait for approval before any workflow runs; see
+# https://github.com/DiffCI/core/blob/main/docs/agent-actions.md. To drop the star request from the check,
+# add attribution: "minimal" under with:.
+name: DiffCI merge gate
+on:
+  pull_request:
+concurrency:
+  group: diffci-merge-gate-\${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: Merge gate
+    runs-on: ${RUNNER}
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@${CHECKOUT_SHA} # immutable checkout pin
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@${SETUP_NODE_SHA} # immutable setup-node pin
+        with:
+          node-version: 22
+${installStep(installCommands)}      - uses: DiffCI/core@v${version} # immutable release tag
+        with:
+          node-version: "22"
+          verify: "true"
+          check-run: "true"
+          comment: "true"
+`;
+}
+
 export function buildPilotWorkflow(version: string): string {
   return `name: DiffCI pilot observation
 on: [pull_request]

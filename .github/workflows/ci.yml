@@ -170,8 +170,9 @@ jobs:
     runs-on: ubuntu-26.04
     permissions:
       contents: read
-      # Only to post the check run. Pull requests from forks get a read-only token and a warning instead.
+      # Only to post the check run and the comment. Pull requests from forks get a read-only token and a warning instead.
       checks: write
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -206,6 +207,8 @@ jobs:
           upload-artifact: "false"
           verify: "true"
           check-run: "true"
+          comment: "true"
+          attribution: "minimal"
       - name: Assert the gate answered
         if: ${{ always() }}
         shell: bash

@@ -111,6 +111,7 @@ const tools = [
         repo: { type: "string", description: "Repository path. Defaults to the MCP server working directory." },
         workflow: { type: "boolean", description: "Also add the non-blocking GitHub Actions observer workflow." },
         verificationWorkflow: { type: "boolean", description: "Also add the blocking GitHub Actions verification workflow." },
+        mergeGateWorkflow: { type: "boolean", description: "Also add the pull request merge gate workflow (runs the affected tests, names the coding agent, posts the DiffCI merge gate check)." },
         hook: { type: "boolean", description: "Install the Git pre-push hook that verifies the commits being pushed (default true)." },
         mcp: { type: "boolean", description: "Register the DiffCI MCP server in .mcp.json and .cursor/mcp.json (default true)." },
         skill: { type: "boolean", description: "Add the diffci-verify skill to .claude/skills (default true)." },
@@ -189,6 +190,7 @@ function commandForTool(name: string, args: Record<string, unknown>): string[] {
       if (repo) command.push("--repo", resolve(repo));
       if (booleanArg(args, "workflow")) command.push("--workflow");
       if (booleanArg(args, "verificationWorkflow")) command.push("--verification-workflow");
+      if (booleanArg(args, "mergeGateWorkflow")) command.push("--merge-gate-workflow");
       if (args.hook === false) command.push("--no-hook");
       if (args.mcp === false) command.push("--no-mcp");
       if (args.skill === false) command.push("--no-skill");

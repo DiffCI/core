@@ -77,7 +77,7 @@ import { auditEnforceWorkflows, auditWorkflows, isNonInterfering } from "./workf
 import { renderPilotPacket } from "./pilot-packet.js";
 import { runDeployPlanCommand } from "./deploy-plan-command.js";
 import { observerIdentity } from "./package-identity.js";
-import { buildPilotWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
+import { buildPilotWorkflow, diffciMergeGateWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
 import { assessReceipts, formatCoverage, lookupReceipts, minimalLocalReceipt, submitLocalReceipt } from "./receipt-reuse.js";
 import { appendOutcome, formatOutcomeSummary, outcomeLogPath, outcomeRecord, readOutcomes, summarizeOutcomes, verifyStreak } from "./outcome-log.js";
@@ -567,6 +567,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   const force = flags.force === true;
   const includeWorkflow = flags.workflow === true;
   const includeVerificationWorkflow = flags["verification-workflow"] === true;
+  const includeMergeGateWorkflow = flags["merge-gate-workflow"] === true;
   const identity = observerIdentity();
   let installed: string | undefined;
   let manager = installedDiffciManager(repoPath);
@@ -602,6 +603,9 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   if (includeVerificationWorkflow) {
     writes.push(writeInitFile(repoPath, ".github/workflows/diffci-verify.yml", diffciVerificationWorkflow(identity.version, verificationInstallCommands(repoPath)), force));
   }
+  if (includeMergeGateWorkflow) {
+    writes.push(writeInitFile(repoPath, ".github/workflows/diffci-merge-gate.yml", diffciMergeGateWorkflow(identity.version, verificationInstallCommands(repoPath)), force));
+  }
   // The hook, MCP server and skill are on by default so an agent meets DiffCI without being told to.
   const skipped: string[] = [];
   if (flags["no-mcp"] === true) skipped.push("skipped the MCP server configs (--no-mcp)");
@@ -628,6 +632,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   }
   if (!includeWorkflow) console.log("  skipped .github/workflows/diffci.yml (pass --workflow to add it)");
   if (!includeVerificationWorkflow) console.log("  skipped .github/workflows/diffci-verify.yml (pass --verification-workflow to add it)");
+  if (!includeMergeGateWorkflow) console.log("  skipped .github/workflows/diffci-merge-gate.yml (pass --merge-gate-workflow to add it)");
   console.log(`\nDefault agent command: ${agentCommand}`);
   console.log("\nDiffCI counts plan, check, observe, verify and gate runs with the repository name (host/owner/repo) and, outside CI, a random installation ID, never its content. diffci telemetry --mode count-only drops both; DO_NOT_TRACK=1 stops counting.");
   return 0;
@@ -1785,7 +1790,7 @@ Open-source engine: https://github.com/DiffCI/core
 Pilot a repository: https://diffci.com/#pilot
 
 Usage:
-  diffci init [--repo <path>] [--workflow] [--verification-workflow] [--install] [--claude-plugin] [--no-hook] [--no-mcp]
+  diffci init [--repo <path>] [--workflow] [--verification-workflow] [--merge-gate-workflow] [--install] [--claude-plugin] [--no-hook] [--no-mcp]
               [--no-skill] [--no-agent-hooks] [--force]
   diffci watch [--repo <path>] [--checks] [--debounce-ms <ms>] [--no-log]
   diffci agent-stop --agent claude|codex|cursor|copilot   (run by the agent stop hooks init installs; reads the hook JSON on stdin)
@@ -1847,6 +1852,7 @@ finishing, at most DIFFCI_AGENT_HOOK_MAX times a session (default 3; DIFFCI_AGEN
 or Bun, installs this DiffCI version as an exact dev dependency, updates the manager's lockfile,
 and adds diffci:verify, diffci:check, and diffci:observe package scripts without replacing existing scripts.
 --verification-workflow adds a blocking GitHub check that uploads a commit-bound verification receipt.
+--merge-gate-workflow adds a pull request job that runs the affected tests, names the coding agent and posts the "DiffCI merge gate" check.
 --claude-plugin also enables the DiffCI Claude Code plugin in .claude/settings.json (extraKnownMarketplaces and
 enabledPlugins) so teammates are offered it; each still installs it once with
 claude plugin install diffci@diffci-marketplace --scope project. A plugin set to false stays off.
