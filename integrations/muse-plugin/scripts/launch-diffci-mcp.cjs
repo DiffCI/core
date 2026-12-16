@@ -5,7 +5,7 @@ const { spawn } = require("node:child_process");
 const npxArgs = [
   "--yes",
   "--package",
-  "@diffci.com/diffci@0.3.100",
+  "@diffci.com/diffci@0.3.101",
   "diffci-mcp",
 ];
 
