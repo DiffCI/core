@@ -31,7 +31,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - uses: DiffCI/core@<reviewed-core-release-or-commit>
+      - uses: DiffCI/core@8454bacd84f14ce5435ce6c3b41e230359436312 # v0.3.101
         with:
           node-version: "22"
           verify: "true"

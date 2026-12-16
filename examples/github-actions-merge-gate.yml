@@ -4,7 +4,7 @@
 # required as well: the check is neutral, which GitHub counts as passing, whenever DiffCI cannot
 # narrow or verify a change.
 #
-# Replace the DiffCI/core placeholder with a reviewed release tag or full commit SHA, and pin the other
+# The DiffCI/core line is pinned to release 0.3.101; review a newer release before updating it, and pin the other
 # actions to commit SHAs under your dependency policy. See docs/agent-actions.md.
 name: DiffCI
 on:
@@ -23,7 +23,7 @@ jobs:
           node-version: 22
       # The fast check runs your repository's own test and check commands, so install dependencies first.
       - run: npm ci
-      - uses: DiffCI/core@<reviewed-core-release-or-commit>
+      - uses: DiffCI/core@8454bacd84f14ce5435ce6c3b41e230359436312 # v0.3.101
         with:
           node-version: "22"
           verify: "true"
