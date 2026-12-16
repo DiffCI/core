@@ -11,6 +11,7 @@ import type {
 } from "./types.js";
 
 import { createTestFileMatcher, discoverTestRunnerConfigs, matchesGlob, type TestFileMatcherOptions } from "./test-discovery.js";
+import { playwrightTestPatterns } from "./playwright-config.js";
 import { workspaceModuleReader } from "./vitest-module-reader.js";
 import { compileIgnoreRegexes, isIgnoredPath, isUnderRoots } from "./runner-universe.js";
 import { defaultExcludesFor, defaultIncludesFor, detectDeclaredFrameworks } from "./test-framework.js";
@@ -448,7 +449,10 @@ export function analyzeRepository(
   // `testDiscovery.patterns` is authoritative: DiffCI's conventional globs plus whatever the
   // repository declared explicitly. A framework's own defaults are added on top, and are the only
   // patterns its default excludes are allowed to veto.
-  const authoritativePatterns = options.testPatterns ?? testDiscovery.patterns;
+  // Specs a `playwright*.config.*` names (`testDir`/`testMatch`, #496) are tests the runner executes even when
+  // no default glob matches them; a config that cannot be read statically adds nothing.
+  const playwrightPatterns = declaredFrameworks.frameworks.includes("playwright") ? playwrightTestPatterns(repoPath) : [];
+  const authoritativePatterns = options.testPatterns ?? [...testDiscovery.patterns, ...playwrightPatterns.filter((pattern) => !testDiscovery.patterns.includes(pattern))];
   // DEFECT 17. When discovery replaced the defaults, the repository has told us exactly which files
   // its runner executes - and adding the framework DEFAULT includes back on top here would re-widen
   // the universe that was just narrowed, making the whole fix a no-op. That is precisely how
