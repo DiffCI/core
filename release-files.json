@@ -31,6 +31,7 @@
     "action.yml",
     "action/check-run.mjs",
     "action/impact.mjs",
+    "action/shared.mjs",
     "action/verify.sh",
     "examples/github-actions-core-plan.yml",
     "examples/github-actions-fast-check.yml",

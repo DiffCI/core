@@ -122,6 +122,11 @@ instead of a comment; do not switch to `pull_request_target` for this. A failed
 comment never fails the step. The comment shows test and file paths, which the
 pull request diff already shows; with `redact-paths` it shows digests instead.
 
+The comment and the merge gate check end with a link to DiffCI and a request to
+star it. Set `attribution: "minimal"` to keep the link and drop the star request.
+The comment is posted before the fast check runs, so it is the plan, not a test
+result; with `verify` on, it points to the job log for the result.
+
 ## Fast check
 
 Set `verify: "true"` to also run what the change affects, as a fast first job

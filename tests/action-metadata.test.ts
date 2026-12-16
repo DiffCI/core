@@ -63,6 +63,7 @@ test("public observer Action preserves the reviewed observer contract", async ()
     "fail-on-error",
     "comment",
     "update-notice",
+    "attribution",
     "github-token",
     "verify",
     "verify-checks",
@@ -73,6 +74,7 @@ test("public observer Action preserves the reviewed observer contract", async ()
   assert.equal(action.inputs.comment?.default, "false", "commenting is opt-in");
   assert.equal(action.inputs.verify?.default, "false", "running repository code is opt-in");
   assert.equal(action.inputs["check-run"]?.default, "false", "posting a check run is opt-in");
+  assert.equal(action.inputs.attribution?.default, "full", "the default credit line is unchanged");
   assert.deepEqual(Object.keys(action.outputs), [
     "report-path",
     "status",

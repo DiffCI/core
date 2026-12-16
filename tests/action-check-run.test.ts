@@ -184,3 +184,28 @@ test("main posts one completed check run on the pull request head, and never thr
     globalThis.fetch = realFetch;
   }
 });
+
+test("the check run says how to narrow an unknown changed file, and keeps declaring nothing", () => {
+  const out = gateVerdict({
+    verifyEnabled: true,
+    verifyStatus: "skipped",
+    report: report({ mode: "FULL", fallbackReasons: ["Unknown changed file: package.json"] }),
+    agents: [],
+  });
+  assert.equal(out.conclusion, "neutral");
+  assert.match(out.summary, /To narrow: if a test should cover this file/);
+  assert.match(out.summary, /"inputs": \[\{ "files": \["package\.json"\]/);
+  assert.match(out.summary, /"selectsNoTests"/);
+  const other = gateVerdict({ verifyEnabled: true, verifyStatus: "skipped", report: report({ mode: "FULL", fallbackReasons: ["Lockfile changed"] }), agents: [] });
+  assert.doesNotMatch(other.summary, /To narrow/);
+});
+
+test("attribution minimal keeps the link to DiffCI and drops the star request", () => {
+  const args = { verifyEnabled: true, verifyStatus: "passed" as const, report: report(), receipt, agents: [] };
+  const full = gateVerdict(args);
+  const minimal = gateVerdict({ ...args, attribution: "minimal" });
+  assert.match(full.summary, /Star DiffCI\/core/);
+  assert.doesNotMatch(minimal.summary, /Star DiffCI/);
+  assert.match(minimal.summary, /Via \[DiffCI\]\(https:\/\/github\.com\/DiffCI\/core\), open source \(MIT\)\./);
+  assert.match(gateVerdict({ ...args, attribution: "anything else" }).summary, /Star DiffCI\/core/);
+});

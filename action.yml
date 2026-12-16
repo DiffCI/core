@@ -78,6 +78,12 @@ inputs:
       turn it off.
     required: false
     default: "true"
+  attribution:
+    description: >-
+      How the pull request comment and the merge gate check run credit DiffCI. "full" (the default) adds
+      a link to DiffCI and a request to star it; "minimal" keeps the link and drops the star request.
+    required: false
+    default: "full"
   github-token:
     description: Token used only to post the pull request comment (comment) and the merge gate check run (check-run).
     required: false
@@ -227,6 +233,8 @@ runs:
         DIFFCI_GITHUB_TOKEN: ${{ inputs.github-token }}
         DIFFCI_CLI_VERSION: ${{ inputs.cli-version }}
         DIFFCI_UPDATE_NOTICE: ${{ inputs.update-notice }}
+        DIFFCI_ATTRIBUTION: ${{ inputs.attribution }}
+        DIFFCI_VERIFY_ENABLED: ${{ inputs.verify }}
       run: node "$GITHUB_ACTION_PATH/action/impact.mjs"
 
     # Opt-in fast check. It runs only what the observation narrowed to, so it never runs the whole suite
@@ -262,6 +270,7 @@ runs:
         DIFFCI_VERIFY_STATUS: ${{ steps.verify.outputs.status }}
         DIFFCI_CHECK_NAME: ${{ inputs.check-run-name }}
         DIFFCI_UPLOAD: ${{ inputs.upload-artifact }}
+        DIFFCI_ATTRIBUTION: ${{ inputs.attribution }}
         DIFFCI_GITHUB_TOKEN: ${{ inputs.github-token }}
       run: node "$GITHUB_ACTION_PATH/action/check-run.mjs"
 

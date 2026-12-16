@@ -234,3 +234,26 @@ test("the notice reaches the PR comment, the job summary and an annotation", asy
   assert.match(readFileSync(summary, "utf8"), /### DiffCI 0\.3\.66 is available/);
   assert.equal(logged.filter(line => line.startsWith("::notice title=DiffCI 0.3.66 is available::")).length, 1);
 });
+
+test("the comment footer says it is the plan, and where the fast check's result is", () => {
+  const plain = formatComment(report(), { marker: "<!-- m -->" });
+  assert.match(plain, /This comment is the plan, not a test result\. DiffCI changed no files and skipped none of your jobs\./);
+  assert.doesNotMatch(plain, /skipped and changed nothing/);
+  assert.doesNotMatch(plain, /fast check's result/);
+  assert.match(formatComment(report(), { marker: "<!-- m -->", verifyEnabled: true }), /The fast check's result is in this job's log\./);
+});
+
+test("the comment says how to narrow an unknown changed file", () => {
+  const full = report({}, { mode: "FULL", fallbackReasons: ["Unknown changed file: examples/pin.yml"] });
+  const body = formatComment(full, { marker: "<!-- m -->" });
+  assert.match(body, /To narrow: if a test should cover this file/);
+  assert.match(body, /"files": \["examples\/pin\.yml"\]/);
+  assert.doesNotMatch(formatComment(report({}, { mode: "FULL", fallbackReasons: ["Lockfile changed"] }), { marker: "<!-- m -->" }), /To narrow/);
+});
+
+test("attribution minimal drops the star request and keeps the link", () => {
+  assert.match(formatComment(report(), { marker: "<!-- m -->" }), /Star DiffCI\/core/);
+  const minimal = formatComment(report(), { marker: "<!-- m -->", attribution: "minimal" });
+  assert.doesNotMatch(minimal, /Star DiffCI/);
+  assert.match(minimal, /Via \[DiffCI\]\(https:\/\/github\.com\/DiffCI\/core\), open source \(MIT\)\./);
+});

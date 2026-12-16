@@ -17,6 +17,7 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { attributionTail, narrowHint } from "./shared.mjs";
 
 export const DEFAULT_CHECK_NAME = "DiffCI merge gate";
 /** Commits read for agent markers; a longer pull request is attributed from its newest commits. */
@@ -86,7 +87,7 @@ function code(text) {
  * testable without GitHub: `verifyEnabled` is the `verify` input, `verifyStatus` the fast check's
  * status output ("" when it did not run), `receipt` the verification receipt and `report` the observation.
  */
-export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agents = [], runUrl, uploaded = false, headSha }) {
+export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agents = [], runUrl, uploaded = false, headSha, attribution }) {
   const agent = agentLabel(agents);
   const result = report?.status === "OBSERVED" ? report.result : undefined;
   let conclusion;
@@ -152,13 +153,15 @@ export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agen
     lines.push("", "Why the full suite is needed:");
     for (const reason of reasons.slice(0, MAX_REASONS)) lines.push(`- ${prose(reason)}`);
     if (reasons.length > MAX_REASONS) lines.push(`- and ${reasons.length - MAX_REASONS} more`);
+    const hint = narrowHint(reasons);
+    if (hint) lines.push("", hint);
   }
   // Say where the record is only when it exists: a skipped fast check writes no receipt, and
   // upload-artifact: "false" keeps both files on the runner.
   const kept = uploaded ? (receipt ? "The observation report and verification receipt are uploaded as an artifact. " : "The observation report is uploaded as an artifact. ") : "";
   lines.push(
     "",
-    `${runUrl ? `[Plan and verification output](${runUrl}) · ` : ""}${kept}Via [DiffCI](https://github.com/DiffCI/core), open source (MIT). Helpful? [⭐ Star DiffCI/core](https://github.com/DiffCI/core) so others can find it.`,
+    `${runUrl ? `[Plan and verification output](${runUrl}) · ` : ""}${kept}${attributionTail(attribution)}`,
   );
 
   return {
@@ -254,6 +257,7 @@ export async function main(env = process.env) {
     runUrl,
     uploaded: env.DIFFCI_UPLOAD === "true" && Boolean(report),
     headSha,
+    attribution: env.DIFFCI_ATTRIBUTION,
   });
   try {
     writeOutputs({ "gate-conclusion": verdict.conclusion, agent: verdict.agent }, env.GITHUB_OUTPUT);

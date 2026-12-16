@@ -5,6 +5,7 @@
 //   3. unless `update-notice: false`, says when a newer DiffCI release exists, with the line to pin it.
 // No dependencies: it runs on the Node the Action already set up, outside the observed checkout, and
 // never fails the step - outputs and the comment are conveniences; the report artifact is the record.
+import { attributionTail, narrowHint } from "./shared.mjs";
 import { execFile } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -172,7 +173,7 @@ export function formatUpdateSummary(notice) {
 }
 
 /** A short PR comment: the headline and why, with the full detail one click away in the job summary. */
-export function formatComment(report, { marker, runUrl, notice }) {
+export function formatComment(report, { marker, runUrl, notice, attribution, verifyEnabled }) {
   const lines = [marker, "### DiffCI: what this change affects", ""];
   const result = report.status === "OBSERVED" ? report.result : undefined;
   if (!result) {
@@ -187,6 +188,8 @@ export function formatComment(report, { marker, runUrl, notice }) {
       lines.push("", "Why:");
       for (const reason of reasons.slice(0, 5)) lines.push(`- ${prose(reason)}`);
       if (reasons.length > 5) lines.push(`- and ${reasons.length - 5} more`);
+      const hint = narrowHint(reasons);
+      if (hint) lines.push("", hint);
     }
   } else {
     const selected = result.selectedTests.length;
@@ -213,7 +216,7 @@ export function formatComment(report, { marker, runUrl, notice }) {
   if (notice) lines.push("", formatUpdateLine(notice));
   lines.push(
     "",
-    `<sub>${runUrl ? `[Details in the job summary](${runUrl}) · ` : ""}Observation only: DiffCI skipped and changed nothing. Via [DiffCI](https://github.com/DiffCI/core), open source (MIT). Helpful? [⭐ Star DiffCI/core](https://github.com/DiffCI/core) so others can find it.</sub>`,
+    `<sub>${runUrl ? `[Details in the job summary](${runUrl}) · ` : ""}This comment is the plan, not a test result. DiffCI changed no files and skipped none of your jobs.${verifyEnabled ? " The fast check's result is in this job's log." : ""} ${attributionTail(attribution)}</sub>`,
   );
   return lines.join("\n");
 }
@@ -264,7 +267,7 @@ export async function upsertComment(env, report, notice) {
   const runUrl = env.GITHUB_SERVER_URL && env.GITHUB_RUN_ID
     ? `${env.GITHUB_SERVER_URL}/${repo}/actions/runs/${env.GITHUB_RUN_ID}`
     : undefined;
-  const body = formatComment(report, { marker, runUrl, notice });
+  const body = formatComment(report, { marker, runUrl, notice, attribution: env.DIFFCI_ATTRIBUTION, verifyEnabled: env.DIFFCI_VERIFY_ENABLED === "true" });
 
   let existing;
   for (let page = 1; page <= MAX_COMMENT_PAGES && !existing; page++) {
