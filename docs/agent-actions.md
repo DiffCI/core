@@ -67,8 +67,9 @@ that a workflow opened with the built-in `GITHUB_TOKEN` made the `DiffCI` and `T
 at `action_required` (waiting for a maintainer to approve them), so no merge gate check appeared and a required check
 blocked the merge. Approving the run made it complete normally. The repository's approval policy was
 "first-time contributors". If your agent opens pull requests this way, either have someone approve each run, or have
-the agent open them with its own app or a dedicated token. Private repositories may behave differently; this was not
-tested.
+the agent open them with its own app or a dedicated token. The same hold was seen on a private repository: pull
+requests opened by a bot with the built-in token, days earlier, were still waiting at `action_required` for every
+workflow, with no checks posted. A pull request opened as the agent's own app or with a dedicated token was not tested.
 
 ## Security
 
