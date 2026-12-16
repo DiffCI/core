@@ -17,7 +17,7 @@ import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./r
 import { exportLevelReach } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
-import { runnerSetupFiles } from "./runner-setup-files.js";
+import { runnerSetupFiles, scopedConfigDirectory } from "./runner-setup-files.js";
 
 const SOURCE_EXTENSIONS = new Set([".ts",".tsx",".js",".jsx",".mjs",".cjs",".mts",".cts",".vue",".go",".java",".kt"]);
 const ASSET_EXTENSIONS = new Set([".css",".scss",".sass",".less",".json",".jsonc",".yml",".yaml",".svg",".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".woff",".woff2",".ttf",".otf",".eot",".wasm",".md",".txt"]);
@@ -919,6 +919,9 @@ export class ImpactAnalyzer {
     }
     // A file a Jest or Vitest configuration runs around every test, or one it imports, reaches every test
     // that configuration covers; nothing imports it, so the graph alone selected no tests (issue #139).
+    // A setup file reached only by one package's configuration runs around that package's tests alone, so the
+    // change selects those tests instead of the repository (#438); collected here, selected with the others.
+    const setupScopes = new Map<string, { config: string; path: string }>();
     if (this.readRepositoryFile && this.sortedRepositoryFiles.length > 0) {
       const changedPaths = [...new Set(delta.files.flatMap(allChangePaths))];
       const setup = runnerSetupFiles([...new Set([...this.sortedRepositoryFiles, ...changedPaths])], this.readRepositoryFile);
@@ -939,6 +942,11 @@ export class ImpactAnalyzer {
       };
       for (const path of changedPaths) {
         const config = runtimeOnly ? setupReachedAtRuntime(path) : setup.named.get(path) ?? importedBySetup().get(path);
+        const scope = config === undefined ? undefined : scopedConfigDirectory(config, this.sortedRepositoryFiles, this.readRepositoryFile);
+        if (config !== undefined && scope !== undefined) {
+          if (!setupScopes.has(scope)) setupScopes.set(scope, { config, path });
+          continue;
+        }
         const message = config !== undefined
           ? `Test setup file or a module it imports changed: ${path} (setup from ${config}); full validation required`
           : setup.unreadable.length > 0 && isSourceFilePath(path) && !this.isTestFile(path)
@@ -1096,6 +1104,14 @@ export class ImpactAnalyzer {
     this.collectRouteVisitTests(profile, graph, affectedEntryPoints, affectedTests, evidence);
     this.collectAlwaysRunTests(profile, graph, affectedTests, evidence, graphResult.profile.vueRuntimeAlwaysRunPaths ?? []);
     this.collectComputedImportTests(graphResult, graph, changedImpacts, affectedTests, evidence, riskSignals, fallbackReasons);
+    if (setupScopes.size > 0) {
+      const known = this.knownTestPaths(profile, graph);
+      for (const [directory, { config, path }] of [...setupScopes].sort(([left], [right]) => left.localeCompare(right))) {
+        const tests = known.filter((test) => test.startsWith(`${directory}/`));
+        for (const test of tests) this.addAffectedTest(path, test, graph, affectedTests, "SETUP_FILE_SCOPE", evidence);
+        evidence.push(makeEvidence("SETUP_FILE_SCOPE", path, `${path} is reached by the test setup of ${config}; the ${tests.length} test(s) under ${directory} that run it are selected`));
+      }
+    }
 
     // Changed-test self-selection invariant (2026-08-24): every executable directly-changed test
     // (added / modified / renamed-destination / copied-destination) MUST be present in the final

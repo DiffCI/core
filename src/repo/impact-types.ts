@@ -24,6 +24,7 @@ export type ImpactReason =
   | "OUTSIDE_FULL_SUITE"
   | "TEST_FIXTURE_OWNER"
   | "ALWAYS_RUN_POLICY"
+  | "SETUP_FILE_SCOPE"
   | "DECLARED_INPUT"
   | "GO_TESTDATA"
   | "ROUTE_VISIT"
@@ -71,6 +72,7 @@ export const IMPACT_REASON_SOURCE: Readonly<Record<ImpactReason, ImpactSource>> 
   OUTSIDE_FULL_SUITE: "inferred",
   TEST_FIXTURE_OWNER: "inferred",
   ALWAYS_RUN_POLICY: "inferred",
+  SETUP_FILE_SCOPE: "inferred",
   DECLARED_INPUT: "inferred",
   GO_TESTDATA: "inferred",
   ROUTE_VISIT: "inferred",

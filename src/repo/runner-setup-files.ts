@@ -200,3 +200,60 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
   }
   return { named, unreadable: unreadable.sort(), runtime };
 }
+
+/** Keys that can send a configuration's tests outside its own directory, or fan one file out to several suites. */
+const SCOPE_WIDENING_KEYS = new Set(["include", "includeSource", "dir", "root", "rootDir", "roots", "projects", "workspace", "testMatch", "testRegex"]);
+/** Bare imports a configuration may use without hiding where its tests live. */
+const NEUTRAL_BARE_IMPORT = /^(?:vitest(?:\/.*)?|vite|jest|@jest\/.*|@vitejs\/.*|node:.*|path|url|os|fs)$/;
+
+/** Whether a configuration names one of the widening keys outside `coverage`, which selects no test. */
+function widensScope(path: string, content: string): boolean {
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const keyOf = (node: ts.PropertyName | ts.Node): string | undefined => ts.isIdentifier(node) || ts.isStringLiteral(node) ? node.text : undefined;
+  const visit = (node: ts.Node): boolean => {
+    if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) ) {
+      const key = keyOf(node.name);
+      if (key === "coverage") return false;
+      if (key !== undefined && SCOPE_WIDENING_KEYS.has(key)) return true;
+    }
+    return ts.forEachChild(node, (child) => visit(child) || undefined) === true;
+  };
+  return visit(source);
+}
+const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/g;
+
+/**
+ * The package directory whose tests a code runner configuration governs, when that is certain: a Vitest or
+ * Jest configuration below the repository root that never names `include`, `dir`, `root`, `projects` and the
+ * like, directly or through the relative modules it imports, runs the tests under its own directory and
+ * nothing else. `undefined` when any of that is unknown, so the caller keeps its repository-wide fallback
+ * (2026-12-16, #438: one package's setup file reached `packages/core`, and every core change ran every test).
+ */
+export function scopedConfigDirectory(config: string, files: readonly string[], read: (path: string) => string | undefined): string | undefined {
+  if (!isRunnerConfig(config) || config.endsWith(".json")) return undefined;
+  const directory = posix.dirname(config);
+  if (directory === "." || directory === "") return undefined;
+  const fileSet = new Set(files);
+  const seen = new Set<string>();
+  const queue = [config];
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    if (seen.has(next)) continue;
+    seen.add(next);
+    const content = read(next);
+    if (content === undefined) return undefined;
+    if (widensScope(next, content)) return undefined;
+    for (const match of content.matchAll(IMPORT_SPECIFIER)) {
+      const specifier = match[1]!;
+      if (!specifier.startsWith(".")) {
+        if (!NEUTRAL_BARE_IMPORT.test(specifier)) return undefined;
+        continue;
+      }
+      const target = posix.normalize(posix.join(posix.dirname(next), specifier));
+      const stem = target.replace(/\.[cm]?[jt]s$/, "");
+      const resolved = [target, ...["ts", "mts", "cts", "js", "mjs", "cjs"].map((extension) => `${stem}.${extension}`), ...["ts", "js"].map((extension) => `${stem}/index.${extension}`)].find((candidate) => fileSet.has(candidate));
+      if (resolved === undefined) return undefined;
+      queue.push(resolved);
+    }
+  }
+  return directory;
+}

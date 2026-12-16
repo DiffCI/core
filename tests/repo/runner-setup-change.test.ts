@@ -219,3 +219,36 @@ test("with Jest (ts-jest type-checks), a types-only file the setup reaches still
   const plan = await planForChange(files, "src/shapes.ts", "export interface Shape { size: number; label?: string }\n");
   assertFullRun(plan, "src/shapes.ts");
 });
+
+// #438 (getsentry/sentry-javascript): one package's setup file imports another package, so every change to
+// that package went to the full suite. The setup runs around the configuring package's tests only.
+const scopedFiles = (config: string): Record<string, string> => project("vitest", {
+  "packages/a/vitest.config.ts": config,
+  "packages/a/test/setup.ts": "import '../../core/src/x';\n",
+  "packages/a/src/a.ts": "export const a = 1;\n",
+  "packages/a/src/a.test.ts": "import { expect, test } from 'vitest';\nimport { a } from './a';\ntest('a', () => expect(a).toBe(1));\n",
+  "packages/core/src/x.ts": "export const x = 1;\n",
+  "packages/core/src/x.test.ts": "import { expect, test } from 'vitest';\nimport { x } from './x';\ntest('x', () => expect(x).toBe(1));\n",
+  "packages/other/src/o.ts": "export const o = 1;\n",
+  "packages/other/src/o.test.ts": "import { expect, test } from 'vitest';\nimport { o } from './o';\ntest('o', () => expect(o).toBe(1));\n",
+});
+const plainConfig = "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { setupFiles: ['./test/setup.ts'] } });\n";
+
+test("a package's setup file that imports another package selects that package's tests, not the repository", async () => {
+  const plan = await planForChange(scopedFiles(plainConfig), "packages/core/src/x.ts", "export const x = 2;\n");
+  assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+  assert.deepEqual([...plan.selectedTests].sort(), ["packages/a/src/a.test.ts", "packages/core/src/x.test.ts"]);
+  assert.ok(plan.skippedTests.includes("packages/other/src/o.test.ts"));
+});
+
+test("a setup file reached by a configuration that names its own include keeps the full suite", async () => {
+  const config = "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['../**/*.test.ts'], setupFiles: ['./test/setup.ts'] } });\n";
+  const plan = await planForChange(scopedFiles(config), "packages/core/src/x.ts", "export const x = 2;\n");
+  assert.equal(plan.mode, "FULL");
+  assert.ok(plan.fallbackReasons.some((reason) => reason.includes("Test setup file")), plan.fallbackReasons.join("; "));
+});
+
+test("a root configuration's setup file still keeps the full suite", async () => {
+  const files = project("vitest", { "vitest.config.ts": "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { setupFiles: ['./test/setup.ts'] } });\n", "test/setup.ts": "import '../src/math';\n" });
+  assertFullRun(await planForChange(files, "src/math.ts", "export const add = (a: number, b: number) => a + b + 0;\n"), "src/math.ts");
+});
