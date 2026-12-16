@@ -4,6 +4,10 @@
 
 [`agent-built-app/`](agent-built-app/README.md) puts the examples below in order, the way DentalPresence (our own production app, mostly written by coding agents) runs them: agent hooks, a `diffci.json` template (`diffci.example.json`) for dependencies the import graph can't see, the pull request check, observe-mode job planning and planning inside the build.
 
+## A merge gate for pull requests written by coding agents
+
+[`github-actions-merge-gate.yml`](github-actions-merge-gate.yml) runs the DiffCI Action's fast check on every pull request, names the agent that wrote it and posts a `DiffCI merge gate` check that branch protection can require. It is the same job whichever agent opened the pull request. See [DiffCI on agent pull requests](../docs/agent-actions.md) and the [verification receipt](../docs/receipt.md) it uploads.
+
 ## Skip or narrow whole jobs
 
 [`github-actions-step-plan.yml`](github-actions-step-plan.yml) runs `diffci plan --steps` in a first job and makes the lint and test jobs depend on its outputs. In observe mode, the default, every job still runs and the plan job's log says which jobs DiffCI would have skipped or narrowed. Switch the plan step to `--mode enforce` only after comparing those decisions with how the jobs ended. Jobs run unless DiffCI's output is exactly `'false'`, so a failed plan runs everything. See [Skip or narrow whole CI jobs](../docs/using-diffci.md#skip-or-narrow-whole-ci-jobs).

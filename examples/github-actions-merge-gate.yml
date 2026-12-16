@@ -1,0 +1,31 @@
+# A DiffCI job that every pull request gets, including pull requests written by coding agents.
+# It runs the tests and checks the change affects, names the agent that wrote it, and posts a
+# "DiffCI merge gate" check that branch protection can require. Keep your full test job and make it
+# required as well: the check is neutral, which GitHub counts as passing, whenever DiffCI cannot
+# narrow or verify a change.
+#
+# Replace the DiffCI/core placeholder with a reviewed release tag or full commit SHA, and pin the other
+# actions to commit SHAs under your dependency policy. See docs/agent-actions.md.
+name: DiffCI
+on:
+  pull_request:
+jobs:
+  diffci:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # The fast check runs your repository's own test and check commands, so install dependencies first.
+      - run: npm ci
+      - uses: DiffCI/core@<reviewed-core-release-or-commit>
+        with:
+          node-version: "22"
+          verify: "true"
+          check-run: "true"
+          comment: "true"
