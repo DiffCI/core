@@ -1,0 +1,42 @@
+# DiffCI's own merge gate on Core pull requests, the same job docs/agent-actions.md recommends: it runs the
+# tests and checks a pull request affects, names the agent that wrote it, and posts a "DiffCI merge gate"
+# check and one comment. It runs next to Core CI and replaces nothing: the check is neutral, which GitHub
+# counts as passing, whenever DiffCI cannot narrow or verify a change. It is not a required check.
+# Pinned to a released commit, like an adopter's copy; Dependabot moves the pin.
+name: DiffCI merge gate
+on:
+  pull_request:
+permissions:
+  contents: read
+# DiffCI's own CI runs are not usage; keep them out of the counts (docs/telemetry.md).
+env:
+  DO_NOT_TRACK: "1"
+concurrency:
+  group: diffci-merge-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    name: Merge gate
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      checks: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - uses: DiffCI/core@8454bacd84f14ce5435ce6c3b41e230359436312 # v0.3.101
+        with:
+          node-version: "24"
+          verify: "true"
+          check-run: "true"
+          comment: "true"
+          attribution: "minimal"
+          upload-artifact: "false"
+          update-notice: "false"
