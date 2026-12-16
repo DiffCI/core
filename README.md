@@ -12,6 +12,7 @@
 [![mcptry](https://mcptry.com/badge/io.github.DiffCI/diffci)](https://mcptry.com/servers/io.github.DiffCI/diffci)
 [![Sponsor](https://img.shields.io/badge/sponsor-DiffCI-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/DiffCI)
 [![CI time saved by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fci-time-saved.json)](https://diffci.com/case-studies/dogfood-record#ci-time-saved)
+[![Red builds prevented by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fred-builds-prevented.json)](https://diffci.com/case-studies/dogfood-record)
 
 **Verification for AI coding agents.** DiffCI tells Claude Code, Codex, Cursor (or you) which tests and checks a change affects, runs them before the push instead of letting them fail at the full CI gate afterwards, and leaves a receipt of what ran and what was skipped. MIT licensed, runs locally, never uploads your code or reports unless you configure it (it does count runs by default: [usage counting](docs/telemetry.md)), and falls back to the full suite whenever the evidence is incomplete.
 
