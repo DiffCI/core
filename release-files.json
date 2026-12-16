@@ -42,7 +42,6 @@
     "examples/agent-built-app/README.md",
     "examples/agent-built-app/diffci.example.json",
     ".github/workflows/ci.yml",
-    ".github/workflows/diffci-merge-gate.yml",
     ".github/workflows/credit-contributors.yml",
     ".github/workflows/request-area-reviews.yml",
     ".github/area-maintainers.json",

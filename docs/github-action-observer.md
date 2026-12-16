@@ -189,9 +189,9 @@ Set `check-run: "true"` next to `verify: "true"` to also post one check run,
 **DiffCI merge gate**, on the pull request's head commit. Branch protection
 (or a ruleset) can then require it by that name, whatever your jobs are called.
 
-DiffCI runs this job on its own pull requests: see
-[`.github/workflows/diffci-merge-gate.yml`](../.github/workflows/diffci-merge-gate.yml)
-for a working copy, next to the [agent pull request recipe](agent-actions.md).
+DiffCI runs this on its own pull requests: the `merge-gate` job in
+[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is a working copy, next to the
+[agent pull request recipe](agent-actions.md).
 It is meant for pull requests written by AI coding agents: the change cannot
 merge until the tests it affects have passed, and the check says which agent
 wrote it and what ran.
