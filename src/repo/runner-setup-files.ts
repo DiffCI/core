@@ -204,7 +204,32 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
 /** Keys that can send a configuration's tests outside its own directory, or fan one file out to several suites. */
 const SCOPE_WIDENING_KEYS = new Set(["include", "includeSource", "dir", "root", "rootDir", "roots", "projects", "workspace", "testMatch", "testRegex"]);
 /** Bare imports a configuration may use without hiding where its tests live. */
-const NEUTRAL_BARE_IMPORT = /^(?:vitest(?:\/.*)?|vite|jest|@jest\/.*|@vitejs\/.*|node:.*|path|url|os|fs)$/;
+const NEUTRAL_BARE_IMPORT = /^(?:vitest(?:\/.*)?|vite|jest|@jest\/.*|@vitejs\/.*|@vitest\/.*|@pandacss\/vite|(?:@[\w-]+\/)?(?:vite-plugin-|unplugin-)[\w.-]+|node:.*|path|url|os|fs)$/;
+
+/** The file a workspace package's `exports` (or `main`) maps `subpath` to, as a repository path; `undefined` when unknown. */
+function workspaceEntry(manifestPath: string, manifest: { main?: unknown; exports?: unknown }, subpath: string, fileSet: ReadonlySet<string>): string | undefined {
+  const target = (value: unknown): string | undefined => {
+    if (typeof value === "string") return value;
+    if (Array.isArray(value)) return value.map(target).find((candidate) => candidate !== undefined);
+    if (value !== null && typeof value === "object") {
+      for (const condition of ["import", "default", "node", "require"]) {
+        const found = target((value as Record<string, unknown>)[condition]);
+        if (found !== undefined) return found;
+      }
+    }
+    return undefined;
+  };
+  let mapped: string | undefined;
+  const exported = manifest.exports;
+  if (exported !== null && typeof exported === "object" && !Array.isArray(exported) && Object.keys(exported).some((key) => key.startsWith("."))) {
+    mapped = target((exported as Record<string, unknown>)[subpath]);
+  } else if (subpath === ".") {
+    mapped = target(exported) ?? (typeof manifest.main === "string" ? manifest.main : undefined);
+  }
+  if (mapped === undefined || !mapped.startsWith(".") || mapped.includes("*")) return undefined;
+  const resolved = posix.normalize(posix.join(posix.dirname(manifestPath), mapped));
+  return fileSet.has(resolved) ? resolved : undefined;
+}
 
 /** Whether a configuration names one of the widening keys outside `coverage`, which selects no test. */
 function widensScope(path: string, content: string): boolean {
@@ -236,6 +261,19 @@ export function scopedConfigDirectory(config: string, files: readonly string[], 
   const fileSet = new Set(files);
   const seen = new Set<string>();
   const queue = [config];
+  let manifests: Map<string, { path: string; manifest: { main?: unknown; exports?: unknown } }> | undefined;
+  const workspaceManifests = () => {
+    if (manifests !== undefined) return manifests;
+    manifests = new Map();
+    for (const file of files) {
+      if (posix.basename(file) !== "package.json" || file.split("/").includes("node_modules")) continue;
+      try {
+        const parsed = JSON.parse(read(file) ?? "") as { name?: unknown; main?: unknown; exports?: unknown };
+        if (typeof parsed.name === "string") manifests.set(parsed.name, { path: file, manifest: parsed });
+      } catch { /* unreadable manifest: its package stays unresolved */ }
+    }
+    return manifests;
+  };
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
     if (seen.has(next)) continue;
     seen.add(next);
@@ -245,7 +283,15 @@ export function scopedConfigDirectory(config: string, files: readonly string[], 
     for (const match of content.matchAll(IMPORT_SPECIFIER)) {
       const specifier = match[1]!;
       if (!specifier.startsWith(".")) {
-        if (!NEUTRAL_BARE_IMPORT.test(specifier)) return undefined;
+        if (NEUTRAL_BARE_IMPORT.test(specifier)) continue;
+        // A workspace package's own entry is part of the configuration: read it like a relative module.
+        const parts = specifier.split("/");
+        const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
+        const owner = workspaceManifests().get(name);
+        if (owner === undefined) return undefined;
+        const entry = workspaceEntry(owner.path, owner.manifest, `.${specifier.slice(name.length)}`, fileSet);
+        if (entry === undefined) return undefined;
+        queue.push(entry);
         continue;
       }
       const target = posix.normalize(posix.join(posix.dirname(next), specifier));

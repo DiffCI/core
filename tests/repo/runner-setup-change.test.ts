@@ -252,3 +252,24 @@ test("a root configuration's setup file still keeps the full suite", async () =>
   const files = project("vitest", { "vitest.config.ts": "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { setupFiles: ['./test/setup.ts'] } });\n", "test/setup.ts": "import '../src/math';\n" });
   assertFullRun(await planForChange(files, "src/math.ts", "export const add = (a: number, b: number) => a + b + 0;\n"), "src/math.ts");
 });
+
+// Sanity (#438 follow-up): the package's configuration wraps a shared workspace helper; the helper is part of the
+// configuration, so it is read like a relative module and the package scope holds unless it widens.
+const sharedConfig = (helper: string): Record<string, string> => ({
+  ...scopedFiles("import { defineConfig } from '@repo/test-config/vitest';\nexport default defineConfig({ test: { setupFiles: ['./test/setup.ts'] } });\n"),
+  "packages/@repo/test-config/package.json": JSON.stringify({ name: "@repo/test-config", private: true, exports: { "./vitest": "./vitest/index.mjs" } }),
+  "packages/@repo/test-config/vitest/index.mjs": helper,
+});
+
+test("a package configuration wrapping a shared workspace helper still selects that package's tests", async () => {
+  const helper = "import { defineConfig as base } from 'vitest/config';\nexport const defineConfig = (config) => base({ ...config, test: { ...config.test, env: { TZ: 'UTC' } } });\n";
+  const plan = await planForChange(sharedConfig(helper), "packages/core/src/x.ts", "export const x = 2;\n");
+  assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+  assert.ok(plan.skippedTests.includes("packages/other/src/o.test.ts"));
+});
+
+test("a shared workspace helper that names its own include keeps the full suite", async () => {
+  const helper = "import { defineConfig as base } from 'vitest/config';\nexport const defineConfig = (config) => base({ ...config, test: { ...config.test, include: ['../**/*.test.ts'] } });\n";
+  const plan = await planForChange(sharedConfig(helper), "packages/core/src/x.ts", "export const x = 2;\n");
+  assert.equal(plan.mode, "FULL");
+});
