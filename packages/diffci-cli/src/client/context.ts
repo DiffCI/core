@@ -354,6 +354,41 @@ function resolveGitlabRange(env: ObservationEnvironment, git: GitRunner): Commit
  * `fetch-depth: 0` hint and says why the fetch failed.
  */
 export function resolveCommitRangeFetchingHistory(options: ResolveCommitRangeOptions): CommitRangeResolution {
+  return recoverForcePushBase(options, resolveFetchingShallowHistory(options));
+}
+
+/**
+ * The commit a CI push event says the branch pointed at before the push: GitHub's `before`, GitLab's
+ * `CI_COMMIT_BEFORE_SHA`. Undefined outside a push, and for the forty zeros of a branch's first push.
+ */
+export function pushBeforeSha(env: ObservationEnvironment): string | undefined {
+  let before: string | undefined;
+  if (env.GITLAB_CI === "true") {
+    before = env.CI_PIPELINE_SOURCE === "push" ? asString(env.CI_COMMIT_BEFORE_SHA) : undefined;
+  } else if (env.GITHUB_ACTIONS === "true" && env.GITHUB_EVENT_NAME === "push") {
+    before = asString(nested(readEventPayload(env), "before"));
+  }
+  return before && /^[0-9a-f]{40}$/i.test(before) && before !== ZERO_SHA ? before : undefined;
+}
+
+/**
+ * Force pushes, direct pushes to main included (2026-12-17). A force push leaves `before` on no branch, so
+ * even a full-history checkout lacks it, and the range fell back to the head's parent: a rewritten push of
+ * several commits was analysed on its last commit only. The old commit is still on the server, and GitHub
+ * and GitLab serve it by SHA, so it is fetched (into the object store only, moving no ref) and the range
+ * resolved again from it. When the fetch fails the labelled `head-parent` range stands, as before.
+ */
+function recoverForcePushBase(options: ResolveCommitRangeOptions, resolved: CommitRangeResolution): CommitRangeResolution {
+  if (!resolved.ok || resolved.range.source !== "head-parent") return resolved;
+  const { env, git } = options;
+  const before = pushBeforeSha(env);
+  if (!before || commitExists(git, before)) return resolved;
+  if (!git(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", before]).ok) return resolved;
+  const again = resolveCommitRange(options);
+  return again.ok && again.range.source === "push-event" ? again : resolved;
+}
+
+function resolveFetchingShallowHistory(options: ResolveCommitRangeOptions): CommitRangeResolution {
   const first = resolveCommitRange(options);
   if (first.ok) return first;
   const { env, git } = options;

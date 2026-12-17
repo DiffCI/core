@@ -178,6 +178,10 @@ a "DiffCI merge gate" check run that branch protection can require. It passes
 when the affected tests passed, fails when they failed, stays neutral when
 DiffCI is unsure, and names the AI coding agent that wrote the change.
 
+Direct pushes to main get DiffCI too: the pre-push hook checks them before they
+leave, and with a `push` trigger the same check lands on the pushed commit.
+See [direct pushes to main](docs/agent-actions.md#direct-pushes-to-main).
+
 The [v0.3.10 corresponding source](https://github.com/DiffCI/core/tree/4c76be14cec37d94eb7df93922f3c29d202f4e65/packages/diffci-cli)
 remains publicly available at tagged Core commit `4c76be14` (`cli-v0.3.10-source`)
 while distribution migrates to the Core-native CLI package.

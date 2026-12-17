@@ -4,11 +4,16 @@
 # required as well: the check is neutral, which GitHub counts as passing, whenever DiffCI cannot
 # narrow or verify a change.
 #
+# A direct push to main gets the same job, and the check lands on the pushed commit. Nothing can block a
+# push that already happened; the pre-push hook `diffci init` installs checks it before it leaves.
+#
 # The DiffCI/core line is pinned to release 0.3.101; review a newer release before updating it, and pin the other
 # actions to commit SHAs under your dependency policy. See docs/agent-actions.md.
 name: DiffCI
 on:
   pull_request:
+  push:
+    branches: [main]
 jobs:
   diffci:
     runs-on: ubuntu-24.04

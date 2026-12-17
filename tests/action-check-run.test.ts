@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -75,6 +75,41 @@ test("a pass names the merge commit when that is what the fast check verified", 
   assert.doesNotMatch(onMerge.summary, /on this commit/);
   const onHead = gateVerdict({ verifyEnabled: true, verifyStatus: "passed", report: report(), receipt: { ...receipt, commit_range: { base_sha: "b".repeat(40), head_sha: HEAD } }, headSha: HEAD });
   assert.match(onHead.summary, /passed on this commit/);
+});
+
+test("a direct push gets the check on the pushed commit, with what to do now that it is on the branch", async () => {
+  const failed = gateVerdict({ verifyEnabled: true, verifyStatus: "failed", report: report(), receipt, pushedTo: "main" });
+  assert.equal(failed.conclusion, "failure");
+  assert.match(failed.summary, /this push affects failed, and the push is already on `main`: fix it or revert it/);
+  assert.match(failed.summary, /\| Pushed to \| `main`, without a pull request \|/);
+  assert.match(gateVerdict({ verifyEnabled: true, verifyStatus: "passed", report: report(), receipt, pushedTo: "main" }).summary, /Every test this push affects passed on this commit/);
+  assert.doesNotMatch(gateVerdict({ verifyEnabled: true, verifyStatus: "failed", report: report(), receipt }).summary, /Pushed to/);
+
+  const dir = mkdtempSync(join(tmpdir(), "diffci-gate-push-"));
+  const event = join(dir, "event.json");
+  const output = join(dir, "output");
+  writeFileSync(event, JSON.stringify({ ref: "refs/heads/main", before: "b".repeat(40), after: HEAD }));
+  writeFileSync(output, "");
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      return new Response("{}", { status: 201 });
+    }) as typeof fetch;
+    await main({
+      GITHUB_EVENT_NAME: "push", GITHUB_EVENT_PATH: event, GITHUB_OUTPUT: output, GITHUB_REPOSITORY: "acme/app",
+      GITHUB_SHA: HEAD, DIFFCI_VERIFY_ENABLED: "true", DIFFCI_VERIFY_STATUS: "failed", DIFFCI_GITHUB_TOKEN: "t",
+    });
+    assert.equal(calls.length, 1);
+    const body = JSON.parse(String(calls[0]!.init.body));
+    assert.equal(body.head_sha, HEAD, "the pushed commit");
+    assert.equal(body.conclusion, "failure");
+    assert.match(body.output.summary, /already on `main`/);
+  } finally {
+    globalThis.fetch = realFetch;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("a blocked fast check says why, from its receipt", () => {

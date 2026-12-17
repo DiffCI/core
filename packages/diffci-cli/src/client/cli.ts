@@ -104,6 +104,16 @@ import { acquireVerifyLock, DEFAULT_QUEUE_TIMEOUT_MS, queueField, type VerifyLoc
 
 const CHECK_PLAN_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 
+/**
+ * The branch origin's HEAD names (usually main), for the merge gate's push trigger: a direct push there
+ * gets the gate's check too. "main" when the clone has no origin/HEAD.
+ */
+function remoteDefaultBranch(repoPath: string): string {
+  const ref = spawnSync("git", ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"], { cwd: repoPath, encoding: "utf8", windowsHide: true });
+  const name = ref.status === 0 ? ref.stdout.trim().replace(/^origin\//, "") : "";
+  return name || "main";
+}
+
 function readCheckPlanInput(path: string): string {
   // Nonblocking open prevents a named pipe from hanging before the regular-file check. The capped
   // read also preserves the limit if a regular file grows after fstat.
@@ -604,7 +614,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
     writes.push(writeInitFile(repoPath, ".github/workflows/diffci-verify.yml", diffciVerificationWorkflow(identity.version, verificationInstallCommands(repoPath)), force));
   }
   if (includeMergeGateWorkflow) {
-    writes.push(writeInitFile(repoPath, ".github/workflows/diffci-merge-gate.yml", diffciMergeGateWorkflow(identity.version, verificationInstallCommands(repoPath)), force));
+    writes.push(writeInitFile(repoPath, ".github/workflows/diffci-merge-gate.yml", diffciMergeGateWorkflow(identity.version, verificationInstallCommands(repoPath), remoteDefaultBranch(repoPath)), force));
   }
   // The hook, MCP server and skill are on by default so an agent meets DiffCI without being told to.
   const skipped: string[] = [];

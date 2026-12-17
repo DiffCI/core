@@ -110,7 +110,7 @@ inputs:
   check-run:
     description: >-
       Also post a "DiffCI merge gate" check run on the pull request's head commit, which branch protection
-      can require. It passes when the fast check's affected tests passed, fails when they failed, and is
+      can require. On a push, a direct push to main included, it goes on the pushed commit instead. It passes when the fast check's affected tests passed, fails when they failed, and is
       neutral when DiffCI could not narrow or verify the change, so your full test job decides. It names the
       AI coding agent that wrote the change, from co-author trailers and the head branch. Use it with
       verify. Needs "permissions: checks: write". Never fails the step. Off by default.

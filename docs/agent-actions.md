@@ -18,6 +18,8 @@ Copy [`examples/github-actions-merge-gate.yml`](../examples/github-actions-merge
 name: DiffCI
 on:
   pull_request:
+  push:
+    branches: [main]
 jobs:
   diffci:
     runs-on: ubuntu-24.04
@@ -63,6 +65,30 @@ how often DiffCI is right.
 
 The check is `neutral` whenever DiffCI can't narrow or verify the change, and GitHub counts a neutral required check
 as passing, so DiffCI never blocks a merge on its own uncertainty. Keep your full test job required.
+
+## Direct pushes to main
+
+Not every change goes through a pull request. An agent or a person with push rights can push straight to `main`, and
+then there is no pull request to gate. DiffCI still covers that push at three points:
+
+1. **Before it leaves the machine.** `diffci init` installs a pre-push hook (on by default) that runs `diffci verify`
+   on the commits being pushed and stops the push when a test they affect fails. This is the only point where a
+   direct push can still be stopped. A push where DiffCI cannot verify (not installed, timed out) goes through unless
+   `DIFFCI_HOOK_STRICT=1` is set.
+2. **On the pushed commit.** With `push: branches: [main]` in the job above, the same job runs on the push and posts
+   the **DiffCI merge gate** check on the pushed commit, so it shows next to the commit in GitHub. The check compares
+   the push with the commit `main` pointed at before it, so a push of several commits is checked as a whole. A failure
+   says the push is already on `main` and needs a fix or a revert. Each push gets its own run; only pull request runs
+   cancel older ones. `init --merge-gate-workflow` adds the push trigger for the branch `origin/HEAD` names.
+3. **Without a workflow file.** The [DiffCI GitHub App](https://github.com/apps/diffci) posts its neutral "DiffCI
+   change impact" check on pushes to the default branch as well as on pull requests.
+
+A force push leaves the old tip of `main` on no branch, so even a full checkout doesn't have it. From v0.3.102 DiffCI
+fetches that commit by its SHA, adding it to the object store without moving any ref, and checks the whole rewritten
+push. If the fetch fails, it checks only the last commit and labels the range `head-parent`.
+
+To stop direct pushes altogether, add a ruleset on `main` that requires a pull request and the **DiffCI merge gate**
+check. That is a GitHub setting, not a DiffCI one.
 
 ## When the agent opens the pull request with the built-in token
 

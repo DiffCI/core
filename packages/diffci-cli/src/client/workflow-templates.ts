@@ -98,11 +98,16 @@ ${installStep(installCommands)}      - name: Verify changed code
  * wrote the change, and posts the "DiffCI merge gate" check that branch protection can require. The Action
  * is pinned to this release's tag (release tags are immutable); the other actions are pinned to SHAs.
  */
-export function diffciMergeGateWorkflow(version: string, installCommands: readonly string[] = []): string {
+export function diffciMergeGateWorkflow(version: string, installCommands: readonly string[] = [], defaultBranch = "main"): string {
+  const branch = /^[A-Za-z0-9._/-]+$/.test(defaultBranch) && !defaultBranch.startsWith("-") ? defaultBranch : "main";
   return `# A DiffCI job for every pull request, including pull requests written by coding agents. It runs the
 # tests and checks the change affects, names the agent that wrote it, and posts a "DiffCI merge gate" check
 # that branch protection can require. Keep your full test job and make it required as well: the check is
 # neutral, which GitHub counts as passing, whenever DiffCI cannot narrow or verify a change.
+#
+# A direct push to ${branch} gets the same job: the check lands on the pushed commit, so a change that
+# skipped review still shows whether the tests it affects pass. Nothing can block a push that already
+# happened; the pre-push hook \`diffci init\` installs is what checks it before it reaches ${branch}.
 #
 # Pull requests opened with the built-in GITHUB_TOKEN wait for approval before any workflow runs; see
 # https://github.com/DiffCI/core/blob/main/docs/agent-actions.md. To drop the star request from the check,
@@ -110,9 +115,12 @@ export function diffciMergeGateWorkflow(version: string, installCommands: readon
 name: DiffCI merge gate
 on:
   pull_request:
+  push:
+    branches: [${JSON.stringify(branch)}]
 concurrency:
-  group: diffci-merge-gate-\${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  # A pull request keeps only its newest run; every push to ${branch} gets its own.
+  group: diffci-merge-gate-\${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: \${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

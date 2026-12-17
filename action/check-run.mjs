@@ -2,6 +2,8 @@
 // Runs inside the DiffCI change impact Action after the fast check, only with `check-run: "true"`.
 // It posts one completed check run, the "DiffCI merge gate", on the pull request's head commit, so a
 // branch protection rule can require it by a name that does not depend on the workflow's job names.
+// On a push (a direct push to main included) it posts the same check on the pushed commit, so a change
+// that skipped review still shows whether the tests it affects pass (2026-12-17).
 //
 //   success  - the fast check ran the affected tests (and checks) and they passed
 //   failure  - they failed
@@ -87,7 +89,9 @@ function code(text) {
  * testable without GitHub: `verifyEnabled` is the `verify` input, `verifyStatus` the fast check's
  * status output ("" when it did not run), `receipt` the verification receipt and `report` the observation.
  */
-export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agents = [], runUrl, uploaded = false, headSha, attribution }) {
+export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agents = [], runUrl, uploaded = false, headSha, attribution, pushedTo }) {
+  // A push is already on its branch: nothing is gated, so say what to do about a failure instead.
+  const branch = pushedTo ? code(pushedTo) : undefined;
   const agent = agentLabel(agents);
   const result = report?.status === "OBSERVED" ? report.result : undefined;
   let conclusion;
@@ -107,11 +111,13 @@ export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agen
     const onMerge = Boolean(verified && headSha && verified.toLowerCase() !== headSha.toLowerCase());
     detail = onMerge
       ? `Every test this change affects passed on GitHub's merge commit ${String(verified).slice(0, 7)}, the pull request as it would merge. Your full test job still runs everything.`
-      : "Every test this change affects passed on this commit. Your full test job still runs everything.";
+      : `Every test this ${branch ? "push" : "change"} affects passed on this commit. Your full test job still runs everything.`;
   } else if (verifyStatus === "failed") {
     conclusion = "failure";
     headline = "Affected tests failed";
-    detail = "A test or check this change affects failed. The fast check stopped at the first failing batch; fix it and push again.";
+    detail = branch
+      ? `A test or check this push affects failed, and the push is already on ${branch}: fix it or revert it. The fast check stopped at the first failing batch.`
+      : "A test or check this change affects failed. The fast check stopped at the first failing batch; fix it and push again.";
   } else if (verifyStatus === "skipped") {
     conclusion = "neutral";
     headline = "Full suite needed";
@@ -119,12 +125,13 @@ export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agen
   } else {
     conclusion = "neutral";
     headline = verifyStatus === "blocked" ? "Could not verify" : "Fast check did not run";
-    detail = "DiffCI could not verify this change, so this gate does not block. Your full test job decides.";
+    detail = `DiffCI could not verify this change, so this ${branch ? "check" : "gate"} does not block. Your full test job decides.`;
   }
 
   const lines = [`**${headline}.** ${detail}`, ""];
   lines.push("| | |", "| --- | --- |");
-  lines.push(`| Written by | ${agentCell(agents)} |`);
+  if (branch) lines.push(`| Pushed to | ${branch}, without a pull request |`);
+  lines.push(`| Written by | ${agentCell(agents, Boolean(branch))} |`);
   if (receipt && receipt.selection === "selected") {
     lines.push(`| Tests run | ${plural(receipt.tests_selected ?? 0, "test file")} of ${receipt.tests_available ?? "?"} |`);
     const skipped = Math.max(0, (receipt.tests_available ?? 0) - (receipt.tests_selected ?? 0));
@@ -172,8 +179,8 @@ export function gateVerdict({ verifyEnabled, verifyStatus, report, receipt, agen
   };
 }
 
-function agentCell(agents) {
-  if (agents.length === 0) return "no agent detected (from co-author trailers and the head branch)";
+function agentCell(agents, pushed = false) {
+  if (agents.length === 0) return `no agent detected (from co-author trailers${pushed ? "" : " and the head branch"})`;
   return agents.map(({ agent, source }) => `${agent} (${source === "branch" ? "head branch" : source === "trailer" ? "co-author trailer" : "trailer and branch"})`).join(", ");
 }
 
@@ -240,6 +247,9 @@ export async function main(env = process.env) {
   const report = readJson(env.DIFFCI_REPORT);
   const receipt = readJson(env.DIFFCI_RECEIPT);
   const pull = event?.pull_request;
+  const pushedTo = env.GITHUB_EVENT_NAME === "push"
+    ? (env.GITHUB_REF_NAME || String(event?.ref ?? "").replace(/^refs\/heads\//, "")) || undefined
+    : undefined;
 
   // The check belongs on the commit the pull request shows, not the merge commit GITHUB_SHA names.
   const headSha = env.DIFFCI_HEAD || pull?.head?.sha || report?.commitRange?.headSha || env.GITHUB_SHA;
@@ -258,6 +268,7 @@ export async function main(env = process.env) {
     uploaded: env.DIFFCI_UPLOAD === "true" && Boolean(report),
     headSha,
     attribution: env.DIFFCI_ATTRIBUTION,
+    pushedTo,
   });
   try {
     writeOutputs({ "gate-conclusion": verdict.conclusion, agent: verdict.agent }, env.GITHUB_OUTPUT);

@@ -47,6 +47,9 @@ describe("agent-facing CLI commands", () => {
       assert.match(gateWorkflow, /fetch-depth: 0/);
       assert.match(gateWorkflow, /actions\/checkout@[0-9a-f]{40} # immutable checkout pin/);
       assert.doesNotMatch(gateWorkflow, /continue-on-error/);
+      // A direct push to the default branch gets the gate's check too; no origin here, so "main".
+      assert.match(gateWorkflow, /\n  push:\n    branches: \["main"\]\n/);
+      assert.match(gateWorkflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
       const agents = readFileSync(join(dir, "AGENTS.md"), "utf8");
       assert.match(agents, /^# Existing agent policy/);
       assert.match(agents, /<!-- diffci:managed:start -->/);

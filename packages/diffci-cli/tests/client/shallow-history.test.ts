@@ -96,6 +96,60 @@ describe("shallow CI clones", () => {
     }
   });
 
+  // A force push to main leaves the old tip on no branch, so even a full clone lacks `before` (2026-12-17).
+  function forcePushedClone() {
+    const root = mkdtempSync(join(tmpdir(), "diffci-force-push-"));
+    const origin = join(root, "origin");
+    execFileSync("git", ["init", "-q", "-b", "main", origin]);
+    git(origin, "config", "uploadpack.allowAnySHA1InWant", "true");
+    const commit = (n: number) => {
+      writeFileSync(join(origin, `f${n}.txt`), `${n}\n`);
+      git(origin, "add", "-A");
+      git(origin, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-q", "-m", `c${n}`);
+      return git(origin, "rev-parse", "HEAD");
+    };
+    const first = commit(1);
+    commit(2);
+    const before = commit(3);
+    git(origin, "reset", "-q", "--hard", first);
+    commit(4);
+    const head = commit(5);
+    const clone = join(root, "clone");
+    execFileSync("git", ["clone", "-q", pathToFileURL(origin).href, clone]);
+    const event = join(root, "event.json");
+    writeFileSync(event, JSON.stringify({ before, after: head, forced: true }));
+    const env = { GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "push", GITHUB_EVENT_PATH: event, GITHUB_SHA: head };
+    return { root, clone, before, head, env };
+  }
+
+  it("fetches a force push's old tip by SHA, so the whole rewritten push is analysed", () => {
+    const { root, clone, before, head, env } = forcePushedClone();
+    try {
+      assert.throws(() => git(clone, "cat-file", "-e", `${before}^{commit}`), "the clone lacks the old tip");
+      const refs = git(clone, "for-each-ref");
+      const resolved = resolveCommitRangeFetchingHistory({ env, git: makeGitRunner(clone) });
+      assert.ok(resolved.ok, resolved.ok ? "" : resolved.reason);
+      assert.deepEqual(resolved.range, { baseSha: before, headSha: head, source: "push-event" });
+      assert.equal(git(clone, "for-each-ref"), refs, "no ref moved");
+      assert.equal(git(clone, "rev-parse", "HEAD"), head, "HEAD did not move");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps the labelled head-parent range when the old tip cannot be fetched", () => {
+    const { root, clone, head, env } = forcePushedClone();
+    try {
+      git(clone, "remote", "set-url", "origin", pathToFileURL(join(root, "missing")).href);
+      const resolved = resolveCommitRangeFetchingHistory({ env, git: makeGitRunner(clone) });
+      assert.ok(resolved.ok, resolved.ok ? "" : resolved.reason);
+      assert.equal(resolved.range.source, "head-parent");
+      assert.equal(resolved.range.headSha, head);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the fetch-depth hint and says why when the fetch fails", () => {
     const { root, clone, base, head } = shallowClone();
     try {

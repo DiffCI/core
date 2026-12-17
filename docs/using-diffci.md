@@ -120,6 +120,8 @@ The wiring also adds a last job, `diffci-report`, which runs whatever happened (
 
 From v0.3.37, `diffci observe`, `verify` and `check` do this themselves in GitHub Actions and GitLab CI: when the range cannot be resolved and the clone is shallow, they run `git fetch --no-tags --unshallow origin` once, which adds commits and moves no ref, HEAD or file. They never fetch into a local clone. If that fetch fails (for example, a checkout with `persist-credentials: false` on a private repository), the refusal says why and still names `fetch-depth: 0` or `GIT_DEPTH: "0"`. The steps below are for the Core `plan` command and older CLI versions.
 
+A force push is a different gap: the commit the branch pointed at before the push is on no branch any more, so no fetch depth brings it. From v0.3.102, on a GitHub or GitLab push whose `before` commit is missing, DiffCI fetches that one commit by SHA (`git fetch --no-tags origin <sha>`, moving no ref) and compares the whole push with it. If the server won't serve it, the range falls back to the head commit's parent, labelled `head-parent`.
+
 DiffCI must be able to read both revisions, and the checkout must still be at the requested head. In CI, set `BASE` and `HEAD` to the full commit IDs supplied by the pull-request or merge-request event, then verify them before asking DiffCI for a plan:
 
 ```sh
