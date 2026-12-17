@@ -52,6 +52,22 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // Release tooling (issue #492): Changesets and semantic-release configuration.
+  ...[".changeset/config.json", "packages/app/.changeset/config.json"].map(file => ({
+    file, before: '{"access":"restricted"}\n', after: '{"access":"public"}\n',
+    reason: "Tool configuration changed: release tooling settings",
+  })),
+  ...[".releaserc", ".releaserc.json", ".releaserc.yml", ".releaserc.yaml"].map(file => ({
+    file, before: '{"branches":["main"]}\n', after: '{"branches":["main","next"]}\n',
+    reason: "Tool configuration changed: release tooling settings",
+  })),
+  ...[".releaserc.js", ".releaserc.ts", ".releaserc.cjs", ".releaserc.mjs",
+    "release.config.js", "release.config.ts", "release.config.cjs", "release.config.mjs"].map(file => ({
+    file, before: `${file.endsWith(".cjs") ? "module.exports =" : "export default"} { branches: ['main'] };\n`,
+    after: `${file.endsWith(".cjs") ? "module.exports =" : "export default"} { branches: ['main', 'next'] };\n`,
+    reason: "Tool configuration changed: release tooling settings",
+  })),
+  { file: "lerna.json", before: '{"version":"1.0.0"}\n', after: '{"version":"1.0.1"}\n', reason: "Tool configuration changed: monorepo task runner" },
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
   { file: ".env", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
   { file: ".env.test", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
