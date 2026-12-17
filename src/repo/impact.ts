@@ -93,6 +93,8 @@ function isGitHookSettingsFile(filePath: string): boolean {
 function toolConfigurationSubject(filePath: string): string | undefined {
   const base = posix.basename(filePath);
   if (isEnvironmentSettingsFile(filePath)) return "environment settings";
+  if (base === ".browserslistrc") return "browser targets";
+  if (base === ".swcrc") return "compiler settings";
   if (isGitHookSettingsFile(filePath)) return "Git hook settings";
   if (base === ".nvmrc" || base === ".node-version") return "Node version";
   if (base === ".npmrc") return "package manager settings";
