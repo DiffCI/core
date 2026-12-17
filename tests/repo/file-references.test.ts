@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput } from "../../src/repo/file-references.js";
+import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput, testReachableWorkspaceScripts } from "../../src/repo/file-references.js";
 import { classifyWorkflowChange, workflowFeedsTests, workflowJobTestCommands, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
 import { analyzeGitDelta, packageJsonChangeKind } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
@@ -868,5 +868,26 @@ describe("joins on a directory the script names exactly (2026-11-23)", () => {
     const result = resolveFileReferences(target, input(files, []));
     assert.deepEqual(result.unresolvable, []);
     assert.deepEqual(result.tests, ["tests/worker-source.test.ts"]);
+  });
+});
+
+describe("testReachableWorkspaceScripts (#504)", () => {
+  const pkg = (dir: string, name: string, scripts: Record<string, string>, dependencies: string[] = []) => ({ dir, name, scripts, dependencies });
+  const site = pkg("packages/site", "@fx/site", { dev: "astro dev", build: "astro build" });
+  const app = pkg("packages/app", "@fx/app", { test: "vitest run", build: "vite build", lint: "eslint ." });
+  it("keeps each package's test lifecycle and leaves out scripts no test command runs", () => {
+    assert.deepEqual(testReachableWorkspaceScripts([site, app], []), ["vitest run"]);
+  });
+  it("follows Turbo dependsOn: ^task in workspace dependencies, task in the same package, pkg#task by name", () => {
+    const turbo = { test: { dependsOn: ["^build"] }, build: {} };
+    assert.deepEqual(testReachableWorkspaceScripts([site, app], [], turbo), ["vitest run"], "app does not depend on site");
+    const dependent = pkg("packages/app", "@fx/app", app.scripts, ["@fx/site"]);
+    assert.deepEqual(testReachableWorkspaceScripts([site, dependent], [], turbo), ["vitest run", "astro build"]);
+    assert.deepEqual(testReachableWorkspaceScripts([site, app], [], { test: { dependsOn: ["build", "@fx/site#build"] } }), ["vitest run", "vite build", "astro build"]);
+    assert.equal(testReachableWorkspaceScripts([site, app], [], { test: { dependsOn: ["@fx/unknown#build"] } }), undefined);
+  });
+  it("adds a script or task the root's test closure names, and gives up on a runner given a variable", () => {
+    assert.deepEqual(testReachableWorkspaceScripts([site, app], ["turbo run lint"]), ["vitest run", "eslint ."]);
+    assert.equal(testReachableWorkspaceScripts([site, app], ["pnpm -r run $TASK"]), undefined);
   });
 });

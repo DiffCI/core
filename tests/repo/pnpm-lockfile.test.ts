@@ -505,11 +505,22 @@ describe("pnpm workspace dependency bumps end to end", () => {
       assert.equal(workspace.delta.analysis.dependencyLockfile, undefined);
       assert.ok(workspace.impact.fallbackReasons.length > 0);
     });
-    await inRepo({ "packages/lib/package.json": libManifest("^1.0.0", { scripts: { lint: "b --check" } }) }, async (dir) => {
-      const runs = await analyze(dir, { ...bumpB, "packages/lib/package.json": libManifest("^1.1.0", { scripts: { lint: "b --check" } }) });
-      assert.deepEqual(runs.delta.analysis.changedDependencies, ["b"]);
-      assert.deepEqual(runs.impact.fallbackReasons, ["Dependency b changed and a workspace package script runs it; full validation required"]);
-    });
+    // A workspace script counts only when a test command can run it (#504).
+    const scriptCase = async (lib: Record<string, string>, extra: Record<string, string> = {}) => {
+      let reasons: string[] = [];
+      await inRepo({ ...extra, "packages/lib/package.json": libManifest("^1.0.0", { scripts: lib }) }, async (dir) => {
+        const runs = await analyze(dir, { ...bumpB, "packages/lib/package.json": libManifest("^1.1.0", { scripts: lib }) });
+        assert.deepEqual(runs.delta.analysis.changedDependencies, ["b"]);
+        reasons = runs.impact.fallbackReasons;
+      });
+      return reasons;
+    };
+    const runsIt = ["Dependency b changed and a workspace package script runs it; full validation required"];
+    assert.deepEqual(await scriptCase({ lint: "b --check" }), [], "no test command runs lint");
+    assert.deepEqual(await scriptCase({ test: "node --test", pretest: "b --check" }), runsIt, "the package's test lifecycle");
+    const rootRunsLint = { "package.json": json({ name: "fixture", private: true, type: "module", scripts: { test: "node --test && turbo run lint" }, devDependencies: { tool: "^1.0.0" } }) };
+    assert.deepEqual(await scriptCase({ lint: "b --check" }, rootRunsLint), runsIt, "the root's test closure names the task");
+    assert.deepEqual(await scriptCase({ lint: "b --check" }, { "nx.json": "{}" }), runsIt, "Nx: every script counts");
     // `shared` is declared by no importer, but the bump of `b` leaves its installed tree alone (#439).
     await inRepo({ "packages/web/src/uses-shared.test.js": `import shared from "shared";\nimport test from "node:test";\ntest("s", () => shared);\n` }, async (dir) => {
       const unmoved = await analyze(dir, bumpB);

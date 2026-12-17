@@ -9,7 +9,7 @@ import { explainUnsafeConfidenceForDelta, refineConfidenceForDelta, relevantScop
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testScriptClosure, testScriptPrograms } from "./file-references.js";
+import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
 import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
@@ -1365,19 +1365,48 @@ export class ImpactAnalyzer {
     }
     const scripts = profile.packageJson.scripts;
     const closureBodies = [...testScriptClosure(scripts)].map((name) => scripts[name] ?? "");
-    // The root's test command can run a workspace package's scripts by any name (`turbo test`,
-    // `pnpm -r test`), so every script of every workspace importer counts (2026-11-27).
-    const workspaceScripts: string[] = [];
-    for (const dir of Object.keys(delta.analysis.dependencyImporters ?? {}).filter((dir) => dir !== ".")) {
+    // A workspace package's script reaches the suite only when a test command can run it (#504):
+    // its own test lifecycle under `pnpm -r test` or `turbo test`, a script or Turbo task the root's
+    // test closure names, and what Turbo runs before those (testReachableWorkspaceScripts). Every script
+    // of every workspace importer still counts (2026-11-27) when that cannot be told: Nx or Lerna, a
+    // nested or unreadable turbo.json, or a runner invoked with a variable.
+    const manifests: WorkspaceScripts[] = [];
+    let allScripts: string[] = [];
+    for (const dir of Object.keys(delta.analysis.dependencyImporters ?? {})) {
       let manifest: unknown;
-      try { manifest = JSON.parse(this.readRepositoryFile(`${dir}/package.json`) ?? ""); } catch { manifest = undefined; }
+      try { manifest = JSON.parse(this.readRepositoryFile(dir === "." ? "package.json" : `${dir}/package.json`) ?? ""); } catch { manifest = undefined; }
       const workspaceScriptRecord = manifest && typeof manifest === "object" ? (manifest as { scripts?: unknown }).scripts : undefined;
       if (!manifest || typeof manifest !== "object" || (workspaceScriptRecord !== undefined && (!workspaceScriptRecord || typeof workspaceScriptRecord !== "object"))) {
         fail(`Dependency change (${packages.join(", ")}) and ${dir}/package.json cannot be read; full validation required`);
         return;
       }
-      for (const body of Object.values(workspaceScriptRecord ?? {})) if (typeof body === "string") workspaceScripts.push(body);
+      const record = manifest as Record<string, unknown>;
+      const scriptBodies = Object.fromEntries(Object.entries(workspaceScriptRecord ?? {}).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+      if (dir !== ".") allScripts = allScripts.concat(Object.values(scriptBodies));
+      manifests.push({
+        dir,
+        ...(typeof record.name === "string" ? { name: record.name } : {}),
+        scripts: scriptBodies,
+        dependencies: ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+          .flatMap((field) => record[field] && typeof record[field] === "object" ? Object.keys(record[field] as object) : []),
+      });
     }
+    const taskRunnerUnmodelled = this.sortedRepositoryFiles.some((path) => /^(?:nx|lerna)\.json$/.test(posix.basename(path))
+      || (posix.basename(path) === "turbo.json" && path !== "turbo.json"));
+    let turbo: TurboTasks | undefined;
+    let turboUnreadable = false;
+    if (this.repositoryFiles.has("turbo.json")) {
+      try {
+        const parsed = JSON.parse(this.readRepositoryFile("turbo.json") ?? "") as { tasks?: unknown; pipeline?: unknown };
+        const tasks = parsed.tasks ?? parsed.pipeline;
+        if (!tasks || typeof tasks !== "object" || !Object.values(tasks).every((task) => task && typeof task === "object"
+          && ((task as { dependsOn?: unknown }).dependsOn === undefined || (Array.isArray((task as { dependsOn?: unknown }).dependsOn) && ((task as { dependsOn: unknown[] }).dependsOn).every((entry) => typeof entry === "string"))))) turboUnreadable = true;
+        else turbo = tasks as TurboTasks;
+      } catch { turboUnreadable = true; }
+    }
+    const reachable = taskRunnerUnmodelled || turboUnreadable ? undefined
+      : testReachableWorkspaceScripts(manifests, [...closureBodies, ...(delta.analysis.workflowTestCommands ?? []).map((entry) => entry.command)], turbo);
+    const workspaceScripts = reachable ?? allScripts;
     for (const name of packages) {
       const importers = [...new Set(graphResult.references
         .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name)

@@ -309,6 +309,86 @@ export function testScriptClosure(scripts: Readonly<Record<string, string>>): Se
   return closure;
 }
 
+/** A workspace package as testReachableWorkspaceScripts reads it. */
+export interface WorkspaceScripts {
+  /** "." for the root. */
+  dir: string;
+  name?: string;
+  scripts: Readonly<Record<string, string>>;
+  /** Every dependency name of the manifest, of any field; those naming another workspace package count. */
+  dependencies: readonly string[];
+}
+
+/** Turbo's task graph, from the root turbo.json: task name (or `pkg#task`) to what it depends on. */
+export type TurboTasks = Readonly<Record<string, { dependsOn?: readonly string[] }>>;
+
+const WORKSPACE_RUNNER = /\b(?:turbo|pnpm|npm|yarn|bun|lerna|nx)\b/;
+
+/**
+ * The bodies of the workspace scripts a test command can run (#504), or undefined when that cannot be
+ * told and every script must count. A recursive test command (`pnpm -r test`, `turbo test`) runs each
+ * package's test lifecycle, as the root's (testScriptClosure); a script or Turbo task the root's test
+ * closure names (`turbo run test:unit`) runs in every package that has it; Turbo then runs what each
+ * task `dependsOn`, `^task` in the package's workspace dependencies and `pkg#task` in that package.
+ * Any other script (spotlight's website `dev: astro dev`) is not run by a test, so a dependency it names
+ * reaches no test through it, the same rule the root's scripts already follow.
+ *
+ * Undefined, keeping every script: a root test-closure body that runs a workspace runner with a
+ * variable, or a Turbo dependency on a package this does not know.
+ */
+export function testReachableWorkspaceScripts(packages: readonly WorkspaceScripts[], rootBodies: readonly string[], turbo?: TurboTasks): string[] | undefined {
+  if (rootBodies.some((body) => body.includes("$") && WORKSPACE_RUNNER.test(body))) return undefined;
+  const byName = new Map(packages.filter((pkg) => pkg.name).map((pkg) => [pkg.name!, pkg]));
+  const root = packages.find((pkg) => pkg.dir === ".");
+  const named = (name: string) => rootBodies.some((body) => new RegExp(`(?:^|[\\s"'=&|;(])${escape(name)}(?=$|[\\s"'&|;)])`).test(body));
+  const tasks = turbo ? Object.keys(turbo) : [];
+  const queue: Array<[WorkspaceScripts, string]> = [];
+  for (const pkg of packages) {
+    for (const name of testScriptClosure(pkg.scripts)) queue.push([pkg, name]);
+    for (const name of Object.keys(pkg.scripts)) if (named(name)) queue.push([pkg, name]);
+    for (const task of tasks) {
+      const hash = task.indexOf("#");
+      const owner = hash === -1 ? undefined : task.slice(0, hash);
+      const name = hash === -1 ? task : task.slice(hash + 1);
+      if ((owner === undefined || owner === pkg.name || (owner === "//" && pkg.dir === ".")) && named(name)) queue.push([pkg, name]);
+    }
+  }
+  const seen = new Set<string>();
+  const bodies: string[] = [];
+  while (queue.length > 0) {
+    const [pkg, name] = queue.shift()!;
+    const key = `${pkg.dir}\0${name}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const body = pkg.scripts[name];
+    if (typeof body === "string") {
+      bodies.push(body);
+      for (const hook of [`pre${name}`, `post${name}`]) if (typeof pkg.scripts[hook] === "string") queue.push([pkg, hook]);
+      for (const other of Object.keys(pkg.scripts)) {
+        if (other !== name && new RegExp(`(?:^|[\\s"'=&|;(])${escape(other)}(?=$|[\\s"'&|;)])`).test(body)) queue.push([pkg, other]);
+      }
+    }
+    if (!turbo) continue;
+    for (const dependency of [...(turbo[name]?.dependsOn ?? []), ...(pkg.name ? turbo[`${pkg.name}#${name}`]?.dependsOn ?? [] : [])]) {
+      if (dependency.startsWith("$")) continue;
+      if (dependency.startsWith("^")) {
+        for (const dep of pkg.dependencies) {
+          const target = byName.get(dep);
+          if (target && target !== pkg) queue.push([target, dependency.slice(1)]);
+        }
+      } else if (dependency.includes("#")) {
+        const [owner, task] = [dependency.slice(0, dependency.indexOf("#")), dependency.slice(dependency.indexOf("#") + 1)];
+        const target = owner === "//" ? root : byName.get(owner);
+        if (!target) return undefined;
+        queue.push([target, task]);
+      } else {
+        queue.push([pkg, dependency]);
+      }
+    }
+  }
+  return bodies;
+}
+
 const GLOB_CHARS = /[*?[\]{}]/;
 const PATH_WORD = /^[A-Za-z0-9._\-/@+~*?[\]{}!,]+$/;
 
