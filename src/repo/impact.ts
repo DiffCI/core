@@ -17,6 +17,7 @@ import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./r
 import { exportLevelReach } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
+import { pnpmInstalledManifests } from "./pnpm-lockfile.js";
 import { runnerSetupFiles, scopedConfigDirectory } from "./runner-setup-files.js";
 
 const SOURCE_EXTENSIONS = new Set([".ts",".tsx",".js",".jsx",".mjs",".cjs",".mts",".cts",".vue",".go",".java",".kt"]);
@@ -233,6 +234,11 @@ function declaredNoTests(path: string, profile: RepositoryProfile): { files: str
   return (profile.diffciConfig?.selectsNoTests ?? []).find((entry) => entry.files.some((glob) => matchesTestGlob(path, glob)));
 }
 function makeEvidence(reason: ImpactReason, changedFile: string, message: string, affectedFile?: string, path?: ImpactEvidencePath): ImpactEvidence { return { reason, source: impactReasonSource(reason), changedFile, affectedFile, message, path }; }
+
+/** The executables a manifest's `bin` declares: a string is one named after the package. */
+function binNames(name: string, bin: unknown): string[] {
+  return typeof bin === "string" ? [name.split("/").pop()!] : bin && typeof bin === "object" ? Object.keys(bin) : [];
+}
 
 function classifyChangedFile(file: ChangedFile, isTestFile: IsTestFile, layout: RepositoryLayout, repositoryFiles?: ReadonlySet<string>, referenceResolved: ReadonlySet<string> = new Set(), pythonSources: ReadonlySet<string> = new Set()): ChangedImpact["category"] {
   const path = file.path;
@@ -1514,13 +1520,32 @@ export class ImpactAnalyzer {
       evidence.push(makeEvidence("DEPENDENCY", changedFile, `${name} is no longer requested, had no executable, and no file names it, so no repository code can load it`));
       return undefined;
     }
-    if (!this.repositoryFiles?.has("package-lock.json")) return "its executables are unknown without package-lock.json";
-    let bin: unknown;
-    try {
-      const lock = JSON.parse(this.readRepositoryFile!("package-lock.json") ?? "") as { packages?: Record<string, { bin?: unknown }> };
-      bin = lock.packages?.[`node_modules/${name}`]?.bin;
-    } catch { return "package-lock.json could not be parsed"; }
-    const bins = typeof bin === "string" ? [name.split("/").pop()!] : bin && typeof bin === "object" ? Object.keys(bin) : [];
+    let bins: string[];
+    if (this.repositoryFiles?.has("package-lock.json")) {
+      let bin: unknown;
+      try {
+        const lock = JSON.parse(this.readRepositoryFile!("package-lock.json") ?? "") as { packages?: Record<string, { bin?: unknown }> };
+        bin = lock.packages?.[`node_modules/${name}`]?.bin;
+      } catch { return "package-lock.json could not be parsed"; }
+      bins = binNames(name, bin);
+    } else {
+      // pnpm-lock.yaml says only whether a package has executables, not their names (#504). After
+      // `pnpm install` each requesting importer's node_modules links the resolved package, whose own
+      // manifest names them; it counts only while it holds exactly the version the lockfile resolves.
+      const installed = this.repositoryFiles?.has("pnpm-lock.yaml") ? pnpmInstalledManifests(this.readRepositoryFile!("pnpm-lock.yaml"), name) : undefined;
+      if (!installed) return "its executables are unknown without package-lock.json";
+      const names = new Set<string>();
+      for (const expected of installed) {
+        let manifest: { name?: unknown; version?: unknown; bin?: unknown } | undefined;
+        try { manifest = JSON.parse(this.readRepositoryFile!(expected.path) ?? ""); } catch { manifest = undefined; }
+        if (!manifest || manifest.name !== expected.name || manifest.version !== expected.version) {
+          return `its executables are unknown: ${expected.path} is not installed at ${expected.name}@${expected.version}`;
+        }
+        for (const bin of binNames(expected.name, manifest.bin)) names.add(bin);
+      }
+      bins = [...names].sort();
+      evidence.push(makeEvidence("DEPENDENCY", changedFile, `${name}'s executables, from its installed manifest: ${bins.length > 0 ? bins.join(", ") : "none"}`));
+    }
     if (bins.length === 0) return "it has no executable, so only tooling can load it";
     const escape = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const named = new RegExp(`(?:^|[\\s"'\`=/(])(?:${[name, ...bins].map(escape).join("|")})(?=$|[\\s"'\`/@),;:])`, "m");

@@ -464,6 +464,31 @@ describe("pnpm workspace dependency bumps end to end", () => {
     });
   });
 
+  it("reads a bumped package's executables from its installed manifest when it holds the locked version (#504)", async () => {
+    const binLock = (() => {
+      const lockfile = parse(workspaceLock({ tool: "1.1.0" })) as { packages: Record<string, Record<string, unknown>> };
+      lockfile.packages["tool@1.1.0"]!.hasBin = true;
+      return stringify(lockfile);
+    })();
+    const installed = (version: string) => ({ ".gitignore": "node_modules/\n", "node_modules/tool/package.json": json({ name: "tool", version, bin: { "tool-cli": "cli.js" } }) });
+    const root = (test: string) => json({ name: "fixture", private: true, type: "module", scripts: { test }, devDependencies: { tool: "^1.0.0" } });
+    await inRepo(installed("1.1.0"), async (dir) => {
+      const unused = await analyze(dir, { "pnpm-lock.yaml": binLock });
+      assert.deepEqual(unused.impact.fallbackReasons, []);
+      assert.ok(unused.impact.evidence.some((e) => e.message === "tool's executables, from its installed manifest: tool-cli"));
+    });
+    await inRepo({ ...installed("1.1.0"), "package.json": root("node --test && tool-cli --check") }, async (dir) => {
+      const run = await analyze(dir, { "pnpm-lock.yaml": binLock });
+      assert.deepEqual(run.impact.fallbackReasons, ["Dependency tool changed and no repository source imports it; full validation required"]);
+      assert.ok(run.impact.evidence.some((e) => e.message === "tool: the test script runs it"));
+    });
+    await inRepo(installed("1.0.0"), async (dir) => {
+      const stale = await analyze(dir, { "pnpm-lock.yaml": binLock });
+      assert.deepEqual(stale.impact.fallbackReasons, ["Dependency tool changed and no repository source imports it; full validation required"]);
+      assert.ok(stale.impact.evidence.some((e) => e.message === "tool: its executables are unknown: node_modules/tool/package.json is not installed at tool@1.1.0"));
+    });
+  });
+
   it("does not let a tooling config the repository declares selects no tests hold a bump at the full suite (#504)", async () => {
     const site = { "packages/web/tsconfig.json": json({ include: ["src"] }), "packages/web/astro.config.mjs": `import tool from "tool";\nexport default { integrations: [tool()] };\n` };
     const bumpTool = { "pnpm-lock.yaml": workspaceLock({ tool: "1.1.0" }) };

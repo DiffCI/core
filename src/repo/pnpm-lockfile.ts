@@ -321,6 +321,28 @@ function installedNames(lock: Lockfile): Map<string, Set<string>> | undefined {
 }
 
 /**
+ * Where pnpm installs a requested package and what it resolves to (#504): for each importer requesting
+ * `name`, the repo-relative manifest path (`<importer>/node_modules/<name>/package.json`, pnpm's symlink)
+ * and the package name and version it must hold. Undefined when the lockfile cannot be read, nothing
+ * requests the name, or a request is a local link or file.
+ */
+export function pnpmInstalledManifests(content: string | undefined, name: string): { path: string; name: string; version: string }[] | undefined {
+  const lock = parseLockfile(content, true);
+  if (!lock) return undefined;
+  const found: { path: string; name: string; version: string }[] = [];
+  for (const [dir, importer] of Object.entries(lock.importers)) {
+    if (Object.hasOwn(importer.links, name)) return undefined;
+    if (!Object.hasOwn(importer.requests, name)) continue;
+    const key = snapshotKey(name, importer.requests[name]!.version);
+    if (key === undefined) return undefined;
+    const resolved = packageKey(key);
+    const real = packageName(resolved);
+    found.push({ path: `${dir === "." ? "" : `${dir}/`}node_modules/${name}/package.json`, name: real, version: resolved.slice(real.length + 1) });
+  }
+  return found.length > 0 ? found : undefined;
+}
+
+/**
  * Package names the change stopped requesting that had no executable (#504), or undefined when the change
  * cannot be read. Repository code reaches an installed package through an importer's request (or pnpm
  * hoisting it), and scripts reach it through its executables. Once no importer requests it and none of its
