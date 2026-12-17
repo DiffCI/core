@@ -813,6 +813,8 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 
 ### Go
 
+`GOFLAGS` may be empty or contain one `-tags=...` option with comma-separated build tags, such as `GOFLAGS=-tags=integration` or `GOFLAGS=-tags=integration,smoke`. DiffCI reads the effective value through `go env`, uses it for offline `go list`, and pins it in the selected `go test` command's environment. Other options, repeated flags and quoted tag lists still require full validation. This models one active tag set; declaring additional tag sets in `diffci.json` is not supported yet. Files outside the analyzed build context still require full validation.
+
 _The runtime-input check (`Go runtime inputs outside source/embed metadata …`) was contributed by [@FredApps](https://github.com/FredApps) in [#36](https://github.com/DiffCI/core/pull/36)._
 
 | Reason | Example change | Narrow |
@@ -822,7 +824,7 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 | `Go root-module scope with local replacements requires full validation` | A local `replace` with `go.scope` set whose directory is not a nested module root in the repository. `replace example.com/x => ./x`, where `x/go.mod` exists, is modelled instead: changes to the `x/` packages the root build uses select their importers, and other `x/` files (its own tests, unused packages) fall back as runtime inputs. In-repository replace targets were contributed by [@sarankumar1325](https://github.com/sarankumar1325) in [#110](https://github.com/DiffCI/core/pull/110) | No |
 | `Changes in a Go module outside the declared root-module scope require full validation` | Edit `tools/main.go` with `go.scope` set | No |
 | `Go metadata unavailable: install Go and repository dependencies before analysis (go list must succeed offline)` | Run without Go installed or without downloaded modules | No |
-| `Go custom build flags or incomplete build context require full validation` | Set `GOFLAGS=-tags=integration` | No |
+| `Go custom build flags or incomplete build context require full validation` | Set `GOFLAGS=-race` or combine `-tags=integration` with other flags | No |
 | `Go local module replacement lies outside the repository` | `replace example.com/x => ../x` | No |
 | `Go package metadata contains errors` | A package that does not compile | No |
 | `Go package contains files outside the repository` | A symlinked package directory | No |
