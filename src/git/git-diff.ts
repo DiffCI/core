@@ -13,7 +13,7 @@ import {
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
-import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
+import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
 import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
@@ -972,6 +972,8 @@ export async function analyzeGitDelta(
         analysis.dependencyLockfile = "pnpm-lock.yaml";
         const trees = pnpmChangedTrees(oldLock, newLock);
         if (trees) analysis.pnpmChangedTrees = trees;
+        const removed = pnpmDroppedWithoutBin(oldLock, newLock);
+        if (removed?.length) analysis.pnpmDroppedWithoutBin = removed;
         narrowed.add(changedPnpmLock);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);
@@ -1039,6 +1041,8 @@ export async function analyzeGitDelta(
           analysis.dependencyImporters = impact.declared;
           const trees = pnpmChangedTrees(oldLock, newLock);
           if (trees) analysis.pnpmChangedTrees = trees;
+          const removed = pnpmDroppedWithoutBin(oldLock, newLock);
+          if (removed?.length) analysis.pnpmDroppedWithoutBin = removed;
           narrowed.add(changedPnpmLock);
           if (changedPackageJson) {
             narrowed.add(changedPackageJson);

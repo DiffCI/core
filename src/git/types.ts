@@ -103,6 +103,10 @@ export interface GitDeltaAnalysis {
    * (pnpmChangedTrees). An undeclared import of any other name loads the same files before and after.
    * Absent when not computed. */
   pnpmChangedTrees?: string[];
+  /** pnpm only (#504): packages no importer requests after the change that had no executable
+   * (pnpmDroppedWithoutBin). Only a file that still names one, or a package that depends on it, can load
+   * it after the change. Absent when not computed. */
+  pnpmDroppedWithoutBin?: string[];
   /** A modeled lockfile whose raw readers must still be resolved, including for semantic no-ops.
    * Its dependency effects are covered by changedDependencies. */
   dependencyLockfile?: "yarn.lock" | "pnpm-lock.yaml";

@@ -386,6 +386,8 @@ export class ImpactAnalyzer {
   private dependencyLockfile: string | undefined;
   private packageJsonSpecifiersOnly = false;
   private specifiersOnlyManifests: ReadonlySet<string> = new Set();
+  /** Packages no importer requests any more that had no executable (GitDeltaAnalysis.pnpmDroppedWithoutBin, #504). */
+  private droppedWithoutBin: ReadonlySet<string> = new Set();
   private exportsRemaps: ReadonlyMap<string, { targets: readonly string[]; dataChanged: boolean }> = new Map();
   private readRepositoryFile: ((path: string) => string | undefined) | undefined;
   private sortedRepositoryFiles: string[] = [];
@@ -905,6 +907,7 @@ export class ImpactAnalyzer {
     this.dependencyLockfile = delta.analysis.dependencyLockfile;
     this.packageJsonSpecifiersOnly = delta.analysis.packageJsonSpecifiersOnly === true;
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
+    this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
     const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({ file, category: classifyChangedFile(file, this.isTestFile, this.layout, options.repositoryFiles, referenceResolved, new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? [])])), reasons: changedFileReasons(file) }));
     const evidence: ImpactEvidence[] = [];
@@ -1410,7 +1413,14 @@ export class ImpactAnalyzer {
         fail(`${dependencyChange(name)} and a workspace package script runs it; full validation required`);
         continue;
       }
-      const toolingReader = this.sortedRepositoryFiles.find((path) => isImplicitlyLoadedFile(path) && !isLockfile(path) && compilerConfigNames(path, this.readRepositoryFile!(path) ?? "", quoted));
+      // A tooling config the repository declares selects no tests (a build-only `astro.config.mjs`) is not a
+      // way the package reaches them, as for any other file that names it (#504).
+      const toolingReaders = this.sortedRepositoryFiles.filter((path) => isImplicitlyLoadedFile(path) && !isLockfile(path) && compilerConfigNames(path, this.readRepositoryFile!(path) ?? "", quoted));
+      for (const path of toolingReaders) {
+        const declared = declaredNoTests(path, profile);
+        if (declared) evidence.push(makeEvidence("DECLARED_INPUT", changedFile, `${path} names ${name} but selects no tests: ${declared.because} (diffci.json selectsNoTests)`, path));
+      }
+      const toolingReader = toolingReaders.find((path) => !declaredNoTests(path, profile));
       if (toolingReader) {
         fail(`${dependencyChange(name)} and ${toolingReader} loads it; full validation required`);
         continue;
@@ -1462,6 +1472,18 @@ export class ImpactAnalyzer {
   ): string | undefined {
     if (/(?:^@types\/|types|plugin|preset|config|loader|register|polyfill|setup|eslint|prettier|stylelint|babel|postcss|tailwind|jest|vitest|mocha|ava|playwright|cypress|typescript|ts-node|^tsx$|swc|esbuild|vite|webpack|rollup)/i.test(name)) {
       return "tooling may load it by naming convention";
+    }
+    if (this.droppedWithoutBin.has(name)) {
+      // No longer requested and never an executable (#504: spotlight dropped @electron/notarize with the only
+      // script that required it; electron-builder still installs it, and is attributed on its own). Repository
+      // code can no longer reach it, so a file that still names it decides.
+      const named = new RegExp(`(?:^|[\\s"'\`=/(])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|[\\s"'\`/@),;:])`, "m");
+      for (const path of this.sortedRepositoryFiles) {
+        if (isLockfile(path) || this.layout.isDocumentationPath(path) || isAgentConfigurationPath(path)) continue;
+        if (named.test(this.readRepositoryFile!(path) ?? "")) return `it is no longer requested, and ${path} still names it`;
+      }
+      evidence.push(makeEvidence("DEPENDENCY", changedFile, `${name} is no longer requested, had no executable, and no file names it, so no repository code can load it`));
+      return undefined;
     }
     if (!this.repositoryFiles?.has("package-lock.json")) return "its executables are unknown without package-lock.json";
     let bin: unknown;

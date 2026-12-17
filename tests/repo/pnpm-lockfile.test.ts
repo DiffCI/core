@@ -12,7 +12,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
-import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmWorkspaceLockImpact } from "../../src/repo/pnpm-lockfile.js";
+import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmDroppedWithoutBin, pnpmWorkspaceLockImpact } from "../../src/repo/pnpm-lockfile.js";
 
 type Versions = Record<string, string>;
 const integrity = (key: string) => ({ resolution: { integrity: `sha512-${key}` } });
@@ -109,6 +109,33 @@ describe("pnpmChangedTrees (#439)", () => {
   it("treats a workspace link name as changed and returns undefined for an unreadable lockfile", () => {
     assert.ok(pnpmChangedTrees(workspaceLock(), workspaceLock({ b: "1.1.0" }))?.includes("@fx/lib"));
     assert.equal(pnpmChangedTrees("importers: [", lock()), undefined);
+  });
+});
+
+describe("pnpmDroppedWithoutBin (#504)", () => {
+  // The root stops requesting b, which c still installs as its resolved peer.
+  const requestDropped = (hasBin = false) => {
+    const before = parse(lock()) as { importers: Record<string, { dependencies: Record<string, unknown> }>; packages: Record<string, Record<string, unknown>> };
+    if (hasBin) before.packages["b@1.0.0"]!.hasBin = true;
+    const after = structuredClone(before);
+    delete after.importers["."]!.dependencies.b;
+    return [stringify(before), stringify(after)] as const;
+  };
+  const withoutShared = (hasBin = false) => {
+    const before = parse(lock()) as { packages: Record<string, Record<string, unknown>>; snapshots: Record<string, Record<string, unknown>> };
+    if (hasBin) before.packages["shared@1.0.0"]!.hasBin = true;
+    const after = structuredClone(before);
+    delete after.packages["shared@1.0.0"]; delete after.snapshots["shared@1.0.0"]; after.snapshots["a@1.0.0"] = {};
+    return [stringify(before), stringify(after)] as const;
+  };
+  it("lists a request no importer makes after the change, still installed or not, that had no executable", () => {
+    assert.deepEqual(pnpmDroppedWithoutBin(...requestDropped()), ["b"], "b is still installed for c's peer");
+    assert.deepEqual(pnpmDroppedWithoutBin(...withoutShared()), [], "shared was never requested");
+    assert.deepEqual(pnpmDroppedWithoutBin(lock(), lock({ shared: "1.0.1" })), []);
+  });
+  it("leaves out a dropped request that had an executable, and an unreadable lockfile", () => {
+    assert.deepEqual(pnpmDroppedWithoutBin(...requestDropped(true)), []);
+    assert.equal(pnpmDroppedWithoutBin("importers: [", lock()), undefined);
   });
 });
 
@@ -402,6 +429,52 @@ describe("pnpm workspace dependency bumps end to end", () => {
     await inRepo({}, async (dir) => {
       const unimported = await analyze(dir, bumpTool);
       assert.deepEqual(unimported.impact.fallbackReasons, ["Dependency tool changed and no repository source imports it; full validation required"]);
+    });
+  });
+
+  it("narrows a dropped request nothing in the repository can load, unless a file still names it or it had an executable (#504)", async () => {
+    const rootWith = (tool: boolean, scripts: Record<string, string> = { test: "node --test" }) => json({ name: "fixture", private: true, type: "module", scripts, ...(tool ? { devDependencies: { tool: "^1.0.0" } } : {}) });
+    const lockWithout = (hasBin = false) => {
+      const before = parse(workspaceLock()) as { importers: Record<string, Record<string, unknown>>; packages: Record<string, Record<string, unknown>>; snapshots: Record<string, unknown> };
+      if (hasBin) before.packages["tool@1.0.0"]!.hasBin = true;
+      const after = structuredClone(before);
+      after.importers["."] = {}; delete after.packages["tool@1.0.0"]; delete after.snapshots["tool@1.0.0"];
+      return { base: stringify(before), head: stringify(after) };
+    };
+    const { base, head } = lockWithout();
+    // Removing a request is not a request-only edit, so whoever reads the manifest is still selected.
+    const reader = { "tests/manifest.test.js": `import { readFileSync } from "node:fs";\nimport test from "node:test";\ntest("m", () => readFileSync("package.json", "utf8"));\n` };
+    await inRepo({ ...reader, "pnpm-lock.yaml": base }, async (dir) => {
+      const removal = await analyze(dir, { "package.json": rootWith(false), "pnpm-lock.yaml": head });
+      assert.deepEqual(removal.delta.analysis.pnpmDroppedWithoutBin, ["tool"]);
+      assert.deepEqual(removal.impact.fallbackReasons, []);
+      assert.deepEqual(removal.impact.affectedTests.map((t) => t.path), ["tests/manifest.test.js"]);
+      assert.ok(removal.impact.evidence.some((e) => e.message === "tool is no longer requested, had no executable, and no file names it, so no repository code can load it"));
+    });
+    await inRepo({ ...reader, "pnpm-lock.yaml": base, "package.json": rootWith(true, { test: "node --test", lint: "tool --check" }) }, async (dir) => {
+      const named = await analyze(dir, { "package.json": rootWith(false, { test: "node --test", lint: "tool --check" }), "pnpm-lock.yaml": head });
+      assert.deepEqual(named.impact.fallbackReasons, ["Dependency tool changed and no repository source imports it; full validation required"]);
+      assert.ok(named.impact.evidence.some((e) => e.message === "tool: it is no longer requested, and package.json still names it"));
+    });
+    const binned = lockWithout(true);
+    await inRepo({ ...reader, "pnpm-lock.yaml": binned.base }, async (dir) => {
+      const executable = await analyze(dir, { "package.json": rootWith(false), "pnpm-lock.yaml": binned.head });
+      assert.equal(executable.delta.analysis.pnpmDroppedWithoutBin, undefined);
+      assert.deepEqual(executable.impact.fallbackReasons, ["Dependency tool changed and no repository source imports it; full validation required"]);
+    });
+  });
+
+  it("does not let a tooling config the repository declares selects no tests hold a bump at the full suite (#504)", async () => {
+    const site = { "packages/web/tsconfig.json": json({ include: ["src"] }), "packages/web/astro.config.mjs": `import tool from "tool";\nexport default { integrations: [tool()] };\n` };
+    const bumpTool = { "pnpm-lock.yaml": workspaceLock({ tool: "1.1.0" }) };
+    await inRepo(site, async (dir) => {
+      const loaded = await analyze(dir, bumpTool);
+      assert.deepEqual(loaded.impact.fallbackReasons, ["Dependency tool changed and packages/web/astro.config.mjs loads it; full validation required"]);
+    });
+    await inRepo({ ...site, "diffci.json": json({ selectsNoTests: [{ files: ["packages/web/astro.config.mjs"], because: "only astro build loads it; the site has no tests" }] }) }, async (dir) => {
+      const declared = await analyze(dir, bumpTool);
+      assert.deepEqual(declared.impact.fallbackReasons, []);
+      assert.ok(declared.impact.evidence.some((e) => e.message.startsWith("packages/web/astro.config.mjs names tool but selects no tests")));
     });
   });
 

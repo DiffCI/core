@@ -296,6 +296,57 @@ export function pnpmChangedTrees(oldContent: string | undefined, newContent: str
   return [...moved].sort();
 }
 
+/** Installed name -> the snapshot keys it can point at in one lockfile, alias edges included; undefined when an edge list is malformed. */
+function installedNames(lock: Lockfile): Map<string, Set<string>> | undefined {
+  const installed = new Map<string, Set<string>>();
+  const note = (name: string, key: string | undefined) => {
+    if (key === undefined) return;
+    let keys = installed.get(name);
+    if (!keys) installed.set(name, keys = new Set());
+    keys.add(key);
+  };
+  for (const key of Object.keys(lock.snapshots)) note(packageName(key), key);
+  for (const importer of Object.values(lock.importers)) {
+    for (const [name, request] of Object.entries(importer.requests)) note(name, snapshotKey(name, request.version));
+  }
+  for (const entry of Object.values(lock.snapshots)) {
+    for (const field of SNAPSHOT_EDGE_FIELDS) {
+      const edges = entry[field];
+      if (edges === undefined) continue;
+      if (!isRecord(edges)) return undefined;
+      for (const [name, reference] of Object.entries(edges)) if (typeof reference === "string") note(name, snapshotKey(name, reference));
+    }
+  }
+  return installed;
+}
+
+/**
+ * Package names the change stopped requesting that had no executable (#504), or undefined when the change
+ * cannot be read. Repository code reaches an installed package through an importer's request (or pnpm
+ * hoisting it), and scripts reach it through its executables. Once no importer requests it and none of its
+ * old `packages` entries set `hasBin`, only a file that still names it, or a package that depends on it,
+ * can load it; the caller checks for the first, and the second is attributed to that package. spotlight
+ * dropped its request for @electron/notarize, which electron-builder still installs. A workspace link
+ * name never qualifies.
+ */
+export function pnpmDroppedWithoutBin(oldContent: string | undefined, newContent: string | undefined): string[] | undefined {
+  const before = parseLockfile(oldContent, true);
+  const after = parseLockfile(newContent, true);
+  if (!before || !after) return undefined;
+  const old = installedNames(before);
+  if (!old || !installedNames(after)) return undefined;
+  const requested = (lock: Lockfile) => new Set(Object.values(lock.importers).flatMap((importer) => Object.keys(importer.requests)));
+  const links = new Set([before, after].flatMap((lock) => Object.values(lock.importers).flatMap((importer) => Object.keys(importer.links))));
+  const still = requested(after);
+  const dropped: string[] = [];
+  for (const name of requested(before)) {
+    if (still.has(name) || links.has(name)) continue;
+    const entries = [...(old.get(name) ?? [])].map((key) => before.packages[packageKey(key)]);
+    if (entries.length > 0 && entries.every((entry) => isRecord(entry) && entry.hasBin === undefined)) dropped.push(name);
+  }
+  return dropped.sort();
+}
+
 /** The importer directories of a pnpm-lock.yaml, "." included, or undefined when it is not modelled. */
 export function pnpmLockImporters(content: string | undefined): string[] | undefined {
   const lock = parseLockfile(content, true);
