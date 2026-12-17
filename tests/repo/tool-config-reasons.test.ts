@@ -76,6 +76,8 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: "codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   { file: ".codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   // Git hooks and commit tooling choose what runs before a commit or push (issue #338).
+  { file: ".pre-commit-config.yaml", before: "repos: []\n", after: "repos: []\nfail_fast: true\n", reason: "Tool configuration changed: Git hook settings" },
+  { file: ".pre-commit-config.yml", before: "repos: []\n", after: "repos: []\nfail_fast: true\n", reason: "Tool configuration changed: Git hook settings" },
   { file: "lefthook.yml", before: "pre-commit:\n  commands: {}\n", after: "pre-commit:\n  commands:\n    lint:\n      run: npm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".husky/pre-commit", before: "#!/usr/bin/env sh\nnpm test\n", after: "#!/usr/bin/env sh\nnpm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".lintstagedrc", before: "{}\n", after: "{\"*.ts\": \"eslint --fix\"}\n", reason: "Tool configuration changed: Git hook settings" },

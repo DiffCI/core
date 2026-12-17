@@ -79,6 +79,7 @@ function isDocumentationFile(filePath: string, layout: RepositoryLayout): boolea
 function isGitHookSettingsFile(filePath: string): boolean {
   const base = posix.basename(filePath);
   return filePath.startsWith(".husky/") || [
+    ".pre-commit-config.yaml", ".pre-commit-config.yml",
     "lefthook.yml", ".lefthook.yml", ".lintstagedrc", ".lintstagedrc.json", "lint-staged.config.js",
     ".commitlintrc", ".commitlintrc.json", "commitlint.config.js",
   ].includes(base);
