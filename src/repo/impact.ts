@@ -127,6 +127,7 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       ".stylelintrc.js", ".stylelintrc.mjs", ".stylelintrc.cjs", ".stylelintrc.ts",
       "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "stylelint.config.ts",
       "ruff.toml", ".ruff.toml", ".flake8",
+      ".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json",
     ].includes(base)) {
       subject = "lint settings";
     } else if (base === "mypy.ini") {
