@@ -1379,7 +1379,20 @@ export class ImpactAnalyzer {
       const importers = [...new Set(graphResult.references
         .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name)
         .map((ref) => ref.importer))].sort();
-      if (importers.length === 0) {
+      // Code outside the graph (a tsconfig `exclude`, a `.cjs` build script) can import the package as
+      // plainly as graph code: spotlight's tsconfig excludes src/electron, whose main/index.ts imports
+      // electron-updater, and electron-builder.cjs requires electron-builder (#504). Such an import makes
+      // it a library like any imported one, so it takes the imported path below, where each of those
+      // files must still resolve by reference, and test scripts, workspace scripts and tooling configs
+      // naming it still fall back.
+      const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const importsIt = new RegExp(`(?:\\bfrom|\\bimport|\\brequire\\s*\\()\\s*\\(?\\s*["'\`]${escapedName}(?:/[^"'\`]*)?["'\`]`);
+      // A test outside the graph that imports it would only be resolved by reference, never selected, so
+      // that case keeps the unimported path.
+      const outsideImporters = importers.length === 0
+        ? this.sortedRepositoryFiles.filter((path) => isSourceFilePath(path) && !hasNode(graph, path) && importsIt.test(this.readRepositoryFile!(path) ?? ""))
+        : [];
+      if (importers.length === 0 && (outsideImporters.length === 0 || outsideImporters.some((path) => this.isTestFile(path)))) {
         const blocker = this.resolveUnimportedPackage(name, changedFile, closureBodies, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
         if (blocker) {
           evidence.push(makeEvidence("DEPENDENCY", changedFile, `${name}: ${blocker}`));

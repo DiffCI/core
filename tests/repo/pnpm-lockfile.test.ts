@@ -375,6 +375,36 @@ describe("pnpm workspace dependency bumps end to end", () => {
     });
   });
 
+  it("treats a package that only code outside the graph imports as imported, not as tooling (#504)", async () => {
+    // spotlight's shape: a build script outside the test-reachable graph requires the bumped package
+    // (electron-builder.cjs), and only a package script that no test runs names that file.
+    const outside = {
+      "packages/web/tsconfig.json": json({ compilerOptions: { allowJs: true }, include: ["src"] }),
+      "packages/web/builder.cjs": `const tool = require("tool");\nmodule.exports = tool;\n`,
+      "packages/web/package.json": json({ name: "@fx/web", type: "module", scripts: { "build:mac": "./builder.cjs" }, dependencies: { "@fx/lib": "workspace:*", a: "^1.0.0" } }),
+    };
+    const bumpTool = { "pnpm-lock.yaml": workspaceLock({ tool: "1.1.0" }) };
+    await inRepo(outside, async (dir) => {
+      const orphan = await analyze(dir, bumpTool);
+      assert.deepEqual(orphan.delta.analysis.changedDependencies, ["tool"]);
+      assert.deepEqual(orphan.impact.fallbackReasons, ["Dependency tool changed and packages/web/builder.cjs, which loads it, is outside the dependency graph; full validation required"]);
+    });
+    // Declaring the importer as selecting no tests now narrows the bump; before, a pnpm repository could
+    // not get past "its executables are unknown without package-lock.json".
+    const declared = { ...outside, "diffci.json": json({ selectsNoTests: [{ files: ["packages/web/builder.cjs"], because: "run only to package the desktop app" }] }) };
+    await inRepo(declared, async (dir) => {
+      const bump = await analyze(dir, bumpTool);
+      assert.deepEqual(bump.impact.fallbackReasons, []);
+      assert.deepEqual(bump.impact.affectedTests, []);
+      assert.ok(bump.impact.evidence.some((e) => e.message.startsWith("packages/web/builder.cjs names tool but selects no tests")));
+    });
+    // Nothing imports it at all: unchanged.
+    await inRepo({}, async (dir) => {
+      const unimported = await analyze(dir, bumpTool);
+      assert.deepEqual(unimported.impact.fallbackReasons, ["Dependency tool changed and no repository source imports it; full validation required"]);
+    });
+  });
+
   it("attributes a root pnpm.overrides pin through the workspace lockfile (#350)", async () => {
     const overrides = { shared: ">=1.0.1" };
     const pinned = stringify({ ...(parse(workspaceLock({ shared: "1.0.1" })) as Record<string, unknown>), overrides });
