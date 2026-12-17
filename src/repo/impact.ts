@@ -92,6 +92,7 @@ function isGitHookSettingsFile(filePath: string): boolean {
  */
 function toolConfigurationSubject(filePath: string): string | undefined {
   const base = posix.basename(filePath);
+  if (base === "gradle.properties" || /(?:^|\/)\.mvn\/(?:jvm\.config|maven\.config|extensions\.xml)$/.test(filePath)) return "JVM build settings";
   if (isEnvironmentSettingsFile(filePath)) return "environment settings";
   if (isGitHookSettingsFile(filePath)) return "Git hook settings";
   if (base === ".nvmrc" || base === ".node-version") return "Node version";

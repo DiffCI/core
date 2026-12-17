@@ -52,6 +52,16 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // JVM build settings (issue #493), including nested Gradle modules and Maven projects.
+  ...["gradle.properties", "modules/app/gradle.properties"].map(file => ({
+    file, before: "org.gradle.jvmargs=-Xmx1g\n", after: "org.gradle.jvmargs=-Xmx2g\n",
+    reason: "Tool configuration changed: JVM build settings",
+  })),
+  ...[".mvn", "services/api/.mvn"].flatMap(dir => [
+    { file: `${dir}/jvm.config`, before: "-Xmx1g\n", after: "-Xmx2g\n", reason: "Tool configuration changed: JVM build settings" },
+    { file: `${dir}/maven.config`, before: "--fail-fast\n", after: "--fail-at-end\n", reason: "Tool configuration changed: JVM build settings" },
+    { file: `${dir}/extensions.xml`, before: "<extensions/>\n", after: "<extensions><!-- updated --></extensions>\n", reason: "Tool configuration changed: JVM build settings" },
+  ]),
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
   { file: ".env", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
   { file: ".env.test", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
