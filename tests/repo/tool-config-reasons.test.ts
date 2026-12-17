@@ -52,6 +52,20 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // Dependency update bots (issue #490): documented repository discovery paths.
+  ...[
+    "renovate.json", "renovate.jsonc", "renovate.json5",
+    ".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5",
+    ".gitlab/renovate.json", ".gitlab/renovate.jsonc", ".gitlab/renovate.json5",
+    ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5",
+  ].map(file => ({
+    file, before: '{"enabled":true}\n', after: '{"enabled":false}\n',
+    reason: "Tool configuration changed: dependency update bot settings",
+  })),
+  ...[".github/dependabot.yml", ".github/dependabot.yaml"].map(file => ({
+    file, before: "version: 2\nupdates: []\n", after: "version: 2\nupdates: []\n# updated\n",
+    reason: "Tool configuration changed: dependency update bot settings",
+  })),
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
   { file: ".env", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
   { file: ".env.test", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
@@ -173,6 +187,8 @@ for (const { file, before, after, reason } of CASES) {
 }
 
 for (const [file, reader, changedContent] of [
+  ["configs/renovate.json", "import { readFileSync } from 'node:fs';\nreadFileSync('configs/renovate.json', 'utf8');", '{"enabled":false}\n'],
+  ["dependabot.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('dependabot.yml', 'utf8');", "version: 2\nupdates: []\n"],
   ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
   [".pnpmfile.cjs", "import '../.pnpmfile.cjs';", "module.exports = { hooks: {} };\n"],
   ["biome.json", "import { readFileSync } from 'node:fs';\nreadFileSync('biome.json', 'utf8');", '{"linter":{"enabled":true}}\n'],

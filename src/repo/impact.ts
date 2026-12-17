@@ -92,6 +92,9 @@ function isGitHookSettingsFile(filePath: string): boolean {
  */
 function toolConfigurationSubject(filePath: string): string | undefined {
   const base = posix.basename(filePath);
+  if (/^(?:(?:\.github|\.gitlab)\/)?renovate\.json(?:c|5)?$/.test(filePath)
+    || /^\.renovaterc(?:\.json(?:c|5)?)?$/.test(filePath)
+    || /^\.github\/dependabot\.ya?ml$/.test(filePath)) return "dependency update bot settings";
   if (isEnvironmentSettingsFile(filePath)) return "environment settings";
   if (isGitHookSettingsFile(filePath)) return "Git hook settings";
   if (base === ".nvmrc" || base === ".node-version") return "Node version";
