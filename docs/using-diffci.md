@@ -627,6 +627,8 @@ The receipt carries them as `companion_findings`, each with the files, a message
 
 `"mode": "off"` skips the checks.
 
+To see how often your repository's history had these gaps, and how quickly they were fixed, run `diffci companion-scan [<path>] [--since YYYY-MM-DD] [--window-days 14] [--json]` on a local clone. It applies the same rules to every non-merge commit with read-only git, and runs nothing ([method](companion-scan.md)).
+
 ## More commands
 
 `diffci --help` lists every command. This section covers four that aren't explained elsewhere: [`verify-workflow`](#verify-workflow-check-how-the-diffci-job-could-affect-ci), [`pilot-packet`](#pilot-packet-a-shareable-compatibility-packet), [`validate-specs`](#validate-specs-block-specifications-that-change-the-same-target) and [`telemetry`](#telemetry-choose-what-usage-counting-sends).

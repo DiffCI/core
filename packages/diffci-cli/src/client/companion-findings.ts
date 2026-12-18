@@ -45,8 +45,9 @@ export function readCompanionSettings(repoPath: string): CompanionSettings {
   return { mode: config.mode === "off" ? "off" : "warn", ignore };
 }
 
-/** Engines pinned before the companion rules existed do not have them; the check then reports nothing. */
-async function loadEngine(): Promise<CompanionEngine | undefined> {
+/** Engines pinned before the companion rules existed do not have them; the check then reports nothing.
+ * Exported for `companion-scan`, which must apply the same rules and says so when they are missing. */
+export async function loadCompanionEngine(): Promise<CompanionEngine | undefined> {
   try {
     const engine = await import("@diffci.com/core/planner/companion-checks") as Partial<CompanionEngine>;
     return typeof engine.companionFindings === "function" ? engine as CompanionEngine : undefined;
@@ -89,7 +90,7 @@ export async function collectCompanionFindings(change: CompanionChange): Promise
   try {
     const settings = change.settings ?? readCompanionSettings(change.repoPath);
     if (settings.mode === "off" || !change.changedPaths.length) return [];
-    const engine = change.engine ?? await loadEngine();
+    const engine = change.engine ?? await loadCompanionEngine();
     if (!engine) return [];
     const { repoPath, baseSha, head } = change;
     const cache = new Map<string, string | undefined>();
