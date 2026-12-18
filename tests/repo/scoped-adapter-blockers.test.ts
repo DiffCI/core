@@ -298,7 +298,7 @@ describe("framework blockers confined to nested package directories", () => {
       withGoTool(root);
       write(root, "cmd/stray.go", "package main\n");
       const { graph, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
-      assert.ok((graph.adapterBlockers ?? []).includes("Go support requires one root go.mod; workspaces and nested modules require full validation"), JSON.stringify(graph.adapterBlockers));
+      assert.ok((graph.adapterBlockers ?? []).includes("Go support requires one root go.mod or a supported go.work; other module layouts require full validation"), JSON.stringify(graph.adapterBlockers));
       assert.equal(plan.mode, "FULL");
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
