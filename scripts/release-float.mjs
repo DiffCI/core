@@ -3,6 +3,8 @@
 // version can't be installed (a staged npm publish 404s until it is approved), so this refuses.
 // `npm run release:verify` reports a floating tag that lags the release.
 //
+// The release workflow's move-floating-tag job does this now; this script is the manual repair when that job fails.
+//
 // Usage: npm run release:float
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";

@@ -13,6 +13,54 @@ env:
   DO_NOT_TRACK: "1"
 
 jobs:
+  # One approval for the whole release, given while CI and the build run, instead of a pause in the middle before
+  # the MCP Registry step (about 10 minutes of 0.3.101's 22). The cli-release environment requires a reviewer and
+  # admits cli-release-v* tags only; nothing that publishes starts before it.
+  approve-release:
+    name: Approve the release
+    runs-on: ubuntu-26.04
+    environment: cli-release
+    steps:
+      - name: Record the approval
+        run: echo "Release $GITHUB_REF_NAME approved for $GITHUB_SHA"
+
+  # Tag the release right after pushing its commit (npm run release:tag): this job holds publishing until the
+  # commit's Core CI push run has passed, so CI, the build and the approval overlap instead of running in turn.
+  require-green-ci:
+    name: Require green Core CI for the release commit
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for Core CI on this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 100); do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=20" --jq '[.workflow_runs[] | {status, conclusion, url: .html_url}]')
+            if [ "$(jq 'map(select(.conclusion == "success")) | length' <<<"$runs")" -gt 0 ]; then
+              echo "Core CI passed on $GITHUB_SHA: $(jq -r 'map(select(.conclusion == "success"))[0].url' <<<"$runs")"
+              exit 0
+            fi
+            total=$(jq length <<<"$runs")
+            pending=$(jq 'map(select(.status != "completed")) | length' <<<"$runs")
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+              echo "::error::Core CI did not pass on $GITHUB_SHA ($(jq -r '.[0].url' <<<"$runs")). Fix or rerun it, then rerun this workflow's failed jobs." >&2
+              exit 1
+            fi
+            if [ "$total" -eq 0 ] && [ "$attempt" -ge 20 ]; then
+              echo "::error::No Core CI push run for $GITHUB_SHA after 10 minutes: push the release commit before tagging it." >&2
+              exit 1
+            fi
+            echo "Waiting for Core CI on $GITHUB_SHA ($attempt/100): $total run(s), $pending still running"
+            sleep 30
+          done
+          echo "::error::Core CI on $GITHUB_SHA did not finish within 50 minutes." >&2
+          exit 1
+
   verify-muse-plugin-integrity:
     name: Verify Muse marketplace package integrity
     runs-on: ubuntu-26.04
@@ -202,7 +250,7 @@ jobs:
 
   publish:
     name: Publish @diffci.com/diffci
-    needs: [build, require-product-dispatch, require-gitlab-catalog-key, verify-muse-plugin-integrity]
+    needs: [approve-release, require-green-ci, build, require-product-dispatch, require-gitlab-catalog-key, verify-muse-plugin-integrity]
     runs-on: ubuntu-26.04
     permissions:
       # Only the OIDC token npm trusted publishing exchanges. No checkout, no dependency install and no lifecycle
@@ -587,3 +635,70 @@ jobs:
           export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
           node scripts/sync-release.mjs --version "$version" --action-sha "$RELEASE_COMMIT"
+
+  # Moves the floating major tag (v0) for `uses: DiffCI/core@v0`, which `npm run release:float` did by hand. It runs
+  # after the release job, so npm already serves the version the Action pins. Through the API: no checkout.
+  move-floating-tag:
+    name: Move the floating major tag to this release
+    needs: release
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Point the floating tag at the release commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#cli-release-v}
+          floating="v${version%%.*}"
+          cannot_move() {
+            echo "::error::Could not move $floating. If main has moved past this commit with a workflow change, run npm run release:float from the release commit and rerun the failed jobs."
+            exit 1
+          }
+          if ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$floating" 2>/dev/null); then
+            sha=$(jq -r .object.sha <<<"$ref")
+            if [ "$(jq -r .object.type <<<"$ref")" = "tag" ]; then sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq .object.sha); fi
+            if [ "$sha" = "$GITHUB_SHA" ]; then
+              echo "$floating already targets this release commit"
+              exit 0
+            fi
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$floating" -f sha="$GITHUB_SHA" -F force=true >/dev/null || cannot_move
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$floating" -f sha="$GITHUB_SHA" >/dev/null || cannot_move
+          fi
+          echo "Moved $floating to $GITHUB_SHA"
+
+  # Every surface, the floating tag and hosted MCP included: what `npm run release:verify` checked by hand.
+  verify-release:
+    name: Verify every release surface
+    needs: [move-floating-tag, publish-gitlab-component, notify-hosted-mcp]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Verify npm, GitHub Release, tags, MCP Registry and hosted MCP agree
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 6); do
+            if node scripts/verify-release.mjs; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 6 ]; then
+              exit 1
+            fi
+            echo "A surface has not caught up yet; retrying in 20 seconds ($attempt/6)."
+            sleep 20
+          done

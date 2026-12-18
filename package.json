@@ -39,6 +39,7 @@
     "agent:check": "node scripts/check-agent-packaging.mjs",
     "agent:muse:check": "node scripts/check-muse-plugin-integrity.mjs",
     "agent:muse:sync": "node scripts/check-muse-plugin-integrity.mjs --write",
+    "agent:muse:remote": "node scripts/muse-digest-remote.mjs",
     "registry:verify": "node scripts/verify-mcp-registry.mjs",
     "release:tag": "node scripts/release-tags.mjs",
     "release:float": "node scripts/release-float.mjs",

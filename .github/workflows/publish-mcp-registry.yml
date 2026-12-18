@@ -21,7 +21,9 @@ jobs:
     # workflow at its immutable release commit after npm, release tags, and the Action are ready.
     if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    environment: mcp-registry-publish
+    # A manual repair waits for a reviewer (mcp-registry-publish). The tagged release was approved once at its start
+    # (release-cli.yml approve-release), so its call uses mcp-registry-release: cli-release-v* tags, no second pause.
+    environment: ${{ github.event_name == 'workflow_dispatch' && 'mcp-registry-publish' || 'mcp-registry-release' }}
     permissions:
       contents: read
       id-token: write

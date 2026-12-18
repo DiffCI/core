@@ -71,3 +71,20 @@ test("the release publishes the tarball the build job packed, in a job without a
   assert.ok(publishSteps.some((step) => /npm publish "\$PACKAGE_FILE" .*--provenance --ignore-scripts/.test(step.run ?? "")));
   assert.equal(workflow.jobs.release.permissions["id-token"], undefined);
 });
+
+test("the release publishes only after one approval and green Core CI, then moves v0 and verifies every surface", () => {
+  const workflow = parse(readFileSync(new URL("release-cli.yml", directory), "utf8"));
+  assert.equal(workflow.jobs["approve-release"].environment, "cli-release");
+  assert.deepEqual(workflow.jobs["require-green-ci"].permissions, { actions: "read" });
+  for (const gate of ["approve-release", "require-green-ci"]) assert.ok(workflow.jobs.publish.needs.includes(gate), `publish needs ${gate}`);
+  assert.equal(workflow.jobs["move-floating-tag"].needs, "release");
+  assert.ok(!workflow.jobs["move-floating-tag"].steps.some((step: Step) => step.uses?.startsWith("actions/checkout@")), "the tag moves through the API");
+  assert.deepEqual([...workflow.jobs["verify-release"].needs].sort(), ["move-floating-tag", "notify-hosted-mcp", "publish-gitlab-component"]);
+  const registry = parse(readFileSync(new URL("publish-mcp-registry.yml", directory), "utf8"));
+  assert.match(registry.jobs.publish.environment, /workflow_dispatch' && 'mcp-registry-publish' \|\| 'mcp-registry-release'/);
+});
+
+test("the Muse digest workflow reads its commit input only through the environment", () => {
+  const workflow = parse(readFileSync(new URL("muse-digest.yml", directory), "utf8"));
+  for (const step of workflow.jobs.digest.steps as Step[]) assert.ok(!(step.run ?? "").includes("${{"), "no expression in a run script");
+});

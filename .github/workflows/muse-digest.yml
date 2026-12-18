@@ -1,0 +1,65 @@
+name: Muse digest
+
+# Muse is Linux-only, so the marketplace digest was computed by hand in WSL before each release. This computes it on
+# a runner for any pushed commit; `npm run agent:muse:remote` dispatches it and writes the result to marketplace.json.
+run-name: Muse digest for ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full id of a pushed commit whose integrations/muse-plugin to hash
+        required: true
+
+permissions:
+  contents: read
+
+# DiffCI's own CI and release smoke runs are not usage; keep them out of the counts (docs/telemetry.md).
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  digest:
+    name: Compute the Muse marketplace digest
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Require a full commit id
+        shell: bash
+        env:
+          SHA: ${{ inputs.sha }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha must be a full 40-character commit id" >&2; exit 1; }'
+
+      # A Linux checkout has LF line endings, as Muse's digest requires (a CRLF tree hashes differently).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      # Keep the version and checksum in step with release-cli.yml's verify-muse-plugin-integrity job.
+      - name: Install the checksum-verified Muse package validator
+        shell: bash
+        run: |
+          set -euo pipefail
+          readonly muse_version="1.4.11-R6667.1"
+          readonly muse_sha256="6fda12a6a4f236528dafa707384cf6395fe859b1438ef77c7be26ed9d7976839"
+          readonly muse_bin="$RUNNER_TEMP/muse"
+          curl --fail --location --proto '=https' --tlsv1.2 --retry 3 \
+            --output "$muse_bin" \
+            "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=$muse_version&file=muse-x86-linux"
+          echo "$muse_sha256  $muse_bin" | sha256sum --check --status
+          chmod 0755 "$muse_bin"
+          echo "MUSE_BIN=$muse_bin" >> "$GITHUB_ENV"
+
+      - name: Compute the digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/check-muse-plugin-integrity.mjs --write
+          digest=$(node -p "require('./marketplace.json').plugins.find((plugin) => plugin.name === 'diffci').integrity.digest")
+          # scripts/muse-digest-remote.mjs reads this line from the log.
+          echo "MUSE_DIGEST=$digest"
+          echo "Muse marketplace digest for \`$(git rev-parse HEAD)\`: \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
