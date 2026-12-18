@@ -116,6 +116,8 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
     const base = posix.basename(filePath);
     if ([".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(base)) {
       subject = "package manager settings";
+    } else if ([".pre-commit-config.yaml", ".pre-commit-config.yml"].includes(base)) {
+      subject = "Git hook settings";
     } else if (["uv.toml", "poetry.toml", "pdm.toml", "hatch.toml"].includes(base)) {
       subject = "Python packaging settings";
     } else if ([
