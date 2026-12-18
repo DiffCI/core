@@ -97,6 +97,8 @@ for (const changed of ["a/a.go", "b/b.go"]) {
       assert.equal(plan.commandSpecs.length, 1);
       const command = plan.commandSpecs[0]!;
       assert.equal(command.env?.GOWORK, "");
+      assert.equal(command.env?.GONOPROXY, "none");
+      assert.equal(command.env?.GOVCS, "*:off");
       assert.ok(!commandSpecToString(command).includes(root));
       assert.ok(!JSON.stringify(command).includes(JSON.stringify(root).slice(1, -1)));
       assert.equal(command.env?.GO111MODULE, "on");

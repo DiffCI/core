@@ -424,6 +424,7 @@ export class ImpactAnalyzer {
   /** #445: the manifests of the workspace members a modelled root Cargo.lock change reaches, and the root
    * files (Cargo.lock, and Cargo.toml for a pins-only edit) it stands for. Undefined: not modelled. */
   private cargoLock: { manifests: string[]; paths: Set<string> } | undefined;
+  private goModules: { anchors: string[]; paths: Set<string> } | undefined;
   private selectTestPhases = false;
   private testPhases = new Set<string>();
   private workersOutsideSuite: boolean | undefined;
@@ -993,6 +994,18 @@ export class ImpactAnalyzer {
     this.rustUnnamedFiles = new Set();
     this.rustOutsideFiles = new Set();
     this.cargoLock = undefined;
+    this.goModules = undefined;
+    const goChange = delta.analysis.goModuleChange;
+    const goDependencies = profile.goModuleDependencies;
+    if (goChange && goDependencies && profile.adapters?.some(adapter => adapter.id === "go")
+      && goChange.modulePath === goDependencies.modulePath
+      && Object.entries(goDependencies.versions).every(([path, version]) => goChange.versions[path] === version)
+      && goChange.paths.every(path => delta.files.some(file => file.path === path && file.changeType === "modified"))) {
+      this.goModules = {
+        paths: new Set(goChange.paths),
+        anchors: Object.entries(goDependencies.packages).filter(([, modules]) => modules.some(module => goChange.changed.includes(module))).map(([anchor]) => anchor),
+      };
+    }
     const lockChanged = delta.analysis.cargoLockChangedPackages;
     const lockPackages = profile.rustLockPackages;
     if (lockChanged && lockPackages && profile.rustRootFileReaders && profile.adapters?.some(adapter => adapter.id === "rust") && lockChanged.every(key => Object.hasOwn(lockPackages, key))) {
@@ -1030,7 +1043,7 @@ export class ImpactAnalyzer {
       // Missing metadata in older cached profiles deliberately fails closed as well.
       const modeledPaths = new Set([...(profile.goDependencyPaths?.sources ?? []), ...this.goEmbedPaths]);
       const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
-        .filter(path => !modeledPaths.has(path) && !goPackageTestDataOwner.has(path));
+        .filter(path => !this.goModules?.paths.has(path) && !modeledPaths.has(path) && !goPackageTestDataOwner.has(path));
       if (unmodeledPaths.length) fallbackReasons.push(`Go runtime inputs outside source/embed metadata require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
     }
     if (hasGoAdapter && delta.files.some(file => allChangePaths(file).some(path => isGoDiscoveryIgnoredPath(path) && !goPackageTestDataOwner.has(path)))) {
@@ -1041,7 +1054,7 @@ export class ImpactAnalyzer {
       fallbackReasons.push("Changes in a Go module outside the declared root-module scope require full validation");
     }
     for (const file of delta.files) {
-      if (allChangePaths(file).some((path) => /(?:^|\/)(?:diffci\.json|go\.(?:mod|sum|work)|go\.work\.sum|(?:vite|vue|nuxt)\.config\.[^/]+)$/.test(path))) {
+      if (allChangePaths(file).some((path) => !this.goModules?.paths.has(path) && /(?:^|\/)(?:diffci\.json|go\.(?:mod|sum|work)|go\.work\.sum|(?:vite|vue|nuxt)\.config\.[^/]+)$/.test(path))) {
         fallbackReasons.push(`Language/framework configuration changed: ${file.path}`);
       }
     }
@@ -1254,6 +1267,10 @@ export class ImpactAnalyzer {
         // The stable sentence stays a prefix, so consumers that categorise by it keep working; the
         // files that triggered it follow (2026-10-21).
         let paths = delta.analysis.signalPaths?.[rule.signal] ?? [];
+        if (paths.length && this.goModules && (rule.signal === "config" || rule.signal === "dependencyManifest" || rule.signal === "lockfile")) {
+          paths = paths.filter(path => !this.goModules!.paths.has(path));
+          if (!paths.length) continue;
+        }
         if (rule.signal === "infrastructure" && paths.length > 0 && this.workerConfigsOutsideSuite()) {
           // A wrangler config cannot reach a suite that never runs a Worker; processChangedPath resolves
           // its readers instead (2026-10-29).
@@ -1649,6 +1666,27 @@ export class ImpactAnalyzer {
         riskSignals.push({ level: "critical", reason: "DEPENDENCY_MANIFEST", message, paths: [changedPath] });
         if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
       }
+    }
+    if (this.goModules?.paths.has(changedPath)) {
+      evidence.push(makeEvidence("DEPENDENCY_MANIFEST", changedPath, `${changedPath} changes offline-resolved Go module versions`));
+      for (const anchor of this.goModules.anchors) {
+        this.processSourceChange(anchor, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+        if (this.isTestFile(anchor)) this.addAffectedTest(changedPath, anchor, graph, affectedTests, "DEPENDENCY_MANIFEST", evidence);
+      }
+      if (this.goEmbedPaths.has(changedPath)) this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
+      const pattern = referencePattern(referenceTokens(changedPath, { ancestors: false }));
+      const goSources = new Set(profile.goDependencyPaths?.sources ?? []);
+      const unknownReader = this.sortedRepositoryFiles.some(path => {
+        if (path === "go.mod" || path === "go.sum" || goSources.has(path) || this.layout.isDocumentationPath(path) || isAgentConfigurationPath(path)) return false;
+        const text = this.readRepositoryFile?.(path);
+        return text !== undefined && contentNamesPath(text, path, changedPath, pattern, false);
+      });
+      if (unknownReader || !this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true, implicitReadersUnresolvable: true })) {
+        const message = `Go module file readers could not be resolved: ${changedPath}; full validation required`;
+        riskSignals.push({ level: "critical", reason: "DEPENDENCY_MANIFEST", message, paths: [changedPath] });
+        if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
+      }
+      return;
     }
     if (this.cargoLock?.paths.has(changedPath)) {
       if (!this.cargoLock.manifests.length) evidence.push(makeEvidence("DEPENDENCY_MANIFEST", changedPath, `${changedPath} changes no workspace crate's resolved dependencies`));

@@ -9,7 +9,7 @@ interface GoPackage {
   ForTest?: string;
   Name?: string;
   Standard?: boolean;
-  Module?: { Replace?: { Dir?: string } };
+  Module?: { Path?: string; Version?: string; Main?: boolean; Dir?: string; Replace?: { Dir?: string } };
   Error?: unknown;
   DepsErrors?: unknown[];
   Incomplete?: boolean;
@@ -178,11 +178,42 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
   const modeled = new Set([...result.sourcePaths, ...result.assetPaths]);
   const unmodeled = context.files.filter(file => file.endsWith(".go") && !modeled.has(file) && !isGoDiscoveryIgnoredPath(file));
   if (unmodeled.length) result.blockers.push(`Go files outside the active build context require full validation: ${unmodeled.slice(0, 20).join(", ")}`);
+  const main = packages.find(pkg => pkg.Module?.Main && pkg.Module.Dir && internalPath(context.repoPath, pkg.Module.Dir) === "")?.Module;
+  if (main?.Path && !result.blockers.length) {
+    const byImport = new Map(all.filter(pkg => !pkg.ForTest && !pkg.ImportPath.endsWith(".test")).map(pkg => [pkg.ImportPath, pkg]));
+    const versions: Record<string, string> = {};
+    const closures: Record<string, string[]> = {};
+    let complete = true;
+    for (const pkg of packages) {
+      const anchor = anchors.get(pkg.ImportPath);
+      if (!anchor) { complete = false; continue; }
+      const pending = [...(pkg.Imports ?? []), ...(pkg.TestImports ?? []), ...(pkg.XTestImports ?? [])];
+      const visited = new Set<string>(), modules = new Set<string>();
+      while (pending.length) {
+        const imported = pending.pop()!;
+        if (visited.has(imported)) continue;
+        visited.add(imported);
+        const dependency = byImport.get(imported);
+        if (!dependency) { complete = false; continue; }
+        if (dependency.Standard) continue;
+        const module = dependency.Module;
+        if (!module?.Path || module.Replace) { complete = false; continue; }
+        if (!module.Main) {
+          if (!module.Version || (versions[module.Path] && versions[module.Path] !== module.Version)) { complete = false; continue; }
+          versions[module.Path] = module.Version;
+          modules.add(module.Path);
+        }
+        pending.push(...(dependency.Imports ?? []));
+      }
+      closures[anchor] = [...modules].sort();
+    }
+    if (complete) result.goModuleDependencies = { modulePath: main.Path, versions, packages: closures };
+  }
   return result;
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "6", kind: "language",
+  id: "go", version: "7", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
@@ -216,7 +247,7 @@ export const goAdapter: RepositoryAdapter = {
         failure.blockers.push("Go workspace file lies outside the repository; full validation required");
         return failure;
       }
-      const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOWORK: workspace ? workspaceFile : "off", ...(workspace ? { GO111MODULE: "on" } : {}) };
+      const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: workspace ? workspaceFile : "off", ...(workspace ? { GO111MODULE: "on" } : {}) };
       const buildEnv = JSON.parse(execFileSync("go", ["env", "-json", "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"], {
         cwd: context.repoPath, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
         windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"],

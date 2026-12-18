@@ -16,6 +16,8 @@ import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lo
 import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
 import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
+import { goModuleChange } from "../repo/go-module-diff.js";
+import { isGoDiscoveryIgnoredPath } from "../repo/adapters/go.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
@@ -1180,6 +1182,13 @@ export async function analyzeGitDelta(
           analysis.cargoLockChangedPackages = changed;
           if (pinsOnly) analysis.cargoManifestPinsOnly = true;
         }
+      }
+    }
+    if (filesWithBinary.some(file => file.path === "go.mod" && file.changeType === "modified")
+      && filesWithBinary.filter(file => file.path === "go.sum" || file.oldPath === "go.sum").every(file => file.path === "go.sum" && file.changeType === "modified")) {
+      const inventories = [listFilesAtSha(baseSha, repoPath), listFilesAtSha(headSha, repoPath)];
+      if (inventories.every(files => files.includes("go.mod") && !files.includes("go.work") && !files.some(path => path.endsWith("/go.mod") && !isGoDiscoveryIgnoredPath(path)))) {
+        analysis.goModuleChange = goModuleChange(repoPath ?? process.cwd(), readFileAtSha(baseSha, "go.mod", repoPath), readFileAtSha(headSha, "go.mod", repoPath), readFileAtSha(baseSha, "go.sum", repoPath), readFileAtSha(headSha, "go.sum", repoPath));
       }
     }
     if (narrowed.size > 0) {

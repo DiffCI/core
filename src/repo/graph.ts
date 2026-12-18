@@ -923,6 +923,7 @@ export async function buildDependencyGraph(
   profile.goTestPackages = Object.assign({}, ...contributions.filter((item) => item.id !== "rust").map((item) => item.testPackages));
   profile.goTestEnvironment = contributions.find((item) => item.id === "go")?.executionEnv;
   const goContribution = contributions.find((item) => item.id === "go");
+  profile.goModuleDependencies = goContribution?.goModuleDependencies;
   profile.goDependencyPaths = goContribution ? {
     sources: [...new Set(goContribution.sourcePaths)].sort(),
     embeds: [...new Set(goContribution.assetPaths)].sort(),

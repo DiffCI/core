@@ -50,6 +50,8 @@ export interface RepositoryProfile {
   adapterBlockers?: string[];
   goTestPackages?: Record<string, string>;
   goTestEnvironment?: Record<string, string>;
+  /** Complete external module closure per local package anchor, from offline go list. */
+  goModuleDependencies?: { modulePath: string; versions: Record<string, string>; packages: Record<string, string[]> };
   /** Exact source/embed ownership reported by Go metadata, not generic graph membership.
    * Absent (including older cached profiles) means changed paths require full validation. */
   goDependencyPaths?: { sources: string[]; embeds: string[] };
