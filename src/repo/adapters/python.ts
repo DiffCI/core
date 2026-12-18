@@ -23,6 +23,8 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * the same name, as an installed regular package does in Python (#452). An import guarded by a runtime check
  * or an ImportError handler whose module is absent from the tree is internal-only code, not a hole (#454); so is one
  * after a guard clause on such a check, or in a local helper its function only calls under one (#462).
+ * A compiled extension module the build declares (`setup.py` `Extension(...)` names, CMake targets with a
+ * literal package destination) resolves to its build inputs instead (#455, pythonNativeExtensions).
  *
  * A computed `importlib.import_module` / `__import__` / `pytest_plugins` entry has no static edge, so it
  * is recorded for the shared computed-import selector: every test that reaches it runs on code changes,
@@ -461,6 +463,8 @@ export interface PythonLayout {
   projectRoots?: readonly string[];
   /** Normalised names of declared dependencies (`pyproject.toml`, `setup.py`, `setup.cfg`, `requirements*.txt`), see `normalizeDistribution`. */
   dependencies?: ReadonlySet<string>;
+  /** Dotted names of compiled extension modules the build declares, to the node that stands for their build inputs (#455). */
+  nativeModules?: ReadonlyMap<string, string>;
 }
 
 /** PEP 503 name normalisation, also applied to import names so `ruamel_yaml` meets `ruamel.yaml`. */
@@ -511,6 +515,181 @@ export function declaredPythonDependencies(allFiles: readonly string[], read: (p
   return names;
 }
 
+/** Compiled sources a native extension build reads: C, C++, CUDA, HIP, Metal, assembly and Cython. */
+const NATIVE_SOURCE = /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+|inl|ipp|tpp|cu|cuh|hip|cl|metal|s|S|asm|pyx|pxd|pxi|ispc)$/;
+const isCMakeFile = (path: string) => posix.basename(path) === "CMakeLists.txt" || path.endsWith(".cmake");
+
+/** One project's compiled extension modules and the files their build reads. */
+export interface PythonNativeBuild {
+  /** The `setup.py` that declares the extensions. */
+  setupPy: string;
+  /** Dotted module names, such as `vllm._C`. */
+  modules: string[];
+  /** Build inputs, sorted: CMake files and native sources. */
+  inputs: string[];
+  /** The input that stands for the extensions in the graph: importers depend on it and it depends on every other input. */
+  node: string;
+}
+
+/** The text between the parenthesis at `open` and its match, skipping quoted strings; undefined when unbalanced. */
+function callArguments(text: string, open: number): string | undefined {
+  let depth = 0;
+  for (let index = open; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (char === '"' || char === "'") {
+      const end = text.indexOf(char, index + 1);
+      if (end === -1) return undefined;
+      index = end;
+    } else if (char === "(" || char === "[" || char === "{") depth += 1;
+    else if (char === ")" || char === "]" || char === "}") {
+      depth -= 1;
+      if (depth === 0) return text.slice(open + 1, index);
+    }
+  }
+  return undefined;
+}
+
+/** The strings of a literal Python list `[ "a", 'b', ]`; undefined when any element is not a plain string literal. */
+function literalStringList(text: string): string[] | undefined {
+  const body = /^\s*\[([^\]]*)\]/.exec(text)?.[1];
+  if (body === undefined) return undefined;
+  const items = body.split(",").map((item) => item.trim()).filter(Boolean);
+  const values = items.map((item) => /^(["'])([^"'\\]*)\1$/.exec(item)?.[2]);
+  return values.every((value): value is string => value !== undefined) ? values : undefined;
+}
+
+/**
+ * Compiled extension modules a Python project builds, read statically (#455). vLLM builds `vllm._C`,
+ * `vllm._moe_C` and a dozen more with CMake, driven by `setup.py`; they install as `vllm/_C*.so` with no
+ * `.py` source, so every import of one was an unresolved first-party module and kept the plan FULL.
+ *
+ * Names come from `setup.py`, the source of truth: each `Extension(...)`-style call (`Extension`,
+ * `CMakeExtension`, `Pybind11Extension`, torch's `CUDAExtension`, ...) whose name is a string literal,
+ * positional or `name=`. A computed name (`f"vllm.{x}"`, a variable) is not recognised, so an import of it
+ * stays unresolved and falls back as before, with the module named.
+ *
+ * What the build reads decides what an extension depends on, and a wrong guess there would be a false
+ * green, so the inputs are deliberately wide and a build that can't be bounded is not recognised:
+ * - A CMake-driven extension (`CMakeExtension`, or a call with an empty `sources=[]`) depends on every
+ *   CMake file of the project (`CMakeLists.txt`, `*.cmake`), every native source under its `csrc/` and
+ *   `cmake/`, and every native source in a file or directory any CMake file names. Without CMake files
+ *   there is nothing to bound it, so it is not recognised.
+ * - Any other extension needs a literal list of source strings (`sources=[...]` or the second positional
+ *   argument): it depends on those files and on every native source in their directories (headers beside
+ *   them). A computed list (`glob(...)`) is not recognised.
+ * Only native sources and CMake files become inputs: a `.json` or `.md` beside them keeps its own handling
+ * (readers by name), which modelling it as an extension input would narrow.
+ *
+ * CMake target names are mapped only where the package destination is written out:
+ * `define_extension_target(<name> ... DESTINATION <dir>)` (vLLM's helper) or
+ * `install(TARGETS <name> ... DESTINATION <dir>)` for a `pybind11_add_module` / `python_add_library` /
+ * `Python_add_library` target, as `<dir as dots>.<name>`. They count only beside a `setup.py` that already
+ * declares a CMake-driven extension, whose CMake build installs into the package (vLLM's `_moe_C` and
+ * `_rocm_C` are CMake targets setup.py never names). A name that is never imported changes nothing.
+ *
+ * The root `setup.py` is not an input: a change to it is a Python project file and already runs the full
+ * suite. A nested project's `setup.py` is one; when it has a computed import its extensions are not
+ * recognised, since depending on it would make every importer reach that computed load.
+ * Build-time vendored packages (`vllm.vllm_flash_attn.*`) are not extensions and stay unresolved.
+ */
+export function pythonNativeExtensions(allFiles: readonly string[], read: (path: string) => string | undefined): PythonNativeBuild[] {
+  const fileSet = new Set(allFiles);
+  const usable = allFiles.filter((file) => !file.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules" || part.endsWith(".egg-info")));
+  // Native sources by every directory above them ("" for all), so a lookup is one map read.
+  const nativeByDir = new Map<string, string[]>();
+  for (const file of usable) {
+    if (!NATIVE_SOURCE.test(file)) continue;
+    for (let parent = posix.dirname(file); ; parent = posix.dirname(parent)) {
+      const key = parent === "." ? "" : parent;
+      (nativeByDir.get(key) ?? nativeByDir.set(key, []).get(key)!).push(file);
+      if (!key) break;
+    }
+  }
+  const nativeUnder = (prefix: string): readonly string[] => nativeByDir.get(prefix) ?? [];
+  const builds: PythonNativeBuild[] = [];
+  for (const setupPy of usable) {
+    if (posix.basename(setupPy) !== "setup.py") continue;
+    const dir = posix.dirname(setupPy) === "." ? "" : posix.dirname(setupPy);
+    // A setup.py inside a regular package is a module, not a project (#460).
+    if (fileSet.has(dir ? `${dir}/__init__.py` : "__init__.py")) continue;
+    const text = read(setupPy);
+    if (text === undefined) continue;
+    const at = (path: string) => posix.normalize(dir ? `${dir}/${path}` : path).replace(/^\.\//, "");
+    const inProject = (file: string) => !dir || file.startsWith(`${dir}/`);
+    const cmakeFiles = usable.filter((file) => inProject(file) && isCMakeFile(file));
+    const modules = new Set<string>();
+    const inputs = new Set<string>();
+    let cmakeDriven = false;
+    for (const call of text.matchAll(/(^|[^\w])(\w*Extension)\s*\(/g)) {
+      // `class CMakeExtension(Extension):` defines the helper; it declares no module.
+      if (/\bclass\s+$/.test(text.slice(Math.max(0, call.index! - 16), call.index! + call[1]!.length))) continue;
+      const args = callArguments(text, call.index! + call[0].length - 1);
+      if (args === undefined) continue;
+      const name = /^\s*(["'])([A-Za-z_][\w.]*)\1\s*(?:,|$)/.exec(args)?.[2]
+        ?? /(?:^|,)\s*name\s*=\s*(["'])([A-Za-z_][\w.]*)\1\s*(?:,|$)/.exec(args)?.[2];
+      if (!name) continue;
+      const sourcesText = /(?:^|,)\s*sources\s*=\s*(\[[^\]]*\])/.exec(args)?.[1]
+        ?? /^\s*(["'])[A-Za-z_][\w.]*\1\s*,\s*(\[[^\]]*\])/.exec(args)?.[2];
+      const sources = sourcesText === undefined ? undefined : literalStringList(sourcesText);
+      if (/CMake/.test(call[2]!) || (sources !== undefined && sources.length === 0)) {
+        if (!cmakeFiles.length) continue;
+        cmakeDriven = true;
+        modules.add(name);
+        continue;
+      }
+      if (!sources?.length) continue;
+      const files = sources.map(at);
+      if (!files.every((file) => fileSet.has(file))) continue;
+      modules.add(name);
+      for (const file of files) {
+        inputs.add(file);
+        const parent = posix.dirname(file) === "." ? "" : posix.dirname(file);
+        // Headers beside the sources; at the repository root only the listed files themselves.
+        if (parent) for (const sibling of nativeUnder(parent)) inputs.add(sibling);
+      }
+    }
+    if (cmakeDriven) {
+      for (const file of cmakeFiles) inputs.add(file);
+      for (const prefix of ["csrc", "cmake"]) for (const file of nativeUnder(at(prefix))) inputs.add(file);
+      for (const cmake of cmakeFiles) {
+        const source = read(cmake);
+        if (source === undefined) continue;
+        const cmakeDir = posix.dirname(cmake) === "." ? "" : posix.dirname(cmake);
+        // Every path a CMake file names, relative to it or to the project: a listed source, or a
+        // directory whose native sources it globs or adds.
+        for (const token of new Set(source.split(/[\s"()]+/))) {
+          const path = token.replace(/^\$\{(?:CMAKE_CURRENT_SOURCE_DIR|CMAKE_CURRENT_LIST_DIR|PROJECT_SOURCE_DIR|CMAKE_SOURCE_DIR)\}\/?/, "").replace(/\/\*.*$/, "").replace(/\/$/, "");
+          if (!path || path.includes("$") || path.startsWith("/") || path === "." || path.startsWith("..")) continue;
+          for (const base of new Set([cmakeDir, dir])) {
+            const candidate = posix.normalize(base ? `${base}/${path}` : path);
+            if (fileSet.has(candidate) && (NATIVE_SOURCE.test(candidate) || isCMakeFile(candidate))) inputs.add(candidate);
+            if (candidate !== "." && candidate !== dir) for (const file of nativeUnder(candidate)) inputs.add(file);
+          }
+        }
+        // Targets installed into the package under a literal destination.
+        const destination = (value: string | undefined) => value && !value.includes("$") ? value.replace(/^\.\//, "").replace(/\/$/, "").split("/").filter(Boolean).join(".") : undefined;
+        for (const match of source.matchAll(/\bdefine_extension_target\s*\(\s*([A-Za-z_]\w*)\b([^)]*)\)/g)) {
+          const target = destination(/\bDESTINATION\s+"?([\w./-]+)"?/.exec(match[2]!)?.[1]);
+          if (target) modules.add(`${target}.${match[1]}`);
+        }
+        const libraries = new Set([...source.matchAll(/\b(?:pybind11_add_module|nanobind_add_module|[Pp]ython3?_add_library)\s*\(\s*([A-Za-z_]\w*)\b/g)].map((match) => match[1]!));
+        for (const match of source.matchAll(/\binstall\s*\(\s*TARGETS\s+([^)]*)\)/g)) {
+          const target = destination(/\bDESTINATION\s+"?([\w./-]+)"?/.exec(match[1]!)?.[1]);
+          if (!target) continue;
+          for (const name of match[1]!.split(/\s+/)) if (libraries.has(name)) modules.add(`${target}.${name}`);
+        }
+      }
+    }
+    if (!modules.size || !inputs.size) continue;
+    if (dir) inputs.add(setupPy);
+    const sorted = [...inputs].sort();
+    const rootCMake = dir ? `${dir}/CMakeLists.txt` : "CMakeLists.txt";
+    const node = inputs.has(rootCMake) ? rootCMake : sorted.find((file) => file !== setupPy) ?? sorted[0]!;
+    builds.push({ setupPy, modules: [...modules].sort(), inputs: sorted, node });
+  }
+  return builds;
+}
+
 /**
  * Turns the `ast` imports into repository edges. Pure, so it is tested without an interpreter.
  */
@@ -520,8 +699,11 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   /** Static missing edges, scoped to their importer's directory by the adapter. */
   unresolved: Array<{ importer: string; reason: string }>;
   computedImportPaths: string[];
+  /** Nodes of `layout.nativeModules` that some import reached (#455). */
+  nativeNodes: string[];
 } {
   const known = new Set(files);
+  const nativeNodes = new Set<string>();
   const edges: Array<{ from: string; to: string }> = [];
   const seen = new Set<string>();
   const edge = (from: string, to: string) => {
@@ -598,6 +780,14 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     }
     return base;
   };
+  /** The node of a compiled extension module the build declares, by dotted name (#455). */
+  const nativeNode = (module: string): string | undefined => layout.nativeModules?.get(module);
+  /** The dotted name of `parts` under the package directory `base`, for each search root `base` lies in. */
+  const dottedUnder = (base: string, parts: string[]): string[] => roots.flatMap((root) => {
+    if (root && base !== root && !base.startsWith(`${root}/`)) return [];
+    const inside = root ? base.slice(root.length + 1) : base;
+    return [[...(inside ? inside.split("/") : []), ...parts].join(".")];
+  });
   for (const file of files) {
     const entry = parsed[file];
     if (!entry || entry.error) { blockers.push(`Python file could not be parsed (${entry?.error ?? "no result"}): ${file}`); continue; }
@@ -609,6 +799,14 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     const basedir = basedirOf(dir);
     const fileRoots = basedir === undefined || roots.includes(basedir) ? roots : [...roots, basedir];
     const add = (targets: string[] | undefined) => { for (const to of targets ?? []) edge(file, to); };
+    // An import of a compiled extension depends on what its build reads, through the build's node.
+    const addNative = (names: string[]): boolean => {
+      const node = names.map(nativeNode).find(Boolean);
+      if (!node) return false;
+      edge(file, node);
+      nativeNodes.add(node);
+      return true;
+    };
     // `namesMustBeModules: false` accepts `from module import Name` once the module itself resolves. It
     // proves less than the default, so it only ever silences a missing fallback edge, never a found one.
     const importResolves = (module: string, level: number, names: string[], namesMustBeModules = true): boolean => {
@@ -653,6 +851,10 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         const init = base ? `${base}/__init__.py` : "__init__.py";
         const target = parts.length ? resolveModule([base], parts) : known.has(init) ? [init] : undefined;
         const submodules = names.map((name) => resolveModule([base], [...parts, name])).filter((found): found is string[] => Boolean(found));
+        // `from . import _C` inside the package, or `from ._C import op`.
+        const native = (parts.length && !target && addNative(dottedUnder(base, parts)))
+          || names.map((name) => !resolveModule([base], [...parts, name]) && addNative(dottedUnder(base, [...parts, name]))).some(Boolean);
+        if (native && !target) { for (const found of submodules) add(found); add(parentInits(base, parts)); continue; }
         // `from . import x` in a namespace package has no __init__.py, only the submodule.
         if (!target && !submodules.length) {
           const generated = (parts.length ? moduleCandidates(base, parts) : names.flatMap((name) => moduleCandidates(base, [...parts, name]))).some(isIgnored);
@@ -666,6 +868,12 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       }
       const parts = module.split(".");
       const target = resolveModule(fileRoots, parts);
+      // `import vllm._C` / `from vllm._C import op`: the module is compiled, so it has no `.py` file. Its
+      // parent packages still run their `__init__.py` on import.
+      if (!target && addNative([module])) {
+        for (const base of fileRoots) add(parentInits(base, parts));
+        continue;
+      }
       if (!target) {
         // Only a first-party submodule can be missing, so the costlier checks wait for one: asking the
         // gitignore about every third-party import under every search root took minutes on dify (#460).
@@ -676,7 +884,12 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         continue;
       }
       add(target);
-      for (const name of names) add(resolveModule(fileRoots, [...parts, name]));
+      // `from vllm import _C` names the compiled module as an attribute of its package.
+      for (const name of names) {
+        const found = resolveModule(fileRoots, [...parts, name]);
+        if (found) add(found);
+        else addNative([`${module}.${name}`]);
+      }
     }
     // pytest loads every conftest.py from the rootdir down to the test's directory first.
     if (tests.has(file)) {
@@ -697,7 +910,7 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       }
     }
   }
-  return { edges, blockers, unresolved, computedImportPaths };
+  return { edges, blockers, unresolved, computedImportPaths, nativeNodes: [...nativeNodes].sort() };
 }
 
 const PYTEST_FILES = ["pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"];
@@ -765,10 +978,25 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   const ignores = rootGitIgnoreMatcher(read);
   const ignoredPaths = new Map<string, boolean>();
   const isIgnored = (path: string) => { let ignored = ignoredPaths.get(path); if (ignored === undefined) ignoredPaths.set(path, ignored = ignores(path)); return ignored; };
+  // A nested project's setup.py with a computed import can't be an input (pythonNativeExtensions).
+  const nativeBuilds = pythonNativeExtensions(context.files, read).filter(({ setupPy }) => setupPy === "setup.py" || !parsed[setupPy]?.dynamic);
+  const nativeModules = new Map<string, string>();
+  for (const build of nativeBuilds) for (const module of build.modules) if (!nativeModules.has(module)) nativeModules.set(module, build.node);
   const graph = resolvePythonGraph(files, parsed, combined, tests, isIgnored, {
-    projectRoots: pythonProjectRoots(context.files), dependencies: declaredPythonDependencies(context.files, read),
+    projectRoots: pythonProjectRoots(context.files), dependencies: declaredPythonDependencies(context.files, read), nativeModules,
   });
   result.sourcePaths.push(...files);
+  // The build inputs of an imported extension are graph nodes that its node depends on, so a change to
+  // one selects the extension's importers (#455). They are modelled only once something imports the
+  // extension: otherwise they stay unknown files, as before.
+  const modelled = new Set(files);
+  for (const build of nativeBuilds) {
+    if (!graph.nativeNodes.includes(build.node)) continue;
+    for (const input of build.inputs) {
+      if (!modelled.has(input)) { modelled.add(input); result.sourcePaths.push(input); }
+      if (input !== build.node) result.edges.push({ from: build.node, to: input, kind: "import" });
+    }
+  }
   result.testFiles.push(...tests);
   for (const test of tests) result.testPackages[test] = ".";
   result.edges.push(...graph.edges.map((edge) => ({ ...edge, kind: "import" as const })));
