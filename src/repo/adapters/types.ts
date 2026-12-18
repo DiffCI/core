@@ -44,6 +44,7 @@ export interface AdapterContribution {
   /** Packages whose Cargo features change when a tested crate runs without the rest of the full invocation. */
   rustFeatureCoverage?: { deficits: Record<string, string[]>; units: Array<{ crates: string[]; covers: string[] }> };
   executionEnv?: Record<string, string>;
+  goModuleDependencies?: RepositoryProfile["goModuleDependencies"];
   /** The interpreter the adapter analysed with and its runner should use, such as ["python3"]. */
   interpreter?: string[];
   /** Source files with a computed runtime module load. The shared impact analyzer selects the tests

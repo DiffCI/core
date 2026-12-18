@@ -544,7 +544,7 @@ export function planSelectiveTestCommands(
     }
     const commandSpec: CommandSpec = {
       executable: "go", args: ["test", "-mod=readonly", "-json", "-count=1", ...targets],
-      env: { ...profile.goTestEnvironment, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOWORK: profile.goTestEnvironment?.GOWORK ?? "off" },
+      env: { ...profile.goTestEnvironment, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: profile.goTestEnvironment?.GOWORK ?? "off" },
     };
     const group: SelectiveTestCommandGroup = { runnerId: "go:test", label: "Go package tests", paths: [...goPaths].sort(), commandSpec };
     return { commands: [...jsPlan.commands, commandSpec], groups: [...jsPlan.groups, group], unroutedPaths: [] };

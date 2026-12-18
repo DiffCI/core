@@ -114,6 +114,8 @@ export interface GitDeltaAnalysis {
    * closure changed; ImpactAnalyzer routes each to its manifest, or keeps the full suite when one is not
    * a workspace member it knows. Absent when the change was not modelled. */
   cargoLockChangedPackages?: string[];
+  /** Offline root Go build-list comparison; impact analysis also requires package dependency evidence. */
+  goModuleChange?: import("../repo/go-module-diff.js").GoModuleChange;
   /** With cargoLockChangedPackages: the root Cargo.toml changed only dependency pins, which the
    * lockfile diff covers (cargoManifestPinsOnly). */
   cargoManifestPinsOnly?: boolean;
