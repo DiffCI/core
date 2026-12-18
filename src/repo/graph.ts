@@ -14,6 +14,7 @@ import { extractFromSourceFile, type ExtractedImports, type ImportRef, type Pars
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
+import { maySpawnNode, spawnedEntries } from "./spawned-entries.js";
 import { WorkspaceSources } from "./workspace-sources.js";
 import { gitIgnoreMatcher } from "./gitignore.js";
 import { isStylesheetPath, readStyleImports, resolveStyleImport } from "./style-imports.js";
@@ -1311,8 +1312,12 @@ export async function buildDependencyGraph(
 
   /** The existing code file a path string names, relative to the file holding it. */
   function pathLiteralTarget(importerRel: string, literal: string): string | undefined {
-    const base = posix.normalize(posix.join(posix.dirname(importerRel), literal));
-    if (base.startsWith("../") || base === "..") return undefined;
+    return codeFileAt(posix.normalize(posix.join(posix.dirname(importerRel), literal)));
+  }
+
+  /** The existing code file at a repository-relative path, with Node's and TypeScript's extension guesses. */
+  function codeFileAt(base: string): string | undefined {
+    if (base.startsWith("../") || base === ".." || base === "." || posix.isAbsolute(base)) return undefined;
     const stem = base.replace(/\.[cm]?jsx?$/, "");
     const candidates = [base, ...[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].map((ext) => stem + ext), ...["index.ts", "index.tsx", "index.js"].map((name) => `${base}/${name}`)];
     for (const candidate of candidates) {
@@ -1624,6 +1629,57 @@ export async function buildDependencyGraph(
         recordReference("unresolved", importerRel, ref);
       } else {
         recordReference("external-package", importerRel, ref);
+      }
+    }
+  }
+
+  // Entry points a test (or a test helper) runs in a child Node process (spawned-entries.ts, #363 finding 3).
+  // Each becomes a runtime edge; an entry point that cannot be resolved is a computed load of the spawning
+  // file, so the tests that run it are selected on every non-documentation change (COMPUTED_IMPORT).
+  {
+    const spawnTests = new Set(profile.testFilePaths);
+    const testSupport = /(?:^|\/)(?:tests?|__tests__|specs?|e2e|testing|test-?utils|test-?helpers)\//;
+    const packageDirectory = (dir: string): string | undefined => {
+      for (let current = dir; current !== "" && current !== "."; current = posix.dirname(current) === "." ? "" : posix.dirname(current)) {
+        if (existsSync(join(repoPath, current, "package.json"))) return current;
+      }
+      return undefined;
+    };
+    const resolved = (path: string): string | undefined => {
+      const target = codeFileAt(path);
+      if (!target || target.split("/").includes("node_modules")) return undefined;
+      return followImplementation(join(repoPath, target), target) ? target : undefined;
+    };
+    for (const sf of [...sourceFiles]) {
+      const rel = toRelativeInternal(repoPath, sf.fileName);
+      if (!rel || !isSourceFileName(sf.fileName) || isExcludedPath(rel, options.excludeDirs ?? [])) continue;
+      if (!spawnTests.has(rel) && !testSupport.test(rel)) continue;
+      let content: string;
+      try { content = readFileSync(join(repoPath, rel), "utf8"); } catch { continue; }
+      if (!maySpawnNode(content)) continue;
+      const dir = posix.dirname(rel) === "." ? "" : posix.dirname(rel);
+      const cwds = [...new Set(["", packageDirectory(dir) ?? "", dir])];
+      const analysis = spawnedEntries(content, rel, cwds);
+      const record = (specifier: string) => unresolved.push({ importer: rel, specifier, reason: SPAWNED_ENTRY_REASON, dynamic: true, computed: true, typeOnly: false });
+      for (const reason of analysis.unresolved) record(`<spawned entry point> ${reason}`);
+      for (const target of analysis.targets) {
+        const found = new Set<string>();
+        for (const path of target.paths) {
+          const file = resolved(path);
+          if (file) found.add(file);
+        }
+        if (target.suffix !== undefined && target.suffix !== "") {
+          const stem = target.suffix.replace(/\.[cm]?jsx?$/, "");
+          const names = [target.suffix, ...[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].map((ext) => stem + ext)];
+          for (const path of internalSourcePaths) {
+            if (names.some((name) => path === name || path.endsWith(`/${name}`))) {
+              const file = resolved(path);
+              if (file) found.add(file);
+            }
+          }
+        }
+        for (const file of found) if (file !== rel) addEdge(rel, file, "spawn");
+        if (found.size === 0 && target.required) record(`<spawned entry point> ${target.text} (not a repository source file)`);
       }
     }
   }
@@ -2280,6 +2336,8 @@ export function relevantScopedAdapterBlockers(result: DependencyGraphResult, cha
     || (blocker.files ?? []).some((file) => changedFiles.includes(file)));
 }
 
+/** The `reason` of the unresolved record a spawned Node entry point DiffCI cannot resolve becomes (#363). */
+export const SPAWNED_ENTRY_REASON = "spawned Node entry point DiffCI cannot resolve";
 /** The `reason` of the unresolved record a Python adapter's computed import becomes (#382); #461 keys on it. */
 export const PYTHON_COMPUTED_IMPORT_REASON = "computed Python import";
 

@@ -20,7 +20,9 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 19: Vitest typecheck over type-test files only keeps runtime selection on (2026-12-09).
 // 20: Rust asset edges to out-of-package files named by literals; rustManifestDirectories, rustLockPackages (#463, #445).
 // 21: a single-package repository's gitignored generated imports are owned by the root package (#481).
-export const GRAPH_CACHE_SCHEMA_VERSION = "22";
+// 22: nested Cargo roots without a root Cargo.toml are confined scopes (#363, #377).
+// 23: `spawn` edges to Node entry points tests run, and computed records for ones DiffCI cannot resolve (#363).
+export const GRAPH_CACHE_SCHEMA_VERSION = "23";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

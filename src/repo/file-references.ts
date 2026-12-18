@@ -656,10 +656,19 @@ export function withoutCodeComments(content: string, path: string): string {
  * join on an unknown base keeps the conservative reading.
  */
 export function knownPathBases(content: string, readerPath: string): Map<string, string> {
+  if (!/\b(?:__dirname|import\.meta)\b/.test(content)) {
+    const readerDir = posix.dirname(readerPath) === "." ? "" : posix.dirname(readerPath);
+    return new Map<string, string>([["import.meta.dirname", readerDir]]);
+  }
+  const source = ts.createSourceFile(readerPath, content, ts.ScriptTarget.Latest, false, /\.[cm]?tsx?$/i.test(readerPath) ? ts.ScriptKind.TS : ts.ScriptKind.JS);
+  return pathBaseEvaluator(source, readerPath).known;
+}
+
+/** knownPathBases over a parsed file, with the evaluator it uses, so a caller can evaluate one path
+ * expression of that file (`join(ROOT, "src", "cli.ts")` in a spawn's arguments) by the same rules. */
+export function pathBaseEvaluator(source: ts.SourceFile, readerPath: string): { known: Map<string, string>; evaluate: (node: ts.Expression) => string | undefined } {
   const readerDir = posix.dirname(readerPath) === "." ? "" : posix.dirname(readerPath);
   const known = new Map<string, string>([["import.meta.dirname", readerDir]]);
-  if (!/\b(?:__dirname|import\.meta)\b/.test(content)) return known;
-  const source =ts.createSourceFile(readerPath, content, ts.ScriptTarget.Latest, false, /\.[cm]?tsx?$/i.test(readerPath) ? ts.ScriptKind.TS : ts.ScriptKind.JS);
   const bindings = new Map<string, number>();
   const bind = (name: ts.BindingName | ts.Identifier | undefined) => {
     if (!name) return;
@@ -725,7 +734,7 @@ export function knownPathBases(content: string, readerPath: string): Map<string,
       if (value !== undefined) known.set(declaration.name.text, value);
     }
   }
-  return known;
+  return { known, evaluate };
 }
 
 export function contentNamesPath(
@@ -921,6 +930,83 @@ export function sourceTextReaders(filePath: string, tests: readonly string[], re
     const content = read(test);
     return readsFiles(content) && contentNamesPath(content!, test, filePath, pattern, false);
   });
+}
+
+/** Directory-listing calls whose first argument is the directory (globs take a pattern instead). */
+const DIRECTORY_LIST_NAMES = new Set(["readdir", "readdirSync", "opendir", "opendirSync", "walk", "walkSync", "listFiles", "scandir"]);
+const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s"'`,[\]]+grep\b|\b(?:readdir|opendir|walk|listFiles|scandir)\w*\s*\(/;
+
+/**
+ * Tests that read the whole repository (DiffCI/core#363 finding 4, 2026-12-18). QM's `test/qm-brand.test.ts`
+ * reads the content of every `git ls-files` path and fails on a legacy product name, so any change can break
+ * it, and DiffCI never selected it. A file list taken from `git ls-files` (or `git grep`, which reads them),
+ * or a directory walk that starts at the repository root (`readdirSync(ROOT, { recursive: true })`, a local
+ * walker called with ROOT, `process.cwd()` or `"."`; ROOT as knownPathBases evaluates it), names no
+ * directory, so directoryWalkers could never tie it to a changed path.
+ *
+ * "contents" when the test also calls a file-reading API (or uses `git grep`): it depends on every file.
+ * "names" when it only lists them: only additions, deletions and renames change what it sees. Undefined
+ * otherwise. Conservative: any `ls-files` counts as the whole repository (a pathspec is not read), and any
+ * file read in the test counts as reading the listed files.
+ */
+export function repositoryListing(content: string | undefined, testPath: string): "contents" | "names" | undefined {
+  if (content === undefined || !SCRIPT_FILE.test(testPath) || !REPOSITORY_LISTING_HINT.test(content)) return undefined;
+  const code = withoutCodeComments(content, testPath);
+  const kind = /\.tsx$/i.test(testPath) ? ts.ScriptKind.TSX : /\.jsx$/i.test(testPath) ? ts.ScriptKind.JSX : /\.[cm]?ts$/i.test(testPath) ? ts.ScriptKind.TS : ts.ScriptKind.JS;
+  const source = ts.createSourceFile(testPath, code, ts.ScriptTarget.Latest, true, kind);
+  // Whole strings only: a fixture's source text that mentions `git ls-files` inside a longer string runs nothing.
+  const strings = new Set<string>();
+  const gather = (node: ts.Node): void => {
+    if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) || ts.isTemplateHead(node)) strings.add(node.text.trim());
+    ts.forEachChild(node, gather);
+  };
+  gather(source);
+  const command = (sub: string) => [...strings].some((text) => new RegExp(`^git\\s+(?:-C\\s+\\S+\\s+)?${sub}(?:\\s|$)`).test(text))
+    || (strings.has("git") && strings.has(sub));
+  if (command("grep")) return "contents";
+  let lists = command("ls-files");
+  if (!lists) {
+    const { evaluate } = pathBaseEvaluator(source, testPath);
+    const callee = (node: ts.CallExpression) => ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined;
+    // Local functions that list a directory: `function walk(dir) { for (const e of readdirSync(dir)) ... }`.
+    const walkers = new Set(DIRECTORY_LIST_NAMES);
+    const listsInside = (node: ts.Node): boolean => {
+      let found = false;
+      const visit = (child: ts.Node) => {
+        if (found) return;
+        if (ts.isCallExpression(child) && DIRECTORY_LIST_NAMES.has(callee(child) ?? "")) found = true;
+        else ts.forEachChild(child, visit);
+      };
+      visit(node);
+      return found;
+    };
+    const collect = (node: ts.Node): void => {
+      if (ts.isFunctionDeclaration(node) && node.name && node.body && listsInside(node.body)) walkers.add(node.name.text);
+      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer
+        && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer)) && listsInside(node.initializer.body)) walkers.add(node.name.text);
+      ts.forEachChild(node, collect);
+    };
+    collect(source);
+    // `"."` is the working directory for a listing API, but only a directory relative to something else for a
+    // local walker (`walk("")` over `join(tmp, dir)`).
+    const isRoot = (input: ts.Expression, direct: boolean): boolean => {
+      let node = input;
+      while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
+      if (direct && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && /^(?:\.\/?|)$/.test(node.text)) return true;
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "cwd"
+        && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "process") return true;
+      return evaluate(node) === "";
+    };
+    const visit = (node: ts.Node): void => {
+      if (lists) return;
+      const name = ts.isCallExpression(node) ? callee(node) ?? "" : "";
+      if (ts.isCallExpression(node) && walkers.has(name) && node.arguments[0] && isRoot(node.arguments[0], /^(?:readdir|opendir)(?:Sync)?$|^scandir$/.test(name))) lists = true;
+      else ts.forEachChild(node, visit);
+    };
+    visit(source);
+  }
+  if (!lists) return undefined;
+  return readsFiles(code) ? "contents" : "names";
 }
 
 /** Configs that tooling loads by their default name and that can run a repository file - a Worker

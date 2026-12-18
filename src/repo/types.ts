@@ -181,6 +181,9 @@ export type DependencyEdgeKind =
   | "asset"
   /** A string naming a code file by path (`'./config.ts'`), which code may load at run time. */
   | "path-literal"
+  /** `from` runs `to` as the entry point of a child Node process (`spawn(process.execPath, ["src/cli.ts"])`,
+   * spawned-entries.ts): a runtime dependency on everything `to` loads. */
+  | "spawn"
   /** `from` reads files stored in the directory of `to` (a Cargo manifest) as data, without depending on
    * its code. Dependents follow it only from a changed path inside that directory: when `to` is reached
    * through another edge, none of its files changed, so what `from` reads is the same (Storytold #412). */

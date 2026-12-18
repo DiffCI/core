@@ -472,6 +472,17 @@ A string that names a code file by path, such as `test.suite('Posts', { config: 
 dependency: DiffCI follows it from the file that holds it, so a change to that config or anything it imports
 selects the test.
 
+A test that runs an entry point in a child Node process, such as `spawn(process.execPath, ["src/index.ts"])`,
+`node -e "await import('./src/index.ts')"` with a `cwd`, or `join(ROOT, "src", "cli.ts")` with `ROOT` built
+from `import.meta.url`, depends on that entry point and everything it imports. A relative path is resolved
+against the `cwd` option, or without one against the repository root, the test's package and its own
+directory. When DiffCI cannot tell which file a spawned Node process runs (a variable entry point, a build
+output such as `dist/cli.js`), the test is selected for every code change, like a computed import.
+
+A test that lists every tracked file (`git ls-files`, or a directory walk from the repository root) and reads
+their contents is selected for every change, documentation included. One that only lists their names is
+selected when a file is added, deleted or renamed.
+
 A computed `import(name)` can load any file, so by default every test that runs it is selected for every code
 change. When a repository's computed loads only ever reach files named by such path strings, it can say so:
 

@@ -5,11 +5,11 @@ import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
-import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph.js";
+import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
+import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
 import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
@@ -454,6 +454,8 @@ export class ImpactAnalyzer {
   private readersNotSearched = new Set<string>();
   private walkerTests: string[] | undefined;
   private textReaderTests: string[] | undefined;
+  /** Tests that list every repository file, and whether they read them (file-references.ts, repositoryListing). */
+  private repositoryListers: Array<{ test: string; listing: "contents" | "names" }> | undefined;
   private knownTests: string[] | undefined;
   private declaredCovered = new Set<string>();
   /** Go test files grouped by their package's directory value (`profile.goTestPackages` keys are test
@@ -896,6 +898,7 @@ export class ImpactAnalyzer {
     this.workersOutsideSuite = undefined;
     this.walkerTests = undefined;
     this.textReaderTests = undefined;
+    this.repositoryListers = undefined;
     this.knownTests = undefined;
     this.declaredCovered = new Set();
     this.runtimeTestSelection = graphResult.runtimeTestSelection === true;
@@ -1151,6 +1154,7 @@ export class ImpactAnalyzer {
     this.collectRouteVisitTests(profile, graph, affectedEntryPoints, affectedTests, evidence);
     this.collectAlwaysRunTests(profile, graph, affectedTests, evidence, graphResult.profile.vueRuntimeAlwaysRunPaths ?? []);
     this.collectComputedImportTests(graphResult, graph, changedImpacts, affectedTests, evidence, riskSignals, fallbackReasons);
+    this.collectRepositoryListingTests(delta, graph, affectedTests, evidence);
     if (setupScopes.size > 0) {
       const known = this.knownTestPaths(profile, graph);
       for (const [directory, { config, path }] of [...setupScopes].sort(([left], [right]) => left.localeCompare(right))) {
@@ -2450,6 +2454,33 @@ export class ImpactAnalyzer {
   }
 
   /**
+   * Tests that list every repository file (DiffCI/core#363 finding 4; file-references.ts, repositoryListing).
+   * One that reads the files' contents depends on every file, so any change selects it, documentation
+   * included. One that only lists their names sees only additions, deletions, renames and copies.
+   */
+  private collectRepositoryListingTests(delta: GitDelta, graph: DependencyGraph, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[]): void {
+    if (!this.readRepositoryFile || delta.files.length === 0) return;
+    const read = this.readRepositoryFile;
+    this.repositoryListers ??= this.sortedRepositoryFiles.flatMap((test) => {
+      if (!this.isTestFile(test)) return [];
+      const listing = repositoryListing(read(test), test);
+      return listing ? [{ test, listing }] : [];
+    });
+    if (this.repositoryListers.length === 0) return;
+    const structural = delta.files.find((file) => file.changeType === "added" || file.changeType === "deleted" || file.changeType === "renamed" || file.changeType === "copied");
+    const anyChange = delta.files[0]!;
+    for (const { test, listing } of this.repositoryListers) {
+      const cause = listing === "contents" ? anyChange : structural;
+      if (!cause) continue;
+      const message = listing === "contents"
+        ? `${test} lists every repository file and reads their contents; ${cause.path} changed`
+        : `${test} lists every repository file; ${cause.path} was ${cause.changeType}`;
+      evidence.push(makeEvidence("FILE_REFERENCE", cause.path, message, test));
+      this.addAffectedTest(cause.path, test, graph, affectedTests, "FILE_REFERENCE", evidence);
+    }
+  }
+
+  /**
    * A computed `import(name)` or `require(path)` can load any file, so no graph edge says which changed
    * file it reaches. It can only change what a test observes if that test runs the importer, so every
    * test that does - the importer itself when it is a test, and each test depending on it - is
@@ -2519,7 +2550,8 @@ export class ImpactAnalyzer {
       const generated = refs.every((ref) => ref.generated);
       const anyGenerated = generated || refs.some((ref) => ref.generated);
       // follow-path-literals describes computed specifiers; a generated file names no path string.
-      if (!anyGenerated && graphResult.profile.diffciConfig?.computedImports === "follow-path-literals") {
+      // A spawned entry point DiffCI cannot name is a program run, not a module specifier: the declaration does not cover it.
+      if (!anyGenerated && graphResult.profile.diffciConfig?.computedImports === "follow-path-literals" && !refs.some((ref) => ref.reason === SPAWNED_ENTRY_REASON)) {
         evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed module specifier; the repository declares (diffci.json computedImports: follow-path-literals) that such loads reach only files named by path strings, which are already dependencies`));
         continue;
       }
