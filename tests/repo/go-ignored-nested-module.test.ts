@@ -67,7 +67,7 @@ test("a nested go.mod outside ignored directories still falls back", { skip }, a
   try {
     const plan = await planForChange("b/b.go", "package b\n\nfunc G() int { return 1 + 1 }\n");
     assert.equal(plan.mode, "FULL");
-    assert.ok(plan.fallbackReasons.some((r) => r.includes("nested modules require full validation")), plan.fallbackReasons.join("; "));
+    assert.ok(plan.fallbackReasons.some((r) => r.includes("other module layouts require full validation")), plan.fallbackReasons.join("; "));
   } finally {
     delete tree["tools/go.mod"];
     delete tree["tools/main.go"];

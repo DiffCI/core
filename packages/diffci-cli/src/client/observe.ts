@@ -395,7 +395,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     markPhase("eligibility");
     if (!capability.capable) {
       return finish("REFUSED", "eligibility", {
-        reason: `DiffCI supports TypeScript/JavaScript projects, Vue components, root Go modules, and conventional Maven reactors: ${capability.reason}`,
+        reason: `DiffCI supports TypeScript/JavaScript projects, Vue components, root Go modules or workspaces, and conventional Maven reactors: ${capability.reason}`,
       });
     }
 

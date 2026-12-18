@@ -815,11 +815,28 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 
 `GOFLAGS` may be empty or contain one `-tags=...` option with comma-separated build tags, such as `GOFLAGS=-tags=integration` or `GOFLAGS=-tags=integration,smoke`. DiffCI reads the effective value through `go env`, uses it for offline `go list`, and pins it in the selected `go test` command's environment. Other options, repeated flags and quoted tag lists still require full validation. This models one active tag set; declaring additional tag sets in `diffci.json` is not supported yet. Files outside the analyzed build context still require full validation.
 
+Simple `go.work` workspaces are supported when every module is inside the repository, every non-fixture `go.mod` belongs to the workspace, and module requirements refer only to other workspace modules. Standard-library imports are supported. Workspace and module replacements, external module requirements and `go.scope: root-module` combined with a workspace still require full validation. External requirements are kept unsupported to avoid checksum-file writes during metadata analysis.
+
+DiffCI reads the workspace and module files through Go's read-only `edit -json` commands, lists all declared modules offline, and connects cross-module package imports. Selected tests run from the repository root using explicit package paths, with `GOWORK=""` and `GO111MODULE=on`. Empty `GOWORK` overrides inherited settings and discovers `go.work` from the execution checkout, so serialized plans can run from another checkout path. Changes to `go.work` or `go.work.sum` still require the full suite.
+
 _The runtime-input check (`Go runtime inputs outside source/embed metadata …`) was contributed by [@FredApps](https://github.com/FredApps) in [#36](https://github.com/DiffCI/core/pull/36)._
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
-| `Go support requires one root go.mod; workspaces and nested modules require full validation` | Add `tools/go.mod` beside a root `go.mod`, add a `go.work`, or add a `.go` file outside every nested module | Yes: `"go": { "scope": "root-module" }` |
+| `Go support requires one root go.mod or a supported go.work; other module layouts require full validation` | Add `tools/go.mod` beside a root `go.mod` without workspace or root-module scope, or add a `.go` file outside every nested module without a root module | Yes: declare a supported workspace or `"go": { "scope": "root-module" }` |
+| `Go workspace file lies outside the repository; full validation required` | A linked `go.work` resolves outside the checkout | No |
+| `Go workspace module lies outside the repository; full validation required` | An absolute, relative or linked `use` directory resolves outside the checkout | No |
+| `Go workspace module manifest lies outside the repository; full validation required` | A module's `go.mod` is linked outside the checkout | No |
+| `Go workspace replacements require full validation` | Any `replace` directive in `go.work` | No |
+| `Go workspace module replacements require full validation` | Any `replace` directive in a workspace module's `go.mod` | No |
+| `Go workspace external module requirements require full validation` | A module requires a dependency not listed in the workspace | No |
+| `Go workspace has undeclared modules; full validation required` | A non-fixture `go.mod` is not included by a workspace `use` directive | Yes: declare every module |
+| `Go workspace with root-module scope requires full validation` | Combine `go.work` and `"go": { "scope": "root-module" }` | No |
+| `Go workspace has no declared modules; full validation required` | An empty workspace | No |
+| `Go workspace has duplicate modules; full validation required` | Two workspace modules have the same module path or directory | No |
+| `Go workspace module has no tracked go.mod; full validation required` | A declared module has no inventoried manifest | No |
+| `Go workspace module path is not supported by package discovery; full validation required` | A module directory is discovery-ignored or contains package-pattern syntax | No |
+| `Go workspace module metadata is incomplete; full validation required` | A module has no usable module-path metadata | No |
 | `Go modules without a root go.mod are not modelled; a change that reaches one requires full validation` | A repository in another language with Go tools in nested modules and no root `go.mod` or `go.work`, such as `tools/agent-shim/go.mod`. Go isn't modelled there: a change that reaches a module's directory falls back, and other changes are planned as if the repository had no Go | No |
 | `Go root-module scope with local replacements requires full validation` | A local `replace` with `go.scope` set whose directory is not a nested module root in the repository. `replace example.com/x => ./x`, where `x/go.mod` exists, is modelled instead: changes to the `x/` packages the root build uses select their importers, and other `x/` files (its own tests, unused packages) fall back as runtime inputs. In-repository replace targets were contributed by [@sarankumar1325](https://github.com/sarankumar1325) in [#110](https://github.com/DiffCI/core/pull/110) | No |
 | `Changes in a Go module outside the declared root-module scope require full validation` | Edit `tools/main.go` with `go.scope` set | No |

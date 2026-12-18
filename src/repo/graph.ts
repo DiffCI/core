@@ -1803,12 +1803,12 @@ export function classifyRepositoryProject(repoPath: string): { capable: boolean;
   const typescript = classifyTypeScriptProject(repoPath);
   if (typescript.capable) return typescript;
   const files = adapterFiles(repoPath);
-  if (files.includes("go.mod")) return { capable: true, reason: "Go module (package-level analysis)" };
+  if (files.includes("go.mod") || files.includes("go.work")) return { capable: true, reason: "Go module or workspace (package-level analysis)" };
   if (files.some((file) => file.endsWith(".vue"))) return { capable: true, reason: "Vue single-file components" };
   if (files.includes("pom.xml") && files.some((file) => file.endsWith(".java") || file.endsWith(".kt"))) return { capable: true, reason: "Maven reactor (module-level Java analysis)" };
   if (rustAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Cargo workspace (crate-level Rust analysis)" };
   if (pythonAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Python project tested with pytest (file-level import analysis)" };
-  return { capable: false, reason: "No TypeScript project, Vue components, root Go module, Maven reactor, Python project, or Cargo workspace found" };
+  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Python project, or Cargo workspace found" };
 }
 
 export interface TypeScriptProjectCapability {
