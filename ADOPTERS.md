@@ -19,8 +19,11 @@ DiffCI never adds an organization from usage data. Telemetry is described in [do
 
 | Organization | How you use DiffCI | Since | Logo |
 | --- | --- | --- | --- |
+| [DentalPresence](https://dentalpresence.in) | Maintainers' own production app: every staging build plans its tests with DiffCI and checks the plan against the full run behind it | 2026-09 | |
+| [DiffCI Core](https://github.com/DiffCI/core) | Maintainers' own: CI runs only the tests DiffCI selects, with the full suite every night as the safety net | 2026-11 | |
+| [DiffCI.com](https://diffci.com) | Maintainers' own: observe mode from September, and since November 28 its CI runs only the tests DiffCI selects on every push | 2026-09 | |
 
-No adopters are listed yet. Be the first.
+The first three rows are the maintainers' own projects ([dogfood record](https://diffci.com/case-studies/dogfood-record)). Yours would be the first from outside.
 
 ## Show the badge
 

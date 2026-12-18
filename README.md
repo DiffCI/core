@@ -282,9 +282,9 @@ For example, `wallSeconds: 0.79`, `cpuSeconds: 0.84`, and `rssBytesAtEnd: 327868
 
 The separate `estimateImpact` API can calculate `estimatedUsd`, `estimatedKwh`, and `estimatedKgCo2e` only from caller-supplied `computeSeconds`, price, power, and grid-intensity assumptions. Those values have `basis: "estimated"`; they are modeled scenarios, not benchmark output, physical measurements, billing records, or verified avoided emissions.
 
-## Used by
+## Using DiffCI?
 
-No adopters are listed yet. If your team uses DiffCI, [add yourself to ADOPTERS.md](ADOPTERS.md) with a pull request, and show the badge in your README:
+Add your team to [ADOPTERS.md](ADOPTERS.md) with a pull request, and show the badge in your README:
 
 [![Verified with DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fverified-with-diffci.json)](https://diffci.com/?ref=badge)
 
