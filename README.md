@@ -2,23 +2,16 @@
 
 [![Core CI](https://github.com/DiffCI/core/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/DiffCI/core/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/DiffCI/core/badge)](https://scorecard.dev/viewer/?uri=github.com/DiffCI/core)
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16835/badge)](https://www.bestpractices.dev/projects/16835)
-[![npm provenance](https://img.shields.io/badge/npm-SLSA%20provenance-brightgreen?logo=npm)](https://www.npmjs.com/package/@diffci.com/diffci#provenance)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-
 [![npm](https://img.shields.io/npm/v/@diffci.com/diffci)](https://www.npmjs.com/package/@diffci.com/diffci)
-[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-DiffCI%20change%20impact-blue?logo=github)](https://github.com/marketplace/actions/diffci-change-impact)
-[![GitLab CI/CD Catalog](https://img.shields.io/badge/GitLab%20CI%2FCD%20Catalog-diffci-FC6D26?logo=gitlab)](https://gitlab.com/explore/catalog/diffci/diffci)
-[![mcptry](https://mcptry.com/badge/io.github.DiffCI/diffci)](https://mcptry.com/servers/io.github.DiffCI/diffci)
-[![Sponsor](https://img.shields.io/badge/sponsor-DiffCI-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/DiffCI)
-[![CI time saved by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fci-time-saved.json)](https://diffci.com/case-studies/dogfood-record#ci-time-saved)
-[![Red builds prevented by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fred-builds-prevented.json)](https://diffci.com/case-studies/dogfood-record)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 **Verification for AI coding agents.** DiffCI tells Claude Code, Codex, Cursor (or you) which tests and checks a change affects, runs them before the push instead of letting them fail at the full CI gate afterwards, and leaves a receipt of what ran and what was skipped. MIT licensed, runs locally, never uploads your code or reports unless you configure it (it does count runs by default: [usage counting](docs/telemetry.md)), and falls back to the full suite whenever the evidence is incomplete.
 
-[![DiffCI demo video](docs/demo-video.jpg)](https://www.youtube.com/watch?v=ychCnVVRQq0)
+<img src="docs/pr-comment.png" alt="DiffCI pull request comment: 18 of 624 test files are affected by 1 changed file, with a table of each test and why it was selected" width="640">
 
-▶ [Watch the demo on YouTube](https://www.youtube.com/watch?v=ychCnVVRQq0)
+One changed file, 18 of 624 test files affected, and the reason each one was picked: the comment DiffCI leaves on a pull request ([how to turn it on](#github-action)).
+
+**On our own two repositories**, DiffCI narrowed 210 of 440 commits to 1.9–4.7% of the test files and chose the full suite for the other 230. Checked against the full CI run, 1 of 142 skip decisions missed a failing test ([dogfood record](https://diffci.com/case-studies/dogfood-record), misses included).
 
 ```sh
 npx "@diffci.com/diffci@latest" check
@@ -26,7 +19,14 @@ npx "@diffci.com/diffci@latest" check
 
 Run it in any Git checkout with Node.js 22.5+. [What the output means](docs/using-diffci.md).
 
-This repository's own CI runs only the tests DiffCI selects, with the full suite every night as the safety net. The badge above is the test-step runner time DiffCI has saved on Core and DiffCI.com since November 28, net of DiffCI's own planning and recomputed daily ([how it's measured](https://diffci.com/case-studies/dogfood-record#ci-time-saved)).
+[![DiffCI demo video](docs/demo-video.jpg)](https://www.youtube.com/watch?v=ychCnVVRQq0)
+
+▶ [Watch the demo on YouTube](https://www.youtube.com/watch?v=ychCnVVRQq0)
+
+[![CI time saved by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fci-time-saved.json)](https://diffci.com/case-studies/dogfood-record#ci-time-saved)
+[![Red builds prevented by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fred-builds-prevented.json)](https://diffci.com/case-studies/dogfood-record)
+
+This repository's own CI runs only the tests DiffCI selects, with the full suite every night as the safety net. The CI time badge is the test-step runner time DiffCI has saved on Core and DiffCI.com since November 28, net of DiffCI's own planning and recomputed daily ([how it's measured](https://diffci.com/case-studies/dogfood-record#ci-time-saved)).
 
 **Used in production by [DentalPresence](https://dentalpresence.in)**, our own dental-practice directory, which runs on Cloudflare. Its repository is private, so it doesn't appear in GitHub's dependents list. Every staging build there plans its tests with DiffCI and checks the plan against the full run behind it. Every push to main also runs a paired experiment: DiffCI's selection side by side with all 666 test files. Its results are part of the [dogfood record](https://diffci.com/case-studies/dogfood-record), misses included.
 
@@ -41,9 +41,7 @@ If DiffCI saves you CI time, a ⭐ helps others find it.
 - uses: DiffCI/core@v0.3.101
 ```
 
-Add `with: comment: "true"` (and `pull-requests: write` on the job) and the same answer appears on the pull request itself, updated in place on each push:
-
-<img src="docs/pr-comment.png" alt="DiffCI pull request comment: 18 of 624 test files are affected by 1 changed file, with a table of each test and why it was selected" width="640">
+Add `with: comment: "true"` (and `pull-requests: write` on the job) and the same answer appears on the pull request itself as the comment shown at the top, updated in place on each push.
 
 [Full workflow](examples/github-actions-observer.yml) · [GitLab CI/CD component](integrations/gitlab/README.md) · [Keeping it up to date](docs/github-action-observer.md#keeping-diffci-up-to-date)
 
@@ -55,6 +53,11 @@ DiffCI doesn't replace your CI, your test runner or your required checks. It rea
 - **When unsure, it runs everything.** When DiffCI can't tell what a change affects (a config or dependency change it can't narrow, an import it can't follow), `verify` runs the full suite and checks instead of guessing, and says why. Your CI keeps running everything unless you choose to run DiffCI's selection there yourself.
 - **Nothing to sign up for.** No account, config file or hosted service is needed. Plans and receipts are plain JSON in an open format ([change plan](docs/change-plan.md)).
 - **The agent setup is files in your repository.** To undo `diffci init`, delete what it wrote: its section of `AGENTS.md` and `CLAUDE.md`, the `diffci` entries in the MCP configs, the `diffci-verify` skill folders, the stop hooks and the pre-push hook ([what `init` writes](docs/agent-installation.md)).
+
+Releases are published with npm provenance, and the project holds the OpenSSF Best Practices badge ([security policy](SECURITY.md)):
+
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16835/badge)](https://www.bestpractices.dev/projects/16835)
+[![npm provenance](https://img.shields.io/badge/npm-SLSA%20provenance-brightgreen?logo=npm)](https://www.npmjs.com/package/@diffci.com/diffci#provenance)
 
 ## Why
 
@@ -78,6 +81,8 @@ npx "@diffci.com/diffci@latest" gpu-gate suggest owner/repo
 ```
 
 ## MCP server
+
+[![mcptry](https://mcptry.com/badge/io.github.DiffCI/diffci)](https://mcptry.com/servers/io.github.DiffCI/diffci)
 
 This repository contains DiffCI's MCP server. It is implemented in
 [`packages/diffci-cli/src/client/mcp.ts`](packages/diffci-cli/src/client/mcp.ts)
@@ -153,6 +158,9 @@ Installing the plugin does not make an agent use it. Paste the
 into `CLAUDE.md` or `AGENTS.md` so it runs DiffCI before pushing.
 
 ## GitHub Action
+
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-DiffCI%20change%20impact-blue?logo=github)](https://github.com/marketplace/actions/diffci-change-impact)
+[![GitLab CI/CD Catalog](https://img.shields.io/badge/GitLab%20CI%2FCD%20Catalog-diffci-FC6D26?logo=gitlab)](https://gitlab.com/explore/catalog/diffci/diffci)
 
 The public [`action.yml`](action.yml) ("DiffCI change impact") shows, in the
 job summary of every pull request, which tests the change affects and why, or
@@ -293,6 +301,8 @@ Add your team to [ADOPTERS.md](ADOPTERS.md) with a pull request, and show the ba
 ```
 
 ## Sponsors
+
+[![Sponsor](https://img.shields.io/badge/sponsor-DiffCI-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/DiffCI)
 
 DiffCI Core is supported by its [GitHub Sponsors](https://github.com/sponsors/DiffCI). Sponsorship funds maintenance, broader language and CI support, and reproducible benchmarks.
 
