@@ -53,10 +53,13 @@ async function plan(root: string, changes: Record<string, string>) {
   git("add", "."); git("commit", "-qm", "base"); const base = git("rev-parse", "HEAD");
   for (const [path, contents] of Object.entries(changes)) write(root, path, contents);
   git("add", "."); git("commit", "-qm", "change");
-  const inventory = readdirSync(root, { recursive: true }).sort();
+  // Git maintenance may create/remove lock files after commit. Only checkout files are analysis inputs.
+  const inventory = () => readdirSync(root, { recursive: true }).map(path => path.replace(/\\/g, "/"))
+    .filter(path => path !== ".git" && !path.startsWith(".git/")).sort();
+  const before = inventory();
   const result = await analyzeCheckout({ repoPath: root, base, head: "HEAD" });
   assert.equal(git("status", "--porcelain"), "");
-  assert.deepEqual(readdirSync(root, { recursive: true }).sort(), inventory);
+  assert.deepEqual(inventory(), before);
   return result.plan;
 }
 
