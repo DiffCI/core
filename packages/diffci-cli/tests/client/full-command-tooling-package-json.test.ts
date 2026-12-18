@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -73,5 +73,13 @@ test("Go fixture modules do not suppress root full-command inference", () => {
 test("a Go workspace cannot infer a root-only full command", () => {
   withRepository({ "go.mod": "module example.com/root\n", "go.work": "go 1.24\nuse .\n" }, dir => {
     assert.equal(inferFullCommand(dir).command, undefined);
+  });
+});
+
+test("an unrelated directory link does not suppress a root Go full command", () => {
+  withRepository({ "go.mod": "module example.com/root\n" }, dir => {
+    mkdirSync(join(dir, "docs"));
+    symlinkSync(join(dir, "docs"), join(dir, "docs-link"), process.platform === "win32" ? "junction" : "dir");
+    assert.deepEqual(inferFullCommand(dir), { command: "go test ./...", reason: "root Go module" });
   });
 });

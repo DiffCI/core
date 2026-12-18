@@ -340,7 +340,6 @@ export function inferFullCommand(repoPath: string): FullCommandDecision {
     // omit nested modules; callers must supply the repository's full command instead.
     const nested = (directory: string): boolean => readdirSync(directory, { withFileTypes: true }).some(entry => {
       if (entry.name.startsWith(".") || entry.name.startsWith("_") || ["testdata", "vendor", "node_modules", "dist", "build", "coverage", "tmp", "temp"].includes(entry.name)) return false;
-      if (entry.isSymbolicLink()) return true;
       if (!entry.isDirectory()) return false;
       const child = join(directory, entry.name);
       return existsSync(join(child, "go.mod")) || nested(child);
