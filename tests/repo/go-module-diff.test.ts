@@ -97,6 +97,9 @@ test("Go version bump selects its importer and executes the newly failing test o
     assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
     assert.deepEqual(plan.selectedTests, ["a/value_test.go"]);
     const command = plan.commandSpecs[0]!;
+    assert.equal(command.env?.GOWORK, "off");
+    assert.equal(command.env?.GONOPROXY, "none");
+    assert.equal(command.env?.GOVCS, "*:off");
     const output = spawnSync(command.executable, command.args, { cwd: f.root, env: { ...process.env, ...command.env }, encoding: "utf8", windowsHide: true, timeout: 60_000 });
     assert.equal(output.error, undefined);
     assert.equal(output.status, 1, output.stderr);
