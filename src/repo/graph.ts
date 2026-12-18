@@ -955,6 +955,12 @@ export async function buildDependencyGraph(
     profile.rustDocumentationReaders = [...new Set(rustContribution.rustDocumentationReaders ?? [])].sort();
     if (rustContribution.rustTestOnlyFiles) profile.rustTestOnlyFiles = rustContribution.rustTestOnlyFiles;
   }
+  const zigContribution = contributions.find((item) => item.id === "zig");
+  if (zigContribution) {
+    profile.zigSources = [...new Set(zigContribution.sourcePaths)].sort();
+    profile.zigAssets = [...new Set(zigContribution.assetPaths)].sort();
+    profile.zigTestTargets = { ...zigContribution.zigTestTargets };
+  }
   const pythonContribution = contributions.find((item) => item.id === "python");
   if (pythonContribution) {
     profile.pythonSources = [...new Set(pythonContribution.sourcePaths)].sort();
@@ -965,7 +971,7 @@ export async function buildDependencyGraph(
   profile.testFilePaths = [...new Set([...profile.testFilePaths, ...adapterTests])].sort();
   if (profile.testUniverse) {
     profile.testUniverse.discoveredTestFiles = profile.testFilePaths.length;
-    const runners: Record<string, string> = { go: "go test", maven: "Maven", python: "pytest", rust: "cargo test" };
+    const runners: Record<string, string> = { go: "go test", maven: "Maven", python: "pytest", rust: "cargo test", zig: "zig build" };
     const adapterRunners = contributions.flatMap((item) => runners[item.id] ? [runners[item.id]!] : []);
     if (adapterRunners.length) profile.testUniverse.adapterRunners = adapterRunners;
     profile.testUniverse.blindSpot = (profile.testUniverse.declaredFrameworks.length > 0 || adapterRunners.length > 0) && profile.testFilePaths.length === 0;
@@ -1893,7 +1899,8 @@ export function classifyRepositoryProject(repoPath: string): { capable: boolean;
   if (files.includes("pom.xml") && files.some((file) => file.endsWith(".java") || file.endsWith(".kt"))) return { capable: true, reason: "Maven reactor (module-level Java analysis)" };
   if (rustAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Cargo workspace (crate-level Rust analysis)" };
   if (pythonAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Python project tested with pytest (file-level import analysis)" };
-  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Python project, or Cargo workspace found" };
+  if (files.includes("build.zig")) return { capable: true, reason: "Zig package (module-level analysis of build.zig)" };
+  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Python project, Cargo workspace or root Zig package found" };
 }
 
 export interface TypeScriptProjectCapability {

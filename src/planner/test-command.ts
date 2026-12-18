@@ -531,6 +531,36 @@ export function planSelectiveTestCommands(
     const group: SelectiveTestCommandGroup = { runnerId: "pytest", label: "pytest", paths, commandSpec };
     return { commands: [...otherPlan.commands, commandSpec], groups: [...otherPlan.groups, group], unroutedPaths: [] };
   }
+  // Zig (#456): a selected test is a test compilation's root file. It runs through the step build.zig
+  // declares for it, or `zig test <root>` when its module imports no named modules (adapters/zig.ts).
+  const zigPaths = selectedPaths.filter((path) => path.endsWith(".zig"));
+  if (zigPaths.length) {
+    const targets = profile.zigTestTargets ?? {};
+    const unclaimed = zigPaths.filter((path) => !Object.hasOwn(targets, path) || !targets[path]!.length);
+    if (unclaimed.length) return { commands: [], groups: [], unroutedPaths: unclaimed, refusalReason: "Zig test roots require a statically read build.zig step" };
+    const otherPlan = planSelectiveTestCommands(profile, selectedPaths.filter((path) => !path.endsWith(".zig")));
+    if (otherPlan.refusalReason) return otherPlan;
+    const safe = (value: string) => value.length > 0 && !value.startsWith("-") && !/[\\\r\n]/.test(value) && !value.split("/").includes("..");
+    const byCommand = new Map<string, { spec: CommandSpec; runnerId: string; label: string; paths: string[] }>();
+    for (const path of [...zigPaths].sort()) {
+      for (const target of targets[path]!) {
+        if ((target.package && !safe(target.package)) || (target.step !== undefined) === (target.file !== undefined)
+          || (target.step !== undefined && !safe(target.step)) || (target.file !== undefined && !safe(target.file))) {
+          return { commands: [], groups: [], unroutedPaths: zigPaths, refusalReason: "Invalid Zig test target" };
+        }
+        const spec: CommandSpec = target.step !== undefined
+          ? { executable: "zig", args: ["build", ...(target.package ? ["--build-file", `${target.package}/build.zig`] : []), target.step] }
+          : { executable: "zig", args: ["test", target.file!] };
+        const runnerId = target.step !== undefined ? `zig:build:${target.package || "."}:${target.step}` : `zig:test:${target.file}`;
+        const group = byCommand.get(runnerId) ?? { spec, runnerId, label: target.step !== undefined ? `Zig build step ${target.step}${target.package ? ` (${target.package})` : ""}` : `Zig test ${target.file}`, paths: [] };
+        if (!group.paths.includes(path)) group.paths.push(path);
+        byCommand.set(runnerId, group);
+      }
+    }
+    const groups: SelectiveTestCommandGroup[] = [...byCommand.values()].sort((a, b) => a.runnerId.localeCompare(b.runnerId))
+      .map(({ spec, runnerId, label, paths }) => ({ runnerId, label, paths, commandSpec: spec }));
+    return { commands: [...otherPlan.commands, ...groups.map((group) => group.commandSpec)], groups: [...otherPlan.groups, ...groups], unroutedPaths: [] };
+  }
   const goPaths = selectedPaths.filter((path) => path.endsWith(".go"));
   if (goPaths.length) {
     const packages = profile.goTestPackages ?? {};

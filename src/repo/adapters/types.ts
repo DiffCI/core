@@ -43,6 +43,8 @@ export interface AdapterContribution {
   rustAllMembersTested?: boolean;
   /** Packages whose Cargo features change when a tested crate runs without the rest of the full invocation. */
   rustFeatureCoverage?: { deficits: Record<string, string[]>; units: Array<{ crates: string[]; covers: string[] }> };
+  /** Zig test roots to the commands that run their test compilation (adapters/zig.ts). */
+  zigTestTargets?: Record<string, Array<{ package: string; step?: string; file?: string }>>;
   executionEnv?: Record<string, string>;
   goModuleDependencies?: RepositoryProfile["goModuleDependencies"];
   goTestModules?: RepositoryProfile["goTestModules"];

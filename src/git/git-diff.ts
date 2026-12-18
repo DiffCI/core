@@ -268,6 +268,12 @@ export const CONFIG_PATTERNS = [
   /^\.tool-versions$/,
   /^\.?mise(?:\.local)?\.toml$/,
   /^\.bun-version$/,
+  // Zig (#456): build.zig is code that declares every module and test step, and build.zig.zon its
+  // dependencies and minimum Zig version, in whichever package directory they sit. `.zigversion` pins
+  // the compiler for Zig version managers.
+  /(?:^|\/)build\.zig$/,
+  /(?:^|\/)build\.zig\.zon$/,
+  /^\.zigversion$/,
 ];
 
 // Stage 1B fix (2026-08-21, docs/research/2026-08-21-stage1b-*.md): root-caused in Stage 1A's fallback-

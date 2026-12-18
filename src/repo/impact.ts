@@ -103,7 +103,7 @@ function toolConfigurationSubject(filePath: string): string | undefined {
   if (/^\.yarn\/(?:releases|plugins)\//.test(filePath)) return "package manager";
   if (/^tsconfig\.[^/]+\.json$/.test(base) || /^jsconfig\.[^/]+\.json$/.test(base)) return "TypeScript configuration";
   if (base === ".mocharc" || base.startsWith(".mocharc.")) return "Mocha settings";
-  if ([".ruby-version", ".java-version", ".go-version", "rust-toolchain", "rust-toolchain.toml", ".python-version", ".tool-versions"].includes(base)
+  if ([".ruby-version", ".java-version", ".go-version", "rust-toolchain", "rust-toolchain.toml", ".python-version", ".tool-versions", ".zigversion"].includes(base)
     || /^\.?mise(?:\.local)?\.toml$/.test(base)) return "tool versions";
   if (base === ".bun-version") return "Bun version";
   if (base === "turbo.json" || base === "nx.json" || base === "lerna.json") return "monorepo task runner";
@@ -169,6 +169,8 @@ function isConfigFile(filePath: string): boolean {
   // Every lockfile in the shared pattern (issue #97); the old copy here lacked npm-shrinkwrap.json.
   if (LOCKFILE.test(base)) return true;
   if (["go.mod", "go.sum", "go.work", "go.work.sum"].includes(base)) return true;
+  // A Zig package's build script and manifest (#456): build.zig is code that decides every test step.
+  if (base === "build.zig" || base === "build.zig.zon") return true;
   if (/^(?:vite|vue|nuxt)\.config\./.test(base)) return true;
   if (CONFIG_FILE_NAMES.has(base)) return true;
   // The shared config pattern (git-diff.ts) already counts it, so it must not also be an unknown file (#341).
@@ -937,7 +939,7 @@ export class ImpactAnalyzer {
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
     this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
-    const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({ file, category: classifyChangedFile(file, this.isTestFile, this.layout, options.repositoryFiles, referenceResolved, new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? [])])), reasons: changedFileReasons(file) }));
+    const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({ file, category: classifyChangedFile(file, this.isTestFile, this.layout, options.repositoryFiles, referenceResolved, new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? []), ...(profile.zigSources ?? [])])), reasons: changedFileReasons(file) }));
     const evidence: ImpactEvidence[] = [];
     const riskSignals: ImpactRiskSignal[] = [];
     const changedPaths = delta.files.flatMap((file) => allChangePaths(file));
@@ -1037,6 +1039,14 @@ export class ImpactAnalyzer {
       const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
         .filter(path => !this.cargoLock?.paths.has(path) && (path === "Cargo.toml" || /(?:^|\/)Cargo\.lock$/.test(path) || (!modeledPaths.has(path) && !documentation(path))));
       if (unmodeledPaths.length) fallbackReasons.push(`Rust runtime inputs outside crate metadata or workspace configuration require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
+    }
+    if (profile.adapters?.some(adapter => adapter.id === "zig")) {
+      // A Zig test can open any file at run time (`std.fs.cwd().openFile`), and build.zig decides what is
+      // compiled. Only the files the Zig adapter modelled from build.zig and the import graph are known (#456).
+      const modeledPaths = new Set([...(profile.zigSources ?? []), ...(profile.zigAssets ?? [])]);
+      const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
+        .filter(path => !modeledPaths.has(path) && !this.layout.isDocumentationPath(path) && !isAgentConfigurationPath(path));
+      if (unmodeledPaths.length) fallbackReasons.push(`Zig runtime inputs outside the build.zig module graph require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
     }
     const hasGoAdapter = profile.adapters?.some(adapter => adapter.id === "go");
     this.goEmbedPaths = new Set(hasGoAdapter ? profile.goDependencyPaths?.embeds : []);
@@ -1738,6 +1748,11 @@ export class ImpactAnalyzer {
       if (this.isTestFile(changedPath)) this.addAffectedTest(changedPath, changedPath, graph, affectedTests, "DIRECT_CHANGE", evidence);
       return;
     }
+    // A file a Zig module embeds or imports as data (`@embedFile`, a `.zon` import), whatever its suffix.
+    if (profile.zigAssets?.includes(changedPath)) {
+      this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
+      return;
+    }
     // Go's embed metadata is ownership evidence regardless of suffix or documentation naming.
     // Traverse it before generic unknown/docs classification can discard the dependency.
     if (this.goEmbedPaths.has(changedPath)) {
@@ -2163,7 +2178,7 @@ export class ImpactAnalyzer {
     const scripts = profile.packageJson.scripts;
     // A .py file the Python adapter modelled is code like a .js file: pytest runs a test that reads the
     // changed file without anything naming the test, so it must not be followed as a script.
-    const pythonSources = new Set(profile.pythonSources ?? []);
+    const pythonSources = new Set([...(profile.pythonSources ?? []), ...(profile.zigSources ?? [])]);
     const resolution = resolveFileReferences(changedPath, {
       files: this.sortedRepositoryFiles,
       read: this.readRepositoryFile,

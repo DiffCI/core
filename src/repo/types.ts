@@ -86,6 +86,11 @@ export interface RepositoryProfile {
   pythonSources?: string[];
   pythonTests?: string[];
   pythonInterpreter?: string[];
+  /** Zig files and embedded or imported data files the Zig adapter modelled (adapters/zig.ts), and the
+   * commands that run each test root. Only these files are Zig code; any other changed path falls back. */
+  zigSources?: string[];
+  zigAssets?: string[];
+  zigTestTargets?: Record<string, Array<{ package: string; step?: string; file?: string }>>;
   /** Nested modules excluded by an explicit root-module execution scope. Changes here force full CI. */
   goExcludedModuleRoots?: string[];
   vueScope?: { packageRoot: string; testConfig: string };

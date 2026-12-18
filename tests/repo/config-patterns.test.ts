@@ -58,6 +58,9 @@ const EXAMPLES = [
   ".tool-versions",
   "mise.local.toml",
   ".bun-version",
+  "native/build.zig",
+  "build.zig.zon",
+  ".zigversion",
 ];
 
 test("every CONFIG_PATTERNS entry has one real file name in the table", () => {
