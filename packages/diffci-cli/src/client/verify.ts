@@ -510,7 +510,7 @@ async function executeWithPolicy(
   const planned = options.skipChecks ? [] : plannedChecks(
     options.repoPath,
     checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
-    { globalRiskSignals: globalGateRiskSignals(rangeResult?.riskSignals) },
+    { globalRiskSignals: globalGateRiskSignals(rangeResult?.riskSignals, { testSelectionDelegated: Boolean(rangeResult?.testSelection) }) },
   );
   // A documentation-only change the graph selected no tests for, with no gate check to run, has nothing to
   // verify. It used to fall through to the full suite (2026-12-11: Core's pre-push hook ran 677 s of

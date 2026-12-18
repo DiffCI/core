@@ -231,7 +231,7 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
   const range = observation?.commitRange;
   const result = observation?.status === "OBSERVED" ? observation.result : undefined;
   const unanalysed = analysisError ?? observation?.reason ?? "the change could not be analysed";
-  const globalRiskSignals = globalGateRiskSignals(result?.riskSignals);
+  const globalRiskSignals = globalGateRiskSignals(result?.riskSignals, { testSelectionDelegated: Boolean(result?.testSelection) });
   const checks = range ? plannedChecks(repoPath, { baseSha: range.baseSha, headSha: range.headSha }, { extraRoots: options.scripts ?? [], globalRiskSignals }) : [];
   const selected = result ? executableSelection(repoPath, result) : undefined;
   const selection = !selected || !selected.command ? "unavailable" : selected.selection;

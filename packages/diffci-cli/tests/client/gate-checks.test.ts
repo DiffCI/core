@@ -31,6 +31,20 @@ test("keeps every analyzer-global dependency and configuration signal when plann
   ]), ["DEPENDENCY_MANIFEST", "LOCKFILE_GLOBAL", "CONFIG_GLOBAL", "WORKFLOW_GLOBAL", "INFRASTRUCTURE_GLOBAL", "DATABASE_GLOBAL"]);
 });
 
+test("a delegated repository's test-graph signals do not force every check to run (#486)", () => {
+  const signals = [
+    { level: "critical", reason: "GRAPH_CONFIDENCE_UNSAFE" },
+    { level: "critical", reason: "SCOPED_ADAPTER_BLOCKER" },
+    { level: "critical", reason: "WORKSPACE_TEST_UNIVERSE_EMPTY" },
+    { level: "critical", reason: "CONFIG_GLOBAL" },
+    { level: "info", reason: "LOCKFILE_GLOBAL" },
+    { level: "critical", reason: "DECLARED_INPUT" },
+  ];
+  assert.deepEqual(globalGateRiskSignals(signals, { testSelectionDelegated: true }), ["CONFIG_GLOBAL", "LOCKFILE_GLOBAL", "DECLARED_INPUT"]);
+  // DiffCI's own selection keeps every critical signal global to the gate.
+  assert.deepEqual(globalGateRiskSignals(signals), ["GRAPH_CONFIDENCE_UNSAFE", "SCOPED_ADAPTER_BLOCKER", "WORKSPACE_TEST_UNIVERSE_EMPTY", "CONFIG_GLOBAL", "LOCKFILE_GLOBAL", "DECLARED_INPUT"]);
+});
+
 test("gate checks run as the repository's package manager would", () => {
   const scripts = { check: "npm run lint && tsc --noEmit && node scripts/arch.js", lint: "eslint .", test: "vitest run" };
   const npm = repo({ scripts });

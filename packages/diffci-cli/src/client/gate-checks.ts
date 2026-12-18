@@ -54,10 +54,30 @@ const GLOBAL_GATE_RISK_REASONS = new Set([
   "DATABASE_GLOBAL",
 ]);
 
+/** Critical signals about DiffCI's own test graph: whether it can prove which tests a change reaches.
+ * They say nothing about a lint, format or type check's inputs. */
+const TEST_GRAPH_RISK_REASONS = new Set([
+  "GRAPH_CONFIDENCE_UNSAFE",
+  "SCOPED_ADAPTER_BLOCKER",
+  "TEST_UNIVERSE_EMPTY",
+  "WORKSPACE_TEST_UNIVERSE_EMPTY",
+  "TEST_SELECTION_INVARIANT",
+]);
+
 /** Carries global analyzer signals across the CLI boundary. Critical signals already require full
- * validation, and must not leave a narrowed check or job behind either. */
-export function globalGateRiskSignals(signals: readonly { reason: string; level?: string }[] | undefined): string[] {
-  return [...new Set((signals ?? []).filter((signal) => GLOBAL_GATE_RISK_REASONS.has(signal.reason) || signal.level === "critical").map((signal) => signal.reason))];
+ * validation, and must not leave a narrowed check or job behind either.
+ *
+ * Except where the repository's own tool (Nx, Turborepo, ...) selects the tests (`testSelection`): DiffCI's
+ * test graph is then not used, and its confidence signals only stopped every check from being skipped
+ * (#486: 40/40 plans in sentry-javascript and supabase/cli ran every check for an invalid e2e tsconfig or
+ * an unmodeled language elsewhere). Decided 2026-12-18: in a delegated repository those test-graph signals
+ * no longer reach the check plan. Configuration, workflow, dependency, lockfile, infrastructure and
+ * database signals, and every other critical signal, still run every check. */
+export function globalGateRiskSignals(signals: readonly { reason: string; level?: string }[] | undefined, options: { testSelectionDelegated?: boolean } = {}): string[] {
+  return [...new Set((signals ?? [])
+    .filter((signal) => GLOBAL_GATE_RISK_REASONS.has(signal.reason) || signal.level === "critical")
+    .filter((signal) => !(options.testSelectionDelegated && TEST_GRAPH_RISK_REASONS.has(signal.reason)))
+    .map((signal) => signal.reason))];
 }
 
 /** The commits a change runs between; without one every check runs as written. */

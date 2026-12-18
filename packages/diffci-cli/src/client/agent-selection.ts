@@ -68,7 +68,7 @@ export async function agentSelection(repoInput: string, options: AgentSelectionO
   }
   const ready = unchanged && (!before.changed || Boolean(command));
   const planned = ready && before.changed
-    ? plannedChecks(repoPath, { baseSha: before.baseSha, headSha: before.commitSha }, { globalRiskSignals: globalGateRiskSignals(result?.riskSignals) })
+    ? plannedChecks(repoPath, { baseSha: before.baseSha, headSha: before.commitSha }, { globalRiskSignals: globalGateRiskSignals(result?.riskSignals, { testSelectionDelegated: Boolean(result?.testSelection) }) })
     : [];
   for (const check of planned) {
     if (check.decision !== "SKIP" && check.command.startsWith("nox -s ") && !canHandOffNox(repoPath)) {
