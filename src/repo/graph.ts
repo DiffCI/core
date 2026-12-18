@@ -831,6 +831,8 @@ export async function buildDependencyGraph(
   const blockerScopes = new Map<string, Set<string>>();
   // Blockers a change reaches only through a changed file or one depending on it (see ScopedAdapterBlocker.reach).
   const dependentsOnly = new Set<string>();
+  // Files outside a blocker's directories whose change reaches it (see ScopedAdapterBlocker.files).
+  const blockerFiles = new Map<string, Set<string>>();
   const addScope = (reason: string, directory: string) => {
     if (scope) return;
     let scopes = blockerScopes.get(reason);
@@ -859,10 +861,15 @@ export async function buildDependencyGraph(
   };
   for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) addScope(reason, item.id === "vue" ? vueScope(path) : packageScope(path));
   for (const item of adapterResults) {
-    for (const { directory, reason } of item.directoryBlockers ?? []) {
+    for (const { directory, reason, files: reaching } of item.directoryBlockers ?? []) {
       if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
       // Inside a declared Vue suite nothing is scoped, so the blocker stays global (fails closed).
       addScope(reason, directory);
+      if (reaching?.length) {
+        let known = blockerFiles.get(reason);
+        if (!known) blockerFiles.set(reason, known = new Set());
+        for (const file of reaching) known.add(file);
+      }
     }
   }
   if (profile.diffciConfig?.configurationError && !adapterBlockers.includes(profile.diffciConfig.configurationError)) adapterBlockers.push(profile.diffciConfig.configurationError);
@@ -870,6 +877,9 @@ export async function buildDependencyGraph(
     adapterBlockers.push("Mixed Go/JavaScript repositories require explicit cross-language dependencies; full validation required");
   }
   const rustModeled = contributions.some((item) => item.id === "rust");
+  // Without a root Cargo.toml, every Rust file lies in a nested Cargo root that the Rust adapter confined
+  // to its directory (#363): those files are not unmodeled files of the other adapters.
+  const rustConfined = adapterResults.some((item) => item.id === "rust" && item.confinedOnly);
   const rustScope = rustLanguageFileScope(contributions);
   const cargoOnly = contributions.length === 1 && contributions[0]!.id === "rust";
   const mixedRustFiles = rustModeled ? files.filter(file => /\.(?:[cm]?[jt]sx?|vue|go|py|java|kt|cs|svelte|astro|c|h|cpp|cc|cxx)$/.test(file)) : [];
@@ -903,7 +913,7 @@ export async function buildDependencyGraph(
     }
     return tested;
   };
-  const unmodeledLanguageFiles = contributions.length ? files.filter((file) => ((!pythonModeled && /\.py$/.test(file)) || (!rustModeled && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) && !fixtureOnly(file)) : [];
+  const unmodeledLanguageFiles = contributions.length ? files.filter((file) => ((!pythonModeled && /\.py$/.test(file)) || (!rustModeled && !rustConfined && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) && !fixtureOnly(file)) : [];
   if (unmodeledLanguageFiles.length) {
     const reason = "Unmodeled languages alongside an adapter require full validation";
     adapterBlockers.push(reason);
@@ -1662,7 +1672,7 @@ export async function buildDependencyGraph(
   filesParsed = sourceFiles.length;
   if (scope && unresolved.length) adapterBlockers.push("Unresolved dependencies in the declared Vue suite require full validation");
   if (scope && edges.some(edge => outsideScope(edge.from) || outsideScope(edge.to))) adapterBlockers.push("Vue asset or macro dependency crosses the declared package boundary");
-  const scopedAdapterBlockers = scopeAdapterBlockers(adapterBlockers, blockerScopes, dependentsOnly);
+  const scopedAdapterBlockers = scopeAdapterBlockers(adapterBlockers, blockerScopes, dependentsOnly, blockerFiles);
   // A type-only import of a subpath the package neither exports nor contains resolves nowhere, installed or not
   // (payloadcms/payload's stale `import type { ... } from 'payload/types'`): it hides no edge a change can reach.
   const namesNothing = (ref: ResolutionReference) => {
@@ -2248,7 +2258,8 @@ export function explainUnsafeConfidenceForDelta(result: DependencyGraphResult, c
 /** The scoped blockers a delta reaches: a changed file, or a file the changed files depend on or that
  * depends on them, lies inside one of the blocker's package directories. A missing edge starts at a file
  * inside that directory, so this is stricter than the per-importer narrowing of unresolved imports. A
- * blocker with `reach: "dependents"` ignores the files the changed files depend on. */
+ * blocker with `reach: "dependents"` ignores the files the changed files depend on. A changed file listed
+ * in the blocker's `files` (a build file naming a nested Cargo root) reaches it too. */
 export function relevantScopedAdapterBlockers(result: DependencyGraphResult, changedFiles: string[]): ScopedAdapterBlocker[] {
   const blockers = result.scopedAdapterBlockers ?? [];
   if (!blockers.length) return [];
@@ -2265,7 +2276,8 @@ export function relevantScopedAdapterBlockers(result: DependencyGraphResult, cha
     return directories;
   };
   const reached = directoriesOf(touched), reachedByDependents = directoriesOf(dependents);
-  return blockers.filter((blocker) => blocker.directories.some((directory) => (blocker.reach === "dependents" ? reachedByDependents : reached).has(directory)));
+  return blockers.filter((blocker) => blocker.directories.some((directory) => (blocker.reach === "dependents" ? reachedByDependents : reached).has(directory))
+    || (blocker.files ?? []).some((file) => changedFiles.includes(file)));
 }
 
 /** The `reason` of the unresolved record a Python adapter's computed import becomes (#382); #461 keys on it. */
@@ -2422,7 +2434,7 @@ function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (
  * tsconfig extends generated `.nuxt/`/`.svelte-kit/` files; they made every change in its SDK packages fall
  * back to full validation, although no package imports them). A blocker with any unconfined file, or with
  * no recorded files, stays global. */
-function scopeAdapterBlockers(adapterBlockers: string[], scopes: Map<string, Set<string>>, dependentsOnly: ReadonlySet<string>): ScopedAdapterBlocker[] {
+function scopeAdapterBlockers(adapterBlockers: string[], scopes: Map<string, Set<string>>, dependentsOnly: ReadonlySet<string>, reachingFiles: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ScopedAdapterBlocker[] {
   const scoped = new Map<string, Set<string>>();
   for (const reason of new Set(adapterBlockers)) {
     const directories = scopes.get(reason);
@@ -2430,7 +2442,10 @@ function scopeAdapterBlockers(adapterBlockers: string[], scopes: Map<string, Set
     scoped.set(reason, directories);
   }
   for (let i = adapterBlockers.length - 1; i >= 0; i--) if (scoped.has(adapterBlockers[i]!)) adapterBlockers.splice(i, 1);
-  return [...scoped].map(([reason, directories]) => ({ reason, directories: [...directories].sort(), ...(dependentsOnly.has(reason) ? { reach: "dependents" as const } : {}) }));
+  return [...scoped].map(([reason, directories]) => {
+    const files = [...reachingFiles.get(reason) ?? []].sort();
+    return { reason, directories: [...directories].sort(), ...(dependentsOnly.has(reason) ? { reach: "dependents" as const } : {}), ...(files.length ? { files } : {}) };
+  });
 }
 
 /** Why the graph's own confidence is below COMPLETE, in counts only (no paths), so a report can say why a

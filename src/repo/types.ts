@@ -314,6 +314,9 @@ export interface ScopedAdapterBlocker {
    * Storytold, decided with the maintainer 2026-12-07): Cargo never runs them, and an unchanged file a
    * Rust change depends on (an `include_str!` asset beside a script) cannot change what a script does. */
   reach?: "dependents";
+  /** Files outside the directories whose own change reaches the blocker: a build file naming a nested Cargo
+   * root, or Cargo configuration in a parent directory (#363). Only a changed path is compared. */
+  files?: string[];
 }
 
 /**

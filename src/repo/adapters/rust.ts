@@ -1727,12 +1727,107 @@ function cargoConfigLocations(repoPath: string): string[] {
   return directories.flatMap(home => [resolve(home, "config"), resolve(home, "config.toml")]).filter(path => existsSync(path));
 }
 
+/** Build files outside a nested Cargo root that may build or run it when they name its directory. */
+const CARGO_NAMER_FILE = /(?:^|\/)(?:package\.json|setup\.py|setup\.cfg|pyproject\.toml|noxfile\.py|tox\.ini|MANIFEST\.in|[Mm]akefile|GNUmakefile|[^/]+\.mk|\.?[Jj]ustfile|CMakeLists\.txt|build\.gradle(?:\.kts)?|turbo\.json|nx\.json|project\.json|Taskfile\.ya?ml)$/;
+/** Configuration Cargo or rustup reads from a parent directory of the crate it builds. */
+const CARGO_PARENT_CONFIG = /^(?:(.*)\/)?(?:\.cargo\/config(?:\.toml)?|rust-toolchain(?:\.toml)?)$/;
+
+/**
+ * #363/#377 (QM's desktop/desk, Scalar, Langfuse's four crates, vLLM's rust/ workspace): without a root
+ * Cargo.toml, every Rust file inside a nested Cargo root (the top-most Cargo.toml of a directory tree; a
+ * crate below it, such as a vendored one, belongs to it) is confined to that root. Rust is not modelled
+ * there: a change that reaches the root's directory falls back, and the rest of the repository is planned
+ * by the other adapters as if the crate were absent (as for Go modules without a root go.mod).
+ * The scope also covers what the crate can read or be built by, conservatively:
+ * - a string literal in its Cargo.toml or Rust files with a `..` segment (a path dependency, an
+ *   `include_str!`, a build script reading a sibling folder) adds the directory it names outside the root,
+ *   resolved from the file and from its manifest directory; one at or above the repository root makes the
+ *   root's blocker repository-wide;
+ * - a build file outside the root that names its directory (a package.json script running `napi build` or
+ *   `cargo build --manifest-path`, a setup.py building a pyo3 extension) and Cargo configuration or a
+ *   toolchain file in a parent directory reach it when they change;
+ * - code importing a binding package inside the root reaches it through the dependency graph.
+ * Undefined when a Rust file lies outside every nested root: the repository-wide blocker stays.
+ * Accepted gap: a binding built into a directory outside the root (a napi `.node` copied elsewhere) whose
+ * loader is not a source file there, and that no build file names, is not traced.
+ */
+export function nestedCargoScopes(context: Pick<AdapterContext, "repoPath" | "files">): Array<{ directory: string; reason: string; files?: string[] }> | undefined {
+  const manifests = context.files.filter(file => file.endsWith("/Cargo.toml")).map(file => file.slice(0, -"/Cargo.toml".length)).sort();
+  const roots = manifests.filter(directory => !manifests.some(other => other !== directory && directory.startsWith(`${other}/`)));
+  if (!roots.length) return undefined;
+  const rootOf = (file: string) => roots.find(root => file.startsWith(`${root}/`));
+  if (context.files.some(file => file.endsWith(".rs") && !rootOf(file))) return undefined;
+  const escapes = new Map<string, Set<string>>(roots.map(root => [root, new Set<string>()]));
+  const fileSet = new Set(context.files);
+  for (const file of context.files) {
+    const root = rootOf(file);
+    if (!root || !(file.endsWith(".rs") || file.endsWith("/Cargo.toml"))) continue;
+    const directories = escapes.get(root)!;
+    let text: string;
+    try { text = readFileSync(resolve(context.repoPath, file), "utf8"); }
+    catch { directories.add(""); continue; }
+    if (!text.includes("..")) continue;
+    const manifest = manifests.filter(directory => file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0]!;
+    for (const match of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
+      // Path-like tokens of the literal (`cargo:rerun-if-changed=../x` names `../x`) with a `..` segment.
+      for (const token of match[1]!.replace(/\\\\/g, "/").split(/[\s=:;,'()]+/)) {
+        const relativePath = token.replace(/\\/g, "/").replace(/^\/+/, "");
+        if (!/(?:^|\/)\.\.(?:\/|$)/.test(relativePath)) continue;
+        // Relative to the file (`include_str!`) or to the manifest directory (the working directory of
+        // build scripts and tests): both are kept. One above the repository root is dropped when the other
+        // stays inside it; when both leave, so does the crate's blocker (repository-wide).
+        const targets = [...new Set([posix.dirname(file), manifest])].map(base => posix.normalize(posix.join(base, relativePath)).replace(/\/+$/, ""));
+        const inside = targets.filter(target => target !== ".." && !target.startsWith("../"));
+        for (const target of inside.length ? inside : targets) {
+          if (target === "." || target === ".." || target.startsWith("../")) { directories.add(""); continue; }
+          if (target === root || target.startsWith(`${root}/`)) continue;
+          // A glob (a workspace member pattern) covers the directory before its first wildcard segment.
+          const wildcard = target.search(/[*?[{]/);
+          const cut = wildcard < 0 ? target : target.slice(0, wildcard);
+          const directory = wildcard >= 0 ? (cut.includes("/") ? cut.slice(0, cut.lastIndexOf("/")) : "")
+            : fileSet.has(target) ? posix.dirname(target) : target;
+          directories.add(directory === "." ? "" : directory);
+        }
+      }
+    }
+  }
+  const namers = new Map<string, Set<string>>(roots.map(root => [root, new Set<string>()]));
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  for (const file of context.files) {
+    if (rootOf(file)) continue;
+    const config = CARGO_PARENT_CONFIG.exec(file);
+    if (config) {
+      const owner = config[1] ?? "";
+      for (const root of roots) if (owner === "" || root.startsWith(`${owner}/`)) namers.get(root)!.add(file);
+      continue;
+    }
+    if (!CARGO_NAMER_FILE.test(file)) continue;
+    let text: string;
+    // An unreadable build file may name any root.
+    try { text = readFileSync(resolve(context.repoPath, file), "utf8"); } catch { for (const root of roots) namers.get(root)!.add(file); continue; }
+    const directory = posix.dirname(file) === "." ? "" : posix.dirname(file);
+    for (const root of roots) {
+      // Either name ends with the root's own directory name.
+      if (!text.includes(posix.basename(root))) continue;
+      const names = new Set([root, directory ? posix.relative(directory, root) : root]);
+      if ([...names].some(name => new RegExp(`(?<![\\w.\\-])(?:\\./)?${escape(name)}(?![\\w.\\-])`).test(text))) namers.get(root)!.add(file);
+    }
+  }
+  return roots.flatMap(root => {
+    const reason = `Rust code without a root Cargo.toml is not modelled; a change that reaches ${root} requires full validation`;
+    const files = [...namers.get(root)!].sort();
+    return [root, ...[...escapes.get(root)!].sort()].map(directory => ({ directory, reason, ...(files.length ? { files } : {}) }));
+  });
+}
+
 export const rustAdapter: RepositoryAdapter = {
-  id: "rust", version: "2", kind: "language",
+  id: "rust", version: "3", kind: "language",
   detect: ({ files }) => files.some(file => /(?:^|\/)Cargo\.toml$/.test(file) || file.endsWith(".rs")),
   analyze(context) {
     const failure = contribution(this);
     if (!context.files.includes("Cargo.toml")) {
+      const nested = nestedCargoScopes(context);
+      if (nested) return { ...failure, confinedOnly: true, directoryBlockers: nested };
       failure.blockers.push("Rust support requires a root Cargo.toml");
       return failure;
     }

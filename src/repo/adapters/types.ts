@@ -58,7 +58,7 @@ export interface AdapterContribution {
   subjectBlockers?: Array<{ path: string; reason: string }>;
   /** Blockers confined to a directory the adapter cannot model (a nested module root): a change that
    * reaches the directory falls back, and changes elsewhere are planned without the adapter. */
-  directoryBlockers?: Array<{ directory: string; reason: string }>;
+  directoryBlockers?: Array<{ directory: string; reason: string; /** Files outside the directory whose own change reaches it (see ScopedAdapterBlocker.files). */ files?: string[] }>;
   /** The adapter models nothing and only reports `directoryBlockers`; it is not an active adapter. */
   confinedOnly?: boolean;
   performance?: { phasesMs: Record<string, number>; counts: Record<string, number> };

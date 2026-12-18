@@ -109,7 +109,13 @@ test("Rust detection is specific and missing root manifest falls back", () => {
     const context = { repoPath: root, files: ["package.json"], profile: analyzeRepository({ repoPath: root }) };
     assert.equal(rustAdapter.detect(context), false);
     assert.equal(rustAdapter.detect({ ...context, files: ["src/lib.rs"] }), true);
-    assert.deepEqual(rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml"] }).blockers, ["Rust support requires a root Cargo.toml"]);
+    // A nested Cargo root is confined to its directory (#363); a Rust file outside every root stays global.
+    const nested = rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml"] });
+    assert.deepEqual(nested.blockers, []);
+    assert.equal(nested.confinedOnly, true);
+    // The manifest is not on disk, so what it reads is unknown: its blocker is repository-wide.
+    assert.deepEqual(nested.directoryBlockers?.map(item => item.directory), ["nested", ""]);
+    assert.deepEqual(rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml", "src/lib.rs"] }).blockers, ["Rust support requires a root Cargo.toml"]);
     const unavailable = rustAdapter.analyze({ ...context, files: ["Cargo.toml"] });
     assert.ok(unavailable.blockers.some(reason => reason.startsWith("Cargo metadata unavailable")));
   } finally { rmSync(root, { recursive: true, force: true }); }

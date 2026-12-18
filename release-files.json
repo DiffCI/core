@@ -384,6 +384,7 @@
     "tests/repo/rust-adapter.test.ts",
     "tests/repo/rust-execution.test.ts",
     "tests/repo/rust-integration.test.ts",
+    "tests/repo/rust-nested-scope.test.ts",
     "tests/repo/scoped-adapter-blockers.test.ts",
     "tests/repo/source-text-readers.test.ts",
     "tests/repo/subdirectory-config-change.test.ts",
