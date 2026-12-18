@@ -54,7 +54,7 @@ async function plan(root: string, changes: Record<string, string>) {
   for (const [path, contents] of Object.entries(changes)) write(root, path, contents);
   git("add", "."); git("commit", "-qm", "change");
   // Git maintenance may create/remove lock files after commit. Only checkout files are analysis inputs.
-  const inventory = () => readdirSync(root, { recursive: true }).map(path => path.replace(/\\/g, "/"))
+  const inventory = () => readdirSync(root, { recursive: true, encoding: "utf8" }).map(path => path.replace(/\\/g, "/"))
     .filter(path => path !== ".git" && !path.startsWith(".git/")).sort();
   const before = inventory();
   const result = await analyzeCheckout({ repoPath: root, base, head: "HEAD" });
