@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
@@ -63,6 +63,58 @@ function internalPath(root: string, path: string): string | undefined {
 /** go ./... excludes these names; edits still require full CI (for example testdata reads). */
 export function isGoDiscoveryIgnoredPath(path: string): boolean {
   return path.split("/").some(part => part === "testdata" || part.startsWith("_") || part.startsWith("."));
+}
+
+interface GoModuleConfig {
+  Module?: { Path: string };
+  Require?: Array<{ Path: string }>;
+  Replace?: unknown[];
+}
+
+/** A bounded workspace: in-repo modules, no replacements or external module requirements. */
+function workspacePatterns(context: AdapterContext, env: NodeJS.ProcessEnv): string[] | string {
+  const json = <T>(args: string[]): T => JSON.parse(execFileSync("go", args, {
+    cwd: context.repoPath, env, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
+    windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
+  })) as T;
+  // -json only reads the file; no work/use/sync or manifest-changing operations are run.
+  const work = json<{ Use?: Array<{ DiskPath: string }>; Replace?: unknown[] }>(["work", "edit", "-json", resolve(context.repoPath, "go.work")]);
+  if (work.Replace?.length) return "Go workspace replacements require full validation";
+  if (!Array.isArray(work.Use) || !work.Use.length) return "Go workspace has no declared modules; full validation required";
+  const physicalRoot = realpathSync.native(context.repoPath);
+  const modules: Array<{ directory: string; config: GoModuleConfig }> = [];
+  for (const use of work.Use) {
+    if (typeof use.DiskPath !== "string") return "Go workspace module metadata is incomplete; full validation required";
+    const path = resolve(context.repoPath, use.DiskPath);
+    const directory = internalPath(context.repoPath, path);
+    if (directory === undefined || internalPath(physicalRoot, realpathSync.native(path)) === undefined) {
+      return "Go workspace module lies outside the repository; full validation required";
+    }
+    if (isGoDiscoveryIgnoredPath(directory) || directory.includes("...") || /[\r\n]/.test(directory)) {
+      return "Go workspace module path is not supported by package discovery; full validation required";
+    }
+    const manifest = directory ? `${directory}/go.mod` : "go.mod";
+    if (!context.files.includes(manifest)) return "Go workspace module has no tracked go.mod; full validation required";
+    if (internalPath(physicalRoot, realpathSync.native(resolve(context.repoPath, manifest))) === undefined) {
+      return "Go workspace module manifest lies outside the repository; full validation required";
+    }
+    const config = json<GoModuleConfig>(["mod", "edit", "-json", resolve(context.repoPath, manifest)]);
+    if (!config.Module?.Path) return "Go workspace module metadata is incomplete; full validation required";
+    if (config.Replace?.length) return "Go workspace module replacements require full validation";
+    modules.push({ directory, config });
+  }
+  const directories = new Set(modules.map(module => module.directory));
+  const paths = new Set(modules.map(module => module.config.Module!.Path));
+  if (directories.size !== modules.length || paths.size !== modules.length) return "Go workspace has duplicate modules; full validation required";
+  const undeclared = context.files.filter(file => (file === "go.mod" || file.endsWith("/go.mod")) && !isGoDiscoveryIgnoredPath(file))
+    .some(file => !directories.has(file === "go.mod" ? "" : file.slice(0, -"/go.mod".length)));
+  if (undeclared) return "Go workspace has undeclared modules; full validation required";
+  // External requirements can cause go list to maintain go.work.sum even with -mod=readonly.
+  // Keep those workspaces unsupported until analysis can isolate their checksum writes.
+  if (modules.some(module => module.config.Require?.some(requirement => !paths.has(requirement.Path)))) {
+    return "Go workspace external module requirements require full validation";
+  }
+  return modules.map(module => module.directory ? `./${module.directory}/...` : "./...");
 }
 
 export function analyzeGoMetadata(context: AdapterContext, output: string): AdapterContribution {
@@ -130,8 +182,8 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "4", kind: "language",
-  detect: ({ files }) => files.some((file) => file === "go.mod" || file.endsWith(".go")),
+  id: "go", version: "5", kind: "language",
+  detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
     // With a root module, a go.mod under testdata/, _x/ or .x/ is a fixture: `go list ./...` never
@@ -140,6 +192,7 @@ export const goAdapter: RepositoryAdapter = {
     const nestedRoots = context.files.filter(f => f.endsWith("/go.mod") && !(rooted && isGoDiscoveryIgnoredPath(f)))
       .map(f => f.slice(0, -"go.mod".length));
     const scoped = context.profile.diffciConfig?.go?.scope === "root-module";
+    const workspace = context.files.includes("go.work");
     // No root module and no workspace, and every Go file sits inside a nested module: those modules are
     // tools beside a repository written in another language (Paperclip's tools/agent-shim, 2026-11-11).
     // They are not modelled. A change that reaches one falls back; the rest of the repository is planned
@@ -149,12 +202,21 @@ export const goAdapter: RepositoryAdapter = {
       const reason = "Go modules without a root go.mod are not modelled; a change that reaches one requires full validation";
       return { ...failure, confinedOnly: true, directoryBlockers: nestedRoots.map(root => ({ directory: root.slice(0, -1), reason })) };
     }
-    if (!context.files.includes("go.mod") || context.files.includes("go.work") || (nestedRoots.length && !scoped)) {
-      failure.blockers.push("Go support requires one root go.mod; workspaces and nested modules require full validation");
+    if (!workspace && (!rooted || (nestedRoots.length && !scoped))) {
+      failure.blockers.push("Go support requires one root go.mod or a supported go.work; other module layouts require full validation");
+      return failure;
+    }
+    if (workspace && scoped) {
+      failure.blockers.push("Go workspace with root-module scope requires full validation");
       return failure;
     }
     try {
-      const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOWORK: "off" };
+      const workspaceFile = resolve(context.repoPath, "go.work");
+      if (workspace && internalPath(realpathSync.native(context.repoPath), realpathSync.native(workspaceFile)) === undefined) {
+        failure.blockers.push("Go workspace file lies outside the repository; full validation required");
+        return failure;
+      }
+      const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GOWORK: workspace ? workspaceFile : "off", ...(workspace ? { GO111MODULE: "on" } : {}) };
       const buildEnv = JSON.parse(execFileSync("go", ["env", "-json", "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"], {
         cwd: context.repoPath, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
         windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"],
@@ -170,8 +232,13 @@ export const goAdapter: RepositoryAdapter = {
         failure.blockers.push("Go custom build flags or incomplete build context require full validation");
         return failure;
       }
+      const patterns = workspace ? workspacePatterns(context, { ...env, GOFLAGS: flags }) : ["./..."];
+      if (typeof patterns === "string") {
+        failure.blockers.push(patterns);
+        return failure;
+      }
       // No repository code is executed and module manifests must not be modified.
-      const output = execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", "./..."], {
+      const output = execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...patterns], {
         cwd: context.repoPath, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
         env: { ...env, GOFLAGS: flags },
@@ -196,7 +263,8 @@ export const goAdapter: RepositoryAdapter = {
         context.profile.goExcludedModuleRoots = nestedRoots.filter(root => !replacedRoots.includes(root));
         if (replaceDirs.size > replacedRoots.length) result.blockers.push("Go root-module scope with local replacements requires full validation");
       }
-      result.executionEnv = { GOOS: buildEnv.GOOS, GOARCH: buildEnv.GOARCH, CGO_ENABLED: buildEnv.CGO_ENABLED, GOFLAGS: flags };
+      result.executionEnv = { GOOS: buildEnv.GOOS, GOARCH: buildEnv.GOARCH, CGO_ENABLED: buildEnv.CGO_ENABLED, GOFLAGS: flags,
+        ...(workspace ? { GOWORK: workspaceFile, GO111MODULE: "on" } : {}) };
       return result;
     } catch {
       failure.blockers.push("Go metadata unavailable: install Go and repository dependencies before analysis (go list must succeed offline)");

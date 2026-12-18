@@ -85,7 +85,7 @@ test("root Go module metadata selects transitive owners and excludes unrelated p
     assert.deepEqual(plan.commands[0]?.args, ["test", "-mod=readonly", "-json", "-count=1", "./service", "./shared"]);
 
     const unsupported = goAdapter.analyze({ repoPath: root, files: [...Object.keys(files), "nested/go.mod"], profile });
-    assert.ok(unsupported.blockers.includes("Go support requires one root go.mod; workspaces and nested modules require full validation"));
+    assert.ok(unsupported.blockers.includes("Go support requires one root go.mod or a supported go.work; other module layouts require full validation"));
     assert.deepEqual(unsupported.testPackages, {});
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
