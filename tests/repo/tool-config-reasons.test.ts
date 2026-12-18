@@ -88,6 +88,8 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: "codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   { file: ".codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   // Git hooks and commit tooling choose what runs before a commit or push (issue #338).
+  { file: ".pre-commit-config.yaml", before: "repos: []\n", after: "repos: []\nfail_fast: true\n", reason: "Tool configuration changed: Git hook settings" },
+  { file: ".pre-commit-config.yml", before: "repos: []\n", after: "repos: []\nfail_fast: true\n", reason: "Tool configuration changed: Git hook settings" },
   { file: "lefthook.yml", before: "pre-commit:\n  commands: {}\n", after: "pre-commit:\n  commands:\n    lint:\n      run: npm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".husky/pre-commit", before: "#!/usr/bin/env sh\nnpm test\n", after: "#!/usr/bin/env sh\nnpm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".lintstagedrc", before: "{}\n", after: "{\"*.ts\": \"eslint --fix\"}\n", reason: "Tool configuration changed: Git hook settings" },
@@ -197,6 +199,8 @@ for (const [file, reader, changedContent] of [
   ["gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
   ["modules/app/gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('modules/app/gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
   [".mvn/jvm.config", "import { readFileSync } from 'node:fs';\nreadFileSync('.mvn/jvm.config', 'utf8');", "-Xmx2g\n"],
+  [".pre-commit-config.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yaml', 'utf8');", "repos: []\n"],
+  [".pre-commit-config.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yml', 'utf8');", "repos: []\n"],
   ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
   [".pnpmfile.cjs", "import '../.pnpmfile.cjs';", "module.exports = { hooks: {} };\n"],
   ["biome.json", "import { readFileSync } from 'node:fs';\nreadFileSync('biome.json', 'utf8');", '{"linter":{"enabled":true}}\n'],
