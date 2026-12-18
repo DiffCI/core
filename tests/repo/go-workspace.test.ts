@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -9,10 +9,11 @@ import { analyzeCheckout } from "../../src/analyze.js";
 import type { GitDelta } from "../../src/git/types.js";
 import { DefaultCIPlanner } from "../../src/planner/planner.js";
 import { createTaskRegistry } from "../../src/planner/task-registry.js";
+import { commandSpecToString } from "../../src/planner/test-command.js";
 import { goAdapter } from "../../src/repo/adapters/go.js";
 import { parseGoTestOutput } from "../../src/repo/adapters/go-test.js";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
-import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { buildDependencyGraph, classifyRepositoryProject } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 
 function goInstalled() {
@@ -69,11 +70,17 @@ function delta(path: string): GitDelta {
   };
 }
 
+test("a go.work-only repository passes the observe eligibility gate", async () => {
+  await fixture({}, root => {
+    assert.deepEqual(classifyRepositoryProject(root), { capable: true, reason: "Go module or workspace (package-level analysis)" });
+  });
+});
+
 for (const changed of ["a/a.go", "b/b.go"]) {
   test(`a Go workspace change in ${changed} selects and executes only the reaching packages`, { skip }, async () => {
     const content = changed === "a/a.go" ? "package a\nfunc Value() int { return 2 }\n"
       : 'package b\nimport "example.com/a"\nfunc Value() int { return a.Value() + 1 }\n';
-    await fixture({ [changed]: content }, async (root, files) => {
+    await fixture({ [changed]: content }, async (root, files, container) => {
       const before = files.map(file => readFileSync(join(root, file), "utf8"));
       const inventory = readdirSync(root, { recursive: true }).sort();
       const graph = await buildDependencyGraph({ repoPath: root });
@@ -89,11 +96,19 @@ for (const changed of ["a/a.go", "b/b.go"]) {
       assert.ok(plan.skippedTests.includes("b/unrelated/value_test.go"));
       assert.equal(plan.commandSpecs.length, 1);
       const command = plan.commandSpecs[0]!;
-      assert.equal(command.env?.GOWORK, join(root, "go.work"));
+      assert.equal(command.env?.GOWORK, "");
+      assert.ok(!commandSpecToString(command).includes(root));
+      assert.ok(!JSON.stringify(command).includes(JSON.stringify(root).slice(1, -1)));
       assert.equal(command.env?.GO111MODULE, "on");
       assert.deepEqual(command.args, ["test", "-mod=readonly", "-json", "-count=1", ...(changed === "a/a.go" ? ["./a", "./b"] : ["./b"])]);
-      const executed = spawnSync(command.executable, command.args, {
-        cwd: root, env: { ...process.env, GOWORK: "off", GO111MODULE: "off", ...command.env }, encoding: "utf8", timeout: 60_000, windowsHide: true,
+      // Reuse the serialized plan in a different checkout while the old checkout still exists.
+      // Make the old checkout pass: executing against it would miss the new checkout's failures.
+      const relocated = join(container, "relocated");
+      cpSync(root, relocated, { recursive: true });
+      writeFileSync(join(root, changed), tree[changed as keyof typeof tree]);
+      const reused = JSON.parse(JSON.stringify(command)) as typeof command;
+      const executed = spawnSync(reused.executable, reused.args, {
+        cwd: relocated, env: { ...process.env, GOWORK: join(root, "go.work"), GO111MODULE: "off", ...reused.env }, encoding: "utf8", timeout: 60_000, windowsHide: true,
       });
       assert.equal(executed.error, undefined);
       assert.equal(executed.status, 1, executed.stderr);

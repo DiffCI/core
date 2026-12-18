@@ -182,7 +182,7 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "5", kind: "language",
+  id: "go", version: "6", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
@@ -263,8 +263,10 @@ export const goAdapter: RepositoryAdapter = {
         context.profile.goExcludedModuleRoots = nestedRoots.filter(root => !replacedRoots.includes(root));
         if (replaceDirs.size > replacedRoots.length) result.blockers.push("Go root-module scope with local replacements requires full validation");
       }
+      // Commands run from the checkout root. Empty GOWORK overrides inherited settings while
+      // allowing Go to discover this checkout's workspace instead of storing an absolute path.
       result.executionEnv = { GOOS: buildEnv.GOOS, GOARCH: buildEnv.GOARCH, CGO_ENABLED: buildEnv.CGO_ENABLED, GOFLAGS: flags,
-        ...(workspace ? { GOWORK: workspaceFile, GO111MODULE: "on" } : {}) };
+        ...(workspace ? { GOWORK: "", GO111MODULE: "on" } : {}) };
       return result;
     } catch {
       failure.blockers.push("Go metadata unavailable: install Go and repository dependencies before analysis (go list must succeed offline)");

@@ -817,7 +817,7 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 
 Simple `go.work` workspaces are supported when every module is inside the repository, every non-fixture `go.mod` belongs to the workspace, and module requirements refer only to other workspace modules. Standard-library imports are supported. Workspace and module replacements, external module requirements and `go.scope: root-module` combined with a workspace still require full validation. External requirements are kept unsupported to avoid checksum-file writes during metadata analysis.
 
-DiffCI reads the workspace and module files through Go's read-only `edit -json` commands, lists all declared modules offline, and connects cross-module package imports. Selected tests run from the repository root using explicit package paths, with `GOWORK` pinned to that repository's `go.work` and `GO111MODULE=on`. Changes to `go.work` or `go.work.sum` still require the full suite.
+DiffCI reads the workspace and module files through Go's read-only `edit -json` commands, lists all declared modules offline, and connects cross-module package imports. Selected tests run from the repository root using explicit package paths, with `GOWORK=""` and `GO111MODULE=on`. Empty `GOWORK` overrides inherited settings and discovers `go.work` from the execution checkout, so serialized plans can run from another checkout path. Changes to `go.work` or `go.work.sum` still require the full suite.
 
 _The runtime-input check (`Go runtime inputs outside source/embed metadata …`) was contributed by [@FredApps](https://github.com/FredApps) in [#36](https://github.com/DiffCI/core/pull/36)._
 
