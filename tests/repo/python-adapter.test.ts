@@ -424,6 +424,55 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     }
   });
 
+  it("scopes a Python computed import to changes Python can load: not unnamed TypeScript-only changes (#461)", async () => {
+    // dify's shape: api/ is a pytest project whose tests reach an importlib loader, web/ a TypeScript app.
+    const root = fixture({
+      "package.json": JSON.stringify({ name: "dify", private: true, workspaces: ["web"] }),
+      "api/pyproject.toml": "[project]\nname = \"api\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+      "api/core/__init__.py": "",
+      "api/core/loader.py": "import importlib\n\ndef load(name):\n    return importlib.import_module(name)\n",
+      "api/core/assets.py": "TEMPLATE = \"web/components/named.ts\"\n",
+      "api/core/models.py": "def value():\n    return 1\n",
+      "api/config.yaml": "debug: false\n",
+      "api/tests/test_loader.py": "from core.loader import load\n\ndef test_loader():\n    assert load(\"core.models\").value() == 1\n",
+      "web/package.json": JSON.stringify({ name: "web", private: true, scripts: { test: "vitest run" }, devDependencies: { vitest: "^3.0.0" } }),
+      "web/tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react-jsx", module: "esnext", moduleResolution: "bundler" } }),
+      "web/components/button.tsx": "export function Button() { return <button />; }\n",
+      "web/components/button.test.tsx": "import { Button } from \"./button\";\nimport { test } from \"vitest\";\ntest(\"button\", () => { Button(); });\n",
+      "web/components/named.ts": "export const named = 1;\n",
+      "web/i18n/en.json": "{\"hello\": \"Hello\"}\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.unresolved.filter((entry) => entry.computed).map((entry) => entry.importer), ["api/core/loader.py"]);
+      const repositoryFiles = new Set(Object.keys({
+        "package.json": 0, "api/pyproject.toml": 0, "api/core/__init__.py": 0, "api/core/loader.py": 0, "api/core/assets.py": 0, "api/core/models.py": 0,
+        "api/config.yaml": 0, "api/tests/test_loader.py": 0, "web/package.json": 0, "web/tsconfig.json": 0, "web/components/button.tsx": 0,
+        "web/components/button.test.tsx": 0, "web/components/named.ts": 0, "web/i18n/en.json": 0,
+      }));
+      const analyze = (paths: string[], read = true) => new ImpactAnalyzer().analyze(delta(paths.map((path) => ({ path, changeType: "modified" }))), graph, graph.profile, {
+        repositoryFiles,
+        ...(read ? { readRepositoryFile: (path: string) => { try { return readFileSync(join(root, path), "utf8"); } catch { return undefined; } } } : {}),
+      });
+      const pytestViaComputed = (result: ReturnType<typeof analyze>) => result.affectedTests.some((test) => test.path === "api/tests/test_loader.py" && test.reasons.includes("COMPUTED_IMPORT"));
+
+      const webOnly = analyze(["web/components/button.tsx"]);
+      assert.ok(!pytestViaComputed(webOnly), JSON.stringify(webOnly.affectedTests));
+      assert.ok(webOnly.affectedTests.some((test) => test.path === "web/components/button.test.tsx"), JSON.stringify(webOnly.affectedTests));
+      assert.ok(webOnly.evidence.some((entry) => entry.reason === "COMPUTED_IMPORT" && /no Python file names/.test(entry.message)), JSON.stringify(webOnly.evidence));
+
+      // Without the repository's contents nothing shows that no Python file names it.
+      assert.ok(pytestViaComputed(analyze(["web/components/button.tsx"], false)));
+      // A TypeScript file a Python file names, a Python change, and data or config changes keep the rule.
+      for (const paths of [["web/components/named.ts"], ["api/core/models.py"], ["web/i18n/en.json"], ["api/config.yaml"], ["web/components/button.tsx", "api/config.yaml"]]) {
+        const result = analyze(paths);
+        assert.ok(pytestViaComputed(result), `${paths.join(", ")}: ${JSON.stringify(result.affectedTests.map((test) => [test.path, test.reasons]))} ${result.fallbackReasons.join("; ")}`);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not claim a JavaScript repository with a stray Python script", () => {
     assert.equal(pythonAdapter.detect({ repoPath: ".", files: ["package.json", "tsconfig.json", "src/a.ts", "scripts/train.py"], profile: {} as never }), false);
   });

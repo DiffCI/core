@@ -1024,7 +1024,7 @@ export async function buildDependencyGraph(
       unresolved.push({
         importer,
         specifier: "<computed Python import>",
-        reason: "computed Python import",
+        reason: PYTHON_COMPUTED_IMPORT_REASON,
         dynamic: true,
         computed: true,
         typeOnly: false,
@@ -2267,6 +2267,9 @@ export function relevantScopedAdapterBlockers(result: DependencyGraphResult, cha
   const reached = directoriesOf(touched), reachedByDependents = directoriesOf(dependents);
   return blockers.filter((blocker) => blocker.directories.some((directory) => (blocker.reach === "dependents" ? reachedByDependents : reached).has(directory)));
 }
+
+/** The `reason` of the unresolved record a Python adapter's computed import becomes (#382); #461 keys on it. */
+export const PYTHON_COMPUTED_IMPORT_REASON = "computed Python import";
 
 function refineUnscopedConfidence(result: DependencyGraphResult, changedFiles: string[]): GraphConfidence {
   // A computed runtime target can be any file, so its missing edge proves nothing about which changed

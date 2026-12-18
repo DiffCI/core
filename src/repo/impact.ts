@@ -5,7 +5,7 @@ import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
-import { explainUnsafeConfidenceForDelta, refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph.js";
+import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers } from "./graph.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
@@ -29,6 +29,8 @@ function isLockfile(filePath: string): boolean { return LOCKFILE.test(posix.base
 function isSourceFilePath(filePath: string): boolean { return SOURCE_EXTENSIONS.has(extname(filePath).toLowerCase()); }
 /** JavaScript and TypeScript code, which a tool can load by name (failToolLoadedOrphan). */
 const JS_TS_CODE = /\.[cm]?[jt]sx?$/;
+/** Python source a Python computed import can load (#461). */
+const PYTHON_SOURCE = /\.py[iw]?$/i;
 /** `karma.conf.js`, `ava.config.mjs`, `.c8rc.js`, `.mocharc.cjs`: names a tool looks for, not a module. */
 const TOOL_LOADED_NAME = /(?:\.(?:config|conf)\.[cm]?[jt]sx?|^\.[^/]*rc\.[cm]?[jt]s)$/;
 function isAssetFilePath(filePath: string): boolean { return ASSET_EXTENSIONS.has(extname(filePath).toLowerCase()); }
@@ -2486,6 +2488,7 @@ export class ImpactAnalyzer {
     }
     if (computedByImporter.size === 0) return;
     const changedPaths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
+    const pythonUnreachable = this.changeOnlyInUnnamedScriptSource(graph, changedImpacts);
     for (const [importer, allRefs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
       let refs = allRefs;
       if (!hasNode(graph, importer)) {
@@ -2505,6 +2508,14 @@ export class ImpactAnalyzer {
         continue;
       }
       refs = liveRefs;
+      // A Python computed import loads Python modules and the files Python code names (#461). A change
+      // that is only JavaScript/TypeScript source no Python file names, and that no graph edge leads from
+      // to the importer, cannot be what it loads.
+      if (refs.every((ref) => ref.reason === PYTHON_COMPUTED_IMPORT_REASON) && pythonUnreachable()
+        && !changedPaths.some((path) => path === importer || graph.transitiveDependentsOf(path).includes(importer))) {
+        evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed Python module; the change is only JavaScript/TypeScript source that no Python file names, so it cannot be the target`));
+        continue;
+      }
       const generated = refs.every((ref) => ref.generated);
       const anyGenerated = generated || refs.some((ref) => ref.generated);
       // follow-path-literals describes computed specifiers; a generated file names no path string.
@@ -2539,6 +2550,33 @@ export class ImpactAnalyzer {
       const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot || "the repository's single package"}, generated before tests run)` : "loads a computed module specifier";
       evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that only load its package through re-exports are not)` : ""}`));
     }
+  }
+
+  /**
+   * #461: true when every changed path (documentation included) is JavaScript/TypeScript source and no
+   * Python file at HEAD names any of them (its path or basename as a string). Without the repository's
+   * file list or contents nothing can be shown, so the Python computed-import rule is kept. Lazy and
+   * memoised: Python sources are read only when a Python computed import meets a script-only change.
+   */
+  private changeOnlyInUnnamedScriptSource(graph: DependencyGraph, changedImpacts: ChangedImpact[]): () => boolean {
+    let answer: boolean | undefined;
+    return () => {
+      if (answer !== undefined) return answer;
+      const paths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
+      const read = this.readRepositoryFile;
+      answer = false;
+      if (!read || paths.length === 0 || !paths.every((path) => JS_TS_CODE.test(path.toLowerCase()))) return answer;
+      const candidates = this.repositoryFiles ?? new Set(graph.nodes.map((node) => node.path));
+      const pattern = referencePattern(paths.flatMap((path) => referenceTokens(path, { ancestors: false })));
+      for (const path of candidates) {
+        if (!PYTHON_SOURCE.test(path)) continue;
+        const content = read(path);
+        // An unreadable Python file may name the change.
+        if (content === undefined || pattern.test(content)) return answer;
+      }
+      answer = true;
+      return answer;
+    };
   }
 
   /** Playwright specs that visit an affected Next.js route (route-visits.ts, 2026-11-06). Without the
