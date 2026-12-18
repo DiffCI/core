@@ -104,7 +104,7 @@ function toolConfigurationSubject(filePath: string): string | undefined {
   if ([".ruby-version", ".java-version", ".go-version", "rust-toolchain", "rust-toolchain.toml", ".python-version", ".tool-versions"].includes(base)
     || /^\.?mise(?:\.local)?\.toml$/.test(base)) return "tool versions";
   if (base === ".bun-version") return "Bun version";
-  if (base === "turbo.json" || base === "nx.json") return "monorepo task runner";
+  if (base === "turbo.json" || base === "nx.json" || base === "lerna.json") return "monorepo task runner";
   if (/^\.oxlintrc(?:\.[^/]+)?$/i.test(base) || /^oxlint\.config\./i.test(base)) return "Oxlint settings";
   return undefined;
 }
@@ -116,6 +116,10 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
     const base = posix.basename(filePath);
     if ([".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(base)) {
       subject = "package manager settings";
+    } else if (/(?:^|\/)\.changeset\/config\.json$/.test(filePath)
+      || /^\.releaserc(?:\.(?:json|ya?ml|[cm]?js|ts))?$/.test(base)
+      || /^release\.config\.(?:[cm]?js|ts)$/.test(base)) {
+      subject = "release tooling settings";
     } else if (/^(?:(?:\.github|\.gitlab)\/)?renovate\.json(?:c|5)?$/.test(filePath)
       || /^\.renovaterc(?:\.json(?:c|5)?)?$/.test(filePath)
       || /^\.github\/dependabot\.ya?ml$/.test(filePath)) {

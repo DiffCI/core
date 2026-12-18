@@ -52,6 +52,22 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // Release tooling (issue #492): Changesets and semantic-release configuration.
+  ...[".changeset/config.json", "packages/app/.changeset/config.json"].map(file => ({
+    file, before: '{"access":"restricted"}\n', after: '{"access":"public"}\n',
+    reason: "Tool configuration changed: release tooling settings",
+  })),
+  ...[".releaserc", ".releaserc.json", ".releaserc.yml", ".releaserc.yaml"].map(file => ({
+    file, before: '{"branches":["main"]}\n', after: '{"branches":["main","next"]}\n',
+    reason: "Tool configuration changed: release tooling settings",
+  })),
+  ...[".releaserc.js", ".releaserc.ts", ".releaserc.cjs", ".releaserc.mjs",
+    "release.config.js", "release.config.ts", "release.config.cjs", "release.config.mjs"].map(file => ({
+    file, before: `${file.endsWith(".cjs") ? "module.exports =" : "export default"} { branches: ['main'] };\n`,
+    after: `${file.endsWith(".cjs") ? "module.exports =" : "export default"} { branches: ['main', 'next'] };\n`,
+    reason: "Tool configuration changed: release tooling settings",
+  })),
+  { file: "lerna.json", before: '{"version":"1.0.0"}\n', after: '{"version":"1.0.1"}\n', reason: "Tool configuration changed: monorepo task runner" },
   // Dependency update bots (issue #490): documented repository discovery paths.
   ...[
     "renovate.json", "renovate.jsonc", "renovate.json5",
@@ -210,6 +226,10 @@ for (const { file, before, after, reason } of CASES) {
 }
 
 for (const [file, reader, changedContent] of [
+  [".changeset/config.json", "import { readFileSync } from 'node:fs';\nreadFileSync('.changeset/config.json', 'utf8');", '{"access":"public"}\n'],
+  ["packages/app/.changeset/config.json", "import { readFileSync } from 'node:fs';\nreadFileSync('packages/app/.changeset/config.json', 'utf8');", '{"access":"public"}\n'],
+  [".releaserc.json", "import { readFileSync } from 'node:fs';\nreadFileSync('.releaserc.json', 'utf8');", '{"branches":["main","next"]}\n'],
+  ["release.config.js", "import '../release.config.js';", "export default { branches: ['main', 'next'] };\n"],
   ["renovate.json", "import { readFileSync } from 'node:fs';\nreadFileSync('renovate.json', 'utf8');", '{"enabled":false}\n'],
   [".github/dependabot.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.github/dependabot.yml', 'utf8');", "version: 2\nupdates: []\n"],
   [".github/dependabot.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.github/dependabot.yaml', 'utf8');", "version: 2\nupdates: []\n"],
