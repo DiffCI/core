@@ -6,7 +6,7 @@ import { discoverGateChecks, workflowGateScripts, type GateCheckKind } from "@di
 import { discoverPythonChecks, narrowPythonChecks, type WorkflowFile } from "@diffci.com/core/planner/python-checks";
 import { CHECK_OUTPUT_COMPARE_BYTES, type CheckOutput } from "./check-output.js";
 import type { CheckBaseline } from "./failure-baseline.js";
-import { checkWorkingDirectory, isPythonSession, plainDirectory, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
+import { checkWorkingDirectory, isPreCommitCheck, isPythonSession, plainDirectory, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
 import { measureCommand, tail } from "./verify-savings.js";
 import { discoverCiConfigChecks, validateChangedUses, type ChangedUsesReference } from "./ci-config-checks.js";
 
@@ -336,6 +336,8 @@ function pythonChecks(repoPath: string, change: CheckChange | undefined, globalR
     .some((key) => process.env[key] !== undefined)) {
     checks = checks.filter((check) => !recursive(check));
   }
+  // pre-commit skips every hook SKIP names, so a hook could pass here without running.
+  if (process.env.SKIP !== undefined) checks = checks.filter((check) => !isPreCommitCheck(check.command));
   if (checks.length === 0) return [];
   if (change && !globalRiskSignals?.length) {
     // Older Core releases accept only the first two arguments and discover no sessions.

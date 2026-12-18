@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { canHandOffNox, checkWorkingDirectory, plainDirectory, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "../../src/client/python-session-files.js";
+import { canHandOffNox, checkWorkingDirectory, isPreCommitCheck, plainDirectory, readPreCommitConfig, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "../../src/client/python-session-files.js";
 
 test("setup discovery reads only bounded uv configuration and treats local packages as opaque", (t) => {
   const repo = mkdtempSync(join(tmpdir(), "diffci-setup-inputs-"));
@@ -159,4 +159,20 @@ test("a check's working directory must be a real directory at every level", (t) 
   assert.equal(plainDirectory(repo, "linked"), false);
   mkdirSync(join(outside, "inner"));
   assert.equal(plainDirectory(repo, "linked/inner"), false);
+});
+
+test("the pre-commit configuration is read only as a bounded regular file (#330)", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "diffci-pre-commit-config-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  assert.equal(readPreCommitConfig(repo), undefined);
+  const config = "repos: []\n";
+  writeFileSync(join(repo, ".pre-commit-config.yaml"), config);
+  assert.equal(readPreCommitConfig(repo), config);
+  writeFileSync(join(repo, ".pre-commit-config.yaml"), "#".repeat(64 * 1024 + 1));
+  assert.equal(readPreCommitConfig(repo), null);
+  rmSync(join(repo, ".pre-commit-config.yaml"));
+  mkdirSync(join(repo, ".pre-commit-config.yaml"));
+  assert.equal(readPreCommitConfig(repo), null);
+  assert.equal(isPreCommitCheck("pre-commit run check-yaml --all-files"), true);
+  assert.equal(isPreCommitCheck("uvx pre-commit run --all-files"), false);
 });

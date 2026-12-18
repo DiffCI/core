@@ -393,3 +393,32 @@ test("a check whose working directory is missing at the base is not read as alre
     rmSync(repo, { recursive: true, force: true });
   }
 });
+
+test("a pre-commit hook is not compared with a base commit whose configuration differs (#330)", () => {
+  const repo = mkdtempSync(join(tmpdir(), "diffci-verify-check-baseline-"));
+  try {
+    git(repo, "init", "-q");
+    git(repo, "config", "user.email", "test@diffci.local");
+    git(repo, "config", "user.name", "DiffCI test");
+    writeFileSync(join(repo, "README.md"), "base\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+    const empty = git(repo, "rev-parse", "HEAD");
+    writeFileSync(join(repo, ".pre-commit-config.yaml"), "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4.6.0\n    hooks:\n      - id: check-yaml\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "config");
+    const configured = git(repo, "rev-parse", "HEAD");
+    writeFileSync(join(repo, ".pre-commit-config.yaml"), "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v5.0.0\n    hooks:\n      - id: check-yaml\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "bump");
+    const head = git(repo, "rev-parse", "HEAD");
+    const command = "pre-commit run check-yaml --all-files";
+    for (const base of [empty, configured]) {
+      const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command, timeoutMs: 600_000 });
+      assert.equal(baseline.status, "unknown");
+      assert.equal(baseline.reason, "the pre-commit configuration differs between the base and head");
+    }
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

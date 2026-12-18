@@ -19,7 +19,11 @@
  *     --directory and --project take repository-relative paths; --offline and --no-progress take no value;
  *   - a root-level `tox -e lint,type` or `nox -s lint types` selecting literal environments or sessions.
  *     Read the configuration as text. Keep the original runner command only if every selected command
- *     is a supported read-only check. Unknown options, setup, hooks or execution contexts add nothing.
+ *     is a supported read-only check. Unknown options, setup, hooks or execution contexts add nothing;
+ *   - a root-level `pre-commit run --all-files` or `uses: pre-commit/action@v3`, in the same plain or
+ *     setup context as a session. That command also runs fixers, so it is never planned as written: each
+ *     read-only hook in `.pre-commit-config.yaml` (pre-commit-hooks.ts) becomes
+ *     `pre-commit run <id> --all-files`, narrowed to `--files <changed files>` for a change.
  *
  * FAILING CLOSED. Here that means adding nothing: anything not read with certainty is left out, which
  * is the behaviour before this module. Steps in disabled jobs, steps with expressions in their working
@@ -43,6 +47,7 @@ import { parse } from "yaml";
 import type { ChangedPath } from "./check-narrowing.js";
 import { noxCheckCommands } from "./nox-sessions.js";
 import type { GateCheck } from "./pipeline-steps.js";
+import { PRE_COMMIT_CONFIG, preCommitAction, preCommitHooks, preCommitRunLine } from "./pre-commit-hooks.js";
 import { sessionInstallBlock, sessionSetupAction } from "./python-session-setup.js";
 import { toxCheckCommands } from "./tox-environments.js";
 
@@ -53,6 +58,8 @@ export interface PythonCheck extends GateCheck {
   triggers: string[];
   /** The outer command depends on a verified chain of Make rules. */
   recursiveMake?: true;
+  /** One read-only pre-commit hook, `pre-commit run <id> --all-files`, which a change narrows with `--files`. */
+  preCommit?: { hook: string; readsConfiguration: boolean };
 }
 
 export interface WorkflowFile {
@@ -387,11 +394,26 @@ export function discoverPythonChecks(workflows: readonly WorkflowFile[], read: R
       let plainContext = plainSessionJob;
       let setupContext = standardSetupJob;
       let checkedOut = false;
+      const addPreCommit = () => {
+        for (const hook of preCommitHooks(read(PRE_COMMIT_CONFIG))) {
+          const command = `pre-commit run ${hook.id} --all-files`;
+          if (seen.has(command)) continue;
+          seen.add(command);
+          checks.push({ id: command, script: workflow.path, runsScript: false, command, kind: hook.kind, decision: "RUN",
+            reason: `run by CI workflow ${workflow.path} (pre-commit hook ${hook.id})`, pythonOnly: false, triggers: [PRE_COMMIT_CONFIG],
+            preCommit: { hook: hook.id, readsConfiguration: hook.readsConfiguration } });
+        }
+      };
       for (const step of steps) {
         const { run, if: stepCondition, env, shell, uses, with: inputs, "continue-on-error": optional } = (step ?? {}) as {
           run?: unknown; if?: unknown; env?: unknown; shell?: unknown; uses?: unknown; with?: unknown; "continue-on-error"?: unknown;
         };
         if (disabled(stepCondition)) continue;
+        // The hooks pre-commit runs depend on its environment (SKIP) and checkout, as a session's do.
+        const sessionContext = plainContext || (setupContext && checkedOut);
+        if (sessionContext && Object.keys(step).every((key) => ["name", "id", "uses", "with"].includes(key)) && preCommitAction(uses, inputs)) {
+          addPreCommit();
+        }
         // An action can change the checkout, runner defaults or environment for later steps.
         if (uses !== undefined) {
           plainContext &&= typeof uses === "string" && /^actions\/checkout@(?:v\d+|[a-f0-9]{40})$/.test(uses)
@@ -416,6 +438,13 @@ export function discoverPythonChecks(workflows: readonly WorkflowFile[], read: R
         const lines = block.split("\n").map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
         const singleCheck = (plainContext || (setupContext && checkedOut)) && lines.length === 1
           && !block.includes("${{") && !/[^\t\n\x20-\x7e]/.test(block);
+        if (singleCheck && rootStep && Object.keys(step).every((key) => ["name", "id", "run", "working-directory"].includes(key))
+          && preCommitRunLine(lines[0]!)) {
+          addPreCommit();
+          plainContext = false;
+          setupContext = false;
+          continue;
+        }
         const session = singleCheck && rootStep ? sessionCheck(lines[0]!, workflow.path, readSession) : undefined;
         if (!session) { plainContext = false; setupContext = false; }
         if (dir === undefined || lines.some((line) => CONTEXT_CHANGE.test(line) || line.includes("${{"))) continue;
@@ -487,6 +516,7 @@ function pythonRelevant(path: string): boolean {
  * two-tree check for recursive Make rules. Sessions always require that evidence. */
 export function narrowPythonChecks(checks: readonly PythonCheck[], changes: readonly ChangedPath[], inputsAreRegular?: () => boolean): PythonCheck[] {
   return checks.map((check) => {
+    if (check.preCommit) return narrowPreCommit(check, check.preCommit, changes);
     if (!check.pythonOnly) return { ...check, reason: `${check.reason}; not read as Python-only, runs as written` };
     // Even isolated Ruff consults nested ignore files when selecting inputs from a directory.
     const session = /^(?:tox -e |nox -s )/.test(check.command);
@@ -499,4 +529,26 @@ export function narrowPythonChecks(checks: readonly PythonCheck[], changes: read
     }
     return { ...check, decision: "SKIP", reason: `${check.reason}; no changed Python file or Python configuration` };
   });
+}
+
+// `--files` arguments are passed through cmd.exe and sh unquoted, so only plain paths qualify,
+// and none may start with `-`, which pre-commit would read as an option.
+const PLAIN_PATH = /^[\w@+][\w./@+-]*$/;
+const MAX_NARROWED_FILES = 50;
+
+/** pre-commit filters the given files by each hook's own types and patterns, so a hook that reads
+ * only those files can run on the changed ones. Configuration, workflow and (for Ruff) Python
+ * configuration changes, added files a Ruff import-order rule could see, and file lists that cannot
+ * be passed plainly run the hook on every file. A change of only deletions leaves nothing to check. */
+function narrowPreCommit(check: PythonCheck, hook: NonNullable<PythonCheck["preCommit"]>, changes: readonly ChangedPath[]): PythonCheck {
+  const broad = changes.find(({ path, status }) => path === PRE_COMMIT_CONFIG || path.startsWith(".github/workflows/")
+    || (hook.readsConfiguration && (PY_CONFIG.test(posix.basename(path)) || status === "added")));
+  if (broad) return { ...check, reason: `${check.reason}; ${broad.path} changed, so every file is checked` };
+  const files = changes.filter(({ status }) => status !== "deleted").map(({ path }) => path);
+  if (files.length === 0) return { ...check, decision: "SKIP", reason: `${check.reason}; no changed file remains to check` };
+  if (files.length > MAX_NARROWED_FILES || !files.every((path) => PLAIN_PATH.test(path) && !path.split("/").includes(".."))) {
+    return { ...check, reason: `${check.reason}; the changed files cannot be passed as plain arguments, so every file is checked` };
+  }
+  return { ...check, decision: "NARROWED", command: `pre-commit run ${hook.hook} --files ${files.join(" ")}`,
+    reason: `${check.reason}; narrowed to the ${files.length} changed file(s)` };
 }

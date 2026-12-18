@@ -91,6 +91,16 @@ export function readPythonSessionFile(repoPath: string, file: string, env: NodeJ
   return source;
 }
 
+/** A pre-commit hook check planned from a workflow (Core pre-commit-hooks.ts, #330). */
+export function isPreCommitCheck(command: string): boolean {
+  return command.startsWith("pre-commit run ");
+}
+
+/** The root pre-commit configuration as a regular file of at most 64 KiB; null for a link or anything unreadable. */
+export function readPreCommitConfig(repoPath: string): string | null | undefined {
+  return readInput(join(repoPath, ".pre-commit-config.yaml"));
+}
+
 /** A workflow check carried into its step's working directory as `cd <dir> && <call>` (Core
  * python-checks.ts, #330). The directory is a plain relative path both cmd.exe and sh read as one word. */
 const WORKING_DIRECTORY_CHECK = /^cd ([\w][\w.-]*(?:\/[\w][\w.-]*)*) && (\S.*)$/;

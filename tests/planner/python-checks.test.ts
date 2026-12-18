@@ -566,3 +566,164 @@ describe("tox and nox workflow checks", () => {
     assert.deepEqual(run("nox -s lint", {}), []);
   });
 });
+
+describe("pre-commit workflow checks", () => {
+  // Shaped after UKGovernmentBEIS/inspect_k8s_sandbox's pre-commit workflow and configuration (2026-12-18).
+  const INSPECT_WORKFLOW = `
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v5.1.0
+      with:
+        python-version: "3.11"
+    - name: Set skips
+      run: echo "SKIP=ruff,ruff-format" >> $GITHUB_ENV
+    - uses: pre-commit/action@v3.0.1
+`;
+  const INSPECT_CONFIG = `repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.9.6
+    hooks:
+      - id: ruff
+        args: [--fix]
+      - id: ruff-format
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-added-large-files
+      - id: check-json
+        exclude: 'devcontainer.json'
+      - id: check-yaml
+        exclude: .*/templates/
+      - id: debug-statements
+      - id: detect-private-key
+      - id: end-of-file-fixer
+        exclude: .*/agent-env/README.md
+      - id: trailing-whitespace
+  - repo: https://github.com/norwoodj/helm-docs
+    rev: v1.14.2
+    hooks:
+      - id: helm-docs-built
+        args:
+          - --chart-search-root=src/k8s_sandbox/resources/helm/agent-env
+`;
+  const READ_ONLY_HOOKS = ["check-added-large-files", "check-json", "check-yaml", "debug-statements", "detect-private-key"];
+  const discover = (text: string, config = INSPECT_CONFIG, setup?: Record<string, string | null>) =>
+    discoverPythonChecks(workflow(text, ".github/workflows/pre-commit.yml"), reader({ ".pre-commit-config.yaml": config }), undefined,
+      setup && ((path) => setup[path]));
+  const withoutSkips = INSPECT_WORKFLOW.replace(/    - name: Set skips\n.*\n/, "");
+
+  it("adds nothing after inspect_k8s_sandbox's SKIP step, which changes which hooks run", () => {
+    assert.deepEqual(discover(INSPECT_WORKFLOW), []);
+  });
+
+  it("plans each read-only hook on its own and never the fixers, formatters or unknown hooks", () => {
+    const checks = discover(withoutSkips);
+    assert.deepEqual(checks.map((c) => c.command), READ_ONLY_HOOKS.map((id) => `pre-commit run ${id} --all-files`));
+    assert.ok(checks.every((c) => c.kind === "lint" && c.decision === "RUN" && !c.pythonOnly && c.reason.includes("pre-commit hook")));
+  });
+
+  it("reads the run forms and the action's default arguments", () => {
+    const steps = "jobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n      - ";
+    for (const step of ["run: pre-commit run --all-files", "run: pre-commit run -a --show-diff-on-failure --color=always",
+      "run: uvx pre-commit run --all-files --color never", "uses: pre-commit/action@v3", "uses: pre-commit/action@v3.0.1\n        with:\n          extra_args: --all-files",
+      "name: Lint\n        id: lint\n        run: pre-commit run --all-files"]) {
+      assert.deepEqual(discover(steps + step).map((c) => c.command).length, READ_ONLY_HOOKS.length, step);
+    }
+    for (const step of ["run: pre-commit run", "run: pre-commit run --all-files --all-files", "run: pre-commit run --all-files -a",
+      "run: pre-commit run ruff --all-files", "run: pre-commit run --all-files --hook-stage manual", "run: pre-commit run --all-files -c other.yaml",
+      "run: pre-commit run --from-ref a --to-ref b", "run: pre-commit run --all-files || true", "run: |\n          pre-commit run --all-files\n          echo done",
+      "uses: pre-commit/action@v2.0.3", "uses: pre-commit/action@576ff52938d158a24ac7e009dfa94b1455e7df99", "uses: pre-commit/action@v3\n        with:\n          extra_args: ruff --all-files",
+      "uses: pre-commit/action@v3\n        env:\n          SKIP: check-yaml", "run: pre-commit run --all-files\n        env:\n          SKIP: check-yaml",
+      "run: pre-commit run --all-files\n        working-directory: sub", "run: pre-commit run --all-files\n        if: github.event_name == 'push'",
+      "run: pre-commit run --all-files\n        continue-on-error: true"]) {
+      assert.deepEqual(discover(steps + step), [], step);
+    }
+  });
+
+  it("requires the same plain or known setup context as a session", () => {
+    const job = (steps: string, head = "") => `${head}jobs:\n  a:\n    runs-on: ubuntu-latest\n${steps}`;
+    const tail = "      - run: pre-commit run --all-files\n";
+    const setup = "    steps:\n      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5\n        with:\n          python-version: '3.12'\n      - run: pip install pre-commit\n";
+    assert.equal(discover(job(setup + tail), INSPECT_CONFIG, {}).length, READ_ONLY_HOOKS.length);
+    // A local pre-commit package next to the workflow would be installed instead, and without
+    // evidence about the checkout the installer step stays with CI.
+    assert.deepEqual(discover(job(setup + tail), INSPECT_CONFIG, { "pre-commit": "" }), []);
+    assert.deepEqual(discover(job(setup + tail), INSPECT_CONFIG), []);
+    for (const head of ["env:\n  SKIP: check-yaml\n", "defaults:\n  run:\n    shell: bash\n"]) {
+      assert.deepEqual(discover(job("    steps:\n      - uses: actions/checkout@v4\n" + tail, head)), [], head);
+    }
+    for (const extra of ["    env: { SKIP: check-yaml }\n", "    container: python:3.12\n", "    strategy: { matrix: { a: [1] } }\n", "    if: github.ref == 'main'\n"]) {
+      assert.deepEqual(discover(job(extra + "    steps:\n      - uses: actions/checkout@v4\n" + tail)), [], extra);
+    }
+    assert.deepEqual(discover(job("    steps:\n      - uses: actions/checkout@v4\n      - run: pip install -e .\n" + tail)), []);
+    assert.deepEqual(discover(job("    steps:\n      - uses: actions/checkout@v4\n        with: { ref: other }\n" + tail)), []);
+    // A linked workflow file cannot declare the checks.
+    const linked = [{ path: ".github/workflows/pre-commit.yml", text: job("    steps:\n      - uses: actions/checkout@v4\n" + tail), canDeclareSessions: false }];
+    assert.deepEqual(discoverPythonChecks(linked, reader({ ".pre-commit-config.yaml": INSPECT_CONFIG })), []);
+  });
+
+  it("plans Ruff hooks only when their own arguments rule out fixes and writes", () => {
+    const ruff = (hooks: string) => discover(withoutSkips, `repos:\n  - repo: https://github.com/astral-sh/ruff-pre-commit\n    rev: v0.9.6\n    hooks:\n${hooks}`)
+      .map((c) => [c.command, c.kind]);
+    assert.deepEqual(ruff("      - id: ruff-format\n        args: [--check]\n      - id: ruff-check\n        args: [--no-fix, --no-fix-only]\n"),
+      [["pre-commit run ruff-format --all-files", "format"], ["pre-commit run ruff-check --all-files", "lint"]]);
+    assert.deepEqual(ruff("      - id: ruff\n        args: [--diff, --no-fix, --no-fix-only, --select=E]\n"), [["pre-commit run ruff --all-files", "lint"]]);
+    for (const hooks of ["      - id: ruff-format\n", "      - id: ruff\n", "      - id: ruff\n        args: [--no-fix]\n",
+      "      - id: ruff\n        args: [--no-fix, --no-fix-only, --fix]\n", "      - id: ruff-format\n        args: [--check, --output-file=out.txt]\n",
+      "      - id: ruff-format\n        args: [--check, '$(touch x)']\n", "      - id: ruff-format\n        args: --check\n"]) {
+      assert.deepEqual(ruff(hooks), [], hooks);
+    }
+  });
+
+  it("leaves out overridden hooks, shared ids and aliases, and configurations it cannot read", () => {
+    const hooks = (body: string, head = "") => discover(withoutSkips, `${head}repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4.6.0\n    hooks:\n${body}`)
+      .map((c) => c.command);
+    assert.deepEqual(hooks("      - id: check-yaml\n        args: [--unsafe]\n        files: ^deploy/\n        verbose: true\n"), ["pre-commit run check-yaml --all-files"]);
+    for (const field of ["entry: rm -rf .", "language: system", "additional_dependencies: [other]", "stages: [manual]", "pass_filenames: false",
+      "always_run: true", "log_file: out.log", "minimum_pre_commit_version: '3'"]) {
+      assert.deepEqual(hooks(`      - id: check-yaml\n        ${field}\n`), [], field);
+    }
+    // `pre-commit run check-yaml` also runs a fixer whose alias is check-yaml, and a second hook with that id.
+    assert.deepEqual(hooks("      - id: check-yaml\n      - id: end-of-file-fixer\n        alias: check-yaml\n"), []);
+    assert.deepEqual(hooks("      - id: check-yaml\n      - id: check-yaml\n        entry: other\n"), []);
+    assert.deepEqual(hooks("      - id: check-yaml\n      - id: check-yaml\n        args: [--unsafe]\n"), ["pre-commit run check-yaml --all-files"]);
+    for (const head of ["default_stages: [manual]\n", "unknown_key: 1\n"]) assert.deepEqual(hooks("      - id: check-yaml\n", head), [], head);
+    const local = discover(withoutSkips, "repos:\n  - repo: local\n    hooks:\n      - id: check-yaml\n        name: mine\n        entry: ./fix.sh\n        language: script\n");
+    assert.deepEqual(local, []);
+    for (const config of ["", "repos: [", "repos: {}", "- a", "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks\n    rev: v4\n    hooks:\n      - id: check-yaml\n    sha: abc\n",
+      "repos:\n  - repo: https://github.com/pre-commit/pre-commit-hooks.evil.example/x\n    rev: v4\n    hooks:\n      - id: check-yaml\n", "# " + "x".repeat(64 * 1024) + "\nrepos: []\n"]) {
+      assert.deepEqual(discover(withoutSkips, config), [], config.slice(0, 80));
+    }
+  });
+
+  it("narrows each hook to the changed files and runs it on every file when its inputs changed", () => {
+    // inspect_k8s_sandbox's own ruff-format hook, switched to its check-only form.
+    const checks = discover(withoutSkips, INSPECT_CONFIG.replace("      - id: ruff-format\n", "      - id: ruff-format\n        args: [--check]\n"));
+    const narrow = (changes: { path: string; status: "added" | "modified" | "deleted" }[]) =>
+      narrowPythonChecks(checks, changes).map((c) => [c.decision, c.command]);
+    const yaml = narrow([{ path: "src/k8s_sandbox/values.yaml", status: "modified" }, { path: "src/old.py", status: "deleted" }]);
+    assert.deepEqual(yaml, ["ruff-format", ...READ_ONLY_HOOKS].map((id) => ["NARROWED", `pre-commit run ${id} --files src/k8s_sandbox/values.yaml`]));
+    // Added files can change Ruff's first-party import classification for unchanged files.
+    const added = narrow([{ path: "src/new_pkg/__init__.py", status: "added" }]);
+    assert.deepEqual(added[0], ["RUN", "pre-commit run ruff-format --all-files"]);
+    assert.deepEqual(added[1], ["NARROWED", "pre-commit run check-added-large-files --files src/new_pkg/__init__.py"]);
+    for (const path of [".pre-commit-config.yaml", ".github/workflows/lint.yml"]) {
+      assert.ok(narrow([{ path, status: "modified" }]).every(([decision]) => decision === "RUN"), path);
+    }
+    const config = narrow([{ path: "pyproject.toml", status: "modified" }]);
+    assert.deepEqual(config[0], ["RUN", "pre-commit run ruff-format --all-files"]);
+    assert.equal(config[1]?.[0], "NARROWED");
+    assert.ok(narrow([{ path: "src/gone.yaml", status: "deleted" }]).every(([decision]) => decision === "SKIP"));
+    for (const path of ["docs/my file.yaml", "docs/$(x).yaml", "docs/a&b.yaml", "-rf.yaml"]) {
+      assert.ok(narrow([{ path, status: "modified" }]).every(([decision]) => decision === "RUN"), path);
+    }
+    const many = Array.from({ length: 51 }, (_, i) => ({ path: `data/f${i}.json`, status: "modified" as const }));
+    assert.ok(narrow(many).every(([decision]) => decision === "RUN"));
+    assert.equal(narrow(many.slice(0, 50))[0]?.[0], "NARROWED");
+  });
+});

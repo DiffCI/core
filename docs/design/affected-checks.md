@@ -128,6 +128,39 @@ Anything else adds nothing, as before. The CLI skips the check, saying CI runs i
 directory or any directory above it is missing or a link. When it compares a failure against the
 base revision, a directory missing there gives an unknown result, not an already-failing check.
 
+### pre-commit hooks (#330)
+
+A root `pre-commit run --all-files` step (display options and `uvx` or `pipx run` allowed) or
+`uses: pre-commit/action@v3` can contribute checks. It must be in the same plain or known-setup job
+context as a tox or nox session, so a step that sets `SKIP` or other environment adds nothing. That
+command also runs the repository's fixers and formatters, so DiffCI never plans it as written.
+`src/planner/pre-commit-hooks.ts` reads `.pre-commit-config.yaml` and plans each read-only hook on its
+own, as `pre-commit run <id> --all-files`:
+
+- pre-commit/pre-commit-hooks hooks that never write, such as `check-yaml`, `check-json`,
+  `check-toml`, `check-merge-conflict`, `debug-statements` and `detect-private-key`;
+- `ruff-format` from astral-sh/ruff-pre-commit with `--check` or `--diff`;
+- `ruff` or `ruff-check` with both `--no-fix` and `--no-fix-only`, because project configuration
+  can turn fixes on.
+
+A hook that overrides its entry, language, dependencies, stages, file passing or log file is left
+out. So is an id another unsupported hook also answers to, through its `id` or `alias`. Local and
+meta hooks, unknown keys and configurations that do not parse add nothing. For
+UKGovernmentBEIS/inspect_k8s_sandbox, without its `SKIP` step, that gives five hooks
+(`check-added-large-files`, `check-json`, `check-yaml`, `debug-statements`, `detect-private-key`).
+Its `ruff --fix`, `ruff-format`, `end-of-file-fixer`, `trailing-whitespace` and `helm-docs` hooks
+stay with CI.
+
+For a change, each hook is narrowed to `pre-commit run <id> --files <changed files>`. pre-commit
+filters those files by the hook's own types and patterns. It runs on every file instead when the
+pre-commit configuration or a workflow changed. For a Ruff hook, it also runs on every file when
+Python configuration changed or a file was added, since that can move Ruff's first-party import
+classification. The same happens when more than 50 files changed or a path is not plain. A change
+that only deletes files skips the hook. The CLI leaves pre-commit checks out when `SKIP` is set in
+its own environment. When it compares a failure against the base revision, a different
+`.pre-commit-config.yaml` there gives an unknown result. pre-commit installs hook environments in its
+own cache the first time, as it does in CI.
+
 ### Literal sub-makes
 
 For `make check` with a recipe such as `@$(MAKE) types`, DiffCI follows the named target in the

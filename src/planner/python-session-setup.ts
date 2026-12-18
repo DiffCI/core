@@ -43,7 +43,7 @@ const INSTALLERS = [
   ["pip install ", "pip"], ["python -m pip install ", "python-pip"],
   ["uv tool install ", "uv-tool"], ["uv pip install --system ", "uv-pip"],
 ] as const;
-const PACKAGES = new Set(["tox", "tox-uv", "nox", "black", "ruff", "mypy", "pyright", "basedpyright", "pyrefly"]);
+const PACKAGES = new Set(["tox", "tox-uv", "nox", "pre-commit", "black", "ruff", "mypy", "pyright", "basedpyright", "pyrefly"]);
 
 type ReadSetupInput = (file: string) => string | null | undefined;
 const COMMENT_OR_EMPTY = /^[ \t]*(?:#[\t\x20-\x7e]*)?$/;
