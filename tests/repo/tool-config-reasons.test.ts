@@ -52,6 +52,16 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // JVM build settings (issue #493), including nested Gradle modules and Maven projects.
+  ...["gradle.properties", "modules/app/gradle.properties"].map(file => ({
+    file, before: "org.gradle.jvmargs=-Xmx1g\n", after: "org.gradle.jvmargs=-Xmx2g\n",
+    reason: "Tool configuration changed: JVM build settings",
+  })),
+  ...[".mvn", "services/api/.mvn"].flatMap(dir => [
+    { file: `${dir}/jvm.config`, before: "-Xmx1g\n", after: "-Xmx2g\n", reason: "Tool configuration changed: JVM build settings" },
+    { file: `${dir}/maven.config`, before: "--fail-fast\n", after: "--fail-at-end\n", reason: "Tool configuration changed: JVM build settings" },
+    { file: `${dir}/extensions.xml`, before: "<extensions/>\n", after: "<extensions><!-- updated --></extensions>\n", reason: "Tool configuration changed: JVM build settings" },
+  ]),
   { file: ".browserslistrc", before: "last 1 Chrome version\n", after: "last 2 Chrome versions\n", reason: "Tool configuration changed: browser targets" },
   { file: ".swcrc", before: '{"jsc":{"target":"es2020"}}\n', after: '{"jsc":{"target":"es2022"}}\n', reason: "Tool configuration changed: compiler settings" },
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
@@ -186,6 +196,9 @@ for (const { file, before, after, reason } of CASES) {
 }
 
 for (const [file, reader, changedContent] of [
+  ["gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
+  ["modules/app/gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('modules/app/gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
+  [".mvn/jvm.config", "import { readFileSync } from 'node:fs';\nreadFileSync('.mvn/jvm.config', 'utf8');", "-Xmx2g\n"],
   [".pre-commit-config.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yaml', 'utf8');", "repos: []\n"],
   [".pre-commit-config.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yml', 'utf8');", "repos: []\n"],
   ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
