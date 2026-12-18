@@ -52,6 +52,20 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  // Dependency update bots (issue #490): documented repository discovery paths.
+  ...[
+    "renovate.json", "renovate.jsonc", "renovate.json5",
+    ".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5",
+    ".gitlab/renovate.json", ".gitlab/renovate.jsonc", ".gitlab/renovate.json5",
+    ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5",
+  ].map(file => ({
+    file, before: '{"enabled":true}\n', after: '{"enabled":false}\n',
+    reason: "Tool configuration changed: dependency update bot settings",
+  })),
+  ...[".github/dependabot.yml", ".github/dependabot.yaml"].map(file => ({
+    file, before: "version: 2\nupdates: []\n", after: "version: 2\nupdates: []\n# updated\n",
+    reason: "Tool configuration changed: dependency update bot settings",
+  })),
   // JVM build settings (issue #493), including nested Gradle modules and Maven projects.
   ...["gradle.properties", "modules/app/gradle.properties"].map(file => ({
     file, before: "org.gradle.jvmargs=-Xmx1g\n", after: "org.gradle.jvmargs=-Xmx2g\n",
@@ -196,6 +210,11 @@ for (const { file, before, after, reason } of CASES) {
 }
 
 for (const [file, reader, changedContent] of [
+  ["renovate.json", "import { readFileSync } from 'node:fs';\nreadFileSync('renovate.json', 'utf8');", '{"enabled":false}\n'],
+  [".github/dependabot.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.github/dependabot.yml', 'utf8');", "version: 2\nupdates: []\n"],
+  [".github/dependabot.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.github/dependabot.yaml', 'utf8');", "version: 2\nupdates: []\n"],
+  ["configs/renovate.json", "import { readFileSync } from 'node:fs';\nreadFileSync('configs/renovate.json', 'utf8');", '{"enabled":false}\n'],
+  ["dependabot.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('dependabot.yml', 'utf8');", "version: 2\nupdates: []\n"],
   ["gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
   ["modules/app/gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('modules/app/gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
   [".mvn/jvm.config", "import { readFileSync } from 'node:fs';\nreadFileSync('.mvn/jvm.config', 'utf8');", "-Xmx2g\n"],

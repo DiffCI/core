@@ -116,6 +116,10 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
     const base = posix.basename(filePath);
     if ([".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(base)) {
       subject = "package manager settings";
+    } else if (/^(?:(?:\.github|\.gitlab)\/)?renovate\.json(?:c|5)?$/.test(filePath)
+      || /^\.renovaterc(?:\.json(?:c|5)?)?$/.test(filePath)
+      || /^\.github\/dependabot\.ya?ml$/.test(filePath)) {
+      subject = "dependency update bot settings";
     } else if (base === "gradle.properties" || /(?:^|\/)\.mvn\/(?:jvm\.config|maven\.config|extensions\.xml)$/.test(filePath)) {
       subject = "JVM build settings";
     } else if ([".pre-commit-config.yaml", ".pre-commit-config.yml"].includes(base)) {
