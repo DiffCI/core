@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 // @ts-expect-error plain ESM script without type declarations
-import { decide } from "../scripts/ci-selected-tests.mjs";
+import { decide, shardArgs } from "../scripts/ci-selected-tests.mjs";
 
 const always = () => true;
 const tests = (files: unknown) => JSON.stringify(files);
@@ -51,5 +51,14 @@ describe("Core CI selected tests", () => {
     assert.match(ci, /run: node scripts\/ci-selected-tests\.mjs/);
     assert.match(ci, /schedule:\n\s+- cron:/);
     assert.doesNotMatch(ci, /^\s+- run: npm test$/m);
+  });
+});
+
+describe("Core CI test shards", () => {
+  it("passes a valid shard to node and rejects a malformed one instead of skipping files", () => {
+    assert.deepEqual(shardArgs({}), []);
+    assert.deepEqual(shardArgs({ CI_TEST_SHARD: "" }), []);
+    assert.deepEqual(shardArgs({ CI_TEST_SHARD: "2/3" }), ["--test-shard=2/3"]);
+    for (const bad of ["0/3", "4/3", "2-3", "two/3", "1/3 "]) assert.throws(() => shardArgs({ CI_TEST_SHARD: bad }), /CI_TEST_SHARD/);
   });
 });

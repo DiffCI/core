@@ -13,6 +13,9 @@ function collect(dir) {
 }
 const tests = collect(join(root, 'tests')).sort();
 if (tests.length === 0) throw new Error('No tests found');
-const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...tests], { cwd: root, stdio: 'inherit', env: { ...process.env, DO_NOT_TRACK: '1' } });
+// CI_TEST_SHARD ("2/3") runs one shard of the files, so the slow Windows job is split across runners.
+const shard = process.env.CI_TEST_SHARD;
+if (shard && !/^\d+\/\d+$/.test(shard)) throw new Error(`CI_TEST_SHARD must look like 1/3, not ${JSON.stringify(shard)}`);
+const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...(shard ? [`--test-shard=${shard}`] : []), ...tests], { cwd: root, stdio: 'inherit', env: { ...process.env, DO_NOT_TRACK: '1' } });
 if (result.error) throw result.error;
 process.exitCode = result.status ?? 1;

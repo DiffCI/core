@@ -40,6 +40,20 @@ export function decide(env, exists) {
   return { mode: 'selected', files, skipped };
 }
 
+/**
+ * Node's --test-shard argument for CI_TEST_SHARD ("2/3"): the Windows jobs split the run across
+ * runners. Unset runs every file here; a malformed value is an error, never a silently skipped shard.
+ */
+export function shardArgs(env) {
+  const value = env.CI_TEST_SHARD;
+  if (!value) return [];
+  const match = /^(\d+)\/(\d+)$/.exec(value);
+  if (!match || Number(match[1]) < 1 || Number(match[1]) > Number(match[2])) {
+    throw new Error(`CI_TEST_SHARD must look like 1/3, not ${JSON.stringify(value)}`);
+  }
+  return [`--test-shard=${value}`];
+}
+
 function summarize(lines) {
   const path = process.env.GITHUB_STEP_SUMMARY;
   if (path) appendFileSync(path, `${lines.join('\n')}\n`);
@@ -63,7 +77,9 @@ function main() {
     args = decision.files;
   }
   const tsx = join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
-  const run = spawnSync(process.execPath, [tsx, '--test', ...args], { cwd: root, stdio: 'inherit' });
+  const shard = shardArgs(process.env);
+  if (shard.length) summarize([`Shard ${process.env.CI_TEST_SHARD} of these files.`]);
+  const run = spawnSync(process.execPath, [tsx, '--test', ...shard, ...args], { cwd: root, stdio: 'inherit' });
   if (run.error) throw run.error;
   return run.status ?? 1;
 }

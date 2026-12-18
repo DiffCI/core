@@ -54,10 +54,20 @@ jobs:
       # The real Cargo execution fixture (tests/repo/rust-execution.test.ts) builds workspaces; one
       # Linux job proves it and fails if Cargo is missing, the other matrix entries skip it.
       DIFFCI_REQUIRE_CARGO: ${{ matrix.os == 'ubuntu-26.04' && matrix.node == 24 && '1' || '0' }}
+    # Windows runs the tests about four times slower than Linux (456-500 s against 120 s on 2026-12-18), so
+    # each Windows entry splits them across three runners. The non-test checks run on shard 1 only.
+    name: check (${{ matrix.os }}, ${{ matrix.node }}${{ matrix.shards > 1 && format(', {0}/{1}', matrix.shard, matrix.shards) || '' }})
     strategy:
       matrix:
-        os: [ubuntu-26.04, windows-latest]
-        node: [22, 24]
+        include:
+          - { os: ubuntu-26.04, node: 22, shard: 1, shards: 1 }
+          - { os: ubuntu-26.04, node: 24, shard: 1, shards: 1 }
+          - { os: windows-latest, node: 22, shard: 1, shards: 3 }
+          - { os: windows-latest, node: 22, shard: 2, shards: 3 }
+          - { os: windows-latest, node: 22, shard: 3, shards: 3 }
+          - { os: windows-latest, node: 24, shard: 1, shards: 3 }
+          - { os: windows-latest, node: 24, shard: 2, shards: 3 }
+          - { os: windows-latest, node: 24, shard: 3, shards: 3 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,18 +78,24 @@ jobs:
       - name: Verify Cargo is available for Rust metadata fixtures
         run: cargo --version
       - run: npm ci --ignore-scripts
-      - run: npm run typecheck
+      - if: matrix.shard == 1
+        run: npm run typecheck
       - name: Test the affected files (everything when DiffCI is unsure)
         env:
+          CI_TEST_SHARD: ${{ matrix.shards > 1 && format('{0}/{1}', matrix.shard, matrix.shards) || '' }}
           DIFFCI_FULL: ${{ needs.plan.outputs.full-suite-required }}
           DIFFCI_TESTS: ${{ needs.plan.outputs.affected-tests }}
           DIFFCI_TOTAL: ${{ needs.plan.outputs.total-test-count }}
           DIFFCI_REASON: ${{ needs.plan.outputs.reason }}
         run: node scripts/ci-selected-tests.mjs
-      - run: npm run build
-      - run: npm run audit:boundary
-      - run: npm run agent:check
-      - run: npm run benchmark
+      - if: matrix.shard == 1
+        run: npm run build
+      - if: matrix.shard == 1
+        run: npm run audit:boundary
+      - if: matrix.shard == 1
+        run: npm run agent:check
+      - if: matrix.shard == 1
+        run: npm run benchmark
 
   observer-action:
     name: Observer Action smoke
@@ -223,10 +239,15 @@ jobs:
           test -n "$DIFFCI_AGENT"
 
   cli-package:
-    name: CLI package (${{ matrix.os }})
+    name: CLI package (${{ matrix.os }}${{ matrix.shards > 1 && format(', {0}/{1}', matrix.shard, matrix.shards) || '' }})
     strategy:
       matrix:
-        os: [ubuntu-26.04, windows-latest]
+        # Windows splits the suite across three runners (344 s in one on 2026-12-18); package checks run on shard 1.
+        include:
+          - { os: ubuntu-26.04, shard: 1, shards: 1 }
+          - { os: windows-latest, shard: 1, shards: 3 }
+          - { os: windows-latest, shard: 2, shards: 3 }
+          - { os: windows-latest, shard: 3, shards: 3 }
     runs-on: ${{ matrix.os }}
     env:
       GIT_SSH_COMMAND: ${{ matrix.os == 'windows-latest' && 'cmd.exe /d /s /c exit 1' || '/bin/false' }}
@@ -239,15 +260,21 @@ jobs:
           cache-dependency-path: packages/diffci-cli/package-lock.json
       - working-directory: packages/diffci-cli
         run: npm ci --no-audit --fund=false
-      - working-directory: packages/diffci-cli
+      - if: matrix.shard == 1
+        working-directory: packages/diffci-cli
         run: npm run typecheck
       # The root `npm test` covers Core only. Without this step the CLI's own tests ran on Linux only
       # when the merge gate happened to select them.
       - working-directory: packages/diffci-cli
+        env:
+          CI_TEST_SHARD: ${{ matrix.shards > 1 && format('{0}/{1}', matrix.shard, matrix.shards) || '' }}
         run: npm test
-      - working-directory: packages/diffci-cli
+      - if: matrix.shard == 1
+        working-directory: packages/diffci-cli
         run: npm run build
-      - working-directory: packages/diffci-cli
+      - if: matrix.shard == 1
+        working-directory: packages/diffci-cli
         run: npm run package:check
-      - working-directory: packages/diffci-cli
+      - if: matrix.shard == 1
+        working-directory: packages/diffci-cli
         run: npm run package:smoke
