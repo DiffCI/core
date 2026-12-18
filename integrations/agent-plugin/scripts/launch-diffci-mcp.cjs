@@ -15,7 +15,7 @@ const { dirname, join } = require("node:path");
 const npxArgs = [
   "--yes",
   "--package",
-  "@diffci.com/diffci@0.3.101",
+  "@diffci.com/diffci@0.3.102",
   "diffci-mcp",
 ];
 
