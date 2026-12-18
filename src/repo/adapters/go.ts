@@ -130,7 +130,7 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "3", kind: "language",
+  id: "go", version: "4", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
@@ -159,7 +159,14 @@ export const goAdapter: RepositoryAdapter = {
         cwd: context.repoPath, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
         windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"],
       })) as Record<string, string>;
-      if (["GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"].some((key) => typeof buildEnv[key] !== "string") || buildEnv.GOFLAGS.trim()) {
+      if (["GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"].some((key) => typeof buildEnv[key] !== "string")) {
+        failure.blockers.push("Go custom build flags or incomplete build context require full validation");
+        return failure;
+      }
+      const flags = buildEnv.GOFLAGS.trim();
+      // Only one -tags= option with a comma-separated list of build tags is modelled. Quoted values,
+      // repeated options and all other flags stay conservative rather than being parsed as a shell.
+      if (flags && !/^-tags=(?:[\p{L}\p{N}_.]+(?:,[\p{L}\p{N}_.]+)*)?$/u.test(flags)) {
         failure.blockers.push("Go custom build flags or incomplete build context require full validation");
         return failure;
       }
@@ -167,7 +174,7 @@ export const goAdapter: RepositoryAdapter = {
       const output = execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", "./..."], {
         cwd: context.repoPath, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
-        env,
+        env: { ...env, GOFLAGS: flags },
         stdio: ["ignore", "pipe", "pipe"],
       });
       const excluded = (file: string) => nestedRoots.some(root => file.startsWith(root));
@@ -189,7 +196,7 @@ export const goAdapter: RepositoryAdapter = {
         context.profile.goExcludedModuleRoots = nestedRoots.filter(root => !replacedRoots.includes(root));
         if (replaceDirs.size > replacedRoots.length) result.blockers.push("Go root-module scope with local replacements requires full validation");
       }
-      result.executionEnv = { GOOS: buildEnv.GOOS, GOARCH: buildEnv.GOARCH, CGO_ENABLED: buildEnv.CGO_ENABLED, GOFLAGS: "" };
+      result.executionEnv = { GOOS: buildEnv.GOOS, GOARCH: buildEnv.GOARCH, CGO_ENABLED: buildEnv.CGO_ENABLED, GOFLAGS: flags };
       return result;
     } catch {
       failure.blockers.push("Go metadata unavailable: install Go and repository dependencies before analysis (go list must succeed offline)");
