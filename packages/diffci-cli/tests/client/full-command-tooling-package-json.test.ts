@@ -58,6 +58,16 @@ test("independent Go modules require a full command covering all modules", () =>
   });
 });
 
+for (const directory of ["build", "dist", "coverage", "tmp", "temp", "vendor"]) {
+  test(`a nested module under ${directory} cannot infer a root-only full command`, () => {
+    withRepository({ "go.mod": "module example.com/root\n", [`${directory}/tool/go.mod`]: "module example.com/tool\n" }, dir => {
+      const result = inferFullCommand(dir);
+      assert.equal(result.command, undefined);
+      assert.match(result.reason, /explicit full command covering every module/);
+    });
+  });
+}
+
 test("explicit root-module scope keeps root-only full inference", () => {
   withRepository({ "go.mod": "module example.com/root\n", "tools/go.mod": "module example.com/tools\n", "diffci.json": '{"go":{"scope":"root-module"}}' }, dir => {
     assert.deepEqual(inferFullCommand(dir), { command: "go test ./...", reason: "root Go module" });
