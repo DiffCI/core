@@ -52,6 +52,8 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  { file: ".browserslistrc", before: "last 1 Chrome version\n", after: "last 2 Chrome versions\n", reason: "Tool configuration changed: browser targets" },
+  { file: ".swcrc", before: '{"jsc":{"target":"es2020"}}\n', after: '{"jsc":{"target":"es2022"}}\n', reason: "Tool configuration changed: compiler settings" },
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
   { file: ".env", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
   { file: ".env.test", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
@@ -118,7 +120,16 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: "ruff.toml", before: "line-length = 88\n", after: "line-length = 100\n", reason: "Tool configuration changed: lint settings" },
   { file: ".ruff.toml", before: "line-length = 88\n", after: "line-length = 100\n", reason: "Tool configuration changed: lint settings" },
   { file: ".flake8", before: "max-line-length = 88\n", after: "max-line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: ".golangci.yml", before: 'version: "2"\nrun:\n  timeout: 1m\n', after: 'version: "2"\nrun:\n  timeout: 2m\n', reason: "Tool configuration changed: lint settings" },
+  { file: ".golangci.yaml", before: 'version: "2"\nrun:\n  timeout: 1m\n', after: 'version: "2"\nrun:\n  timeout: 2m\n', reason: "Tool configuration changed: lint settings" },
+  { file: ".golangci.toml", before: 'version = "2"\n[run]\ntimeout = "1m"\n', after: 'version = "2"\n[run]\ntimeout = "2m"\n', reason: "Tool configuration changed: lint settings" },
+  { file: ".golangci.json", before: '{"version":"2","run":{"timeout":"1m"}}\n', after: '{"version":"2","run":{"timeout":"2m"}}\n', reason: "Tool configuration changed: lint settings" },
+  { file: "pylintrc", before: "[FORMAT]\nmax-line-length = 88\n", after: "[FORMAT]\nmax-line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: ".pylintrc", before: "[FORMAT]\nmax-line-length = 88\n", after: "[FORMAT]\nmax-line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: "pylintrc.toml", before: "[tool.pylint.format]\nmax-line-length = 88\n", after: "[tool.pylint.format]\nmax-line-length = 100\n", reason: "Tool configuration changed: lint settings" },
+  { file: ".pylintrc.toml", before: "[tool.pylint.format]\nmax-line-length = 88\n", after: "[tool.pylint.format]\nmax-line-length = 100\n", reason: "Tool configuration changed: lint settings" },
   { file: "mypy.ini", before: "[mypy]\nstrict = false\n", after: "[mypy]\nstrict = true\n", reason: "Tool configuration changed: type-check settings" },
+  { file: "pyrightconfig.json", before: '{"typeCheckingMode":"basic"}\n', after: '{"typeCheckingMode":"strict"}\n', reason: "Tool configuration changed: type-check settings" },
   { file: ".editorconfig", before: "root = true\n", after: "root = true\n[*]\nindent_size = 2\n", reason: "Tool configuration changed: text and line-ending settings" },
   { file: ".gitattributes", before: "*.txt text\n", after: "*.txt text eol=lf\n", reason: "Tool configuration changed: text and line-ending settings" },
   { file: "turbo.json", before: '{"tasks":{"test":{"dependsOn":[]}}}\n', after: '{"tasks":{"test":{"dependsOn":["^build"]}}}\n', reason: "Tool configuration changed: monorepo task runner" },
@@ -175,6 +186,8 @@ for (const { file, before, after, reason } of CASES) {
 }
 
 for (const [file, reader, changedContent] of [
+  [".pre-commit-config.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yaml', 'utf8');", "repos: []\n"],
+  [".pre-commit-config.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yml', 'utf8');", "repos: []\n"],
   ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
   [".pnpmfile.cjs", "import '../.pnpmfile.cjs';", "module.exports = { hooks: {} };\n"],
   ["biome.json", "import { readFileSync } from 'node:fs';\nreadFileSync('biome.json', 'utf8');", '{"linter":{"enabled":true}}\n'],
