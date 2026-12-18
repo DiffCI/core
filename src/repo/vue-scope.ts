@@ -114,7 +114,7 @@ export function applyVueScope(repoPath: string, profile: RepositoryProfile): str
   profile.testIgnoreRegexSources = scoped.testIgnoreRegexSources;
   profile.testRoots = scope.packageRoot === "." ? undefined : [scope.packageRoot];
   profile.tests = scoped.tests.map(test => ({ ...test, glob: prefix(test.glob) }));
-  profile.testRunnerConfigs = configs.map(config => ({ ...config, file: prefix(config.file), includes: config.includes.map(prefix), excludeGlobs: config.excludeGlobs.map(prefix), roots: config.roots.map(prefix) }));
+  profile.testRunnerConfigs = configs.map(config => ({ ...config, file: prefix(config.file), includes: config.includes.map(prefix), excludeGlobs: config.excludeGlobs.map(prefix), roots: config.roots.map(prefix), ...(config.inputs ? { inputs: config.inputs.map(prefix) } : {}) }));
   profile.testUniverse = scoped.testUniverse;
   profile.entryPoints = scoped.entryPoints.map(entry => ({ ...entry, path: prefix(entry.path) }));
   profile.pathAliases = scoped.pathAliases.map(alias => ({ ...alias, substitutions: alias.substitutions.map(prefix) }));

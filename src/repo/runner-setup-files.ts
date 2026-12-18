@@ -121,13 +121,48 @@ function jsonConfigValues(value: unknown): string[][] {
   return found;
 }
 
-/** Repo-relative candidates a literal may name, relative to the configuration's directory. */
-function candidatePaths(configDir: string, literal: string): string[] {
+/** Repo-relative candidates a literal may name, relative to each base directory (the configuration's own,
+ * and Jest's literal `rootDir` when it sets one). */
+function candidatePaths(bases: readonly string[], literal: string): string[] {
   const cleaned = literal.replace(/^<rootDir>\/?/, "").trim();
   if (!cleaned || cleaned.startsWith("/") || /^[a-z]+:/i.test(cleaned)) return [];
-  const joined = posix.normalize(posix.join(configDir, cleaned));
-  if (joined.startsWith("../") || joined === "..") return [];
-  return [joined.replace(/^\.\//, "")];
+  return bases.flatMap((base) => {
+    const joined = posix.normalize(posix.join(base || ".", cleaned));
+    return joined.startsWith("../") || joined === ".." ? [] : [joined.replace(/^\.\//, "")];
+  });
+}
+
+/**
+ * Jest's literal `rootDir` values and the literal entries of its `projects` (#480).
+ *
+ * Jest resolves `<rootDir>` and relative setup paths against `rootDir`, which a configuration may move away
+ * from its own directory: gx-compliance's `jest.config.js` sets `rootDir: 'src'` and names its real suites
+ * as `projects: ['<rootDir>/../jest-unit.config.js', ...]`. Those project files set `rootDir: 'src'` too and
+ * name `<rootDir>/tests/setTestEnvVars.js`, which lives at `src/tests/`. Resolving only against the
+ * configuration's directory would miss it, and the project files themselves match no runner-config name.
+ * Every literal `rootDir` counts as a base beside the configuration's directory: an extra candidate only
+ * names more setup files. A computed `rootDir` already keeps the full run through test discovery.
+ */
+function jestLayout(path: string, content: string, configDir: string): { bases: string[]; projects: string[] } {
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+  const rootDirs: string[] = [];
+  const projects: string[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node) && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name))) {
+      const value = node.initializer;
+      if (node.name.text === "rootDir" && (ts.isStringLiteral(value) || ts.isNoSubstitutionTemplateLiteral(value))) rootDirs.push(value.text);
+      if (node.name.text === "projects" && ts.isArrayLiteralExpression(value)) {
+        for (const element of value.elements) if (ts.isStringLiteral(element) || ts.isNoSubstitutionTemplateLiteral(element)) projects.push(element.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  const bases = [configDir, ...rootDirs.flatMap((rootDir) => candidatePaths([configDir], rootDir === "." || rootDir === "./" ? "" : rootDir))];
+  const projectFiles = projects.flatMap((project) => project.startsWith("<rootDir>")
+    ? candidatePaths(bases, project)
+    : candidatePaths([configDir], project));
+  return { bases: [...new Set(bases)], projects: [...new Set(projectFiles)] };
 }
 
 /**
@@ -148,18 +183,24 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       byStem.set(dir, [...(byStem.get(dir) ?? []), file]);
     }
   }
-  const record = (config: string, literals: string[]) => {
+  const record = (config: string, literals: string[], bases?: readonly string[]) => {
     const configDir = posix.dirname(config) === "." ? "" : posix.dirname(config);
     for (const literal of literals) {
-      for (const candidate of candidatePaths(configDir, literal)) {
+      for (const candidate of candidatePaths(bases ?? [configDir], literal)) {
         const matches = fileSet.has(candidate) ? [candidate] : byStem.get(candidate) ?? [];
         for (const match of matches) if (!named.has(match)) named.set(match, config);
       }
     }
   };
-  for (const file of files) {
+  // Jest project configurations a runner configuration names join the scan (#480).
+  const configs = files.filter((file) => (posix.basename(file) === "package.json" && !file.split("/").includes("node_modules")) || isRunnerConfig(file));
+  const projectConfigs = new Set<string>();
+  const scanned = new Set<string>();
+  for (let index = 0; index < configs.length; index++) {
+    const file = configs[index]!;
+    if (scanned.has(file)) continue;
+    scanned.add(file);
     const isManifest = posix.basename(file) === "package.json" && !file.split("/").includes("node_modules");
-    if (!isManifest && !isRunnerConfig(file)) continue;
     const content = read(file);
     if (content === undefined) continue;
     if (isManifest || file.endsWith(".json")) {
@@ -169,9 +210,14 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       for (const literals of jsonConfigValues(scope)) record(isManifest ? `${file}#jest` : file, literals);
       continue;
     }
+    const configDir = posix.dirname(file) === "." ? "" : posix.dirname(file);
+    const jest = /^jest/.test(posix.basename(file)) || projectConfigs.has(file) ? jestLayout(file, content, configDir) : undefined;
+    for (const project of jest?.projects ?? []) {
+      if (fileSet.has(project) && CODE_EXTENSION.test(project) && !scanned.has(project)) { projectConfigs.add(project); configs.push(project); }
+    }
     for (const literals of codeConfigValues(file, content)) {
       if (literals === undefined) { if (!unreadable.includes(file)) unreadable.push(file); continue; }
-      record(file, literals);
+      record(file, literals, jest?.bases);
     }
   }
   // Setup files often sit outside the dependency graph's source roots (`test/setup.ts`), so the modules

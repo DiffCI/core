@@ -287,7 +287,8 @@ describe("complete runner declarations preserve every executable suite", () => {
     });
   }
 
-  for (const [runner, rootSetting] of [["jest", "rootDir: 'app'"], ["vitest", "root: 'app'"], ["jest", "rootDir: process.env.TEST_ROOT"], ["jest", "['rootDir']: 'app'"]] as const) {
+  // A literal jest rootDir is modelled since #480 (tests/repo/jest-rootdir-projects.test.ts).
+  for (const [runner, rootSetting] of [["vitest", "root: 'app'"], ["jest", "rootDir: process.env.TEST_ROOT"], ["jest", "['rootDir']: 'app'"]] as const) {
     it(`falls back when ${runner} has an unsupported ${rootSetting}`, async () => {
       const root = tmpRepo();
       try {

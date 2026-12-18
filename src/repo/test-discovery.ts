@@ -22,7 +22,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { compileIgnoreRegexes, extractTestPatterns, isIgnoredPath, isUnderRoots, type ExtractedTestPatterns } from "./runner-universe.js";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import ts from "typescript";
 
 export type TestFamily = "unit" | "snapshot" | "e2e" | "integration" | "benchmark";
@@ -59,6 +59,12 @@ export interface TestRunnerConfig {
   declaresTests: boolean;
   /** The runner DEFAULT config (`jest.config.ts`), not a named variant (`vitest.e2e.config.ts`). */
   isDefault: boolean;
+  /**
+   * Other repo-relative files this declaration was read from: the config files a Jest `projects` array
+   * names (#480). Each decides part of the test universe and its own setup files, yet none matches a
+   * runner-config filename, so a change to one is a discovery change that requires full validation.
+   */
+  inputs?: string[];
   /**
    * The declaration was COMPLETELY understood, so it may replace DiffCI conventional defaults.
    *
@@ -199,6 +205,226 @@ function unsupportedRoot(source: string, runner: "vitest" | "jest", projectRange
   return unsupported ? `Unsupported ${runner} ${key}; root-relative test discovery requires full validation` : undefined;
 }
 
+/**
+ * Jest `rootDir` given as a literal path, and Jest `projects` that name sibling config files (#480).
+ *
+ * gaia-x gx-compliance (GitLab, observe trial 2026-12-15) keeps its suites in two configs at the
+ * repository root and points at them from `jest.config.js` through `rootDir`:
+ *
+ *   module.exports = { projects: ['<rootDir>/../jest-unit.config.js', '<rootDir>/../jest-integration.config.js'], rootDir: 'src', ... }
+ *
+ * `unsupportedRoot` refuses any `rootDir` that is not the config's own directory, so every commit planned
+ * FULL. Here a literal `rootDir` is resolved against the config's directory, as Jest does, and every
+ * pattern that depends on it is rebased to a repo-relative glob:
+ *
+ *   - `<rootDir>/...` in `testMatch`, `roots` and `projects` becomes `<resolved rootDir>/...`;
+ *   - a `**\/...` `testMatch` glob (Jest matches it against the absolute path, but only for files under
+ *     `roots`) becomes `<root>/**\/...` for each root, `roots` defaulting to `[rootDir]`;
+ *   - a `testRegex` is modelled only in the one shape that is a filename suffix test:
+ *     `[^][.*]<literal suffix without "/">$`, e.g. `.*\.spec\.ts$`, which is exactly `**\/*.spec.ts`;
+ *   - neither key means Jest's documented default `testMatch`, rebased the same way.
+ *
+ * A `projects` entry must be a `<rootDir>/` path to a JS/TS config file inside the repository, read the
+ * same way with its own `rootDir` (default: its own directory). The universe is the union of the
+ * projects' globs. Their setup files are read by runner-setup-files.ts, and the project files themselves
+ * are returned as `inputs`, so a change to one keeps the full run.
+ *
+ * Everything that narrows Jest's crawl further (`testPathIgnorePatterns`, `modulePathIgnorePatterns`,
+ * `moduleFileExtensions`, a project's `roots` intersected with a `<rootDir>` glob) is left out: the
+ * modelled universe can only be WIDER than what Jest runs. Anything not fully understood - a computed or
+ * non-literal value, a spread, a write to the config object, a preset that could carry its own
+ * `testMatch`/`roots`, nested or glob `projects`, any other `testRegex` - returns a precise blocker and
+ * the full fallback stays. Wrong-wide costs compute; wrong-narrow is a false green.
+ */
+const JEST_DEFAULT_TEST_MATCH = ["**/__tests__/**/*.?([mc])[jt]s?(x)", "**/?(*.)+(spec|test).?([mc])[jt]s?(x)"];
+/** Keys that decide where a Jest project looks for tests; only the root object may set them. */
+const JEST_DISCOVERY_KEYS = new Set(["rootDir", "roots", "testMatch", "testRegex", "projects", "preset"]);
+const JEST_PROJECT_FILE = /\.(?:ts|mts|cts|js|mjs|cjs)$/;
+/** ts-jest presets set a transform only, never `testMatch`, `testRegex` or `roots`. */
+const SAFE_JEST_PRESET = /^ts-jest(?:\/[\w/-]+)?$/;
+/** `.*\.spec\.ts$`, `^.*\.spec-integration\.ts$`, `\.test\.js$`: "the path ends with this literal". */
+const SUFFIX_TEST_REGEX = /^(?:\^?\.\*)?((?:\\\.|[A-Za-z0-9_-])+)\$$/;
+const ROOT_DIR_TOKEN = "<rootDir>";
+
+/** `path` under `base`, normalized and repo-relative ("" is the root), or undefined if it leaves the repo. */
+function jestRepoRelative(base: string, path: string): string | undefined {
+  if (path.startsWith("/") || path.includes("\\") || /^[A-Za-z]:/.test(path) || path.includes(ROOT_DIR_TOKEN)) return;
+  const joined = posix.normalize(posix.join(base || ".", path)).replace(/\/+$/, "");
+  if (joined === ".." || joined.startsWith("../")) return;
+  return joined === "." ? "" : joined;
+}
+
+/** `<rootDir>/x` (or a relative `x`, which Jest resolves against rootDir too) for `roots` and setup paths. */
+function jestRootDirPath(rootDir: string, value: string): string | undefined {
+  if (value === ROOT_DIR_TOKEN) return rootDir;
+  if (value.startsWith(`${ROOT_DIR_TOKEN}/`)) return jestRepoRelative(rootDir, value.slice(ROOT_DIR_TOKEN.length + 1));
+  return jestRepoRelative(rootDir, value);
+}
+
+interface JestConfigRead {
+  rootDir: string;
+  properties: Map<string, ts.Expression>;
+  constants: Map<string, ts.Expression>;
+}
+
+/** The root object of a Jest config and its resolved `rootDir`, or the reason it cannot be read. */
+function readJestConfig(source: string, directory: string, label: string): JestConfigRead | { error: string } {
+  const ast = ts.createSourceFile("jest.config.ts", source, ts.ScriptTarget.Latest, true);
+  const object = staticVitestRootObject(ast);
+  const properties = objectProperties(object);
+  if (!object || !properties) return { error: `${label} does not export one static configuration object` };
+  // A discovery key outside the root object (`config.rootDir = ...`, `module.exports.roots = ...`, a
+  // nested object), or `module.exports` touched again (`Object.assign(module.exports, ...)`), may change
+  // what was read here.
+  const keyName = (node: ts.Node): string | undefined =>
+    ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : undefined;
+  let moduleExports = 0;
+  let stray: string | undefined;
+  const visit = (node: ts.Node): void => {
+    if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && node.parent !== object) {
+      const name = keyName(node.name);
+      if (name && JEST_DISCOVERY_KEYS.has(name)) stray ??= name;
+    }
+    if (ts.isComputedPropertyName(node)) {
+      const name = keyName(node.expression);
+      if (name && JEST_DISCOVERY_KEYS.has(name)) stray ??= name;
+    }
+    if (ts.isPropertyAccessExpression(node) && node.name.text !== "exports" && JEST_DISCOVERY_KEYS.has(node.name.text)) stray ??= node.name.text;
+    if (ts.isElementAccessExpression(node)) {
+      const name = keyName(node.argumentExpression);
+      if (name && JEST_DISCOVERY_KEYS.has(name)) stray ??= name;
+    }
+    if ((ts.isPropertyAccessExpression(node) && node.name.text === "exports" || ts.isElementAccessExpression(node) && keyName(node.argumentExpression) === "exports")
+      && ts.isIdentifier(node.expression) && node.expression.text === "module") moduleExports++;
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  if (stray) return { error: `${label} sets ${stray} outside its exported configuration object` };
+  if (moduleExports > 1) return { error: `${label} assigns module.exports more than once` };
+  const constants = uniqueTopLevelConstants(ast);
+  const rootDirValue = properties.get("rootDir");
+  let rootDir = directory;
+  if (rootDirValue && !configDirectoryMatcher(ast)(rootDirValue)) {
+    const literal = staticLiteralString(rootDirValue, constants);
+    const resolved = literal === undefined ? undefined : jestRepoRelative(directory, literal);
+    if (resolved === undefined) return { error: `${label} rootDir is not a literal path inside the repository` };
+    rootDir = resolved;
+  }
+  const preset = properties.get("preset");
+  if (preset) {
+    const name = staticLiteralString(preset, constants);
+    if (name === undefined || !SAFE_JEST_PRESET.test(name)) return { error: `${label} preset ${name ?? "(computed)"} may declare its own test locations` };
+  }
+  return { rootDir, properties, constants };
+}
+
+/** String literals of an array (or a lone string, which `testRegex` allows); undefined if any is not one. */
+function jestStringList(value: ts.Expression, constants: ReadonlyMap<string, ts.Expression>, allowSingle: boolean): string[] | undefined {
+  const expression = unwrapConfigExpression(value);
+  if (allowSingle) {
+    const single = staticLiteralString(expression, constants);
+    if (single !== undefined) return [single];
+  }
+  if (!ts.isArrayLiteralExpression(expression)) return;
+  const values: string[] = [];
+  for (const element of expression.elements) {
+    const literal = staticLiteralString(element, constants);
+    if (literal === undefined) return;
+    values.push(literal);
+  }
+  return values;
+}
+
+/** Repo-relative test globs of one Jest project, or the reason they cannot be modelled. */
+function jestProjectGlobs(config: JestConfigRead, label: string): string[] | { error: string } {
+  const { rootDir, properties, constants } = config;
+  if (properties.has("projects")) return { error: `${label} nests projects` };
+  if (properties.has("testMatch") && properties.has("testRegex")) return { error: `${label} sets both testMatch and testRegex` };
+  let roots = [rootDir];
+  const rootsValue = properties.get("roots");
+  if (rootsValue) {
+    const literals = jestStringList(rootsValue, constants, false);
+    const resolved = literals?.map((root) => jestRootDirPath(rootDir, root));
+    if (!resolved?.length || resolved.some((root) => root === undefined)) return { error: `${label} roots are not literal paths inside the repository` };
+    roots = resolved as string[];
+  }
+  const underRoots = (glob: string): string[] => roots.map((root) => root ? `${root}/${glob}` : glob);
+  const globs: string[] = [];
+  const testMatch = properties.get("testMatch");
+  const testRegex = properties.get("testRegex");
+  if (testMatch) {
+    const literals = jestStringList(testMatch, constants, false);
+    if (!literals) return { error: `${label} testMatch is not a list of literal globs` };
+    for (const glob of literals) {
+      // A negation only removes files; leaving it out keeps the universe wider.
+      if (glob.startsWith("!")) continue;
+      if (glob.startsWith(`${ROOT_DIR_TOKEN}/`)) {
+        const rebased = jestRepoRelative(rootDir, glob.slice(ROOT_DIR_TOKEN.length + 1));
+        if (rebased === undefined || rebased === "") return { error: `${label} testMatch ${glob} leaves the repository` };
+        globs.push(rebased);
+      } else if (glob.startsWith("**/")) {
+        globs.push(...underRoots(glob));
+      } else {
+        return { error: `${label} testMatch ${glob} is neither <rootDir>/ nor **/ relative` };
+      }
+    }
+  } else if (testRegex) {
+    const literals = jestStringList(testRegex, constants, true);
+    if (!literals) return { error: `${label} testRegex is not a literal` };
+    for (const regex of literals) {
+      const suffix = SUFFIX_TEST_REGEX.exec(regex)?.[1];
+      if (suffix === undefined) return { error: `${label} testRegex ${regex} is not a plain filename suffix` };
+      globs.push(...underRoots(`**/*${suffix.replace(/\\\./g, ".")}`));
+    }
+  } else {
+    globs.push(...JEST_DEFAULT_TEST_MATCH.flatMap(underRoots));
+  }
+  if (!globs.length) return { error: `${label} declares no positive test pattern` };
+  return globs;
+}
+
+/** The universe of a root Jest config whose `rootDir` `unsupportedRoot` refused; see the note above. */
+function jestRootDirModel(repoPath: string, file: string, source: string): { includes: string[]; inputs: string[] } | { error: string } {
+  const blocker = (detail: string) => ({ error: `Unsupported jest rootDir; ${detail}; root-relative test discovery requires full validation` });
+  const root = readJestConfig(source, "", file);
+  if ("error" in root) return blocker(root.error);
+  const projects = root.properties.get("projects");
+  if (!projects) {
+    const globs = jestProjectGlobs(root, file);
+    return Array.isArray(globs) ? { includes: [...new Set(globs)], inputs: [] } : blocker(globs.error);
+  }
+  // Path projects are standalone configs: Jest does not apply the root's testMatch or roots to them.
+  // A root that sets them anyway is a shape DiffCI has not seen, so it is not guessed at.
+  for (const key of ["roots", "testMatch", "testRegex"]) if (root.properties.has(key)) return blocker(`${file} sets ${key} beside projects`);
+  const entries = jestStringList(projects, root.constants, false);
+  if (!entries?.length) return blocker(`${file} projects is not a list of literal paths`);
+  const includes: string[] = [];
+  const inputs: string[] = [];
+  for (const entry of entries) {
+    // Jest resolves a project path without <rootDir> against the working directory, and expands globs and
+    // directories itself; only an explicit <rootDir>/ file path is resolved here.
+    const target = entry.startsWith(`${ROOT_DIR_TOKEN}/`) && !/[*?[\]{}!]/.test(entry)
+      ? jestRepoRelative(root.rootDir, entry.slice(ROOT_DIR_TOKEN.length + 1)) : undefined;
+    if (!target || !JEST_PROJECT_FILE.test(target) || target === file) return blocker(`${file} project ${entry} is not a <rootDir>/ path to a config file`);
+    let projectSource: string;
+    try {
+      const full = join(repoPath, target);
+      if (!statSync(full).isFile()) return blocker(`${file} project ${entry} is not a file`);
+      projectSource = readFileSync(full, "utf8");
+    } catch {
+      return blocker(`${file} project ${entry} could not be read`);
+    }
+    const directory = posix.dirname(target) === "." ? "" : posix.dirname(target);
+    const project = readJestConfig(projectSource, directory, target);
+    if ("error" in project) return blocker(project.error);
+    const globs = jestProjectGlobs(project, target);
+    if (!Array.isArray(globs)) return blocker(globs.error);
+    includes.push(...globs);
+    inputs.push(target);
+  }
+  return { includes: [...new Set(includes)], inputs: [...new Set(inputs)] };
+}
+
 interface TestDiscoveryProfile {
   testRunnerConfigs?: TestRunnerConfig[];
   workspaceTestPackages?: { packageRoot: string; profile: TestDiscoveryProfile }[];
@@ -227,7 +453,10 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
             || reachedPaths.some(path => path === error.directory || path.startsWith(`${error.directory}/`));
           return reachesProject ? [`${config.file}: ${error.message}`] : [];
         });
-        return [...global, ...scoped];
+        // A Jest project config named by `projects` (#480) is read here, not by the config-change rules.
+        const inputs = reachedPaths === undefined ? [] : (config.inputs ?? []).filter(input => reachedPaths.includes(input))
+          .map(input => `${config.file}: Jest project configuration ${input} changed; full validation required`);
+        return [...global, ...scoped, ...inputs];
       })
     : [];
   return [
@@ -1366,11 +1595,20 @@ export function discoverTestRunnerConfigs(
     // wrapper must never narrow a Vitest suite. Fall back to an explicitly incomplete declaration.
     // A vite config's literal includes may still WIDEN the universe (never authoritative): its plugins
     // are build plugins, and a test file the runner would not execute only costs compute.
-    const extracted = runner === "vitest"
-      ? staticVitest ?? { includes: vite ? extractIncludeGlobs(source) : [], includesComplete: false, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: false, declaresTests: false, complete: false }
-      : extractTestPatterns(source);
     const helperProjectDiscovery = runner === "vitest" && staticVitest?.hasProjects ? helperProjects(source) : undefined;
-    const discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range);
+    let discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range);
+    // A Jest rootDir other than the config's own directory is modelled when it and every pattern that
+    // depends on it is literal (#480); otherwise the blocker names what was not understood.
+    const jestModel = runner === "jest" && discoveryError ? jestRootDirModel(repoPath, name, source) : undefined;
+    if (jestModel) discoveryError = "error" in jestModel ? jestModel.error : undefined;
+    const jestModelled = jestModel && !("error" in jestModel) ? jestModel : undefined;
+    // The modelled globs are already repo-relative and fold in `roots`. Ignore patterns are dropped: they
+    // can only narrow, and the root's were written against a rootDir the generic reader does not know.
+    const extracted = jestModelled
+      ? { includes: jestModelled.includes, includesComplete: true, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: true, declaresTests: true, complete: true }
+      : runner === "vitest"
+        ? staticVitest ?? { includes: vite ? extractIncludeGlobs(source) : [], includesComplete: false, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: false, declaresTests: false, complete: false }
+        : extractTestPatterns(source);
     const projects = runner === "vitest" && staticVitest?.hasProjects ? helperProjectDiscovery?.projects ?? inlineProjects(source) : undefined;
     // A missing Vitest include is not an unknown suite: Vitest documents one default glob. Only use it
     // for a statically plain configuration; projects have their own per-project universe.
@@ -1389,6 +1627,7 @@ export function discoverTestRunnerConfigs(
       ...(errorScopeIncludes ? { discoveryErrorIncludes: errorScopeIncludes } : {}),
       ...(helperProjectDiscovery?.errors.length ? { projectDiscoveryErrors: helperProjectDiscovery.errors } : {}),
       ...(runner === "vitest" ? { projects } : {}),
+      ...(jestModelled?.inputs.length ? { inputs: jestModelled.inputs } : {}),
       ...(runner === "vitest" && runtimeIsolationUnsafe(source, helperProjectDiscovery?.range) ? { runtimeSelectionUnsafe: true } : {}),
       file: name,
       runner,
