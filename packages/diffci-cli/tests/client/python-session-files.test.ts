@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, sym
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
-import { canHandOffNox, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "../../src/client/python-session-files.js";
+import { canHandOffNox, checkWorkingDirectory, plainDirectory, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "../../src/client/python-session-files.js";
 
 test("setup discovery reads only bounded uv configuration and treats local packages as opaque", (t) => {
   const repo = mkdtempSync(join(tmpdir(), "diffci-setup-inputs-"));
@@ -132,4 +132,31 @@ test("a bare Nox command is handed off only when the checkout has no cached sess
   if (!process.env.PYTHONPYCACHEPREFIX) assert.equal(canHandOffNox(repo), true);
   writeFileSync(join(cache, "noxfile.cpython-312.pyc"), "");
   assert.equal(canHandOffNox(repo), false);
+});
+
+test("a workflow check in a working directory is read back only in Core's plain cd form (#330)", () => {
+  assert.deepEqual(checkWorkingDirectory("cd mcp && uv run mypy main.py config/ utils/"), { directory: "mcp", call: "uv run mypy main.py config/ utils/" });
+  assert.deepEqual(checkWorkingDirectory("cd services/api.v2 && ruff check ."), { directory: "services/api.v2", call: "ruff check ." });
+  for (const command of ["uv run mypy .", "cd .. && mypy .", "cd api/.. && mypy .", "cd ./api && mypy .", "cd /api && mypy .", "cd .venv && mypy .",
+    "cd my dir && mypy .", "cd api&&mypy .", "cd api && ", "cd api ; mypy .", "cd api\\x && mypy ."]) {
+    assert.equal(checkWorkingDirectory(command), undefined, command);
+  }
+});
+
+test("a check's working directory must be a real directory at every level", (t) => {
+  const repo = mkdtempSync(join(tmpdir(), "diffci-working-directory-"));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  mkdirSync(join(repo, "services", "api"), { recursive: true });
+  writeFileSync(join(repo, "services", "file"), "");
+  assert.equal(plainDirectory(repo, "services"), true);
+  assert.equal(plainDirectory(repo, "services/api"), true);
+  assert.equal(plainDirectory(repo, "services/file"), false);
+  assert.equal(plainDirectory(repo, "services/missing"), false);
+  const outside = mkdtempSync(join(tmpdir(), "diffci-working-directory-outside-"));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  try { symlinkSync(outside, join(repo, "linked"), process.platform === "win32" ? "junction" : "dir"); }
+  catch { t.skip("the OS denied link creation"); return; }
+  assert.equal(plainDirectory(repo, "linked"), false);
+  mkdirSync(join(outside, "inner"));
+  assert.equal(plainDirectory(repo, "linked/inner"), false);
 });

@@ -6,7 +6,7 @@ import { discoverGateChecks, workflowGateScripts, type GateCheckKind } from "@di
 import { discoverPythonChecks, narrowPythonChecks, type WorkflowFile } from "@diffci.com/core/planner/python-checks";
 import { CHECK_OUTPUT_COMPARE_BYTES, type CheckOutput } from "./check-output.js";
 import type { CheckBaseline } from "./failure-baseline.js";
-import { isPythonSession, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
+import { checkWorkingDirectory, isPythonSession, plainDirectory, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
 import { measureCommand, tail } from "./verify-savings.js";
 import { discoverCiConfigChecks, validateChangedUses, type ChangedUsesReference } from "./ci-config-checks.js";
 
@@ -345,14 +345,19 @@ function pythonChecks(repoPath: string, change: CheckChange | undefined, globalR
     catch { /* The change could not be read: every check runs as discovered. */ }
   }
   return checks.map((check) => {
-    const program = check.command.split(" ")[0]!;
-    const missing = check.decision !== "SKIP" && !onPath(program);
+    // A check in a step's working directory runs as `cd <dir> && <call>`: the program is the call's.
+    const located = checkWorkingDirectory(check.command);
+    const program = (located?.call ?? check.command).split(" ")[0]!;
+    const elsewhere = check.decision !== "SKIP" && located !== undefined && !plainDirectory(repoPath, located.directory);
+    const missing = check.decision !== "SKIP" && !elsewhere && !onPath(program);
+    const reason = elsewhere ? `${check.reason}; working directory \`${located!.directory}\` is not a plain directory here, so CI runs it`
+      : missing ? `${check.reason}; \`${program}\` is not installed here, so CI runs it` : check.reason;
     return {
       id: check.id,
       kind: check.kind,
-      decision: missing ? "SKIP" : check.decision,
+      decision: elsewhere || missing ? "SKIP" : check.decision,
       command: check.command,
-      reason: missing ? `${check.reason}; \`${program}\` is not installed here, so CI runs it` : check.reason,
+      reason,
       ...(recursive(check) ? { recursiveMake: true as const } : {}),
       origin: "workflow-only" as const,
     };

@@ -91,6 +91,26 @@ export function readPythonSessionFile(repoPath: string, file: string, env: NodeJ
   return source;
 }
 
+/** A workflow check carried into its step's working directory as `cd <dir> && <call>` (Core
+ * python-checks.ts, #330). The directory is a plain relative path both cmd.exe and sh read as one word. */
+const WORKING_DIRECTORY_CHECK = /^cd ([\w][\w.-]*(?:\/[\w][\w.-]*)*) && (\S.*)$/;
+
+export function checkWorkingDirectory(command: string): { directory: string; call: string } | undefined {
+  const match = WORKING_DIRECTORY_CHECK.exec(command);
+  if (!match || match[1]!.split("/").some((segment) => segment === "." || segment === "..")) return undefined;
+  return { directory: match[1]!, call: match[2]! };
+}
+
+/** Every segment of `directory` under `root` is a real directory, not a link that could lead outside the checkout. */
+export function plainDirectory(root: string, directory: string): boolean {
+  let path = root;
+  for (const segment of directory.split("/")) {
+    path = join(path, segment);
+    try { if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) return false; } catch { return false; }
+  }
+  return true;
+}
+
 export function isPythonSession(command: string): boolean {
   return /^(?:tox -e |nox -s )/.test(command);
 }

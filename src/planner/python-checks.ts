@@ -24,8 +24,11 @@
  * FAILING CLOSED. Here that means adding nothing: anything not read with certainty is left out, which
  * is the behaviour before this module. Steps in disabled jobs, steps with expressions in their working
  * directory, blocks that change directory or environment (`cd`, `source`, `export`, line continuations),
- * and lines with shell syntax or `${{ }}` contribute nothing. A direct call in a step with a working
- * directory other than the root is left out; `make` takes it through `-C`.
+ * and lines with shell syntax or `${{ }}` contribute nothing. `make` takes a step's working directory
+ * through `-C`. A direct call in a step with a working directory other than the root runs as
+ * `cd <dir> && <call>`, which cmd.exe and POSIX shells both run in that directory and which stops
+ * when the directory is missing (#330). Only plain relative directories qualify: no `..`, no
+ * dot-prefixed segment, nothing but word characters, `.` and `-` in a segment.
  *
  * NARROWING. A check is "Python-only" when it is a direct tool call, or a make target with no
  * prerequisites whose recipe lines are only `echo`, Python tool calls, or repository scripts that call a
@@ -72,6 +75,8 @@ const JS_TOOL = /\b(?:npm|npx|pnpm|yarn|node|tsc|eslint|prettier|bun|deno|vp|tur
 const PY_FILE = /\.(?:py|pyi|pyx|pxd|ipynb)$/;
 const PY_CONFIG = /^(?:pyproject\.toml|setup\.cfg|setup\.py|mypy\.ini|\.mypy\.ini|pyrightconfig\.json|pyrefly\.toml|ruff\.toml|\.ruff\.toml|tox\.ini|uv\.toml|uv\.lock|poetry\.lock|pdm\.lock|Pipfile|Pipfile\.lock|\.python-version|py\.typed|(?:requirements|constraints)[\w.-]*\.(?:txt|in))$/;
 const MAKEFILES = ["GNUmakefile", "makefile", "Makefile"];
+// A step working directory a direct call can be carried into with `cd`. Both shells read it as one word.
+const CD_DIR = /^[\w][\w.-]*(?:\/[\w][\w.-]*)*$/;
 
 function normalizeDir(dir: string): string | undefined {
   if (/\$\{\{|\.\.|^\//.test(dir)) return undefined;
@@ -416,7 +421,7 @@ export function discoverPythonChecks(workflows: readonly WorkflowFile[], read: R
         if (dir === undefined || lines.some((line) => CONTEXT_CHANGE.test(line) || line.includes("${{"))) continue;
         for (const line of lines) {
           const check = session ?? makeCheck(line, dir, workflow.path, read, singleCheck && env === undefined && shell === undefined)
-            ?? (dir === "" ? toolCheck(line, workflow.path) : undefined);
+            ?? toolCheck(line, dir, workflow.path);
           if (!check || seen.has(check.command)) continue;
           seen.add(check.command);
           checks.push(check);
@@ -463,11 +468,13 @@ function makeCheck(line: string, stepDir: string, workflowPath: string, read: Re
   };
 }
 
-function toolCheck(line: string, workflowPath: string): PythonCheck | undefined {
+function toolCheck(line: string, dir: string, workflowPath: string): PythonCheck | undefined {
+  if (dir !== "" && !CD_DIR.test(dir)) return undefined;
   const call = directToolCall(line);
   if (!call) return undefined;
+  const command = dir ? `cd ${dir} && ${call.command}` : call.command;
   return {
-    id: call.command, script: workflowPath, runsScript: false, command: call.command, kind: call.kind,
+    id: command, script: workflowPath, runsScript: false, command, kind: call.kind,
     decision: "RUN", reason: `run by CI workflow ${workflowPath}`, pythonOnly: true, triggers: [],
   };
 }

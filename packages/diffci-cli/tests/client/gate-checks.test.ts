@@ -365,3 +365,20 @@ test("a Python repository gets the checks its CI workflow runs, narrowed to the 
     for (const path of [dir, bin]) rmSync(path, { recursive: true, force: true });
   }
 });
+
+test("a check carried into a working directory runs there in this platform's shell (#330)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "diffci-gate-"));
+  try {
+    mkdirSync(join(dir, "services", "api"), { recursive: true });
+    writeFileSync(join(dir, "services", "api", "marker"), "");
+    const probe = `node -e "process.exit(require('fs').existsSync('marker') ? 0 : 4)"`;
+    const check = (id: string, command: string) => ({ id, kind: "typecheck" as const, decision: "RUN" as const, command, reason: "test" });
+    const here = runChecks([check("api", `cd services/api && ${probe}`)], { cwd: dir, timeoutMs: 60_000, tailBytes: 0 });
+    assert.deepEqual(here.results.map((r) => [r.status, r.exit_code]), [["passed", 0]]);
+    const root = runChecks([check("root", probe)], { cwd: dir, timeoutMs: 60_000, tailBytes: 0 });
+    assert.deepEqual(root.results.map((r) => [r.status, r.exit_code]), [["failed", 4]]);
+    // A missing directory stops the chain before the call, in cmd.exe and in sh.
+    const missing = runChecks([check("gone", `cd services/gone && node -e "process.exit(0)"`)], { cwd: dir, timeoutMs: 60_000, tailBytes: 0 });
+    assert.equal(missing.results[0]?.status, "failed");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

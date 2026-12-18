@@ -367,3 +367,29 @@ test("verify fails a check that added to an already failing check's output", asy
     assert.match(report.failed_gate_check?.execution.stderrTail ?? "", /new-problem/);
   } finally { rmSync(repo, { recursive: true, force: true }); }
 });
+
+test("a check whose working directory is missing at the base is not read as already failing (#330)", () => {
+  const repo = mkdtempSync(join(tmpdir(), "diffci-verify-check-baseline-"));
+  try {
+    git(repo, "init", "-q");
+    git(repo, "config", "user.email", "test@diffci.local");
+    git(repo, "config", "user.name", "DiffCI test");
+    writeFileSync(join(repo, "README.md"), "base\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "base");
+    const base = git(repo, "rev-parse", "HEAD");
+    mkdirSync(join(repo, "mcp"));
+    writeFileSync(join(repo, "mcp", "main.py"), "x: int = 'a'\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "head");
+    const head = git(repo, "rev-parse", "HEAD");
+    const baseline = checkAtBaseline({ repoPath: repo, baseSha: base, headSha: head, command: "cd mcp && exit 1", timeoutMs: 600_000 });
+    assert.equal(baseline.status, "unknown");
+    assert.match(baseline.reason, /working directory `mcp` is not a plain directory at the base commit/);
+    // Present at both commits, the same command is compared as usual.
+    const again = checkAtBaseline({ repoPath: repo, baseSha: head, headSha: head, command: "cd mcp && exit 1", timeoutMs: 600_000 });
+    assert.equal(again.status, "preexisting", again.reason);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});

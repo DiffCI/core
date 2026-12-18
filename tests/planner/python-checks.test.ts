@@ -100,7 +100,7 @@ describe("discoverPythonChecks", () => {
       assert.deepEqual(narrowPythonChecks(checks, [{ path, status: "modified" }]).map((c) => c.decision), [decision, decision]);
     }
     const nested = text.replace("- run:", "- working-directory: api\n        run:");
-    assert.deepEqual(discoverPythonChecks(workflow(nested), reader({})), []);
+    assert.deepEqual(discoverPythonChecks(workflow(nested), reader({})).map((c) => c.command), [`cd api && ${command}`]);
   });
 
   it("keeps a Make check unconditional when a Make variable supplies part of the uv invocation", () => {
@@ -147,9 +147,93 @@ describe("discoverPythonChecks", () => {
     assert.deepEqual(discoverPythonChecks(workflow(text), reader({})), []);
   });
 
-  it("takes make through a step's working directory and drops direct calls there", () => {
+  it("takes make through a step's working directory with -C and direct calls there with cd", () => {
     const text = "jobs:\n  a:\n    steps:\n      - working-directory: dify-agent\n        run: |\n          make check\n          mypy .\n";
-    assert.deepEqual(discoverPythonChecks(workflow(text), reader(DIFY_FILES)).map((c) => c.command), ["make -C dify-agent check"]);
+    assert.deepEqual(discoverPythonChecks(workflow(text), reader(DIFY_FILES)).map((c) => c.command),
+      ["make -C dify-agent check", "cd dify-agent && mypy ."]);
+  });
+
+  // Shaped after skyflo-ai/skyflo's CI workflow, mcp job (2026-12-18).
+  const SKYFLO_WORKFLOW = `
+jobs:
+  engine:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        working-directory: engine
+        run: hatch run lint
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+      - name: Verify lockfile is up-to-date
+        working-directory: mcp
+        run: uv lock --check
+      - name: Install dependencies
+        working-directory: mcp
+        run: uv sync --frozen --extra dev
+      - name: Lint
+        working-directory: mcp
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Type check
+        working-directory: mcp
+        run: uv run mypy main.py config/ utils/
+      - name: Tests
+        working-directory: mcp
+        run: uv run pytest tests
+`;
+
+  it("carries a step's working directory into direct calls, as in skyflo's mcp job", () => {
+    const checks = discoverPythonChecks(workflow(SKYFLO_WORKFLOW, ".github/workflows/ci.yml"), reader({}));
+    assert.deepEqual(checks.map((c) => [c.command, c.kind, c.pythonOnly]), [
+      ["cd mcp && uv run ruff check .", "lint", true],
+      ["cd mcp && uv run ruff format --check .", "format", true],
+      ["cd mcp && uv run mypy main.py config/ utils/", "typecheck", true],
+    ]);
+    assert.ok(checks.every((c) => c.id === c.command && c.reason === "run by CI workflow .github/workflows/ci.yml"));
+    for (const [path, decision] of [["mcp/main.py", "RUN"], ["mcp/pyproject.toml", "RUN"], ["ui/app/page.tsx", "SKIP"]] as const) {
+      assert.deepEqual(new Set(narrowPythonChecks(checks, [{ path, status: "modified" }]).map((c) => c.decision)), new Set([decision]));
+    }
+  });
+
+  it("takes the working directory from job and workflow defaults, normalized", () => {
+    for (const [defaults, dir] of [["./mcp/", "mcp"], ["services\\\\api", "services/api"], ["api.v2/src", "api.v2/src"]]) {
+      const job = `jobs:\n  a:\n    defaults:\n      run:\n        working-directory: '${defaults}'\n    steps:\n      - run: mypy .\n`;
+      assert.deepEqual(discoverPythonChecks(workflow(job), reader({})).map((c) => c.command), [`cd ${dir} && mypy .`]);
+      const top = `defaults:\n  run:\n    working-directory: '${defaults}'\njobs:\n  a:\n    steps:\n      - run: mypy .\n`;
+      assert.deepEqual(discoverPythonChecks(workflow(top), reader({})).map((c) => c.command), [`cd ${dir} && mypy .`]);
+    }
+    // The step's own directory wins over the job default, and `.` is the root.
+    const both = "jobs:\n  a:\n    defaults:\n      run:\n        working-directory: api\n    steps:\n      - working-directory: .\n        run: mypy .\n";
+    assert.deepEqual(discoverPythonChecks(workflow(both), reader({})).map((c) => c.command), ["mypy ."]);
+  });
+
+  it("keeps the same call in different working directories apart", () => {
+    const text = "jobs:\n  a:\n    steps:\n      - working-directory: api\n        run: uv run mypy .\n      - working-directory: sdk\n        run: uv run mypy .\n      - run: uv run mypy .\n";
+    assert.deepEqual(discoverPythonChecks(workflow(text), reader({})).map((c) => c.command),
+      ["cd api && uv run mypy .", "cd sdk && uv run mypy .", "uv run mypy ."]);
+  });
+
+  it("adds nothing for a working directory that is not a plain relative path", () => {
+    for (const dir of ["../api", "/abs/api", "api/../web", ".hidden", "api/.venv", "my dir", "api;rm", "${{ matrix.dir }}", "a&b", "$HOME/api", "'%CD%'"]) {
+      const text = `jobs:\n  a:\n    steps:\n      - working-directory: "${dir}"\n        run: mypy .\n`;
+      assert.deepEqual(discoverPythonChecks(workflow(text), reader({})), [], dir);
+    }
+    const listed = "jobs:\n  a:\n    steps:\n      - working-directory: [api]\n        run: mypy .\n";
+    assert.deepEqual(discoverPythonChecks(workflow(listed), reader({})), []);
+  });
+
+  it("still adds nothing in a working directory when the call or block is not read", () => {
+    for (const run of ["uv run ruff check --fix .", "mypy . > out.txt", "cd src\\n          mypy .", "export X=1\\n          mypy .", "hatch run lint", "uv run pytest tests"]) {
+      const text = `jobs:\n  a:\n    steps:\n      - working-directory: api\n        run: |\n          ${run}\n`;
+      assert.deepEqual(discoverPythonChecks(workflow(text), reader({})), [], run);
+    }
   });
 
   it("does not read a script that also calls a JavaScript tool as Python-only", () => {

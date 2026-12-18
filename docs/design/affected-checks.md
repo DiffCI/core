@@ -117,6 +117,17 @@ recipe only calls Python tools, directly or through a repository script) is skip
 Python configuration, the Makefile or one of its scripts, or a workflow changed. Every other check runs
 as written. The CLI skips a check whose program is not installed and says so: CI still runs it.
 
+### Direct calls in a working directory (#330)
+
+A direct call in a step with a `working-directory` (its own, or a job or workflow `defaults.run`
+value) becomes `cd <dir> && <call>`. For example, skyflo-ai/skyflo's `mcp` job plans
+`cd mcp && uv run mypy main.py config/ utils/`. Both cmd.exe and POSIX shells run that in the
+directory and stop when `cd` fails. Only plain relative paths qualify: no `..`, no absolute path,
+no dot-prefixed segment, no expression, and only word characters, `.` and `-` in each segment.
+Anything else adds nothing, as before. The CLI skips the check, saying CI runs it, when the
+directory or any directory above it is missing or a link. When it compares a failure against the
+base revision, a directory missing there gives an unknown result, not an already-failing check.
+
 ### Literal sub-makes
 
 For `make check` with a recipe such as `@$(MAKE) types`, DiffCI follows the named target in the

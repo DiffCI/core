@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } fr
 
 import { CHECK_OUTPUT_COMPARE_BYTES, checkOutputTail, compareCheckOutput, type CheckOutput, type CheckOutputComparison } from "./check-output.js";
 import { measureCommands } from "./command-batches.js";
-import { isPythonSession, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
+import { checkWorkingDirectory, isPythonSession, plainDirectory, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
 
 /**
  * Did this change introduce the failures, or were they already there? (2026-10-21.)
@@ -181,6 +181,11 @@ export function checkAtBaseline(input: {
   const run = withBaseTree(input, (directory): CheckBaseline => {
     if (input.recursiveMake && !input.canRunSession?.(directory, input.command, true)) {
       return report("unknown", "the recursive Make target could not be confirmed at the base commit");
+    }
+    // A missing directory fails `cd`, which must not read as the same failure at the base.
+    const located = checkWorkingDirectory(input.command);
+    if (located && !plainDirectory(directory, located.directory)) {
+      return report("unknown", `the check's working directory \`${located.directory}\` is not a plain directory at the base commit`);
     }
     if (isPythonSession(input.command)) {
       if (!input.canRunSession?.(directory, input.command)) return report("unknown", "the workflow session could not be confirmed at the base commit");
