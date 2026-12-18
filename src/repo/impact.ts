@@ -2518,7 +2518,9 @@ export class ImpactAnalyzer {
       const workspaceRoot = refs[0]?.workspaceRoot;
       const reliablyOwned = typeof workspaceRoot === "string" && refs.every((ref) => ref.workspaceRoot === workspaceRoot);
       if (reliablyOwned) {
-        const inWorkspace = (path: string) => path === workspaceRoot || path.startsWith(`${workspaceRoot}/`);
+        // "" is a single-package repository's root package (#481): every path is inside it, so every
+        // change selects the importer's tests.
+        const inWorkspace = (path: string) => workspaceRoot === "" || path === workspaceRoot || path.startsWith(`${workspaceRoot}/`);
         const changeInWorkspace = changedPaths.some(inWorkspace);
         // An upstream file in another package can reach the loader through ordinary graph edges, so its
         // change still needs the same computed-load selection even though it is outside the package.
@@ -2534,7 +2536,7 @@ export class ImpactAnalyzer {
       const runners = this.computedLoadRunners(importer, loaders);
       for (const test of runners) this.addAffectedTest(importer, test, graph, affectedTests, "COMPUTED_IMPORT", evidence);
       const skipped = loaders.length - runners.length;
-      const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot}, generated before tests run)` : "loads a computed module specifier";
+      const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot || "the repository's single package"}, generated before tests run)` : "loads a computed module specifier";
       evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that only load its package through re-exports are not)` : ""}`));
     }
   }

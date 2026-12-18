@@ -240,7 +240,8 @@ export interface UnresolvedDependency {
   /** A relative import of a file its workspace package gitignores (generated output, #411). Always
    * recorded with `computed` and `workspaceRoot`, so it is selected like a package-owned computed load. */
   generated?: boolean;
-  /** Declared workspace package containing a computed importer. Absent for root or unowned importers. */
+  /** Declared workspace package containing a computed importer. Absent for root or unowned importers,
+   * except "" for a generated import owned by a single-package repository's root package (#481). */
   workspaceRoot?: string;
   /** An Astro content-collection glob loader whose pattern or base could not be read statically. */
   astroContentGlob?: boolean;

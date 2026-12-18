@@ -1072,15 +1072,18 @@ export async function buildDependencyGraph(
     // A nested workspace package can safely confine a computed load only when impact analysis can
     // also prove that every known caller remains in that package. Root and unowned files deliberately
     // carry no scope, so they retain the repository-wide conservative behavior.
+    // `generatedIn` is "" for the root package of a single-package repository (#481), so it is tested
+    // against undefined rather than for truthiness.
+    const generated = generatedIn !== undefined;
     const workspaceRoot = generatedIn ?? (ref.computed ? workspaceSources.packageContaining(importerRel)?.root : undefined);
     unresolved.push({
       importer: importerRel,
       specifier: ref.specifier,
       reason,
       dynamic: ref.dynamic,
-      ...(ref.computed || generatedIn ? { computed: true } : {}),
-      ...(generatedIn ? { generated: true } : {}),
-      ...(workspaceRoot ? { workspaceRoot } : {}),
+      ...(ref.computed || generated ? { computed: true } : {}),
+      ...(generated ? { generated: true } : {}),
+      ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
       ...(ref.astroContentGlob ? { astroContentGlob: true } : {}),
       ...(ref.computed && ref.jsonOnly ? { jsonOnly: true } : {}),
       ...(ref.computed && ref.bareDefault ? { bareDefault: true } : {}),
@@ -1094,17 +1097,31 @@ export async function buildDependencyGraph(
   // owned by that package: the tests that run the importer are selected whenever the package changes
   // or a change reaches the importer. Root, unowned and cross-package targets stay unresolved.
   const isGitIgnored = gitIgnoreMatcher((path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
+  //
+  // A single-package repository (renewedtab's gitignored src/app/locale/compiled/*.json, written by
+  // `npm run trans:compile`: #481) has no workspace package, so its root package.json is the owner and
+  // the "package" is the whole repository. That is only sound when nothing else can own the files: no
+  // declared workspaces, and no package.json between the root and the importer or its target. Then
+  // every change counts as a change to the owning package, so the importer's tests run for any change.
+  // Which change feeds the generator (its script, its inputs, a file its inputs import) is not provable,
+  // and selecting those tests on every change is what keeps that case safe: the generated module can
+  // only affect a test that loads the importer. Tests that never load the importer stay unselected,
+  // which is the whole gain over a full run.
+  const singlePackageRoot = workspaceRoots.size === 0 && existsSync(join(repoPath, "package.json"));
   function generatedTargetPackage(importerRel: string, specifier: string): string | undefined {
-    const pkg = workspaceSources.packageContaining(importerRel);
+    const pkg = workspaceSources.packageContaining(importerRel)
+      ?? (singlePackageRoot && packageScope(importerRel) === "" ? { root: "" } : undefined);
     if (!pkg) return undefined;
+    const within = (path: string) => pkg.root === "" ? !path.startsWith("../") && path !== ".." && packageScope(path) === "" : path.startsWith(`${pkg.root}/`) && workspaceSources.packageContaining(path)?.root === pkg.root;
     const targets = specifier.startsWith("#") ? packageImportsTargets(pkg.root, specifier) : [posix.normalize(posix.join(posix.dirname(importerRel), specifier.split(/[?#]/)[0]!))];
     const extensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts", ".json"];
     for (const target of targets) {
-      if (!target.startsWith(`${pkg.root}/`) || workspaceSources.packageContaining(target)?.root !== pkg.root) continue;
+      if (!within(target)) continue;
       const candidates = [target, ...extensions.map((ext) => `${target}${ext}`), ...extensions.map((ext) => `${target}/index${ext}`)];
       // A directory-only ignore (`styled-system`, no slash) matches the directory, not the files below it.
-      const parts = target.slice(pkg.root.length + 1).split("/");
-      for (let i = 1; i < parts.length; i++) candidates.push(`${pkg.root}/${parts.slice(0, i).join("/")}`);
+      const prefix = pkg.root ? `${pkg.root}/` : "";
+      const parts = target.slice(prefix.length).split("/");
+      for (let i = 1; i < parts.length; i++) candidates.push(`${prefix}${parts.slice(0, i).join("/")}`);
       if (candidates.some(isGitIgnored)) return pkg.root;
     }
     return undefined;
@@ -1540,10 +1557,10 @@ export async function buildDependencyGraph(
             }
           }
           const generatedIn = category === "relative" || resolvableSpecifier.startsWith("#") ? generatedTargetPackage(importerRel, resolvableSpecifier) : undefined;
-          if (generatedIn) {
+          if (generatedIn !== undefined) {
             // A static import runs the generated module whenever the importer loads.
             if (!ref.dynamic) bindingsOf(importerRel).computedAtLoad = true;
-            recordUnresolved(importerRel, ref, `gitignored generated module inside workspace package ${generatedIn}`, generatedIn);
+            recordUnresolved(importerRel, ref, generatedIn ? `gitignored generated module inside workspace package ${generatedIn}` : "gitignored generated module inside the repository's single package", generatedIn);
           } else {
             recordUnresolved(importerRel, ref, "unresolved internal module");
           }

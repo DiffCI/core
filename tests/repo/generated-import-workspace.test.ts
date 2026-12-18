@@ -222,3 +222,67 @@ describe("workspace dependency whose exports target is gitignored generated outp
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("gitignored generated imports in a single-package repository (#481)", () => {
+  // renewedtab: src/app/locale/locale_data.tsx imports ./compiled/zh_TW.json, which the root .gitignore
+  // excludes and `npm run trans:compile` (utils/compile_translations.js) writes. There is no workspace,
+  // so the root package owns the generated file and the whole repository is that package.
+  function singleFixture(options: { ignored?: boolean; nestedPackage?: boolean } = {}): string {
+    const root = mkdtempSync(join(tmpdir(), "diffci-generated-single-"));
+    write(root, "package.json", JSON.stringify({ name: "app", private: true, type: "module", scripts: { "trans:compile": "node utils/compile_translations.js", test: "node --test" } }));
+    write(root, "tsconfig.json", JSON.stringify({ compilerOptions: { target: "ES2022", module: "ESNext", moduleResolution: "Bundler", resolveJsonModule: true, jsx: "react-jsx", noEmit: true }, include: ["src", "tests"] }));
+    if (options.ignored !== false) write(root, ".gitignore", "node_modules\nsrc/app/locale/compiled/\n");
+    if (options.nestedPackage) write(root, "src/app/locale/package.json", JSON.stringify({ name: "locale", type: "module" }));
+    write(root, "utils/compile_translations.js", "export const compile = () => 1;\n");
+    write(root, "src/app/locale/locale_data.tsx", "import zh from './compiled/zh_TW.json';\nexport const data = { zh };\n");
+    write(root, "src/app/locale/index.ts", "import { data } from './locale_data.js';\nexport const t = () => data;\n");
+    write(root, "src/app/other.ts", "export const other = 1;\n");
+    write(root, "tests/locale.test.ts", "import { t } from '../src/app/locale/index.js'; export const tested = t;\n");
+    write(root, "tests/locale_data.test.ts", "import { data } from '../src/app/locale/locale_data.js'; export const tested = data;\n");
+    write(root, "tests/other.test.ts", "import { other } from '../src/app/other.js'; export const tested = other;\n");
+    return root;
+  }
+
+  it("selects the importer's tests instead of a full run", async () => {
+    const root = singleFixture();
+    try {
+      const { graph, impact, confidence, tests } = await analyze(root, "src/app/locale/index.ts");
+      const ref = graph.unresolved.find((item) => item.specifier === "./compiled/zh_TW.json");
+      assert.ok(ref?.generated && ref.computed && ref.workspaceRoot === "", JSON.stringify(graph.unresolved));
+      assert.notEqual(confidence, "UNSAFE");
+      assert.deepEqual(tests, ["tests/locale.test.ts", "tests/locale_data.test.ts"]);
+      assert.ok(impact.evidence.some((item) => item.reason === "COMPUTED_IMPORT" && /single package/.test(item.message ?? "")), JSON.stringify(impact.evidence));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("selects the importer's tests for any change, since a change to the generator or its inputs is not provable, and never a full run", async () => {
+    const root = singleFixture();
+    try {
+      for (const path of ["src/app/other.ts", "utils/compile_translations.js"]) {
+        const { confidence, tests } = await analyze(root, path);
+        assert.notEqual(confidence, "UNSAFE", path);
+        for (const test of ["tests/locale.test.ts", "tests/locale_data.test.ts"]) assert.ok(tests.includes(test), `${path}: ${tests.join(", ")}`);
+      }
+      const { tests } = await analyze(root, "src/app/other.ts");
+      assert.deepEqual(tests, ["tests/locale.test.ts", "tests/locale_data.test.ts", "tests/other.test.ts"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("stays fail-closed when the missing file is not gitignored", async () => {
+    const root = singleFixture({ ignored: false });
+    try {
+      const { graph, confidence } = await analyze(root, "src/app/locale/index.ts");
+      assert.equal(confidence, "UNSAFE");
+      assert.ok(graph.unresolved.some((item) => item.specifier === "./compiled/zh_TW.json" && !item.generated && !item.computed), JSON.stringify(graph.unresolved));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("stays fail-closed when an undeclared nested package.json could own the file", async () => {
+    const root = singleFixture({ nestedPackage: true });
+    try {
+      const { graph, confidence } = await analyze(root, "src/app/locale/index.ts");
+      assert.equal(confidence, "UNSAFE");
+      assert.ok(graph.unresolved.some((item) => item.specifier === "./compiled/zh_TW.json" && !item.generated), JSON.stringify(graph.unresolved));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});

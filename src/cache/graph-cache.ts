@@ -19,7 +19,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 18: Rust `reads` and `test-reads` edges; reader tests of test-only Rust files (2026-12-08).
 // 19: Vitest typecheck over type-test files only keeps runtime selection on (2026-12-09).
 // 20: Rust asset edges to out-of-package files named by literals; rustManifestDirectories, rustLockPackages (#463, #445).
-export const GRAPH_CACHE_SCHEMA_VERSION = "20";
+// 21: a single-package repository's gitignored generated imports are owned by the root package (#481).
+export const GRAPH_CACHE_SCHEMA_VERSION = "21";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
