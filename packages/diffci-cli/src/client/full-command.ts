@@ -333,7 +333,25 @@ export function inferFullCommand(repoPath: string): FullCommandDecision {
     }
   }
 
-  if (existsSync(join(repoPath, "go.mod"))) return { command: "go test ./...", reason: "root Go module" };
+  if (existsSync(join(repoPath, "go.mod"))) {
+    const config = readRepositoryConfig(repoPath);
+    if (config.configurationError) return { reason: `DiffCI configuration error: ${config.configurationError}` };
+    // ./... never crosses a module boundary. Inferring it as the complete suite would silently
+    // omit nested modules; callers must supply the repository's full command instead.
+    const nested = (directory: string): boolean => readdirSync(directory, { withFileTypes: true }).some(entry => {
+      if (entry.name.startsWith(".") || entry.name.startsWith("_") || ["testdata", "vendor", "node_modules", "dist", "build", "coverage", "tmp", "temp"].includes(entry.name)) return false;
+      if (entry.isSymbolicLink()) return true;
+      if (!entry.isDirectory()) return false;
+      const child = join(directory, entry.name);
+      return existsSync(join(child, "go.mod")) || nested(child);
+    });
+    try {
+      if (existsSync(join(repoPath, "go.work")) || (config.go?.scope !== "root-module" && nested(repoPath))) {
+        return { reason: "Go workspaces and independent modules require an explicit full command covering every module" };
+      }
+    } catch { return { reason: "Go module ownership could not be inspected; supply an explicit full command" }; }
+    return { command: "go test ./...", reason: "root Go module" };
+  }
   // Python projects run pytest with the interpreter Core's Python adapter would find (2026-11-06).
   if (["pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini", "conftest.py"].some((file) => existsSync(join(repoPath, file)))) {
     const interpreter = pythonInterpreter(repoPath);

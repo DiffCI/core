@@ -212,8 +212,60 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
   return result;
 }
 
+/** Analyze independent modules separately: published dependencies never become local graph edges. */
+function independentModules(context: AdapterContext, nestedRoots: string[]): AdapterContribution {
+  const result = contribution(goAdapter);
+  const roots = ["", ...nestedRoots.map(root => root.slice(0, -1))].sort((a, b) => b.length - a.length);
+  const owner = (path: string) => roots.find(root => !root || path === root || path.startsWith(`${root}/`))!;
+  const paths = new Set<string>();
+  const physicalRoot = realpathSync.native(context.repoPath);
+  const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: "off" };
+  result.goTestModules = {};
+  for (const root of [...roots].sort()) {
+    const directory = resolve(context.repoPath, root);
+    const prefix = (path: string) => root ? `${root}/${path}` : path;
+    const manifest = resolve(directory, "go.mod");
+    if (internalPath(physicalRoot, realpathSync.native(directory)) === undefined || internalPath(physicalRoot, realpathSync.native(manifest)) === undefined
+      || internalPath(realpathSync.native(directory), realpathSync.native(manifest)) === undefined) {
+      result.blockers.push("Go independent module directory or manifest lies outside the repository; full validation required");
+      return result;
+    }
+    const run = (args: string[]) => execFileSync("go", args, { cwd: directory, env, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const config = JSON.parse(run(["mod", "edit", "-json"])) as GoModuleConfig;
+    if (!config.Module?.Path || paths.has(config.Module.Path) || config.Replace?.length || realpathSync.native(run(["-C", ".", "env", "GOMOD"]).trim()) !== realpathSync.native(manifest)) {
+      result.blockers.push("Go independent modules require unique module paths, module mode and no replacements; full validation required");
+      return result;
+    }
+    paths.add(config.Module.Path);
+    const files = context.files.filter(file => owner(file) === root).map(file => root ? file.slice(root.length + 1) : file);
+    const local = goAdapter.analyze({ ...context, repoPath: directory, files, profile: { ...context.profile } });
+    result.blockers.push(...local.blockers.map(reason => `Go module ${root || "."}: ${reason}`));
+    if (local.blockers.length) return result;
+    if ([...local.sourcePaths, ...local.assetPaths].some(file => !files.includes(file) || owner(prefix(file)) !== root
+      || internalPath(realpathSync.native(directory), realpathSync.native(resolve(directory, file))) === undefined)) {
+      result.blockers.push("Go independent module files have unavailable or ambiguous ownership; full validation required");
+      return result;
+    }
+    if (result.executionEnv && JSON.stringify(result.executionEnv) !== JSON.stringify(local.executionEnv)) {
+      result.blockers.push("Go independent modules have different build environments; full validation required");
+      return result;
+    }
+    result.executionEnv = local.executionEnv;
+    result.sourcePaths.push(...local.sourcePaths.map(prefix));
+    result.assetPaths.push(...local.assetPaths.map(prefix));
+    result.testFiles.push(...local.testFiles.map(prefix));
+    result.edges.push(...local.edges.map(edge => ({ ...edge, from: prefix(edge.from), to: prefix(edge.to) })));
+    for (const [test, target] of Object.entries(local.testPackages)) {
+      result.testPackages[prefix(test)] = root ? `./${root}${target === "." ? "" : `/${target.slice(2)}`}` : target;
+      result.goTestModules[prefix(test)] = root || ".";
+    }
+  }
+  result.executionEnv = { ...result.executionEnv, GOWORK: "off", GO111MODULE: "on" };
+  return result;
+}
+
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "7", kind: "language",
+  id: "go", version: "8", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
@@ -233,7 +285,14 @@ export const goAdapter: RepositoryAdapter = {
       const reason = "Go modules without a root go.mod are not modelled; a change that reaches one requires full validation";
       return { ...failure, confinedOnly: true, directoryBlockers: nestedRoots.map(root => ({ directory: root.slice(0, -1), reason })) };
     }
-    if (!workspace && (!rooted || (nestedRoots.length && !scoped))) {
+    if (!workspace && rooted && nestedRoots.length && !scoped) {
+      try { return independentModules(context, nestedRoots); }
+      catch {
+        failure.blockers.push("Go independent module metadata unavailable: every module must resolve offline; full validation required");
+        return failure;
+      }
+    }
+    if (!workspace && !rooted) {
       failure.blockers.push("Go support requires one root go.mod or a supported go.work; other module layouts require full validation");
       return failure;
     }

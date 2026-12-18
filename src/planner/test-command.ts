@@ -542,12 +542,32 @@ export function planSelectiveTestCommands(
     if (targets.some((target) => target !== "." && (!target.startsWith("./") || target.split("/").includes("..") || /[\\\r\n]/.test(target)))) {
       return { commands: [], groups: [], unroutedPaths: goPaths, refusalReason: "Invalid Go package target" };
     }
-    const commandSpec: CommandSpec = {
-      executable: "go", args: ["test", "-mod=readonly", "-json", "-count=1", ...targets],
-      env: { ...profile.goTestEnvironment, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: profile.goTestEnvironment?.GOWORK ?? "off" },
-    };
-    const group: SelectiveTestCommandGroup = { runnerId: "go:test", label: "Go package tests", paths: [...goPaths].sort(), commandSpec };
-    return { commands: [...jsPlan.commands, commandSpec], groups: [...jsPlan.groups, group], unroutedPaths: [] };
+    const byModule = new Map<string, string[]>();
+    for (const path of goPaths) {
+      const module = profile.goTestModules ? profile.goTestModules[path] : ".";
+      if (module === undefined || (module !== "." && (module.startsWith("/") || /^[A-Za-z]:/.test(module) || /[\\\r\n]/.test(module)
+        || module.split("/").some(part => !part || part === "." || part === "..") || !path.startsWith(`${module}/`)))) {
+        return { commands: [], groups: [], unroutedPaths: goPaths, refusalReason: "Go test files require verified module ownership" };
+      }
+      const target = packages[path]!;
+      if (module !== "." && target !== `./${module}` && !target.startsWith(`./${module}/`)) {
+        return { commands: [], groups: [], unroutedPaths: goPaths, refusalReason: "Go package target lies outside its owning module" };
+      }
+      const group = byModule.get(module) ?? [];
+      group.push(path);
+      byModule.set(module, group);
+    }
+    const groups: SelectiveTestCommandGroup[] = [];
+    for (const [module, paths] of [...byModule].sort(([a], [b]) => a.localeCompare(b))) {
+      const local = (target: string) => module === "." ? target : target === `./${module}` ? "." : `.${target.slice(module.length + 2)}`;
+      const targets = [...new Set(paths.map(path => local(packages[path]!)))].sort();
+      const commandSpec: CommandSpec = {
+        executable: "go", args: [...(module === "." ? [] : ["-C", module]), "test", "-mod=readonly", "-json", "-count=1", ...targets],
+        env: { ...profile.goTestEnvironment, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: profile.goTestEnvironment?.GOWORK ?? "off" },
+      };
+      groups.push({ runnerId: module === "." ? "go:test" : `go:test:${module}`, label: module === "." ? "Go package tests" : `Go module ${module} tests`, paths: [...paths].sort(), commandSpec });
+    }
+    return { commands: [...jsPlan.commands, ...groups.map(group => group.commandSpec)], groups: [...jsPlan.groups, ...groups], unroutedPaths: [] };
   }
   const javaPaths = selectedPaths.filter((path) => path.endsWith(".java") || path.endsWith(".kt"));
   if (javaPaths.length) {

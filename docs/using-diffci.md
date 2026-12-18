@@ -819,6 +819,12 @@ This narrowing mainly benefits warm local module caches, such as agent developme
 
 `Go module file readers could not be resolved: …; full validation required` means dependency versions were understood, but readers of the manifest or checksum file could not be confined to modeled Go packages.
 
+With a root `go.mod` and independent nested modules such as `tools/go.mod`, DiffCI analyzes each module offline and selects tests only within the modules and packages reached by the change. Commands run from the repository root: for example, `go -C tools test -mod=readonly -json -count=1 .` runs the nested module's root package. Several affected modules produce separate command groups. These commands use `GOWORK=off` and `GO111MODULE=on`; `go -C` requires Go 1.20 or newer.
+
+This first step requires distinct module paths and no replacements. Dependencies must already resolve offline in every module. Published dependencies are analyzed separately from same-named modules in the checkout. Missing metadata, ambiguous ownership and module manifest/checksum changes retain full validation. `"go": { "scope": "root-module" }` retains the existing opt-out: nested modules remain excluded and changes inside them fall back. Repositories containing only nested modules, without a root `go.mod` or supported workspace, retain the existing confined fallback.
+
+For CLI verification, supply the repository's full command covering every independent module, for example with `--full-command`. DiffCI does not infer root-only `go test ./...` as the complete suite for these layouts, because that command never enters nested modules. A declared package test script still takes precedence; explicit `root-module` scope retains root-only inference.
+
 `GOFLAGS` may be empty or contain one `-tags=...` option with comma-separated build tags, such as `GOFLAGS=-tags=integration` or `GOFLAGS=-tags=integration,smoke`. DiffCI reads the effective value through `go env`, uses it for offline `go list`, and pins it in the selected `go test` command's environment. Other options, repeated flags and quoted tag lists still require full validation. This models one active tag set; declaring additional tag sets in `diffci.json` is not supported yet. Files outside the analyzed build context still require full validation.
 
 Simple `go.work` workspaces are supported when every module is inside the repository, every non-fixture `go.mod` belongs to the workspace, and module requirements refer only to other workspace modules. Standard-library imports are supported. Workspace and module replacements, external module requirements and `go.scope: root-module` combined with a workspace still require full validation. External requirements are kept unsupported to avoid checksum-file writes during metadata analysis.
@@ -829,7 +835,12 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
-| `Go support requires one root go.mod or a supported go.work; other module layouts require full validation` | Add `tools/go.mod` beside a root `go.mod` without workspace or root-module scope, or add a `.go` file outside every nested module without a root module | Yes: declare a supported workspace or `"go": { "scope": "root-module" }` |
+| `Go support requires one root go.mod or a supported go.work; other module layouts require full validation` | Add a `.go` file outside every nested module without a root module | Yes: declare a root module or supported workspace |
+| `Go independent module metadata unavailable: every module must resolve offline; full validation required` | A nested module cannot be listed offline, or its metadata is unavailable | No |
+| `Go independent modules require unique module paths, module mode and no replacements; full validation required` | Repeated module paths, disabled module mode or a replacement in any independently analyzed module | No |
+| `Go independent module directory or manifest lies outside the repository; full validation required` | A module directory or manifest link escapes its ownership boundary | No |
+| `Go independent module files have unavailable or ambiguous ownership; full validation required` | A source or embed cannot be assigned to the listed module | No |
+| `Go independent modules have different build environments; full validation required` | Module metadata was analyzed with inconsistent build settings | No |
 | `Go workspace file lies outside the repository; full validation required` | A linked `go.work` resolves outside the checkout | No |
 | `Go workspace module lies outside the repository; full validation required` | An absolute, relative or linked `use` directory resolves outside the checkout | No |
 | `Go workspace module manifest lies outside the repository; full validation required` | A module's `go.mod` is linked outside the checkout | No |

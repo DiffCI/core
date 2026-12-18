@@ -49,6 +49,8 @@ export interface RepositoryProfile {
   adapters?: { id: string; version: string; blockers: string[] }[];
   adapterBlockers?: string[];
   goTestPackages?: Record<string, string>;
+  /** Independently analyzed modules: repository-relative module directory per test ("." for root). */
+  goTestModules?: Record<string, string>;
   goTestEnvironment?: Record<string, string>;
   /** Complete external module closure per local package anchor, from offline go list. */
   goModuleDependencies?: { modulePath: string; versions: Record<string, string>; packages: Record<string, string[]> };
