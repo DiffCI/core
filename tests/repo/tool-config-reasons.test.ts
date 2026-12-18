@@ -68,6 +68,30 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
     reason: "Tool configuration changed: release tooling settings",
   })),
   { file: "lerna.json", before: '{"version":"1.0.0"}\n', after: '{"version":"1.0.1"}\n', reason: "Tool configuration changed: monorepo task runner" },
+  // Dependency update bots (issue #490): documented repository discovery paths.
+  ...[
+    "renovate.json", "renovate.jsonc", "renovate.json5",
+    ".github/renovate.json", ".github/renovate.jsonc", ".github/renovate.json5",
+    ".gitlab/renovate.json", ".gitlab/renovate.jsonc", ".gitlab/renovate.json5",
+    ".renovaterc", ".renovaterc.json", ".renovaterc.jsonc", ".renovaterc.json5",
+  ].map(file => ({
+    file, before: '{"enabled":true}\n', after: '{"enabled":false}\n',
+    reason: "Tool configuration changed: dependency update bot settings",
+  })),
+  ...[".github/dependabot.yml", ".github/dependabot.yaml"].map(file => ({
+    file, before: "version: 2\nupdates: []\n", after: "version: 2\nupdates: []\n# updated\n",
+    reason: "Tool configuration changed: dependency update bot settings",
+  })),
+  // JVM build settings (issue #493), including nested Gradle modules and Maven projects.
+  ...["gradle.properties", "modules/app/gradle.properties"].map(file => ({
+    file, before: "org.gradle.jvmargs=-Xmx1g\n", after: "org.gradle.jvmargs=-Xmx2g\n",
+    reason: "Tool configuration changed: JVM build settings",
+  })),
+  ...[".mvn", "services/api/.mvn"].flatMap(dir => [
+    { file: `${dir}/jvm.config`, before: "-Xmx1g\n", after: "-Xmx2g\n", reason: "Tool configuration changed: JVM build settings" },
+    { file: `${dir}/maven.config`, before: "--fail-fast\n", after: "--fail-at-end\n", reason: "Tool configuration changed: JVM build settings" },
+    { file: `${dir}/extensions.xml`, before: "<extensions/>\n", after: "<extensions><!-- updated --></extensions>\n", reason: "Tool configuration changed: JVM build settings" },
+  ]),
   { file: ".browserslistrc", before: "last 1 Chrome version\n", after: "last 2 Chrome versions\n", reason: "Tool configuration changed: browser targets" },
   { file: ".swcrc", before: '{"jsc":{"target":"es2020"}}\n', after: '{"jsc":{"target":"es2022"}}\n', reason: "Tool configuration changed: compiler settings" },
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
@@ -94,6 +118,8 @@ const CASES: Array<{ file: string; before: string; after: string; reason: string
   { file: "codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   { file: ".codecov.yml", before: "coverage:\n  status: {}\n", after: "coverage:\n  status:\n    project: off\n", reason: "Tool configuration changed: coverage settings" },
   // Git hooks and commit tooling choose what runs before a commit or push (issue #338).
+  { file: ".pre-commit-config.yaml", before: "repos: []\n", after: "repos: []\nfail_fast: true\n", reason: "Tool configuration changed: Git hook settings" },
+  { file: ".pre-commit-config.yml", before: "repos: []\n", after: "repos: []\nfail_fast: true\n", reason: "Tool configuration changed: Git hook settings" },
   { file: "lefthook.yml", before: "pre-commit:\n  commands: {}\n", after: "pre-commit:\n  commands:\n    lint:\n      run: npm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".husky/pre-commit", before: "#!/usr/bin/env sh\nnpm test\n", after: "#!/usr/bin/env sh\nnpm run lint\n", reason: "Tool configuration changed: Git hook settings" },
   { file: ".lintstagedrc", before: "{}\n", after: "{\"*.ts\": \"eslint --fix\"}\n", reason: "Tool configuration changed: Git hook settings" },
@@ -204,6 +230,16 @@ for (const [file, reader, changedContent] of [
   ["packages/app/.changeset/config.json", "import { readFileSync } from 'node:fs';\nreadFileSync('packages/app/.changeset/config.json', 'utf8');", '{"access":"public"}\n'],
   [".releaserc.json", "import { readFileSync } from 'node:fs';\nreadFileSync('.releaserc.json', 'utf8');", '{"branches":["main","next"]}\n'],
   ["release.config.js", "import '../release.config.js';", "export default { branches: ['main', 'next'] };\n"],
+  ["renovate.json", "import { readFileSync } from 'node:fs';\nreadFileSync('renovate.json', 'utf8');", '{"enabled":false}\n'],
+  [".github/dependabot.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.github/dependabot.yml', 'utf8');", "version: 2\nupdates: []\n"],
+  [".github/dependabot.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.github/dependabot.yaml', 'utf8');", "version: 2\nupdates: []\n"],
+  ["configs/renovate.json", "import { readFileSync } from 'node:fs';\nreadFileSync('configs/renovate.json', 'utf8');", '{"enabled":false}\n'],
+  ["dependabot.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('dependabot.yml', 'utf8');", "version: 2\nupdates: []\n"],
+  ["gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
+  ["modules/app/gradle.properties", "import { readFileSync } from 'node:fs';\nreadFileSync('modules/app/gradle.properties', 'utf8');", "org.gradle.jvmargs=-Xmx2g\n"],
+  [".mvn/jvm.config", "import { readFileSync } from 'node:fs';\nreadFileSync('.mvn/jvm.config', 'utf8');", "-Xmx2g\n"],
+  [".pre-commit-config.yaml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yaml', 'utf8');", "repos: []\n"],
+  [".pre-commit-config.yml", "import { readFileSync } from 'node:fs';\nreadFileSync('.pre-commit-config.yml', 'utf8');", "repos: []\n"],
   ["bunfig.toml", "import { readFileSync } from 'node:fs';\nreadFileSync('bunfig.toml', 'utf8');", "[install]\nexact = true\n"],
   [".pnpmfile.cjs", "import '../.pnpmfile.cjs';", "module.exports = { hooks: {} };\n"],
   ["biome.json", "import { readFileSync } from 'node:fs';\nreadFileSync('biome.json', 'utf8');", '{"linter":{"enabled":true}}\n'],

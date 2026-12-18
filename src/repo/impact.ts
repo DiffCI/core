@@ -120,6 +120,14 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       || /^\.releaserc(?:\.(?:json|ya?ml|[cm]?js|ts))?$/.test(base)
       || /^release\.config\.(?:[cm]?js|ts)$/.test(base)) {
       subject = "release tooling settings";
+    } else if (/^(?:(?:\.github|\.gitlab)\/)?renovate\.json(?:c|5)?$/.test(filePath)
+      || /^\.renovaterc(?:\.json(?:c|5)?)?$/.test(filePath)
+      || /^\.github\/dependabot\.ya?ml$/.test(filePath)) {
+      subject = "dependency update bot settings";
+    } else if (base === "gradle.properties" || /(?:^|\/)\.mvn\/(?:jvm\.config|maven\.config|extensions\.xml)$/.test(filePath)) {
+      subject = "JVM build settings";
+    } else if ([".pre-commit-config.yaml", ".pre-commit-config.yml"].includes(base)) {
+      subject = "Git hook settings";
     } else if (["uv.toml", "poetry.toml", "pdm.toml", "hatch.toml"].includes(base)) {
       subject = "Python packaging settings";
     } else if ([
