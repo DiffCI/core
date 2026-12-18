@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { inferFullCommand } from "../../src/client/full-command.js";
 
@@ -14,7 +14,10 @@ const TOOLING_PACKAGE = JSON.stringify({ private: true, devDependencies: { prett
 function withRepository(files: Record<string, string>, check: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "diffci-full-tooling-"));
   try {
-    for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+    for (const [name, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, name)), { recursive: true });
+      writeFileSync(join(dir, name), content);
+    }
     check(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -44,6 +47,50 @@ test("a package.json without a test script and no other project still has no ful
 test("a package.json test script still wins over go.mod", () => {
   withRepository({ "go.mod": "module example.com/x\n", "package.json": JSON.stringify({ scripts: { test: "node --test" } }) }, (dir) => {
     assert.deepEqual(inferFullCommand(dir), { command: "npm test", reason: "package.json test script" });
+  });
+});
+
+test("independent Go modules require a full command covering all modules", () => {
+  withRepository({ "go.mod": "module example.com/root\n", "tools/go.mod": "module example.com/tools\n" }, dir => {
+    const result = inferFullCommand(dir);
+    assert.equal(result.command, undefined);
+    assert.match(result.reason, /explicit full command covering every module/);
+  });
+});
+
+for (const directory of ["build", "dist", "coverage", "tmp", "temp", "vendor"]) {
+  test(`a nested module under ${directory} cannot infer a root-only full command`, () => {
+    withRepository({ "go.mod": "module example.com/root\n", [`${directory}/tool/go.mod`]: "module example.com/tool\n" }, dir => {
+      const result = inferFullCommand(dir);
+      assert.equal(result.command, undefined);
+      assert.match(result.reason, /explicit full command covering every module/);
+    });
+  });
+}
+
+test("explicit root-module scope keeps root-only full inference", () => {
+  withRepository({ "go.mod": "module example.com/root\n", "tools/go.mod": "module example.com/tools\n", "diffci.json": '{"go":{"scope":"root-module"}}' }, dir => {
+    assert.deepEqual(inferFullCommand(dir), { command: "go test ./...", reason: "root Go module" });
+  });
+});
+
+test("Go fixture modules do not suppress root full-command inference", () => {
+  withRepository({ "go.mod": "module example.com/root\n", "testdata/example/go.mod": "module example.com/fixture\n" }, dir => {
+    assert.deepEqual(inferFullCommand(dir), { command: "go test ./...", reason: "root Go module" });
+  });
+});
+
+test("a Go workspace cannot infer a root-only full command", () => {
+  withRepository({ "go.mod": "module example.com/root\n", "go.work": "go 1.24\nuse .\n" }, dir => {
+    assert.equal(inferFullCommand(dir).command, undefined);
+  });
+});
+
+test("an unrelated directory link does not suppress a root Go full command", () => {
+  withRepository({ "go.mod": "module example.com/root\n" }, dir => {
+    mkdirSync(join(dir, "docs"));
+    symlinkSync(join(dir, "docs"), join(dir, "docs-link"), process.platform === "win32" ? "junction" : "dir");
+    assert.deepEqual(inferFullCommand(dir), { command: "go test ./...", reason: "root Go module" });
   });
 });
 

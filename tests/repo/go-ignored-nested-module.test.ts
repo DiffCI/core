@@ -61,13 +61,13 @@ test("a go.mod under testdata/ or _examples/ does not make the root module fall 
   assert.deepEqual(plan.skippedTests, ["a/a_test.go"]);
 });
 
-test("a nested go.mod outside ignored directories still falls back", { skip }, async () => {
+test("an independent nested go.mod outside ignored directories does not block the root module", { skip }, async () => {
   tree["tools/go.mod"] = "module example.com/tools\n\ngo 1.24\n";
   tree["tools/main.go"] = "package main\n\nfunc main() {}\n";
   try {
     const plan = await planForChange("b/b.go", "package b\n\nfunc G() int { return 1 + 1 }\n");
-    assert.equal(plan.mode, "FULL");
-    assert.ok(plan.fallbackReasons.some((r) => r.includes("other module layouts require full validation")), plan.fallbackReasons.join("; "));
+    assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+    assert.deepEqual(plan.selectedTests, ["b/b_test.go"]);
   } finally {
     delete tree["tools/go.mod"];
     delete tree["tools/main.go"];

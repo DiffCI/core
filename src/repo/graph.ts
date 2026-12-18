@@ -922,6 +922,7 @@ export async function buildDependencyGraph(
   // Rust test targets are not Go packages; other adapters keep their existing routing here.
   profile.goTestPackages = Object.assign({}, ...contributions.filter((item) => item.id !== "rust").map((item) => item.testPackages));
   profile.goTestEnvironment = contributions.find((item) => item.id === "go")?.executionEnv;
+  profile.goTestModules = contributions.find((item) => item.id === "go")?.goTestModules;
   const goContribution = contributions.find((item) => item.id === "go");
   profile.goModuleDependencies = goContribution?.goModuleDependencies;
   profile.goDependencyPaths = goContribution ? {
