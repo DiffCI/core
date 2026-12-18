@@ -162,6 +162,30 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("confines a Nuxt app whose parent-relative module path stays in an enclosing package (Scalar playground, #377)", async () => {
+    const root = sdkRepo({ nuxtConfig: "export default defineNuxtConfig({ modules: ['../shared/module'] });" });
+    try {
+      write(root, "dev-packages/e2e-tests/test-applications/shared/module.ts", "export default {};");
+      const { graph, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(!(graph.adapterBlockers ?? []).some((reason) => reason.startsWith("Nuxt")), JSON.stringify(graph.adapterBlockers));
+      const nuxt = (graph.scopedAdapterBlockers ?? []).find((b) => b.reason.startsWith("Nuxt implicit routes"));
+      assert.ok(nuxt?.directories.includes("dev-packages/e2e-tests"), JSON.stringify(graph.scopedAdapterBlockers));
+      assert.equal(plan.mode, "SELECTIVE");
+      assert.ok(plan.selectedTests.includes("packages/utils/test/bedrock.test.ts"));
+      // A change inside the enclosing package is still reached by the blocker.
+      assert.equal(refineConfidenceForDelta(graph, ["dev-packages/e2e-tests/test-applications/shared/module.ts"]), "UNSAFE");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps a Nuxt app global when a parent-relative path leaves every nested package", async () => {
+    const root = sdkRepo({ nuxtConfig: "export default defineNuxtConfig({ modules: ['../../../../packages/utils/src/bedrock'] });" });
+    try {
+      const { graph, plan } = await planFor(root, "packages/utils/src/other.ts");
+      assert.ok((graph.adapterBlockers ?? []).includes("Nuxt implicit routes and auto-imports require a dedicated framework adapter"), JSON.stringify(graph.adapterBlockers));
+      assert.equal(plan.mode, "FULL");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("keeps an invalid app tsconfig global when its aliases point outside the app", async () => {
     const root = sdkRepo();
     try {

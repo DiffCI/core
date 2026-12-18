@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import ts from "typescript";
 import { readStyleImports, resolveStyleImport } from "../style-imports.js";
@@ -42,6 +42,24 @@ function registeredComponents(source: string): Set<string> {
 import { contribution, type RepositoryAdapter } from "./types.js";
 
 /** Explicit Vue SFC imports. Runtime component registries and preprocessors require full CI. */
+/**
+ * The nested package a Nuxt app's parent-relative paths stay inside, or undefined when one leaves every
+ * nested package. "" means the app needs no parent path (its own directory is the scope). The package is
+ * the nearest directory at or above the app with a package.json that contains every target; the repository root
+ * never counts, since a root scope is no confinement at all.
+ */
+function nuxtOwningPackage(repoPath: string, appDirectory: string, parentPaths: readonly string[]): string | undefined {
+  if (parentPaths.length === 0) return "";
+  const targets = parentPaths.map((path) => posix.normalize(posix.join(appDirectory, path)));
+  if (targets.some((target) => target === ".." || target.startsWith("../") || target === "." || target === "")) return undefined;
+  const contains = (directory: string, path: string) => path === directory || path.startsWith(`${directory}/`);
+  // The app's own package (Scalar's playground has one) is passed over when a target leaves it.
+  for (let directory = appDirectory; directory !== "." && directory !== ""; directory = posix.dirname(directory)) {
+    if (existsSync(join(repoPath, directory, "package.json")) && targets.every((target) => contains(directory, target))) return directory;
+  }
+  return undefined;
+}
+
 export const vueAdapter: RepositoryAdapter = {
   id: "vue", version: "8", kind: "framework",
   detect: ({ files }) => files.some((file) => file.endsWith(".vue")),
@@ -78,11 +96,18 @@ export const vueAdapter: RepositoryAdapter = {
       // computed at load time. Those stay global. An alias or srcDir inside the app needs none of these.
       let text = "";
       try { text = readFileSync(join(context.repoPath, config), "utf8"); } catch { text = "extends"; }
-      const confined = config.includes("/") && !/\b(?:extends|layers|rootDir|workspaceDir)\b|\.\.[\\/]|__dirname|__filename|import\.meta|process\.cwd|\bresolve\s*\(|\bjoin\s*\(/.test(text);
+      // A parent-relative string literal (`modules: ['../src/module']`, Scalar's integrations/nuxt
+      // playground: #377) is confined too when every such path stays inside one nested package that also
+      // holds the app: the blocker then covers that whole package instead of the app directory alone.
+      const parentPaths = [...text.matchAll(/(["'`])(\.\.\/[^"'`\s$]*)\1/g)].map((match) => match[2]!);
+      const rest = parentPaths.length ? text.replace(/(["'`])\.\.\/[^"'`\s$]*\1/g, "''") : text;
+      const owner = config.includes("/") ? nuxtOwningPackage(context.repoPath, posix.dirname(config), parentPaths) : undefined;
+      const confined = owner !== undefined && !/\b(?:extends|layers|rootDir|workspaceDir)\b|\.\.[\\/]|__dirname|__filename|import\.meta|process\.cwd|\bresolve\s*\(|\bjoin\s*\(/.test(rest);
       if (!confined) { if (!result.blockers.includes(nuxtGlobal)) result.blockers.push(nuxtGlobal); continue; }
       const reason = `${nuxtGlobal}: ${config}`;
       result.blockers.push(reason);
-      (result.subjectBlockers ??= []).push({ path: config, reason });
+      // The blocker's scope is the package holding `path`: the app's own, or the package its parent paths stay in.
+      (result.subjectBlockers ??= []).push({ path: owner ? `${owner}/package.json` : config, reason });
     }
     const repositoryFiles = new Set(context.files);
     for (const path of context.vueComponentPaths ?? context.files.filter((file) => file.endsWith(".vue"))) {
