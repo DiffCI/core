@@ -46,3 +46,23 @@ test("a package.json test script still wins over go.mod", () => {
     assert.deepEqual(inferFullCommand(dir), { command: "npm test", reason: "package.json test script" });
   });
 });
+
+test("a Turborepo root with no test script runs its orchestrated test:unit script (#485)", () => {
+  const scripts = {
+    "test:live": "pnpm exec turbo run supabase#test:live --concurrency=1 --",
+    "test:unit": "pnpm exec turbo run test:unit:run --continue=always --",
+    "test:e2e": "pnpm exec turbo run test:e2e:run --only",
+  };
+  withRepository({ "package.json": JSON.stringify({ private: true, scripts }), "pnpm-lock.yaml": "" }, (dir) => {
+    assert.deepEqual(inferFullCommand(dir), {
+      command: "pnpm test:unit",
+      reason: "package.json test:unit script (runs tests through the repository's orchestrator) via pnpm",
+    });
+  });
+});
+
+test("a test:unit script that does not call an orchestrator is not taken as the full command", () => {
+  withRepository({ "package.json": JSON.stringify({ scripts: { "test:unit": "vitest run src" } }) }, (dir) => {
+    assert.deepEqual(inferFullCommand(dir), { reason: "package.json has no test script" });
+  });
+});
