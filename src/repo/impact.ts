@@ -129,9 +129,11 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       ".stylelintrc.js", ".stylelintrc.mjs", ".stylelintrc.cjs", ".stylelintrc.ts",
       "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "stylelint.config.ts",
       "ruff.toml", ".ruff.toml", ".flake8",
+      ".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json",
+      "pylintrc", ".pylintrc", "pylintrc.toml", ".pylintrc.toml",
     ].includes(base)) {
       subject = "lint settings";
-    } else if (base === "mypy.ini") {
+    } else if (["mypy.ini", "pyrightconfig.json"].includes(base)) {
       subject = "type-check settings";
     } else if ([".editorconfig", ".gitattributes"].includes(base)) {
       subject = "text and line-ending settings";
