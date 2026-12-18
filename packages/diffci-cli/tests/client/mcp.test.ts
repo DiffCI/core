@@ -76,6 +76,8 @@ describe("DiffCI MCP server", () => {
       "diffci_select_tests",
       "diffci_explain_selection",
       "diffci_run_affected_tests",
+      "diffci_impact",
+      "diffci_explain",
       "diffci_verify",
       "diffci_verify_changed",
       "diffci_check",

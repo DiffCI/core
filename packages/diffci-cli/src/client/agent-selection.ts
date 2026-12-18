@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { observe } from "./observe.js";
 import { globalGateRiskSignals, plannedChecks } from "./gate-checks.js";
@@ -104,6 +104,105 @@ export async function agentSelection(repoInput: string, options: AgentSelectionO
       ...(result?.fallbackDetails ? { fallback_details: result.fallbackDetails } : {}),
     } : {}),
     required_ci_authoritative: true,
+  };
+}
+
+/** A repository-relative path as the graph names it, or undefined when it leaves the repository. */
+function repositoryPath(path: string): string | undefined {
+  const normalized = path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (!normalized || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized) || normalized.split("/").includes("..")) return undefined;
+  return normalized;
+}
+
+/**
+ * What an edit to `paths` would reach, asked before the edit (#408): the tests `diffci verify` would select
+ * if only these files changed, with the evidence for each, or the fallback that would run the full suite.
+ * Same graph, UNSAFE and fallback rules as verify; it runs nothing. The analysis sees the files on disk
+ * now, so it answers for the current checkout, uncommitted edits included. A path that does not exist yet
+ * (a file the agent means to create) reaches nothing and is listed in `missing_paths`.
+ */
+export async function agentImpact(repoInput: string, paths: readonly string[]) {
+  const repoPath = resolve(repoInput);
+  const named = [...new Set(paths.map(repositoryPath))];
+  const outside = paths.filter((path) => repositoryPath(path) === undefined);
+  const inside = named.filter((path): path is string => path !== undefined);
+  const present = inside.filter((path) => existsSync(join(repoPath, path)));
+  const missing = inside.filter((path) => !present.includes(path));
+  const base = {
+    schema: "diffci.agent-impact.v1", tests_executed: false,
+    paths: present, missing_paths: missing, ...(outside.length ? { rejected_paths: outside } : {}),
+  };
+  const blocked = (reason: string) => ({
+    ...base, status: "blocked" as const, reach: "unknown" as const, tests: [] as string[], tests_available: 0, tests_reached: 0,
+    reasons: {}, fallback_reasons: [] as string[], risk_signals: [] as unknown[], reason,
+  });
+  if (outside.length) return blocked(`paths must be repository-relative and stay inside the repository: ${outside.join(", ")}`);
+  if (present.length === 0) return blocked(missing.length ? "none of the paths exists yet, so nothing imports them" : "no paths given");
+  const before = captureWorkingTreeSnapshot(repoPath);
+  const observation = await observe({
+    repoPath, env: process.env, version: "agent-impact-v1",
+    baseOverride: before.commitSha, headOverride: before.commitSha, impactPaths: present,
+    selectTestPhases: true,
+  });
+  const result = observation.result;
+  if (observation.status !== "OBSERVED" || !result) return blocked(observation.reason ?? "analysis did not produce a result");
+  const reach = result.testSelection ? "delegated" as const : result.mode === "FULL" ? "full" as const : "selected" as const;
+  const tests = reach === "selected" ? result.selectedTests : [];
+  const reason = reach === "delegated" ? result.testSelection!.reason
+    : reach === "full" ? `an edit to these files runs the full suite: ${result.fallbackReasons.join("; ") || "full validation required"}`
+    : tests.length ? `an edit to these files reaches ${tests.length} of ${result.totalTestCount} test file(s)` : "no test file depends on these files";
+  return {
+    ...base,
+    status: "observed" as const,
+    reach,
+    tests,
+    tests_available: result.totalTestCount,
+    tests_reached: reach === "full" ? result.totalTestCount : tests.length,
+    // Per test: the named file that reaches it, how, and whether the link was read from source or inferred.
+    reasons: reach === "selected" ? result.selectionReasons ?? {} : {},
+    ...(result.testPhases?.length ? { test_phases: result.testPhases } : {}),
+    fallback_reasons: result.fallbackReasons,
+    ...(result.fallbackDetails ? { fallback_details: result.fallbackDetails } : {}),
+    graph_confidence: result.graph.effectiveConfidence ?? result.graph.confidence,
+    risk_signals: result.riskSignals ?? [],
+    reason,
+  };
+}
+
+export type AgentImpact = Awaited<ReturnType<typeof agentImpact>>;
+
+/**
+ * Why one test is or is not in the plan (#408): for the current uncommitted change, or for an edit to
+ * `paths` when they are given. A thin reading of the same selection `diffci_explain_selection` returns.
+ */
+export async function agentExplain(repoInput: string, test: string, paths?: readonly string[]) {
+  const target = repositoryPath(test) ?? test;
+  const impact = paths?.length ? await agentImpact(repoInput, paths) : undefined;
+  const plan = impact ? undefined : await agentSelection(repoInput, { explain: true });
+  const status = impact?.status ?? (plan!.status === "blocked" ? "blocked" : "observed");
+  const selected = impact ? impact.tests : plan!.selected_tests;
+  const reasons = (impact ? impact.reasons : plan!.selection_reasons ?? {}) as Record<string, unknown>;
+  const fallback = impact ? impact.fallback_reasons : plan!.fallback_reasons;
+  const full = impact ? impact.reach === "full" : plan!.selection === "full";
+  const delegated = impact ? impact.reach === "delegated" : false;
+  const nothing = !impact && plan!.selection === "none";
+  const verdict = status === "blocked" ? "UNKNOWN"
+    : nothing ? "NOTHING_CHANGED"
+    : selected.includes(target) ? "SELECTED"
+    : delegated ? "DELEGATED"
+    : full ? "FULL_SUITE"
+    : "NOT_SELECTED";
+  const reason = verdict === "UNKNOWN" ? (impact?.reason ?? plan!.reason)
+    : verdict === "NOTHING_CHANGED" ? "there are no uncommitted changes; pass paths to ask what an edit to them would reach"
+    : verdict === "SELECTED" ? "a changed file reaches this test; see evidence"
+    : verdict === "DELEGATED" ? (impact?.reason ?? "test selection is delegated to the repository's own tool")
+    : verdict === "FULL_SUITE" ? `every test runs, this one included: ${fallback.join("; ") || "full validation required"}`
+    : "no dependency path from any changed file reaches this test, and no fallback applies";
+  return {
+    schema: "diffci.agent-explain.v1", tests_executed: false, status, test: target, verdict, reason,
+    changed_files: impact ? impact.paths : plan!.changed_files,
+    ...(reasons[target] ? { evidence: reasons[target] } : {}),
+    fallback_reasons: fallback,
   };
 }
 

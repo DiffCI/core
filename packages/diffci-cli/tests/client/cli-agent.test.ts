@@ -125,7 +125,7 @@ describe("agent-facing CLI commands", () => {
       for (const skillDir of [".claude", ".agents", ".kiro"]) assert.equal(readFileSync(join(dir, skillDir, "skills", "diffci-verify", "SKILL.md"), "utf8"), pluginSkill);
       // Kiro auto-approves the read-only tools only; Antigravity CLI takes the plain entry.
       const kiro = JSON.parse(readFileSync(join(dir, ".kiro", "settings", "mcp.json"), "utf8")) as { mcpServers: Record<string, unknown> };
-      assert.deepEqual(kiro.mcpServers.diffci, { ...(pluginConfig.mcpServers.diffci as object), autoApprove: ["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection"] });
+      assert.deepEqual(kiro.mcpServers.diffci, { ...(pluginConfig.mcpServers.diffci as object), autoApprove: ["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection", "diffci_impact", "diffci_explain"] });
       assert.deepEqual(JSON.parse(readFileSync(join(dir, ".agents", "mcp_config.json"), "utf8")), pluginConfig);
       assert.match(readFileSync(join(dir, ".git", "hooks", "pre-push"), "utf8"), /diffci:managed pre-push hook/);
       // Stop hooks for Claude Code, Codex and Cursor run diffci agent-stop when the agent ends a turn.

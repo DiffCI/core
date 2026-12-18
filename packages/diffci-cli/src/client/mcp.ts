@@ -2,7 +2,7 @@
 import { execFile } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { agentChangedFiles, agentScopedSelection, agentSelection, selectionInstruction } from "./agent-selection.js";
+import { agentChangedFiles, agentExplain, agentImpact, agentScopedSelection, agentSelection, selectionInstruction } from "./agent-selection.js";
 import { requireDiffciPackageIdentity } from "./package-identity.js";
 import { recordUsage } from "./telemetry.js";
 import { mcpClientName, verificationSelection } from "./usage-signal.js";
@@ -54,6 +54,35 @@ const tools = [
     },
     annotations: { readOnlyHint: name !== "diffci_run_affected_tests", openWorldHint: false },
   })),
+  {
+    name: "diffci_impact",
+    description: "Before editing: which tests an edit to these files would reach, each with its evidence path, or the fallback that would run the full suite. Same graph and fallback rules as diffci_run_affected_tests; nothing is changed and no test runs. Use it while planning a change; use diffci_select_tests after editing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Absolute repository path; defaults to server working directory." },
+        paths: { type: "array", items: { type: "string" }, description: "Repository-relative files you plan to edit." },
+      },
+      required: ["paths"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: "diffci_explain",
+    description: "Why one test file is or is not in the plan: for the current uncommitted change, or for an edit to `paths` when given. Returns a verdict (SELECTED, NOT_SELECTED, FULL_SUITE, DELEGATED, NOTHING_CHANGED), the reason and, when selected, the changed file and link that reach it. Runs no tests.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: { type: "string", description: "Absolute repository path; defaults to server working directory." },
+        test: { type: "string", description: "Repository-relative test file to explain." },
+        paths: { type: "array", items: { type: "string" }, description: "Optional repository-relative files to treat as edited instead of the current changes." },
+      },
+      required: ["test"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
   {
     name: "diffci_verify",
     description: "Verify a clean commit range and return a receipt bound to the checked-out head commit. Resolves the CI event range automatically when base and head are omitted.",
@@ -293,6 +322,18 @@ async function handle(request: JsonRpcRequest): Promise<void> {
           failure(id, -32602, scope === "paths" ? "scope \"paths\" needs a non-empty paths array" : "paths applies only to scope \"paths\"");
           return;
         }
+      }
+      if (params.name === "diffci_impact" || params.name === "diffci_explain") {
+        const repo = stringArg(args, "repo") ?? process.cwd();
+        const paths = Array.isArray(args.paths) ? args.paths as string[] : undefined;
+        const test = stringArg(args, "test");
+        if (params.name === "diffci_impact" ? !paths?.length : !test) {
+          failure(id, -32602, params.name === "diffci_impact" ? "diffci_impact needs a non-empty paths array" : "diffci_explain needs test");
+          return;
+        }
+        const answer = params.name === "diffci_impact" ? await agentImpact(repo, paths!) : await agentExplain(repo, test!, paths);
+        success(id, { content: [{ type: "text", text: `${answer.reason}\n\n${JSON.stringify(answer)}` }], structuredContent: answer, isError: answer.status === "blocked" });
+        return;
       }
       if (["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection"].includes(params.name)) {
         const repo = stringArg(args, "repo") ?? process.cwd();

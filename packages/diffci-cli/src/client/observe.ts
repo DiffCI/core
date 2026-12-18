@@ -107,6 +107,28 @@ export interface ObserveOptions {
   analysisTimeoutMs?: number;
   /** Max old-space allocation, in MiB, for the isolated graph worker. */
   analysisHeapLimitMb?: number;
+  /**
+   * Analyse these repository-relative files as if each were modified, instead of the range's own diff
+   * (`diffci impact`, #408): what an edit to them would reach, asked before the edit. Use with base and
+   * head both at HEAD. Content-dependent signals (which dependency a manifest edit changes) are unknown
+   * before the edit, so path rules decide them, as for any modified file.
+   */
+  impactPaths?: readonly string[];
+}
+
+type CoreGitDelta = Awaited<ReturnType<typeof import("@diffci.com/core/git/git-diff")["analyzeGitDelta"]>> extends infer R ? R extends { success: true; delta: infer D } ? D : never : never;
+
+/** The range's delta with its files replaced by `paths`, each one modified (see `impactPaths`). */
+function asIfModified(delta: CoreGitDelta, paths: readonly string[]): CoreGitDelta {
+  const files = [...new Set(paths.map((path) => path.replace(/\\/g, "/").replace(/^\.\//, "")))].map((path) => ({ path, changeType: "modified" as const }));
+  // As analyzeGitDelta's normalizeDirectories: parent directories, root files contributing none.
+  const directories = [...new Set(files.flatMap(({ path }) => path.includes("/") ? [path.slice(0, path.lastIndexOf("/"))] : []))].sort((a, b) => a.localeCompare(b));
+  return {
+    ...delta,
+    files,
+    directories,
+    summary: { added: 0, modified: files.length, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0, total: files.length },
+  };
 }
 
 /** Counts of the Rust selection handed to a repository's own test wrapper. A bundled Core that predates `reached` has the selection itself only. */
@@ -403,7 +425,7 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     if (!deltaResult.success) {
       return finish("REFUSED", "delta", { reason: deltaResult.error });
     }
-    const delta = deltaResult.delta;
+    const delta = options.impactPaths ? asIfModified(deltaResult.delta, options.impactPaths) : deltaResult.delta;
     markPhase("delta");
 
     const graphCacheKey = options.graphCache

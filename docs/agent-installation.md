@@ -121,6 +121,23 @@ dedicated token. Details: [agent-actions.md](agent-actions.md#when-the-agent-ope
 If you only want the essentials, paste these lines instead:
 
 ```md
+### Ask before editing: impact and explain
+
+Two read-only tools answer questions while the agent is still planning a
+change. Neither edits the checkout or runs a test, and both use the same
+graph, UNSAFE rules and fallbacks as verification.
+
+- `diffci_impact` takes `paths`, the files the agent means to edit. It
+  returns the test files an edit to them would reach, with the changed file
+  and the link for each (`reasons`), or the fallback that would run the full
+  suite. A path that does not exist yet reaches nothing and is listed in
+  `missing_paths`. The CLI form is `diffci impact <file...> [--json]`.
+- `diffci_explain` takes one `test` and says why it is or is not in the plan:
+  `SELECTED` (with the evidence), `NOT_SELECTED`, `FULL_SUITE`, `DELEGATED`
+  or `NOTHING_CHANGED`. It explains the current uncommitted change, or an edit
+  to `paths` when they are given. The CLI form is
+  `diffci explain <test> [--paths <file...>] [--json]`.
+
 ## Testing
 Before pushing, run `npx "@diffci.com/diffci@latest" verify --changed --json` and run the checks it lists.
 Do not pick test files yourself or run the full suite "to be safe"; DiffCI falls back to the full suite when it must.
@@ -230,7 +247,9 @@ To add the server by hand:
       "autoApprove": [
         "diffci_changed_files",
         "diffci_select_tests",
-        "diffci_explain_selection"
+        "diffci_explain_selection",
+        "diffci_impact",
+        "diffci_explain"
       ]
     }
   }
