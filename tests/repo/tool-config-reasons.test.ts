@@ -52,6 +52,8 @@ async function planForChanges(files: Record<string, string>, changes: Record<str
 }
 
 const CASES: Array<{ file: string; before: string; after: string; reason: string }> = [
+  { file: ".browserslistrc", before: "last 1 Chrome version\n", after: "last 2 Chrome versions\n", reason: "Tool configuration changed: browser targets" },
+  { file: ".swcrc", before: '{"jsc":{"target":"es2020"}}\n', after: '{"jsc":{"target":"es2022"}}\n', reason: "Tool configuration changed: compiler settings" },
   // Runtime environment files are loaded implicitly; copyable templates stay selective below.
   { file: ".env", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
   { file: ".env.test", before: "FEATURE_FLAG=before\n", after: "FEATURE_FLAG=after\n", reason: "Tool configuration changed: environment settings" },
