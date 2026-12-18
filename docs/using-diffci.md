@@ -996,6 +996,8 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `Python test files require pytest discovery by the Python adapter` | A selected `.py` file that pytest discovery didn't report | Run the full suite. Check pytest collects the file |
 | `Go test files require verified package metadata` | A selected `_test.go` file with no package from `go list` | Run the full suite |
 | `Invalid Go package target` | A Go package path outside the module or containing `..` | Run the full suite |
+| `Go test files require verified module ownership` | A selected test lacks valid independent-module ownership | Run the full suite |
+| `Go package target lies outside its owning module` | The recorded package target disagrees with the selected test's module | Run the full suite |
 | `Maven test files require verified reactor module metadata` | A selected `.java`/`.kt` test with no reactor module | Run the full suite |
 | `Mixed Maven/JavaScript selective execution requires separate CI jobs` | Selected Java tests and JavaScript tests in one change | Run each toolchain's tests in its own job, or run the full suite |
 | `Invalid Maven reactor module target` | A module path that is absolute or contains `..` | Run the full suite |
