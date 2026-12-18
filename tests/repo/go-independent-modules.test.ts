@@ -77,7 +77,8 @@ for (const changed of ["value.go", "tools/value.go", "tools/sub/value.go"]) {
         : ["-C", "tools", "test", "-mod=readonly", "-json", "-count=1", ...(changed === "tools/value.go" ? [".", "./sub"] : ["./sub"])]);
       assert.equal(command.env?.GOWORK, "off"); assert.equal(command.env?.GO111MODULE, "on");
       assert.equal(command.env?.GONOPROXY, "none"); assert.equal(command.env?.GOVCS, "*:off");
-      const relocated = join(container, "relocated"); cpSync(root, relocated, { recursive: true });
+      const relocated = join(container, "relocated");
+      cpSync(root, relocated, { recursive: true, filter: source => source !== join(root, ".git") });
       write(root, changed, tree[changed]!);
       const output = spawnSync(command.executable, command.args, { cwd: relocated, env: { ...process.env, GOWORK: join(root, "missing.work"), GO111MODULE: "off", ...command.env }, encoding: "utf8", windowsHide: true, timeout: 60_000 });
       assert.equal(output.error, undefined); assert.equal(output.status, 1, output.stderr); assert.match(output.stdout, /changed/);
