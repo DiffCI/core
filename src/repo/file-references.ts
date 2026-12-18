@@ -934,7 +934,8 @@ export function sourceTextReaders(filePath: string, tests: readonly string[], re
 
 /** Directory-listing calls whose first argument is the directory (globs take a pattern instead). */
 const DIRECTORY_LIST_NAMES = new Set(["readdir", "readdirSync", "opendir", "opendirSync", "walk", "walkSync", "listFiles", "scandir"]);
-const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s"'`,[\]]+grep\b|\b(?:readdir|opendir|walk|listFiles|scandir)\w*\s*\(/;
+// Quotes as \x22 \x27 \x60: a raw quote in a regex literal reads as an open string to source scanners.
+const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s\x22\x27\x60,[\]]+grep\b|\b(?:readdir|opendir|walk|listFiles|scandir)\w*\s*\(/;
 
 /**
  * Tests that read the whole repository (DiffCI/core#363 finding 4, 2026-12-18). QM's `test/qm-brand.test.ts`
