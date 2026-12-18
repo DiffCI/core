@@ -1794,6 +1794,55 @@ function runValidateSpecs(flags: Record<string, string | boolean>): number {
   return report.valid ? 0 : 1;
 }
 
+/** `diffci impact <file...>` and `diffci explain <test> [--paths <file...>]` (#408). */
+async function runImpactCommand(command: "impact" | "explain", args: readonly string[]): Promise<number> {
+  let repo = process.cwd();
+  let json = false;
+  const positional: string[] = [];
+  const paths: string[] = [];
+  let inPaths = false;
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--json") { json = true; inPaths = false; }
+    else if (arg === "--repo") {
+      const value = args[++index];
+      if (!value) { console.error("--repo needs a path"); return 1; }
+      repo = value;
+      inPaths = false;
+    } else if (arg === "--paths" && command === "explain") inPaths = true;
+    else if (arg.startsWith("--")) { console.error(`Unknown option ${arg} for diffci ${command}.\n\n${USAGE}`); return 1; }
+    else (inPaths ? paths : positional).push(arg);
+  }
+  if (command === "impact" ? positional.length === 0 : positional.length !== 1) {
+    console.error(command === "impact" ? "Usage: diffci impact <file...> [--repo <path>] [--json]" : "Usage: diffci explain <test> [--paths <file...>] [--repo <path>] [--json]");
+    return 1;
+  }
+  const { agentExplain, agentImpact } = await import("./agent-selection.js");
+  if (command === "impact") {
+    const impact = await agentImpact(repo, positional);
+    if (json) console.log(JSON.stringify(impact, null, 2));
+    else {
+      console.log(`DiffCI impact: ${impact.reason}`);
+      if (impact.missing_paths.length) console.log(`  not in the checkout yet (reach nothing): ${impact.missing_paths.join(", ")}`);
+      const reasons = impact.reasons as Record<string, { reason: string; changed_file: string }>;
+      for (const test of impact.tests) {
+        const why = reasons[test];
+        console.log(`  ${test}${why ? `  <- ${why.changed_file} (${why.reason})` : ""}`);
+      }
+    }
+    return impact.status === "blocked" ? 1 : 0;
+  }
+  const answer = await agentExplain(repo, positional[0]!, paths.length ? paths : undefined);
+  if (json) console.log(JSON.stringify(answer, null, 2));
+  else {
+    console.log(`${answer.test}: ${answer.verdict}`);
+    console.log(`  ${answer.reason}`);
+    const evidence = answer.evidence as { reason: string; changed_file: string } | undefined;
+    if (evidence) console.log(`  reached from ${evidence.changed_file}: ${evidence.reason}`);
+  }
+  return answer.status === "blocked" ? 1 : 0;
+}
+
 const USAGE = `diffci - change-aware CI analysis and paired timing
 
 Open-source engine: https://github.com/DiffCI/core
@@ -1818,6 +1867,8 @@ Usage:
   diffci plan --base <sha> [--head <sha>] [--repo <path>] [--format json|rust-selection]
   diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
               [--base <sha> [--head <sha>]] [--repo <path>] [--out <file>]
+  diffci impact <file...> [--repo <path>] [--json]   (tests an edit to these files would reach; runs nothing)
+  diffci explain <test> [--paths <file...>] [--repo <path>] [--json]
   diffci deploy-plan [--repo <path>] [--base <sha> [--head <sha>]] [--environment production|preview]
                      [--previous-key <config-path>=<key> ...] [--format text|json] [--out <file>]
   diffci check-plan --plan <plan.json> --results <junit.xml>
@@ -2027,6 +2078,11 @@ async function main(): Promise<void> {
     process.exitCode = await runPlanCommand(process.argv.slice(3));
     maybeShowFullResultPrompt({}, process.env);
     await finishUpdateCheck(update);
+    return;
+  }
+  // Read-only questions an agent asks while planning a change (#408); same engine as verify, runs nothing.
+  if (process.argv[2] === "impact" || process.argv[2] === "explain") {
+    process.exitCode = await runImpactCommand(process.argv[2], process.argv.slice(3));
     return;
   }
   if (process.argv[2] === "deploy-plan") {

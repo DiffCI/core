@@ -72,6 +72,10 @@ export interface FullCommandDecision {
 
 type PackageManager = "npm" | "pnpm" | "yarn" | "bun";
 
+/** Root scripts that run the whole unit suite through an orchestrator when there is no `test` script. */
+const ORCHESTRATED_TEST_SCRIPTS = ["test:unit", "test:ci", "test:all"] as const;
+const ORCHESTRATOR_CALL = /(?:^|[\s&|;(])(?:turbo|nx|lerna)\s/;
+
 /** A workflow command must be an unscoped root test alias, never a compound shell program or subset. */
 const PACKAGE_SCRIPT_COMMAND = /^(npm|pnpm|yarn|bun)\s+(?:(run|run-script)\s+)?(test|unit)\s*$/;
 
@@ -317,6 +321,15 @@ export function inferFullCommand(repoPath: string): FullCommandDecision {
         const manager = packageManager(repoPath, pkg.packageManager);
         if (!manager) return { reason: `unsupported package manager: ${String(pkg.packageManager).split("@")[0]}` };
         return { command: runScriptCommand(manager, unit), reason: `package.json unit script via ${manager}` };
+      }
+      // A Turborepo/Nx/Lerna root often has no `test` script, only `test:unit` that hands the run to the
+      // orchestrator (2026-12-15 supabase/cli: verify was blocked on 20/20 commits). That script is the
+      // repository's own test command. Only these names: `test:e2e`, `test:live` and the like are not it.
+      const orchestrated = ORCHESTRATED_TEST_SCRIPTS.find((name) => scripts[name] !== undefined && ORCHESTRATOR_CALL.test(scripts[name]!));
+      if (orchestrated) {
+        const manager = packageManager(repoPath, pkg.packageManager);
+        if (!manager) return { reason: `unsupported package manager: ${String(pkg.packageManager).split("@")[0]}` };
+        return { command: runScriptCommand(manager, orchestrated), reason: `package.json ${orchestrated} script (runs tests through the repository's orchestrator) via ${manager}` };
       }
     } else {
       const manager = packageManager(repoPath, pkg.packageManager);

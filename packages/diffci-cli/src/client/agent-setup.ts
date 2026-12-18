@@ -48,7 +48,7 @@ const SKILL_AGENTS: Record<string, string> = {
   ".kiro/skills/diffci-verify/SKILL.md": "Kiro skill",
 };
 /** MCP tools that only read the checkout; Kiro runs them without asking. */
-export const KIRO_AUTO_APPROVE = ["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection"] as const;
+export const KIRO_AUTO_APPROVE = ["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection", "diffci_impact", "diffci_explain"] as const;
 
 /** Same launcher as the portable agent plugin: `npx` through cmd.exe on Windows, where agents cannot spawn `npx.cmd` directly. */
 export function mcpServerEntry(version: string): { command: string; args: string[] } {
