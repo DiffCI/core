@@ -1267,7 +1267,7 @@ export class ImpactAnalyzer {
         // The stable sentence stays a prefix, so consumers that categorise by it keep working; the
         // files that triggered it follow (2026-10-21).
         let paths = delta.analysis.signalPaths?.[rule.signal] ?? [];
-        if (paths.length && this.goModules) {
+        if (paths.length && this.goModules && (rule.signal === "config" || rule.signal === "dependencyManifest" || rule.signal === "lockfile")) {
           paths = paths.filter(path => !this.goModules!.paths.has(path));
           if (!paths.length) continue;
         }

@@ -9,6 +9,10 @@ import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { goModuleChange } from "../../src/repo/go-module-diff.js";
 import { goAdapter } from "../../src/repo/adapters/go.js";
+import { analyzeGitDelta } from "../../src/git/git-diff.js";
+import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { repositoryFileReader } from "../../src/repo/file-references.js";
 
 const skip = spawnSync("go", ["version"], { windowsHide: true, timeout: 10_000 }).status === 0 ? false : "go is not installed";
 const modulePath = "github.com/fixture/value";
@@ -189,5 +193,19 @@ for (const extra of ["replace", "workspace", "nested", "checksum-only"]) test(`G
     f.git("add", "."); f.git("commit", "-qm", "unsupported");
     const { plan } = await analyzeCheckout({ repoPath: f.root, base, head: "HEAD" });
     assert.equal(plan.mode, "FULL");
+  });
+});
+
+test("Go module attribution preserves an independent workflow risk signal", { skip }, async () => {
+  await fixture(async f => {
+    const result = await bump(f);
+    const delta = await analyzeGitDelta({ repoPath: f.root, baseSha: result.base, headSha: result.head });
+    assert.ok(delta.success);
+    assert.ok(delta.delta.analysis.goModuleChange);
+    delta.delta.analysis.workflowChanged = true;
+    delta.delta.analysis.signalPaths = { ...delta.delta.analysis.signalPaths, workflow: ["go.mod"] };
+    const graph = await buildDependencyGraph({ repoPath: f.root });
+    const impact = new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(f.root) });
+    assert.ok(impact.fallbackReasons.some(reason => reason.startsWith("CI workflow definition(s) changed")));
   });
 });
