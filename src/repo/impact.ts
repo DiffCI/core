@@ -92,8 +92,9 @@ function isGitHookSettingsFile(filePath: string): boolean {
  */
 function toolConfigurationSubject(filePath: string): string | undefined {
   const base = posix.basename(filePath);
-  if (base === "gradle.properties" || /(?:^|\/)\.mvn\/(?:jvm\.config|maven\.config|extensions\.xml)$/.test(filePath)) return "JVM build settings";
   if (isEnvironmentSettingsFile(filePath)) return "environment settings";
+  if (base === ".browserslistrc") return "browser targets";
+  if (base === ".swcrc") return "compiler settings";
   if (isGitHookSettingsFile(filePath)) return "Git hook settings";
   if (base === ".nvmrc" || base === ".node-version") return "Node version";
   if (base === ".npmrc") return "package manager settings";
@@ -115,6 +116,8 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
     const base = posix.basename(filePath);
     if ([".yarnrc.yml", ".yarnrc", "bunfig.toml", ".pnpmfile.cjs"].includes(base)) {
       subject = "package manager settings";
+    } else if (base === "gradle.properties" || /(?:^|\/)\.mvn\/(?:jvm\.config|maven\.config|extensions\.xml)$/.test(filePath)) {
+      subject = "JVM build settings";
     } else if (["uv.toml", "poetry.toml", "pdm.toml", "hatch.toml"].includes(base)) {
       subject = "Python packaging settings";
     } else if ([
@@ -128,9 +131,11 @@ function toolConfigurationReason(filePath: string, subject?: string): string | u
       ".stylelintrc.js", ".stylelintrc.mjs", ".stylelintrc.cjs", ".stylelintrc.ts",
       "stylelint.config.js", "stylelint.config.mjs", "stylelint.config.cjs", "stylelint.config.ts",
       "ruff.toml", ".ruff.toml", ".flake8",
+      ".golangci.yml", ".golangci.yaml", ".golangci.toml", ".golangci.json",
+      "pylintrc", ".pylintrc", "pylintrc.toml", ".pylintrc.toml",
     ].includes(base)) {
       subject = "lint settings";
-    } else if (base === "mypy.ini") {
+    } else if (["mypy.ini", "pyrightconfig.json"].includes(base)) {
       subject = "type-check settings";
     } else if ([".editorconfig", ".gitattributes"].includes(base)) {
       subject = "text and line-ending settings";
