@@ -192,6 +192,33 @@ git show refs/diffci/receipts/<tree>:receipt.json.sig > receipt.json.sig
 ssh-keygen -Y verify -f allowed_signers -I <principal> -n diffci-receipt -s receipt.json.sig < receipt.json
 ```
 
+### Trust: signers and policy from the base commit
+
+CI trusts a signed receipt only under the `receipts` policy in `diffci.json`, and it reads that file only from the
+**base commit** (`git show <base>:diffci.json`): the pull request's base, or the commit the branch pointed at
+before a push. It never reads the working tree or the pull request's head, so a pull request that adds its own
+key, widens `skippable` or raises `maxAgeHours` gains nothing from it until the change has merged.
+
+```json
+{
+  "receipts": {
+    "signers": [{ "principal": "maintainer@example.com", "key": "ssh-ed25519 AAAA..." }],
+    "maxAgeHours": 24,
+    "skippable": ["tests/**/*.test.ts"],
+    "sameOs": false
+  }
+}
+```
+
+- `signers`: the accepted SSH public keys. The signer's name comes from this list, never from the receipt.
+- `maxAgeHours`: the oldest `produced_at` CI accepts (default 24, at most 720), on top of the receipt's own expiry.
+- `skippable`: globs of the tests a receipt may cover. Required; with none, nothing is skipped.
+- `sameOs`: also require the receipt's platform to match the CI leg's (default false).
+
+A missing or unreadable `diffci.json` on the base, a missing `receipts` key or any invalid value means nothing is
+trusted. Every refusal states its reason: unknown signer, expired, too old, policy not found on the base, and so
+on.
+
 ## Not implemented yet
 
 Each of these fits within v1 under rule 7. None exists today.
