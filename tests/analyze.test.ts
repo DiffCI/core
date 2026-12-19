@@ -76,3 +76,46 @@ test("an empty workflow file does not stop the analysis (#168)", async () => {
     assert.ok(result.plan.selectedTests.includes("src/value.test.js"));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test("an E2E coverage map is reported beside the plan and never changes it (#359)", async () => {
+  const f = fixture();
+  try {
+    const without = await analyzeCheckout({ repoPath: f.root, base: f.base, head: f.head });
+    assert.equal("e2eCoverageMap" in without, false);
+    // The map and its configuration land on a new base, so the change itself touches only src/value.js.
+    const measuredAt = f.git("rev-parse", "HEAD");
+    writeFileSync(join(f.root, "diffci.json"), JSON.stringify({ e2eCoverageMap: { path: "e2e-map.json" } }));
+    writeFileSync(join(f.root, "e2e-map.json"), JSON.stringify({
+      schema: "diffci.e2e-coverage-map.v1", measuredAt, producer: { tool: "playwright" },
+      specs: ["e2e/value.spec.ts", "e2e/other.spec.ts"], files: { "src/value.js": ["e2e/value.spec.ts"] },
+    }));
+    f.git("add", "."); f.git("commit", "-m", "map"); const base = f.git("rev-parse", "HEAD");
+    writeFileSync(join(f.root, "src/value.js"), "export const value = 4;\n");
+    f.git("add", "."); f.git("commit", "-m", "change again"); const head = f.git("rev-parse", "HEAD");
+    const result = await analyzeCheckout({ repoPath: f.root, base, head });
+    assert.ok(result.plan.selectedTests.includes("src/value.test.js"));
+    assert.ok(!result.plan.selectedTests.some((test) => test.startsWith("e2e/")));
+    assert.equal(result.e2eCoverageMap?.decision, "map");
+    assert.deepEqual(result.e2eCoverageMap?.selectedSpecs, ["e2e/value.spec.ts"]);
+    assert.deepEqual(result.e2eCoverageMap?.skippedSpecs, ["e2e/other.spec.ts"]);
+
+    // A map measured on a branch the base does not contain is stale: full, with the reason, and the plan is unchanged.
+    const branch = f.git("rev-parse", "--abbrev-ref", "HEAD");
+    f.git("checkout", "--quiet", "-b", "side");
+    writeFileSync(join(f.root, "side.txt"), "side\n");
+    f.git("add", "."); f.git("commit", "-m", "side"); const side = f.git("rev-parse", "HEAD");
+    f.git("checkout", "--quiet", branch);
+    writeFileSync(join(f.root, "e2e-map.json"), JSON.stringify({
+      schema: "diffci.e2e-coverage-map.v1", measuredAt: side, producer: { tool: "playwright" },
+      specs: ["e2e/value.spec.ts"], files: { "src/value.js": ["e2e/value.spec.ts"] },
+    }));
+    f.git("add", "."); f.git("commit", "-m", "map from a side branch"); const base2 = f.git("rev-parse", "HEAD");
+    writeFileSync(join(f.root, "src/value.js"), "export const value = 5;\n");
+    f.git("add", "."); f.git("commit", "-m", "change three"); const head2 = f.git("rev-parse", "HEAD");
+    const stale = await analyzeCheckout({ repoPath: f.root, base: base2, head: head2 });
+    assert.equal(stale.e2eCoverageMap?.decision, "full");
+    assert.match(stale.e2eCoverageMap?.reasons[0] ?? "", /not an ancestor of the base/);
+    assert.deepEqual(stale.e2eCoverageMap?.fromMap, [{ spec: "e2e/value.spec.ts", changedFiles: ["src/value.js"] }]);
+    assert.deepEqual(stale.plan.selectedTests, result.plan.selectedTests);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});

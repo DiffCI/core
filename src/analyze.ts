@@ -7,6 +7,7 @@ import { buildDependencyGraph } from "./repo/graph.js";
 import { ImpactAnalyzer } from "./repo/impact.js";
 import { repositoryFileReader } from "./repo/file-references.js";
 import { DefaultCIPlanner } from "./planner/planner.js";
+import { gitAncestryProbe, loadE2eCoverageMap, readE2eCoverageMapConfig, selectE2eSpecsFromCoverageMap, type E2eCoverageMapSelection } from "./planner/e2e-coverage-map.js";
 import { buildGenericTaskRegistry } from "./research/baseline/registry.js";
 import { parseRepositoryWorkflows } from "./research/baseline/workflow-parser.js";
 
@@ -29,5 +30,22 @@ export async function analyzeCheckout(options: { repoPath: string; base: string;
   const impact = new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(repoPath) });
   const registry = buildGenericTaskRegistry(graph.profile, "typescript", parseRepositoryWorkflows(graph.profile, repoPath));
   const plan = new DefaultCIPlanner(registry).plan({ delta: delta.delta, impact, profile: graph.profile });
-  return { advisoryOnly: true, base, head, plan, impact };
+  // #359, observe only: what an E2E coverage map would select, reported beside the plan. It never changes the plan.
+  const e2eConfig = readE2eCoverageMapConfig(repoPath);
+  let e2eCoverageMap: E2eCoverageMapSelection | undefined;
+  if (e2eConfig) {
+    const map = e2eConfig.ok ? loadE2eCoverageMap(repoPath, e2eConfig.config) : { ok: false as const, reason: e2eConfig.reason };
+    const universe = new Set(map.ok ? map.map.specs : []);
+    e2eCoverageMap = selectE2eSpecsFromCoverageMap({
+      map,
+      baseSha: base,
+      changedFiles: delta.delta.files,
+      probe: gitAncestryProbe(repoPath),
+      limits: e2eConfig.ok ? e2eConfig.config : undefined,
+      staticSelection: impact.fallbackRequired
+        ? { decided: false, reason: impact.fallbackReasons[0] ?? "the dependency graph fell back to the full suite" }
+        : { decided: true, specs: impact.affectedTests.map((test) => test.path).filter((path) => universe.has(path)) },
+    });
+  }
+  return { advisoryOnly: true, base, head, plan, impact, ...(e2eCoverageMap ? { e2eCoverageMap } : {}) };
 }
