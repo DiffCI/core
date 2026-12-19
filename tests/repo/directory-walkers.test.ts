@@ -48,6 +48,22 @@ const base = {
     "for (const name of globSync('scripts/**/*.ts')) void name;",
     "",
   ].join("\n"),
+  // Core's repo-agnostic-engine test: the walk's argument is a variable; the directories are an array.
+  "tests/engine/variable-walk.test.ts": [
+    "import { readdirSync, readFileSync, statSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    "const DIRECTORIES = ['src'];",
+    "function filesUnder(dir: string): string[] {",
+    "  const found: string[] = [];",
+    "  const walk = (current: string): void => {",
+    "    for (const entry of readdirSync(current)) { const full = join(current, entry); if (statSync(full).isDirectory()) walk(full); else found.push(full); }",
+    "  };",
+    "  walk(dir);",
+    "  return found;",
+    "}",
+    "for (const dir of DIRECTORIES) for (const file of filesUnder(dir)) readFileSync(file, 'utf8');",
+    "",
+  ].join("\n"),
   "tests/scripts/build-text.test.ts": "import { readFileSync } from 'node:fs';\nreadFileSync('scripts/build.ts', 'utf8');\n",
 };
 
@@ -94,7 +110,15 @@ describe("tests that walk a directory", () => {
 
   it("are not selected for a change outside the directory they list", async () => {
     const impact = await analyzeChange({ "src/other.ts": "export const other = 2;\n" });
-    assert.deepEqual(selected(impact), ["tests/other.test.ts"]);
+    assert.ok(selected(impact).includes("tests/other.test.ts"));
+    assert.deepEqual(selected(impact).filter((test) => test.startsWith("tests/scripts/")), []);
+  });
+
+  it("are selected when a walk over a variable visits a directory the test names elsewhere", async () => {
+    const inside = await analyzeChange({ "src/other.ts": "export const other = 2;\n" });
+    assert.ok(selected(inside).includes("tests/engine/variable-walk.test.ts"), JSON.stringify(selected(inside)));
+    const outside = await analyzeChange({ "scripts/build.ts": "export const build = () => 2;\n" });
+    assert.ok(!selected(outside).includes("tests/engine/variable-walk.test.ts"), JSON.stringify(selected(outside)));
   });
 
   it("does not let an unrelated literal elsewhere in a directory test leak into the walk", async () => {

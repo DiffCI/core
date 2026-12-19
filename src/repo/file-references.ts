@@ -887,7 +887,7 @@ export function listsDirectories(content: string | undefined): boolean {
  * imports a new script, so the graph selected nothing for it, and no fallback said so. A test that calls a
  * directory-listing API and names one of the file's ancestor directories now counts as reading it.
  * Additive only: it never narrows a selection. A walk that starts at the repository root without naming
- * a directory is still invisible, as in resolveFileReferences.
+ * a directory is still invisible here (repositoryListing covers it), as in resolveFileReferences.
  */
 export function directoryWalkers(filePath: string, tests: readonly string[], read: (path: string) => string | undefined): string[] {
   const pattern = referencePattern(referenceTokens(filePath));
@@ -900,7 +900,11 @@ export function directoryWalkers(filePath: string, tests: readonly string[], rea
     const walkerContent = script ? withoutCodeComments(content!, test) : content!;
     const bases = script ? knownPathBases(walkerContent, test) : undefined;
     return directoryWalkerCalls(walkerContent).some((walk) =>
-      contentNamesPath(walk.arguments, test, filePath, pattern, true, true, bases)
+      // A walk over a variable (`readdirSync(current)` in a helper called with each of
+      // `["src/git", "src/repo"]`) cannot name its directory in its own arguments. Core's
+      // repo-agnostic-engine test was skipped that way (2026-12-18): then a directory the test names
+      // anywhere counts. A walk with a literal path keeps the narrow #369 rule.
+      contentNamesPath(/["'`]/.test(walk.arguments) ? walk.arguments : walkerContent, test, filePath, pattern, true, true, bases)
       && directoryFiltersAllow(filePath, walk.filters),
     );
   });
