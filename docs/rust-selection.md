@@ -64,6 +64,43 @@ with other features), decide for each whether it belongs to the selection or alw
 a wrapper, its summary and the CI job summary say how many packages and test targets the change reaches
 (`rustHandoff` in the JSON report: counts only, no names), instead of only "no runnable command".
 
+## Builds with other features
+
+Some wrappers build and test a crate a second time with other features, for example
+`cargo test -p vectorcraft-text --no-default-features` to check a build without bundled fonts. DiffCI does not
+need to know your feature sets to tell you when such a build can be skipped:
+
+- **Run it when `mode` is `FULL`**, or when `reached.packages` names any package the build tests.
+- **Skip it otherwise.** No package it tests is reached by the change, so it would rebuild unchanged code and
+  rerun tests that cannot fail differently.
+
+```sh
+# The packages this feature build tests, as -p would name them.
+FEATURE_BUILD='["vectorcraft-text"]'
+# Skip only on a SELECTIVE selection that reaches none of them; anything else, including a
+# missing or unreadable file, runs the build.
+if jq -e --argjson pkgs "$FEATURE_BUILD" \
+  '.schema == "diffci.rust-selection.v1" and .mode == "SELECTIVE" and (any(.reached.packages[]; IN($pkgs[])) | not)' \
+  selection.json >/dev/null 2>&1; then
+  echo "feature build skipped: the change reaches none of its packages"
+else
+  cargo test -p vectorcraft-text --no-default-features
+fi
+```
+
+Why this is safe for any feature set:
+
+- DiffCI builds its graph with every feature on (`cargo metadata --all-features`), so a dependency or a file that
+  only one feature set compiles is still in the graph, and a change to it reaches the crates that use it.
+- Cargo features only add code, and `#[cfg(feature = "...")]` and `#[cfg(not(feature = "..."))]` code sits in the
+  same files as the rest of the crate, so a change to it reaches that crate like any other edit.
+- A change to the dependencies or the code of a tested crate reaches it, whichever crate the change is in. A
+  `Cargo.toml` edit that changes features, or any manifest edit DiffCI cannot narrow, makes the selection `FULL`.
+
+Use `reached`, not the top-level `packages`: the crates DiffCI adds to keep your full run's features apply to
+the full run's build, not to a build with other features. For a build that tests the whole workspace
+(`--workspace --no-default-features`), run it whenever `reached.packages` is not empty.
+
 ## Checking that the runner applied it
 
 `cargo nextest list --message-format json` (also on an archive, `--archive-file`) names every binary the
