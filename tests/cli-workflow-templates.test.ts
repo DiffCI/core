@@ -69,7 +69,8 @@ test("generated workflows use the same runner and pins as Core's own workflows",
   assert.ok(action.includes(`actions/setup-node@${SETUP_NODE_SHA}`), "Observer Action must share the setup-node pin");
   assert.ok(action.includes(`actions/upload-artifact@${UPLOAD_ARTIFACT_SHA}`), "Observer Action must share the upload-artifact pin");
   assert.ok(ci.includes(`actions/checkout@${CHECKOUT_SHA}`), "Core CI must share the checkout pin");
-  assert.ok(ci.includes(`os: [${RUNNER}, windows-latest]`), "Core CI must test on the generated runner");
+  // Core CI lists its matrix as include entries (Windows is sharded), so look for the runner entry itself.
+  assert.ok(ci.includes(`{ os: ${RUNNER}, `), "Core CI must test on the generated runner");
 });
 
 type Step = { name?: string; run?: string; uses?: string };
