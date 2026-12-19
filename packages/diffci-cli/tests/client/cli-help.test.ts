@@ -26,6 +26,7 @@ const COMMANDS = [
   "pilot",
   "pilot-packet",
   "observe",
+  "receipt-skip",
   "verify-savings",
   "validate-specs",
   "verify-workflow",

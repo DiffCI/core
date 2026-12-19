@@ -120,6 +120,15 @@ inputs:
     description: Name of the merge gate check run, as branch protection will list it.
     required: false
     default: DiffCI merge gate
+  experimental-receipt-skip:
+    description: >-
+      EXPERIMENTAL, off by default. Skip the affected tests that a trusted signed receipt (diffci verify --sign-key)
+      already passed on this exact tree, with this DiffCI version, Node major and full test command. Signers and
+      the skippable tests come only from the base commit's diffci.json receipts policy. Anything DiffCI cannot
+      verify runs (it fails open). Run the tests-to-run output instead of affected-tests. The job summary lists a
+      SKIP or RUN line per test. node-version must be the Node your tests run on. See docs/receipt.md.
+    required: false
+    default: "false"
 
 outputs:
   report-path:
@@ -160,6 +169,14 @@ outputs:
       With check-run, the AI coding agents found in the change's co-author trailers and head branch (for
       example "claude" or "claude+codex"), or "none detected". Empty without check-run.
     value: ${{ steps.gate.outputs.agent }}
+  tests-to-run:
+    description: >-
+      With experimental-receipt-skip, JSON array of the affected tests left after skipping the receipted ones (all
+      of them when no receipt applies). Empty when the full suite is required or the step did not run.
+    value: ${{ steps.receipts.outputs.tests-to-run }}
+  receipt-skipped-count:
+    description: With experimental-receipt-skip, how many affected tests a trusted receipt covered. Empty otherwise.
+    value: ${{ steps.receipts.outputs.skipped-count }}
 
 runs:
   using: composite
@@ -236,6 +253,27 @@ runs:
         DIFFCI_ATTRIBUTION: ${{ inputs.attribution }}
         DIFFCI_VERIFY_ENABLED: ${{ inputs.verify }}
       run: node "$GITHUB_ACTION_PATH/action/impact.mjs"
+
+    # EXPERIMENTAL, opt-in. Reads the written report and the receipt ref for the checked-out tree; writes outputs and
+    # the summary only. Any failure leaves tests-to-run as the full affected list, so it can only cost a skip.
+    - name: Skip receipted tests (experimental)
+      id: receipts
+      if: ${{ inputs.experimental-receipt-skip == 'true' && steps.observe.outcome == 'success' }}
+      shell: bash
+      env:
+        DIFFCI_REPO: ${{ inputs.repository-path }}
+        DIFFCI_BASE: ${{ inputs.base-sha }}
+        DIFFCI_REPORT: ${{ steps.observe.outputs.report-path }}
+        DIFFCI_AFFECTED: ${{ steps.impact.outputs.affected-tests }}
+        DIFFCI_CLI_VERSION: ${{ inputs.cli-version }}
+      run: |
+        set -uo pipefail
+        args=(receipt-skip --repo "$DIFFCI_REPO" --report "$DIFFCI_REPORT" --experimental-receipt-skip --out "$RUNNER_TEMP/diffci-receipt-skip.json")
+        if [ -n "$DIFFCI_BASE" ]; then args+=(--base "$DIFFCI_BASE"); fi
+        if ! (cd "$RUNNER_TEMP" && npx --yes --ignore-scripts --no-audit --fund=false --package "@diffci.com/diffci@$DIFFCI_CLI_VERSION" diffci "${args[@]}"); then
+          echo "::warning title=DiffCI receipts::Could not check receipts; every affected test runs."
+          echo "tests-to-run=$DIFFCI_AFFECTED" >> "$GITHUB_OUTPUT"
+        fi
 
     # Opt-in fast check. It runs only what the observation narrowed to, so it never runs the whole suite
     # a second time next to the repository's own test job, and only a failing test or check fails it.

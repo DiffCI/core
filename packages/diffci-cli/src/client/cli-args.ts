@@ -7,6 +7,7 @@ export class FlagError extends Error {}
 
 const BOOLEAN_FLAGS = new Set([
   "allow-in-tree-report", "baseline-on-failure", "changed", "checks", "claude-plugin", "curve", "enforce",
+  "experimental-receipt-skip",
   "fail-fast", "fail-on-error", "fixed-order", "force", "force-analysis", "h", "help", "install",
   "internal-usage", "json", "measure-selected", "no-agent-hooks", "no-checks", "no-coverage",
   "no-hook", "no-log", "no-mcp", "no-queue", "no-rank", "no-reuse", "no-send", "no-skill",

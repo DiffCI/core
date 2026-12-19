@@ -219,6 +219,46 @@ A missing or unreadable `diffci.json` on the base, a missing `receipts` key or a
 trusted. Every refusal states its reason: unknown signer, expired, too old, policy not found on the base, and so
 on.
 
+### Skipping receipted tests in CI (`receipt-skip`)
+
+Behind a flag that is off by default: `diffci receipt-skip --experimental-receipt-skip` (or
+`DIFFCI_RECEIPT_SKIP=1`), or the Action input `experimental-receipt-skip: "true"`. It takes the tests CI is about
+to run (`--tests '<JSON array>'`, or `--report` with the observation report), fetches
+`refs/diffci/receipts/<tree>` for the tree CI checked out, and recomputes the tree, its own DiffCI version, the
+leg's Node major and the repository's full test command. It skips only the tests the receipt shows passed on that
+identical tree, and writes `tests-to-run` (and `skipped-count`, `receipt-status`) to `GITHUB_OUTPUT`. With the
+Action, run its `tests-to-run` output instead of `affected-tests`, and set `node-version` to the Node your tests
+run on.
+
+It **fails open**. All the tests run when:
+
+- the flag is off, or `--policy enforce` is set;
+- the checkout has uncommitted changes, or there is no base commit;
+- the range changes a lockfile (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, ...);
+- there is no receipt, or it is unreadable, unsigned, tampered with or signed by a key the base does not trust;
+- the base has no usable `receipts` policy;
+- the receipt has expired or is older than `maxAgeHours`;
+- the tree, the DiffCI version, the Node major, the full test command or (with `sameOs`) the OS differs;
+- CI runs the full suite, so there is no per-test list.
+
+A single test runs when it is an always-run test (`ALWAYS_RUN_POLICY`: `alwaysRunTests` in the base or the
+checkout, or the observation's reason), when it is outside the base policy's `skippable` globs, or when the receipt
+does not list it. Passes from a full-suite run count, for the files the runner reported as passed. A mistake can
+only cost a skip, never cause one.
+
+The job summary lists every decision, also on runs that skip nothing:
+
+```text
+SKIP tests/foo.test.ts (receipt by maintainer@example.com, tree 1a2b3c4d5e6f)
+RUN tests/bar.test.ts (not in the receipt)
+RUN tests/baz.test.ts (always-run policy (ALWAYS_RUN_POLICY))
+```
+
+When it skips anything, its JSON (`--out`, `--json`) records the receipt it relied on as `reused_from`: signer,
+`produced_at`, selection, command, tree, DiffCI and Node versions. A pull request checkout of GitHub's merge commit
+has a different tree from the pushed branch, so receipts apply on push runs, or on pull request runs that check out
+the head.
+
 ## Not implemented yet
 
 Each of these fits within v1 under rule 7. None exists today.

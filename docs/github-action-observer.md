@@ -239,6 +239,15 @@ do not switch to `pull_request_target` for this. A failed post never fails the
 step. `check-run-name` renames the check; the `gate-conclusion` and `agent`
 outputs carry the same answer for later steps.
 
+## Skipping receipted tests (experimental)
+
+`experimental-receipt-skip: "true"` is **experimental and off by default**. When a developer's pre-push hook signed
+a passing receipt for the exact tree CI checked out (`diffci verify --sign-key`), and the base commit's
+`diffci.json` trusts that signer, the Action leaves the receipted tests out of its `tests-to-run` output. Anything
+it cannot verify runs, and the job summary lists a `SKIP` or `RUN` line per test with its reason. See
+[signed receipts](receipt.md#experimental-signed-receipts-and-push-boundary-reuse) and the
+[design and measurement](design/push-boundary-reuse.md).
+
 ## Outputs
 
 Besides `report-path` and `status`, the Action exposes the answer as step
@@ -254,6 +263,8 @@ outputs:
 | `verify-status` | With `verify`: `passed`, `failed`, `blocked` or `skipped`. |
 | `gate-conclusion` | With `check-run`: `success`, `failure` or `neutral`. |
 | `agent` | With `check-run`: the detected agents, such as `claude` or `claude+codex`, or `none detected`. |
+| `tests-to-run` | Experimental, with `experimental-receipt-skip`: `affected-tests` minus the tests a trusted signed receipt passed. |
+| `receipt-skipped-count` | Experimental, with `experimental-receipt-skip`: how many affected tests that receipt covered. |
 
 The Action itself still runs and skips nothing. If you choose to narrow a test
 job on these outputs, branch on `full-suite-required` and run the full suite

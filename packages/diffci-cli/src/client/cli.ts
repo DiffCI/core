@@ -46,7 +46,8 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readF
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { observe, isInsideRepository } from "./observe.js";
+import { observe, isInsideRepository, makeGitRunner } from "./observe.js";
+import { resolveCommitRange } from "./context.js";
 import { resolveObservationAgent } from "./agent-identity.js";
 import { inferFullCommand, inferComparableSelectedCommand, inferWorkspaceComparison } from "./full-command.js";
 import { addDiffciPackageScripts, detectPackageManager, installDiffci, type SupportedPackageManager } from "./install.js";
@@ -82,6 +83,7 @@ import { buildPilotWorkflow, diffciMergeGateWorkflow, diffciVerificationWorkflow
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
 import { assessReceipts, formatCoverage, lookupReceipts, minimalLocalReceipt, submitLocalReceipt } from "./receipt-reuse.js";
 import { DEFAULT_RECEIPT_TTL_MS, signReport } from "./signed-receipt.js";
+import { formatReceiptSkipSummary, runReceiptSkip, testsFromObservation } from "./receipt-skip.js";
 import { appendOutcome, formatOutcomeSummary, outcomeLogPath, outcomeRecord, readOutcomes, summarizeOutcomes, verifyStreak } from "./outcome-log.js";
 import { checkPlan } from "./check-plan.js";
 import { runRedBuildsCommand } from "./red-builds.js";
@@ -1002,6 +1004,85 @@ async function runReceiptCheckCommand(flags: Record<string, string | boolean>, e
   return 0;
 }
 
+/** A JSON array of strings from a flag, or an error. */
+function stringArrayFlag(flags: Record<string, string | boolean>, name: string): { value?: string[]; error?: string } {
+  const raw = stringFlag(flags, name);
+  if (raw === undefined) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) return { value: parsed };
+  } catch { /* reported below */ }
+  return { error: `--${name} takes a JSON array of test paths` };
+}
+
+/**
+ * `diffci receipt-skip` (EXPERIMENTAL, #473): which of the tests CI is about to run a trusted signed receipt already
+ * passed on this exact tree (receipt-skip.ts). Off unless --experimental-receipt-skip or DIFFCI_RECEIPT_SKIP=1; off,
+ * it still prints a RUN line per test. Exit 0 whatever it decides, 2 only for malformed arguments, so it can never
+ * fail a build; a workflow runs `tests-to-run` (GITHUB_OUTPUT) instead of its affected-tests list.
+ */
+async function runReceiptSkipCommand(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<number> {
+  const repoPath = resolve(stringFlag(flags, "repo") ?? env.GITHUB_WORKSPACE ?? process.cwd());
+  const policy = flags.policy === true ? "" : stringFlag(flags, "policy");
+  if (policy !== undefined && policy !== "enforce") {
+    console.error(`diffci receipt-skip --policy accepts only "enforce", got ${JSON.stringify(policy)}`);
+    return 2;
+  }
+  const tests = stringArrayFlag(flags, "tests");
+  const alwaysRun = stringArrayFlag(flags, "always-run");
+  const error = tests.error ?? alwaysRun.error;
+  if (error) {
+    console.error(`diffci receipt-skip: ${error}`);
+    return 2;
+  }
+  const reportFlag = stringFlag(flags, "report");
+  let planned: ReturnType<typeof testsFromObservation> | undefined;
+  if (reportFlag) {
+    try { planned = testsFromObservation(JSON.parse(readFileSync(resolve(reportFlag), "utf8"))); }
+    catch { planned = { fullSuiteReason: "the observation report could not be read" }; }
+  }
+  if (!tests.value && !planned) {
+    console.error("diffci receipt-skip needs the tests CI would run: --tests '<JSON array>' or --report <observation report>");
+    return 2;
+  }
+  let base = stringFlag(flags, "base") ?? planned?.base;
+  if (!base) {
+    const range = resolveCommitRange({ env: env as Record<string, string | undefined>, git: makeGitRunner(repoPath) });
+    if (range.ok && range.range.source !== "head-parent") base = range.range.baseSha;
+  }
+  const identity = observerIdentity();
+  const receiptFile = stringFlag(flags, "receipt");
+  const report = runReceiptSkip({
+    repoPath,
+    enabled: flags["experimental-receipt-skip"] === true || env.DIFFCI_RECEIPT_SKIP === "1",
+    ...(tests.value ? { tests: tests.value } : planned && "tests" in planned ? { tests: planned.tests } : {}),
+    ...(!tests.value && planned && "fullSuiteReason" in planned ? { fullSuiteReason: planned.fullSuiteReason } : {}),
+    ...(base ? { base } : {}),
+    policyEnforce: policy === "enforce",
+    diffciVersion: identity.version,
+    ...(stringFlag(flags, "node-version") ? { nodeVersion: stringFlag(flags, "node-version")!.replace(/^v/, "") } : {}),
+    extraAlwaysRun: [...(alwaysRun.value ?? []), ...(planned && "alwaysRun" in planned ? planned.alwaysRun : [])],
+    ...(receiptFile ? { receiptFile: resolve(receiptFile) } : { remote: stringFlag(flags, "remote") ?? "origin" }),
+  });
+  const summary = formatReceiptSkipSummary(report);
+  const out = stringFlag(flags, "out");
+  if (out) {
+    mkdirSync(dirname(resolve(out)), { recursive: true });
+    writeFileSync(resolve(out), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+  }
+  console.log(flags.json === true ? JSON.stringify(report, null, 2) : summary);
+  if (env.GITHUB_STEP_SUMMARY) {
+    try { writeFileSync(env.GITHUB_STEP_SUMMARY, `\n${summary}`, { flag: "a" }); } catch { /* the summary is a convenience */ }
+  }
+  if (env.GITHUB_OUTPUT) {
+    const status = !report.enabled ? "off" : report.skipped.length ? "applied" : "refused";
+    try {
+      writeFileSync(env.GITHUB_OUTPUT, `tests-to-run=${report.full_suite ? "" : JSON.stringify(report.tests_to_run)}\nskipped-count=${report.skipped.length}\nreceipt-status=${status}\n`, { flag: "a" });
+    } catch { /* outputs are a convenience; the summary says what happened */ }
+  }
+  return 0;
+}
+
 /** Unstaged or untracked (non-ignored) files, for the `--changed` hint. Zero when Git cannot say. */
 function filesOutsideIndex(repoPath: string): number {
   const status = spawnSync("git", ["status", "--porcelain", "-z", "--untracked-files=all"], { cwd: repoPath, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024 });
@@ -1890,6 +1971,9 @@ Usage:
                 [--shard <i/N> [--timings <file>]] [--no-coverage] [--no-queue] [--queue-timeout-ms <ms>]
                 [--full-test-ms <ms>] [--sign-key <ssh key> [--push-receipt <remote>] [--receipt-ttl-hours <h>]]
   diffci receipt-check [--tree <sha>] [--repo <path>] [--api-url <url>] [--api-token <token>] [--json]
+  diffci receipt-skip (--tests <json> | --report <observation report>) --experimental-receipt-skip [--base <sha>]
+                      [--remote <name> | --receipt <file>] [--policy enforce] [--always-run <json>] [--node-version <v>]
+                      [--repo <path>] [--out <file>] [--json]   (EXPERIMENTAL)
   diffci telemetry [--mode repo|count-only] [--internal-usage]
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
                [--redact-paths] [--json] [--quiet] [--fail-on-error] [--timeout-ms <ms>]
@@ -2021,6 +2105,10 @@ EXPERIMENTAL: --sign-key <ssh key> (or DIFFCI_SIGN_KEY) signs a passing receipt 
 the tree, the tests that passed, the command and the Node and DiffCI versions, and stores it at
 refs/diffci/receipts/<tree>; --push-receipt <remote> pushes that ref (the pre-push hook does so for its remote).
 --receipt-ttl-hours sets its expiry (default 24). See docs/receipt.md.
+EXPERIMENTAL: receipt-skip, in CI, fetches refs/diffci/receipts/<tree> for the checked-out tree, trusts it only under
+the receipts policy in the base commit's diffci.json, and skips only the tests it shows passed on that tree with this
+DiffCI version, Node major and full test command. Anything it cannot verify runs (it fails open), and it prints a
+SKIP or RUN line per test. Off unless --experimental-receipt-skip or DIFFCI_RECEIPT_SKIP=1.
 coverage runs the full node:test suite once under a probe and V8 coverage and keeps, per test file, the files
 it loaded, read or listed in .git/diffci/coverage-map.json. verify then also runs tests that map connects to a
 changed file when the dependency graph did not select them; it only ever adds tests (--no-coverage ignores it).
@@ -2197,6 +2285,9 @@ async function main(): Promise<void> {
     }
     case "receipt-check":
       process.exitCode = await runReceiptCheckCommand(flags, env);
+      return;
+    case "receipt-skip":
+      process.exitCode = await runReceiptSkipCommand(flags, env);
       return;
     case "verify-savings":
       process.exitCode = runVerifySavingsCommand(flags, env);

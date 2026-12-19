@@ -69,12 +69,14 @@ test("public observer Action preserves the reviewed observer contract", async ()
     "verify-checks",
     "verify-timeout-minutes",
     "check-run",
-    "check-run-name"
+    "check-run-name",
+    "experimental-receipt-skip"
   ]);
   assert.equal(action.inputs.comment?.default, "false", "commenting is opt-in");
   assert.equal(action.inputs.verify?.default, "false", "running repository code is opt-in");
   assert.equal(action.inputs["check-run"]?.default, "false", "posting a check run is opt-in");
   assert.equal(action.inputs.attribution?.default, "full", "the default credit line is unchanged");
+  assert.equal(action.inputs["experimental-receipt-skip"]?.default, "false", "skipping receipted tests is experimental and opt-in");
   assert.deepEqual(Object.keys(action.outputs), [
     "report-path",
     "status",
@@ -85,7 +87,9 @@ test("public observer Action preserves the reviewed observer contract", async ()
     "reason",
     "verify-status",
     "gate-conclusion",
-    "agent"
+    "agent",
+    "tests-to-run",
+    "receipt-skipped-count"
   ]);
   assert.match(raw, /cd "\$RUNNER_TEMP"/);
   assert.match(raw, /uses: actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce/);
