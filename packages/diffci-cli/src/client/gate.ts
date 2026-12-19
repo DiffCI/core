@@ -2,10 +2,14 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
+import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
+
+import type { DeployEnvironment } from "./deploy-plan.js";
 import { collectEnforcementContext, evaluateEnforcement, ENFORCE_VARIABLE, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand } from "./full-command.js";
 import { globalGateRiskSignals, plannedChecks, type PlannedCheck } from "./gate-checks.js";
 import { makeGitRunner, observe } from "./observe.js";
+import { planPipeline, type BuildStepPlan, type PipelinePlan } from "./pipeline-plan.js";
 import type { CiConfigFinding, ObservationReport, SelectionReason } from "./report.js";
 import { executableSelection } from "./verify.js";
 import { measureCommand, type CommandMeasurement } from "./verify-savings.js";
@@ -164,6 +168,9 @@ export interface GateOptions {
   /** Injected for tests. */
   run?: (command: string, options: { cwd: string; timeoutMs: number; tailBytes: number }) => CommandMeasurement;
   analyse?: (options: Parameters<typeof observe>[0]) => Promise<ObservationReport>;
+  /** The environment the plan's deploy decisions are for. Default production, where a deploy is never
+   * skipped, only reused (#347); `preview` allows `skip` for a target whose build inputs did not change. */
+  deployEnvironment?: DeployEnvironment;
 }
 
 export const DEFAULT_FULL_EVERY = 10;
@@ -210,6 +217,13 @@ export interface GatePlan {
      * separate `node --test` / `tsx --test` script to the ones it runs, or skips it (DiffCI/core#349). */
     affected_tests?: string[];
   };
+  /** Per build target (Next.js, Vite, Wrangler, Dockerfile): `build` or `reuse`, with the build key and why
+   * (DiffCI/core#346). Added within v1: absent when the repository has no build target (and in plans from
+   * earlier versions). Anything DiffCI does not understand is `build`. */
+  build?: BuildStepPlan[];
+  /** Per deploy target, exactly what `diffci deploy-plan` decides (DiffCI/core#347): `deploy`, `reuse` or, on
+   * a preview only, `skip`. Added within v1: absent when the repository has no deploy target. */
+  deploy?: PipelinePlan["deploy"];
 }
 
 export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" | "run" | "timeoutMs" | "tailBytes" | "measureSelected" | "only" | "tests">): Promise<GatePlan> {
@@ -217,11 +231,13 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
   const temporary = mkdtempSync(join(tmpdir(), "diffci-gate-"));
   let observation: ObservationReport | undefined;
   let analysisError: string | undefined;
+  let graph: DependencyGraphResult | undefined;
   try {
     observation = await (options.analyse ?? observe)({
       repoPath, env: options.env, version: options.version, engineSha: options.engineSha,
       baseOverride: options.baseOverride, headOverride: options.headOverride,
       reportPath: join(temporary, "observation.json"), selectTestPhases: true,
+      onGraph: (built) => { graph = built; },
     });
   } catch (error) {
     analysisError = error instanceof Error ? error.message : String(error);
@@ -249,6 +265,11 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       }
     }
   }
+  // Never fails: an error here builds and deploys everything.
+  const pipeline = await planPipeline({
+    repoPath, ...(range ? { range: { baseSha: range.baseSha, headSha: range.headSha } } : {}), ...(graph ? { graph } : {}),
+    ...(result ? { result } : {}), ...(analysisError ?? observation?.reason ? { analysisReason: unanalysed } : {}), environment: options.deployEnvironment ?? "production",
+  });
   return {
     schema: GATE_PLAN_SCHEMA,
     diffci_version: options.version,
@@ -273,6 +294,8 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       ...(selection === "selected" && result?.selectionReasons ? { selection_reasons: result.selectionReasons } : {}),
       ...(result?.mode === "SELECTIVE" ? { affected_tests: [...new Set([...result.selectedTests, ...(result.testsOutsideFullSuite ?? [])])] } : {}),
     },
+    ...(pipeline.build.length ? { build: pipeline.build } : {}),
+    ...(pipeline.deploy.targets.length ? { deploy: pipeline.deploy } : {}),
   };
 }
 

@@ -623,6 +623,30 @@ A Dockerfile's build key (from 0.3.79) hashes the Dockerfile, its ignore file (`
 
 A target DiffCI does not model always deploys: a custom `build` command, module `rules`, per-environment overrides of the entry or assets, an entry that is not a tracked file (it may be build output), an unresolved or computed import inside the closure, and for a Dockerfile `ADD` from a URL or Git, a variable in a source, `RUN --mount=type=bind` of the context, `ONBUILD`, heredocs and a custom escape character. So does every target when the change could not be analysed, and every Wrangler target when DiffCI fell back to the full suite.
 
+The same decisions are in the change plan (`gate --plan-out`, `diffci.gate-plan.v1` fields `build` and `deploy`), in `plan --steps` (text and JSON) and in `diffci_select_tests` (`build`). `build` lists every build target (Next.js and Vite apps, Wrangler configs, Dockerfiles) as `build` or `reuse`, with its `key` and reason; a Wrangler or Dockerfile build carries its deploy target's decision and key, so one artifact has one key. Those plans are for production unless you pass `--deploy-environment preview`, so they never skip a deploy.
+
+### Publish the build key with the artifact
+
+`reuse` saves the build only if the next run can find the key of the artifact it would promote. Record `build_key` from `--format json` where the artifact lives, and hand it back with `--previous-key <config-path>=<key>`. A missing or unreadable key is harmless: the target is then planned from its files.
+
+A Docker image carries it as a label:
+
+```sh
+plan=$(npx @diffci.com/diffci@latest deploy-plan --base "$LAST_DEPLOYED_SHA" --format json \
+  --previous-key-from-image "Dockerfile=$IMAGE:staging")
+decision=$(echo "$plan" | jq -r '.targets[] | select(.id == "Dockerfile") | .decision')
+key=$(echo "$plan" | jq -r '.targets[] | select(.id == "Dockerfile") | .build_key // empty')
+if [ "$decision" = deploy ]; then
+  docker build ${key:+--label "diffci.build-key=$key"} -t "$IMAGE:$GITHUB_SHA" .
+else
+  docker pull "$IMAGE:staging" && docker tag "$IMAGE:staging" "$IMAGE:$GITHUB_SHA"   # promote, no build
+fi
+```
+
+Read it back from a local image with `docker image inspect --format '{{ index .Config.Labels "diffci.build-key" }}' "$IMAGE:staging"` (what `--previous-key-from-image <config-path>=<image>` does; pull the image first), or from the registry without pulling with `crane config "$IMAGE:staging" | jq -r '.config.Labels["diffci.build-key"] // empty'`, then pass `--previous-key "Dockerfile=$key"`. Only a build stamps the label; a promoted image keeps the one it was built with, which is the key it was built from. The key covers the files the build reads, not what a `FROM` tag points to: pin the base image by digest, or check that the previous image's base layers are current before reusing it.
+
+A Worker has no image label. Keep the key wherever your pipeline records the deployment and read it from there on the next run: a CI output or artifact (for example the `--format json` plan uploaded next to the bundle), a deployment record, or, if you upload Worker versions, the version message (`wrangler versions upload --message "diffci.build-key=$key"`). Then pass `--previous-key "<path>/wrangler.toml=$key"`.
+
 ## Companion checks
 
 `diffci verify` also warns when a change lacks the file it normally needs, because tests can pass and the push then fail CI or a teammate's install:

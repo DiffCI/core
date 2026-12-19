@@ -9,7 +9,7 @@ import {
   buildKey, deployTargetDeclarations, discoverDeployTargets, dockerignoreExcludes, dockerInputs, parseDockerfile, parseWranglerBuild, planDeployTargets,
   walkEntryImports, wranglerEntry, type DeployPlanInput, type EntryImportRef, type EntryImports,
 } from "../../src/client/deploy-plan.js";
-import { parseDeployPlanArgs, runDeployPlanCommand } from "../../src/client/deploy-plan-command.js";
+import { imageBuildKey, parseDeployPlanArgs, runDeployPlanCommand } from "../../src/client/deploy-plan-command.js";
 
 const wranglerJson = (fields: Record<string, unknown>) => JSON.stringify({ name: "w", ...fields });
 
@@ -261,6 +261,25 @@ describe("parseDeployPlanArgs", () => {
     }
     assert.ok("error" in parseDeployPlanArgs(["--bogus", "x"]));
     assert.ok("error" in parseDeployPlanArgs(["--repo"]));
+    const images = parseDeployPlanArgs(["--previous-key-from-image", "Dockerfile=ghcr.io/acme/app:staging"]);
+    assert.ok("flags" in images && images.flags.previousKeyImages[0] === "Dockerfile=ghcr.io/acme/app:staging");
+  });
+});
+
+describe("imageBuildKey", () => {
+  const key = "a".repeat(64);
+  it("reads the diffci.build-key label with docker image inspect, as an argument list", () => {
+    const calls: string[][] = [];
+    assert.equal(imageBuildKey("ghcr.io/acme/app:staging", (file, args) => { calls.push([file, ...args]); return `${key}\n`; }), key);
+    assert.deepEqual(calls, [["docker", "image", "inspect", "--format", '{{ index .Config.Labels "diffci.build-key" }}', "--", "ghcr.io/acme/app:staging"]]);
+  });
+
+  it("gives no key, so the target is planned from its files, when the label cannot be read", () => {
+    assert.equal(imageBuildKey("app:1", () => "<no value>\n"), undefined, "no label");
+    assert.equal(imageBuildKey("app:1", () => { throw new Error("No such image"); }), undefined, "no image or no Docker");
+    let ran = false;
+    for (const unsafe of ["", "-H=tcp://x", "app 1"]) assert.equal(imageBuildKey(unsafe, () => { ran = true; return key; }), undefined);
+    assert.equal(ran, false, "an option-like or blank reference never reaches docker");
   });
 });
 

@@ -405,6 +405,30 @@ it("prints CI jobs the pull request cannot exercise", () => {
   assert.match(output, /gh workflow run nightly\.yml --ref <branch>/);
 });
 
+it("carries the change plan's build and deploy decisions into the JSON and text step plans (#346, #347)", () => {
+  const dir = repo();
+  try {
+    const build: NonNullable<GatePlan["build"]> = [
+      { target: "Dockerfile", kind: "dockerfile", decision: "reuse", reason: "no file the image build reads changed", key: "f".repeat(64), evidence: [], input_files: 3 },
+      { target: "next.config.mjs", kind: "next", decision: "build", reason: "DiffCI cannot say what this build reads: no Next.js app or pages directory was found", evidence: ["x"] },
+    ];
+    const deploy: NonNullable<GatePlan["deploy"]> = { environment: "production", targets: [
+      { id: "Dockerfile", kind: "dockerfile", config: "Dockerfile", decision: "reuse", reason: "promote the previous image", build_key: "f".repeat(64), evidence: [] },
+    ] };
+    const result = plan(dir, { checks: [], gate: gatePlan({ build, deploy }) });
+    assert.deepEqual(result.build, build);
+    assert.deepEqual(result.deploy, deploy);
+    const text = formatStepPlan(result);
+    assert.match(text, /\n {2}build Dockerfile: reuse \(key f{16}\) - no file the image build reads changed/);
+    assert.match(text, /\n {2}build next\.config\.mjs: build - DiffCI cannot say/);
+    assert.match(text, /\n {2}deploy Dockerfile \(production\): reuse - promote the previous image/);
+    // A plan without targets has neither field, as before.
+    const bare = plan(dir, { checks: [] });
+    assert.equal("build" in bare, false);
+    assert.equal("deploy" in bare, false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 describe("examples/github-actions-step-plan.yml", () => {
   it("lets DiffCI skip its own wired jobs: the narrowed-command steps do not count as unknown work", () => {
     const dir = repo();

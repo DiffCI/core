@@ -325,6 +325,78 @@ test("plans match the published diffci.gate-plan.v1 schema", async () => {
   } finally { rmSync(repo.dir, { recursive: true, force: true }); }
 });
 
+/** The gate fixture plus a Dockerfile, a Worker the graph models and one it does not; the last commit changes docs only. */
+function deployFixture() {
+  const repo = fixture();
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: repo.dir, encoding: "utf8" }).trim();
+  writeFileSync(join(repo.dir, "Dockerfile"), "FROM node:24-alpine\nCOPY package.json ./\nCOPY src/ ./src/\n");
+  for (const worker of ["api", "odd"]) mkdirSync(join(repo.dir, "workers", worker, "src"), { recursive: true });
+  writeFileSync(join(repo.dir, "workers/api/wrangler.toml"), 'name = "api"\nmain = "src/index.ts"\n');
+  writeFileSync(join(repo.dir, "workers/api/src/index.ts"), "export default {};\n");
+  writeFileSync(join(repo.dir, "workers/odd/wrangler.toml"), 'name = "odd"\nmain = "dist/index.js"\n[build]\ncommand = "make"\n');
+  git("add", "-A");
+  git("commit", "-qm", "targets");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(repo.dir, "docs", "guide.md"), "changed\n");
+  git("commit", "-qam", "docs");
+  return { ...repo, base, head: git("rev-parse", "HEAD") };
+}
+
+const workerGraph = { graph: { nodes: [{ path: "workers/api/src/index.ts" }, { path: "src/a.ts" }], transitiveDependenciesOf: () => [] }, unresolved: [] };
+
+function deployOptions(repo: ReturnType<typeof deployFixture>, extra: Partial<GateOptions> = {}) {
+  return options(repo, () => false, {
+    analyse: async (observeOptions) => {
+      observeOptions.onGraph?.(workerGraph as never);
+      return {
+        status: "OBSERVED", commitRange: { baseSha: repo.base, headSha: repo.head, source: "explicit" }, timings: { totalMs: 5 },
+        result: { mode: "SELECTIVE", selectedTests: [], totalTestCount: 4, fallbackReasons: [], proposedCommands: [] },
+      } as unknown as ObservationReport;
+    },
+    ...extra,
+  }).opts;
+}
+
+test("the change plan adds build and deploy decisions within v1 (#346, #347)", async () => {
+  const schema = JSON.parse(readFileSync(new URL("../../../../docs/schemas/diffci.gate-plan.v1.schema.json", import.meta.url), "utf8"));
+  const plain = fixture();
+  const repo = deployFixture();
+  try {
+    // A repository without build or deploy targets gets exactly the plan it got before.
+    const before = await planGate(options(plain, () => false).opts);
+    assert.equal("build" in before, false);
+    assert.equal("deploy" in before, false);
+
+    const plan = await planGate(deployOptions(repo));
+    assert.deepEqual(plan.build?.map((build) => [build.target, build.decision]), [
+      ["Dockerfile", "reuse"], ["workers/api/wrangler.toml", "reuse"], ["workers/odd/wrangler.toml", "build"],
+    ]);
+    assert.equal(plan.deploy?.environment, "production");
+    assert.deepEqual(plan.deploy?.targets.map((target) => [target.id, target.decision]), [
+      ["Dockerfile", "reuse"], ["workers/api/wrangler.toml", "reuse"], ["workers/odd/wrangler.toml", "deploy"],
+    ], "production is never skipped, and a target DiffCI does not model deploys");
+    for (const build of plan.build!) {
+      assert.equal(build.key, plan.deploy!.targets.find((target) => target.id === build.target)!.build_key, "one key per artifact");
+    }
+    assert.match(plan.build![2]!.reason, /a custom `build` command/);
+    assert.deepEqual(schemaErrors(schema, JSON.parse(JSON.stringify(plan))), []);
+    assert.notDeepEqual(schemaErrors(schema, { ...plan, build: [{ ...plan.build![0], decision: "skip" }] }), [], "a build is never skipped");
+
+    const preview = await planGate(deployOptions(repo, { deployEnvironment: "preview" }));
+    assert.deepEqual(preview.deploy?.targets.map((target) => target.decision), ["skip", "skip", "deploy"]);
+    assert.deepEqual(preview.build?.map((build) => build.decision), ["reuse", "reuse", "build"]);
+
+    // No analysis: every build builds and every deploy target the graph models deploys.
+    const failed = await planGate(options(repo, () => false, { analyse: async () => { throw new Error("boom"); } }).opts);
+    assert.ok(failed.build?.every((build) => build.decision === "build"));
+    assert.ok(failed.deploy?.targets.every((target) => target.decision === "deploy"));
+    assert.match(failed.build![0]!.reason, /could not be analysed \(boom\)/);
+  } finally {
+    rmSync(plain.dir, { recursive: true, force: true });
+    rmSync(repo.dir, { recursive: true, force: true });
+  }
+});
+
 test("a failed analysis still runs and reports the full gate", async () => {
   const repo = fixture();
   try {

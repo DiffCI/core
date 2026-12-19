@@ -6,6 +6,7 @@ import { parse } from "yaml";
 
 import { onPath, type PlannedCheck } from "./gate-checks.js";
 import type { GatePlan } from "./gate.js";
+import { formatPipelinePlan } from "./pipeline-plan.js";
 
 /**
  * `diffci plan --steps` (2026-11-28, DiffCI/core#349, docs/design/pipeline-impact.md phase 2).
@@ -64,6 +65,9 @@ export interface StepPlan {
   range?: GatePlan["range"];
   analysis: GatePlan["analysis"];
   jobs: PlannedJob[];
+  /** The change plan's build and deploy decisions (#346, #347), when the repository has such targets. */
+  build?: GatePlan["build"];
+  deploy?: GatePlan["deploy"];
 }
 
 export interface StepPlanOptions {
@@ -314,7 +318,10 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     jobs.push(...fileJobs);
   }
   for (const job of jobs) job.should_run = options.mode === "observe" || job.decision !== "skip";
-  return { schema: STEP_PLAN_SCHEMA, mode: options.mode, ...(plan.range ? { range: plan.range } : {}), analysis: plan.analysis, jobs };
+  return {
+    schema: STEP_PLAN_SCHEMA, mode: options.mode, ...(plan.range ? { range: plan.range } : {}), analysis: plan.analysis, jobs,
+    ...(plan.build?.length ? { build: plan.build } : {}), ...(plan.deploy?.targets.length ? { deploy: plan.deploy } : {}),
+  };
 }
 
 function packageScripts(repoPath: string): Record<string, string> {
@@ -432,6 +439,7 @@ export function formatStepPlan(plan: StepPlan): string {
     if (finding.dispatch_command) lines.push(`    proof run: ${finding.dispatch_command}`);
   }
   if (plan.jobs.length === 0) lines.push("  no GitHub Actions jobs found");
+  lines.push(...formatPipelinePlan(plan));
   return lines.join("\n");
 }
 

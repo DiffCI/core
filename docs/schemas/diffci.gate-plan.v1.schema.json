@@ -85,6 +85,53 @@
           }
         }
       }
+    },
+    "build": {
+      "type": "array",
+      "description": "Added within v1 (DiffCI/core#346). Per build target, whether the build must run or its previous artifact can be reused, with the build key. Absent when the repository has no build target, and in plans from earlier versions. A consumer that does not reuse artifacts ignores it and builds as before.",
+      "items": {
+        "type": "object",
+        "required": ["target", "kind", "decision", "reason", "evidence"],
+        "additionalProperties": true,
+        "properties": {
+          "target": { "type": "string", "description": "The build's config file: next.config.*, vite.config.*, a Wrangler config or a Dockerfile." },
+          "kind": { "enum": ["next", "vite", "wrangler", "dockerfile"] },
+          "decision": { "enum": ["build", "reuse"], "description": "reuse only when DiffCI knows every file the build reads and none changed (or the key equals a published one). Anything not understood, a change that was not analysed and a full-suite fallback (Dockerfiles excepted: their inputs need no dependency graph) are build." },
+          "reason": { "type": "string" },
+          "key": { "type": "string", "description": "SHA-256 over the blob id of every file the build reads, at the head. Equal keys, same inputs. Absent when DiffCI cannot say what the build reads. For Wrangler and Dockerfile targets it is the deploy target's build_key." },
+          "evidence": { "type": "array", "items": { "type": "string" }, "description": "Changed input files (at most five), or why the build is not modelled." },
+          "input_files": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "deploy": {
+      "type": "object",
+      "description": "Added within v1 (DiffCI/core#347). Per deploy target, what `diffci deploy-plan` decides for the same range. Absent when the repository has no deploy target, and in plans from earlier versions.",
+      "required": ["environment", "targets"],
+      "additionalProperties": true,
+      "properties": {
+        "environment": { "enum": ["production", "preview"], "description": "production (the default) never skips a deploy, only reuses it." },
+        "targets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "kind", "config", "decision", "reason", "evidence"],
+            "additionalProperties": true,
+            "properties": {
+              "id": { "type": "string", "description": "The target's config file, the id `--previous-key` names it by." },
+              "kind": { "enum": ["wrangler", "dockerfile"] },
+              "config": { "type": "string" },
+              "name": { "type": "string", "description": "The Worker's name, when the config states one." },
+              "decision": { "enum": ["deploy", "reuse", "skip"], "description": "deploy: an input changed, or DiffCI cannot say what the build reads. reuse: promote the previous artifact. skip: nothing to deploy, only on a preview." },
+              "reason": { "type": "string" },
+              "build_key": { "type": "string", "description": "Publish it with the artifact (docs/using-diffci.md); absent when not modelled." },
+              "previous_key": { "type": "string" },
+              "evidence": { "type": "array", "items": { "type": "string" } },
+              "input_files": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
     }
   }
 }

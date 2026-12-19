@@ -202,6 +202,14 @@ convention for publishing the key and the build-hours measurement.
 `diffci.json` `deployTargets` (with the context of a Dockerfile outside the root). On DentalPresence staging, 28 of
 136 successful deploys (4.8 of 22.8 deploy-step hours) changed nothing in the image's context.
 
+**In the change plan 2026-12-19** (`packages/diffci-cli/src/client/pipeline-plan.ts`, #346, #347). `diffci.gate-plan.v1`
+gains optional `build` and `deploy` fields, `plan --steps` prints them and `diffci_select_tests` returns `build`.
+Next.js and Vite builds use `src/repo/build-closure.ts`; a Wrangler or Dockerfile build takes its deploy target's
+decision and key, so one artifact has one key. The plans are for production (never `skip`) unless
+`--deploy-environment preview`. The key is published as the image label `diffci.build-key` (read back with
+`docker image inspect`, `crane config` or `deploy-plan --previous-key-from-image`); Workers keep it with their
+deployment record (docs/using-diffci.md). Still open: the build-hours measurement.
+
 Measure: build-hours on DentalPresence staging and production before and after, from the Workers
 Builds API, as in §5d of the evidence document.
 

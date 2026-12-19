@@ -1,6 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+
+import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
+
 import { observe } from "./observe.js";
 import { globalGateRiskSignals, plannedChecks } from "./gate-checks.js";
 import { canHandOffNox } from "./python-session-files.js";
@@ -8,6 +11,7 @@ import { hookCommand } from "./hook.js";
 import { detectPackageManager } from "./install.js";
 import { createIsolatedWorktree } from "./isolated-worktree.js";
 import { requireDiffciPackageIdentity } from "./package-identity.js";
+import { planPipeline, type BuildStepPlan } from "./pipeline-plan.js";
 import { executableSelection, scopedChanges } from "./verify.js";
 import { captureScopedTree, captureWorkingTreeSnapshot, type VerificationTreeScope, type WorkingTreeSnapshot } from "./working-tree.js";
 
@@ -46,13 +50,20 @@ export async function agentSelection(repoInput: string, options: AgentSelectionO
   const repoPath = resolve(repoInput);
   const before = captureWorkingTreeSnapshot(repoPath);
   const changedFiles = changedPaths(repoPath, before);
+  let graph: DependencyGraphResult | undefined;
   const observation = before.changed ? await observe({
     repoPath, env: process.env, version: "agent-selection-v1",
     baseOverride: before.baseSha, headOverride: before.commitSha,
     // The returned commands include any test-script phases (executableSelection).
     selectTestPhases: true,
+    onGraph: (built) => { graph = built; },
   }) : undefined;
   const result = observation?.result;
+  // Whether each build (Next.js, Vite, Wrangler, Dockerfile) must run for this change (#346). Never throws.
+  const build: BuildStepPlan[] = observation ? (await planPipeline({
+    repoPath, range: { baseSha: before.baseSha, headSha: before.commitSha }, ...(graph ? { graph } : {}),
+    ...(observation.status === "OBSERVED" && result ? { result } : {}), ...(observation.reason ? { analysisReason: observation.reason } : {}),
+  })).build : [];
   const after = captureWorkingTreeSnapshot(repoPath);
   const unchanged = before.baseSha === after.baseSha && before.treeSha === after.treeSha;
   let command: string | undefined;
@@ -91,6 +102,9 @@ export async function agentSelection(repoInput: string, options: AgentSelectionO
     // The rest of the repository's gate (lint, typecheck, check scripts), to run before the tests.
     checks,
     skipped_checks: planned.filter((check) => check.decision === "SKIP").map(({ id, reason }) => ({ id, reason })),
+    // Per build target: build, or reuse the previous artifact, with the build key and why. Absent when the
+    // repository has no build target or nothing changed.
+    ...(build.length ? { build } : {}),
     reason: unchanged ? reason : "working tree changed during analysis; reanalyze",
     fallback_reasons: result?.fallbackReasons ?? [],
     analysis_status: observation?.status ?? "not_needed",

@@ -78,6 +78,7 @@ import { formatGrowthPrompt, formatVerifySavingsSummary, measureCommand, runVeri
 import { auditEnforceWorkflows, auditWorkflows, isNonInterfering } from "./workflow-guard.js";
 import { renderPilotPacket } from "./pilot-packet.js";
 import { runDeployPlanCommand } from "./deploy-plan-command.js";
+import { formatPipelinePlan } from "./pipeline-plan.js";
 import { observerIdentity } from "./package-identity.js";
 import { buildPilotWorkflow, diffciMergeGateWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
@@ -211,7 +212,7 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
 }
 
 const STEP_PLAN_USAGE = `Usage: diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
-                   [--base <sha>] [--head <sha>] [--repo <path>] [--out <file>]
+                   [--base <sha>] [--head <sha>] [--repo <path>] [--out <file>] [--deploy-environment production|preview]
 Decides, per GitHub Actions job, whether DiffCI would run, narrow or skip it for this change (DiffCI/core#349).
 A step DiffCI does not recognise, a security job, and a job another running job needs always run; a change it
 cannot analyse runs every job. --mode observe (the default) keeps every <job>_should_run output true, so the
@@ -221,7 +222,9 @@ $GITHUB_OUTPUT (or --out). --workflow defaults to the running workflow (GITHUB_W
 an error prints the reason and plans every job as run.
 --report (in a last job with if: always()) reads toJSON(needs) from DIFFCI_NEEDS or --needs <file> and says,
 per job, whether a job DiffCI would have skipped or narrowed then failed; it writes the job summary, and
---format json prints it as JSON. It never fails the build. verify-workflow --wire-steps adds that job.`;
+--format json prints it as JSON. It never fails the build. verify-workflow --wire-steps adds that job.
+The text and JSON plans also list each build target (build or reuse, with its build key) and each deploy target
+(deploy, reuse or skip) as diffci deploy-plan decides them; skip only with --deploy-environment preview.`;
 
 function runStepReport(flags: Record<string, string | boolean>): number {
   try {
@@ -247,13 +250,14 @@ function runStepReport(flags: Record<string, string | boolean>): number {
 async function runStepPlanCommand(args: readonly string[]): Promise<number> {
   const { flags } = parseArgs(["node", "diffci", ...args]);
   if (flags.help === true || flags.h === true) { console.log(STEP_PLAN_USAGE); return 0; }
-  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out", "report", "needs"]);
+  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out", "report", "needs", "deploy-environment"]);
   const unknown = Object.keys(flags).find((name) => !known.has(name));
   if (unknown) { console.error(`Unsupported plan --steps argument: --${unknown}\n${STEP_PLAN_USAGE}`); return 2; }
   if (flags.report === true) return runStepReport(flags);
   const format = stringFlag(flags, "format") ?? "text";
   const mode = stringFlag(flags, "mode") ?? "observe";
-  if (!["text", "json", "github-output"].includes(format) || !["observe", "enforce"].includes(mode)) {
+  const deployEnvironment = stringFlag(flags, "deploy-environment") ?? "production";
+  if (!["text", "json", "github-output"].includes(format) || !["observe", "enforce"].includes(mode) || !["production", "preview"].includes(deployEnvironment)) {
     console.error(STEP_PLAN_USAGE);
     return 2;
   }
@@ -267,6 +271,7 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
       repoPath, env: process.env as Record<string, string | undefined>, version: identity.version, engineSha: identity.sha,
       baseOverride: stringFlag(flags, "base"),
       headOverride: stringFlag(flags, "head") ?? (stringFlag(flags, "base") ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf8" }).trim() : undefined),
+      deployEnvironment: deployEnvironment as "production" | "preview",
     });
     const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
     plan = planSteps({
@@ -1181,6 +1186,11 @@ async function runGateCommand(flags: Record<string, string | boolean>, env: Node
     console.error(`diffci gate --only accepts "checks" or "tests", got ${JSON.stringify(only)}`);
     return 2;
   }
+  const deployEnvironment = stringFlag(flags, "deploy-environment") ?? "production";
+  if (deployEnvironment !== "production" && deployEnvironment !== "preview") {
+    console.error(`diffci gate --deploy-environment accepts "production" or "preview", got ${JSON.stringify(deployEnvironment)}`);
+    return 2;
+  }
   const repoPath = resolve(stringFlag(flags, "repo") ?? env.GITHUB_WORKSPACE ?? process.cwd());
   const out = stringFlag(flags, "out");
   const reportPath = out ? resolve(out) : undefined;
@@ -1199,6 +1209,7 @@ async function runGateCommand(flags: Record<string, string | boolean>, env: Node
     headOverride: stringFlag(flags, "head"),
     scripts,
     mode: mode as "observe" | "enforce",
+    deployEnvironment: deployEnvironment as "production" | "preview",
   };
 
   // Plan only: where the checkout has history, for a gate that runs where it does not. Never fails, so a
@@ -1215,6 +1226,7 @@ async function runGateCommand(flags: Record<string, string | boolean>, env: Node
     writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`, "utf8");
     console.log(`DiffCI gate plan: ${plan.analysis.status}${plan.range ? ` ${plan.range.base_sha.slice(0, 12)}..${plan.range.head_sha.slice(0, 12)}` : ""}${plan.analysis.reason ? ` - ${plan.analysis.reason}` : ""}`);
     console.log(`  ${plan.checks.filter((check) => check.decision === "SKIP").length} of ${plan.checks.length} checks would be skipped; tests: ${plan.tests.selection} (${plan.tests.tests_selected}/${plan.tests.tests_available})`);
+    for (const line of formatPipelinePlan(plan)) console.log(line);
     console.log(`  plan: ${planPath}`);
     return 0;
   }
@@ -2009,6 +2021,7 @@ Usage:
               [--only checks|tests] [--plan <file> [--expect-head <sha>]] [--repo <path>] [--out <file>]
               [--json] [--timeout-ms <ms>]
   diffci gate --plan-out <file> [--base <sha> --head <sha>] [--script <name,...>] [--repo <path>]
+              [--deploy-environment production|preview]
   diffci enforce-misses --junit <file> --out-dir <dir> [--repository <owner/name>] [--repo <path>]
                         [--head <sha>] [--rerun-junit <file>] [--open-issue]
   diffci outcomes [--repo <path>] [--curve | --timings] [--json]
@@ -2082,7 +2095,9 @@ would have skipped. Narrowed checks and selected tests run again only when their
 --measure-selected. --script adds gate scripts beyond check (comma-separated). --only checks or --only tests
 runs one half, for builds that run checks and tests as separate stages. --plan-out only analyses the range
 and writes DiffCI's decisions, for a gate that runs without git history; --plan uses that file instead of
-analysing, and --expect-head ignores a plan made for another commit. It sends nothing.
+analysing, and --expect-head ignores a plan made for another commit. The plan also holds each build target's
+build or reuse decision with its build key, and each deploy target's decision as diffci deploy-plan makes it
+(--deploy-environment, default production, where a deploy is never skipped). It sends nothing.
 enforce-misses classifies a full run's failures on main against the enforce dry-run receipts of the pull
 requests merged since the last recorded run, and exits 1 on a miss. It never edits configuration.
 verify appends each run (plan, selection reasons, checks, results, per-file durations, failing tests) to
