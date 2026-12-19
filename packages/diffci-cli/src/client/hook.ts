@@ -68,6 +68,8 @@ ${HOOK_MARKER}
 # from the working directory, and a test's own git commands must not reach this repository through it.
 unset ${GIT_LOCATION_ENV.join(" ")}
 remote="$1"
+# A verify run with DIFFCI_SIGN_KEY set (experimental) pushes its signed receipt ref to this remote.
+export DIFFCI_PUSH_REMOTE="$remote"
 zero=0000000000000000000000000000000000000000
 head=$(git rev-parse HEAD)
 top=$(git rev-parse --show-toplevel)

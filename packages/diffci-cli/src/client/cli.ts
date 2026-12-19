@@ -81,6 +81,7 @@ import { observerIdentity } from "./package-identity.js";
 import { buildPilotWorkflow, diffciMergeGateWorkflow, diffciVerificationWorkflow, diffciWorkflow, verificationInstallCommands } from "./workflow-templates.js";
 import { buildMissReport, formatMissReportMarkdown, parseJunit, type MissReport } from "./enforce-misses.js";
 import { assessReceipts, formatCoverage, lookupReceipts, minimalLocalReceipt, submitLocalReceipt } from "./receipt-reuse.js";
+import { DEFAULT_RECEIPT_TTL_MS, signReport } from "./signed-receipt.js";
 import { appendOutcome, formatOutcomeSummary, outcomeLogPath, outcomeRecord, readOutcomes, summarizeOutcomes, verifyStreak } from "./outcome-log.js";
 import { checkPlan } from "./check-plan.js";
 import { runRedBuildsCommand } from "./red-builds.js";
@@ -820,6 +821,22 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
       return 2;
     }
   }
+  // EXPERIMENTAL (#471): sign a passing receipt with an SSH key and bind it to the tree (signed-receipt.ts).
+  const signKey = stringFlag(flags, "sign-key") ?? (env.DIFFCI_SIGN_KEY || undefined);
+  if (flags["sign-key"] === true) {
+    console.error("diffci verify --sign-key needs the path of an SSH private key");
+    return 2;
+  }
+  const ttlHours = stringFlag(flags, "receipt-ttl-hours");
+  const receiptTtlMs = ttlHours === undefined ? DEFAULT_RECEIPT_TTL_MS : Number(ttlHours) * 60 * 60 * 1000;
+  if (!Number.isFinite(receiptTtlMs) || receiptTtlMs <= 0 || receiptTtlMs > 30 * 24 * 60 * 60 * 1000) {
+    console.error(`diffci verify --receipt-ttl-hours takes a number of hours from more than 0 to 720, got ${JSON.stringify(ttlHours)}`);
+    return 2;
+  }
+  if (signKey && flags["redact-paths"] === true) {
+    console.error("diffci verify --sign-key cannot sign a --redact-paths receipt: its test ids are digests");
+    return 2;
+  }
   const identity = observerIdentity();
   // For avoided compute in CI, where the checkout has no outcome log to give the full suite's time.
   const fullTestMs = numberFlag(flags, "full-test-ms") ?? positiveEnvNumber(env.DIFFCI_FULL_TEST_MS);
@@ -871,7 +888,7 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
           headOverride: stringFlag(flags, "head"),
           policy: policy === "enforce" ? policy : undefined,
         });
-    const report: VerificationReport = lock ? { ...verified, ...queueField(lock) } : verified;
+    let report: VerificationReport = lock ? { ...verified, ...queueField(lock) } : verified;
     if (changed) {
       const outside = filesOutsideIndex(repoPath);
       if (outside > 0) {
@@ -892,6 +909,16 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
     await recordUsage("verify", report.verification, identity.version, flags, env, repoPath, verificationSelection(report),
       logging ? usageStreak(repoPath, report) : undefined, { blockReason: blockReason(report) });
     if (flags["no-log"] !== true) appendOutcome(repoPath, report, env as Record<string, string | undefined>);
+    if (signKey) {
+      // The managed pre-push hook exports DIFFCI_PUSH_REMOTE, so the receipt ref goes out just before the branch.
+      const remote = stringFlag(flags, "push-receipt") ?? (env.DIFFCI_PUSH_REMOTE || undefined);
+      const fullCommand = inferFullCommand(repoPath).command;
+      const signed = signReport({ repoPath, report, keyPath: resolve(signKey), ...(remote ? { remote } : {}), ttlMs: receiptTtlMs, ...(fullCommand ? { fullCommand } : {}) });
+      report = { ...report, signed_receipt: signed };
+      console.error(signed.status === "signed"
+        ? `diffci: signed receipt for ${signed.tests} passed test(s) at ${signed.ref}${signed.pushed_to ? `, pushed to ${signed.pushed_to}` : ""} (experimental)${signed.reason ? `; ${signed.reason}` : ""}`
+        : `diffci: receipt not signed: ${signed.reason}`);
+    }
     if (reportPath) {
       mkdirSync(dirname(reportPath), { recursive: true });
       writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
@@ -1861,7 +1888,7 @@ Usage:
                 [--redact-paths] [--timeout-ms <ms>] [--baseline-on-failure] [--no-checks | --checks]
                 [--no-send] [--no-log] [--no-reuse] [--no-rank] [--fail-fast] [--submit]
                 [--shard <i/N> [--timings <file>]] [--no-coverage] [--no-queue] [--queue-timeout-ms <ms>]
-                [--full-test-ms <ms>]
+                [--full-test-ms <ms>] [--sign-key <ssh key> [--push-receipt <remote>] [--receipt-ttl-hours <h>]]
   diffci receipt-check [--tree <sha>] [--repo <path>] [--api-url <url>] [--api-token <token>] [--json]
   diffci telemetry [--mode repo|count-only] [--internal-usage]
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
@@ -1990,6 +2017,10 @@ cost more). In CI, where the checkout has no outcome log, --full-test-ms or DIFF
 test step's usual time. On a GitHub-hosted or GitLab.com hosted runner, cost.modelled_energy adds modelled watt-hours
 and grams of CO2e for it and the job summary shows them; modelled, not measured. The Action's fast check gives none,
 as it runs next to the full test job.
+EXPERIMENTAL: --sign-key <ssh key> (or DIFFCI_SIGN_KEY) signs a passing receipt with ssh-keygen -Y sign, bound to
+the tree, the tests that passed, the command and the Node and DiffCI versions, and stores it at
+refs/diffci/receipts/<tree>; --push-receipt <remote> pushes that ref (the pre-push hook does so for its remote).
+--receipt-ttl-hours sets its expiry (default 24). See docs/receipt.md.
 coverage runs the full node:test suite once under a probe and V8 coverage and keeps, per test file, the files
 it loaded, read or listed in .git/diffci/coverage-map.json. verify then also runs tests that map connects to a
 changed file when the dependency graph did not select them; it only ever adds tests (--no-coverage ignores it).

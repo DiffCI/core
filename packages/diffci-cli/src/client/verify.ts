@@ -13,6 +13,7 @@ import { collectCompanionFindings, formatCompanionFinding, type CompanionFinding
 import { coverageAdditions, readCoverageMap } from "./coverage-map.js";
 import { baselineCapReason, baselineRerunLimitMs, checkAtBaseline, compareWithBaseline, type CheckBaseline, type FailureBaseline } from "./failure-baseline.js";
 import type { CheckOutput } from "./check-output.js";
+import type { SignedReceiptOutcome } from "./signed-receipt.js";
 import { collectEnforcementContext, evaluateEnforcement, isDocumentationPath, type EnforcementDecision } from "./enforce-policy.js";
 import { inferFullCommand, inferPlannedCommands, inferSelectedCommand, inferSelectedCommands } from "./full-command.js";
 import { canRunPythonSession, globalGateRiskSignals, plannedChecks, runChecks, type CheckResult, type PlannedCheck } from "./gate-checks.js";
@@ -158,6 +159,8 @@ export interface VerificationReport {
   companion_findings?: CompanionFinding[];
   /** A commit range whose earlier part passed on one of its own commits: only the rest's tests ran (covered-range.ts). */
   covered_range?: CoveredRange;
+  /** EXPERIMENTAL (#471): present under `verify --sign-key`, what was signed and where it went (signed-receipt.ts). */
+  signed_receipt?: SignedReceiptOutcome;
 }
 
 interface VerifyOptions {

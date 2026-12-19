@@ -131,8 +131,8 @@ check the output tails yourself before relying on it for anything else.
 
 ## What a receipt does and doesn't prove
 
-A receipt says what DiffCI ran and saw, on the runner that produced it. It is not signed. Anyone who can write the
-file can forge one, so a receipt is evidence for people with access to that run, not proof for a third party. The
+A receipt says what DiffCI ran and saw, on the runner that produced it. It is not signed (except the experimental
+signed receipt below). Anyone who can write the file can forge one, so a receipt is evidence for people with access to that run, not proof for a third party. The
 Action's merge gate check run is stronger, because GitHub records who posted it.
 
 Don't describe a receipt as proof that the code is correct. It shows which checks and tests ran, on which tree,
@@ -152,6 +152,46 @@ follow this today.
 | `failed` | `failed`. The failing check or test and `required_actions` |
 | `blocked`, or a change DiffCI could not narrow | `could not verify`. `reason`, and that the repository's own gate decides (the check run is `neutral`) |
 
+## Experimental: signed receipts and push-boundary reuse
+
+> **Experimental.** Off by default and may change or be removed in any release. Nothing here runs unless you
+> opt in. Design and measurement: [push-boundary reuse](design/push-boundary-reuse.md) (#470).
+
+The pre-push hook already runs the affected tests on the exact tree that is pushed, and CI runs them again. A
+signed receipt lets CI trust that pass.
+
+### Signing (`verify --sign-key`)
+
+`diffci verify --sign-key <ssh private key>` (or `DIFFCI_SIGN_KEY`) turns a passing receipt into a signed
+statement, `diffci.signed-receipt.v1`. It binds:
+
+- `tree_sha`, `base_sha` and `head_sha`;
+- `tests_passed`, the test files that ran and passed (for a full run, the files the runner reported as passed);
+- `command` (as run) and `full_command` (the repository's full test command, as DiffCI infers it);
+- `node_version`, `node_major`, `platform` and `diffci_version`;
+- `produced_at` and `expires_at` (`--receipt-ttl-hours`, default 24).
+
+The statement is serialised canonically (keys sorted, no whitespace) and signed with
+`ssh-keygen -Y sign -n diffci-receipt` (OpenSSH 8.1 or later). Changing any field breaks the signature.
+Failing, blocked, sharded, `--redact-paths` runs and runs that ran no test are not signed. The signing outcome is
+recorded on the receipt as `signed_receipt`. Without `--sign-key`, receipts are exactly as before.
+
+**Transport.** The statement and its signature are stored as one Git ref per tree,
+`refs/diffci/receipts/<tree sha>`. The ref names a commit whose tree holds `receipt.json` and `receipt.json.sig`.
+`--push-receipt <remote>` pushes that ref with `git push --no-verify`. The managed pre-push hook exports its remote
+as `DIFFCI_PUSH_REMOTE`, so a hook run with `DIFFCI_SIGN_KEY` set pushes the receipt just before the branch. A ref
+per tree never conflicts with another push and changes no branch. CI fetches only the ref for the tree it checked
+out.
+
+To check a receipt by hand:
+
+```sh
+git fetch origin refs/diffci/receipts/<tree>:refs/diffci/receipts/<tree>
+git show refs/diffci/receipts/<tree>:receipt.json > receipt.json
+git show refs/diffci/receipts/<tree>:receipt.json.sig > receipt.json.sig
+ssh-keygen -Y verify -f allowed_signers -I <principal> -n diffci-receipt -s receipt.json.sig < receipt.json
+```
+
 ## Not implemented yet
 
 Each of these fits within v1 under rule 7. None exists today.
@@ -160,6 +200,6 @@ Each of these fits within v1 under rule 7. None exists today.
   next to the [gate-plan schema](schemas/diffci.gate-plan.v1.schema.json), with real receipts as fixtures.
 - An `agent` field (the agent label the merge gate already computes), counts of the checks and tests actually
   executed, and a `receipt_id` hash so that a comment, a check run and an artifact can cite the same receipt.
-- Signing, for example Sigstore or an in-toto statement, so that a third party can verify who produced a receipt
-  and that it was not altered.
+- Keyless signing, for example Sigstore or an in-toto statement (#474). SSH signing exists as an experiment
+  (above).
 - Consistent naming: the observation report uses camelCase and the receipt uses snake_case. A decision for v2.
