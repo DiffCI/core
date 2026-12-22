@@ -105,15 +105,80 @@ test("a deeper independent module owns its files exactly once", { skip }, async 
   });
 });
 
-const unsupported: Record<string, Record<string, string>> = {
-  "unresolved module": { "tools/go.mod": tree["tools/go.mod"] + "require example.invalid/missing v1.0.0\n", "tools/value.go": 'package tools\nimport _ "example.invalid/missing"\n' },
-  "replacement": { "go.mod": tree["go.mod"] + "replace example.com/tools => ./tools\n" },
-  "duplicate module path": { "tools/go.mod": tree["go.mod"]! },
+for (const changed of ["value.go", "tools/value.go"]) {
+  test(`local replacement selects and executes affected modules for ${changed} (#537)`, { skip }, async () => {
+    await fixture({
+      "tools/go.mod": tree["tools/go.mod"] + "\nrequire example.com/project v0.0.0\nreplace example.com/project => ../\n",
+      "tools/value.go": 'package tools\nimport "example.com/project"\nfunc Value() int { return project.Value() }\n',
+      "unrelated/value.go": "package unrelated\nconst Value = 1\n",
+      "unrelated/value_test.go": 'package unrelated\nimport "testing"\nfunc TestUnrelated(t *testing.T) {}\n',
+    }, async (root, _files, container) => {
+      const modified = changed === "value.go" ? tree[changed]!.replace("return 1", "return 2")
+        : 'package tools\nimport "example.com/project"\nfunc Value() int { return project.Value() + 1 }\n';
+      const result = await plan(root, { [changed]: modified });
+      assert.equal(result.mode, "SELECTIVE", result.fallbackReasons.join("; "));
+      const expected = ["tools/sub/value_test.go", "tools/value_test.go", ...(changed === "value.go" ? ["value_test.go"] : [])];
+      assert.deepEqual([...result.selectedTests].sort(), expected);
+      const tools = ["-C", "tools", "test", "-mod=readonly", "-json", "-count=1", ".", "./sub"];
+      assert.deepEqual(result.commandSpecs.map(command => command.args), changed === "value.go"
+        ? [["test", "-mod=readonly", "-json", "-count=1", "."], tools] : [tools]);
+      const relocated = join(container, "relocated");
+      cpSync(root, relocated, { recursive: true, filter: source => source !== join(root, ".git") });
+      for (const command of result.commandSpecs) {
+        const output = spawnSync(command.executable, command.args, { cwd: relocated, env: { ...process.env, ...command.env }, encoding: "utf8", windowsHide: true, timeout: 60_000 });
+        assert.equal(output.error, undefined);
+        assert.equal(output.status, 1, output.stderr);
+        assert.match(output.stdout, command.args[0] === "-C" ? /changed tools/ : /changed root/);
+      }
+    });
+  });
+}
+
+test("transitive replacements are resolved in the importing module's build (#537)", { skip }, async () => {
+  const shared = "package shared\nfunc Value() int { return 1 }\n";
+  await fixture({
+    "go.mod": tree["go.mod"] + "\nrequire example.com/shared v0.0.0\nreplace example.com/shared => ./one\n",
+    "value.go": 'package project\nimport "example.com/shared"\nfunc Value() int { return shared.Value() }\n',
+    "tools/go.mod": tree["tools/go.mod"] + "\nrequire example.com/project v0.0.0\nrequire example.com/shared v0.0.0 // indirect\n"
+      + "replace example.com/project => ../\nreplace example.com/shared => ../two\n",
+    "tools/value.go": 'package tools\nimport "example.com/project"\nfunc Value() int { return project.Value() }\n',
+    "one/go.mod": "module example.com/one\n\ngo 1.24\n",
+    "one/value.go": shared,
+    "two/go.mod": "module example.com/two\n\ngo 1.24\n",
+    "two/value.go": shared,
+    "two/value_test.go": 'package shared\nimport "testing"\nfunc TestValue(t *testing.T) {}\n',
+  }, async root => {
+    const result = await plan(root, { "two/value.go": shared.replace("return 1", "return 2") });
+    assert.equal(result.mode, "SELECTIVE", result.fallbackReasons.join("; "));
+    assert.deepEqual([...result.selectedTests].sort(), ["tools/sub/value_test.go", "tools/value_test.go", "two/value_test.go"]);
+    assert.ok(result.skippedTests.includes("value_test.go"));
+  });
+});
+
+const unsupported: Record<string, { files: Record<string, string>; reason: string }> = {
+  "unresolved module": {
+    files: { "tools/go.mod": tree["tools/go.mod"] + "require example.invalid/missing v1.0.0\n", "tools/value.go": 'package tools\nimport _ "example.invalid/missing"\n' },
+    reason: "every module must resolve offline",
+  },
+  "replacement outside the repository": {
+    files: { "tools/go.mod": tree["tools/go.mod"] + "replace example.com/project => ../../outside\n" },
+    reason: "replacement must target another discovered module inside the repository",
+  },
+  "replacement that is not a module root": {
+    files: { "tools/go.mod": tree["tools/go.mod"] + "replace example.com/project => ./sub\n" },
+    reason: "replacement must target another discovered module inside the repository",
+  },
+  "versioned replacement": {
+    files: { "tools/go.mod": tree["tools/go.mod"] + "replace example.com/project => example.com/elsewhere v1.0.0\n" },
+    reason: "replacements must use relative local paths",
+  },
+  "duplicate module path": { files: { "tools/go.mod": tree["go.mod"]! }, reason: "require unique module paths and module mode" },
 };
-for (const [name, extra] of Object.entries(unsupported)) test(`independent ${name} retains full validation even for a root-only change`, { skip }, async () => {
-  await fixture(extra, async root => {
+for (const [name, { files, reason }] of Object.entries(unsupported)) test(`independent ${name} retains full validation even for a root-only change`, { skip }, async () => {
+  await fixture(files, async root => {
     const result = await plan(root, { "value.go": tree["value.go"]!.replace("return 1", "return 2") });
     assert.equal(result.mode, "FULL");
+    assert.ok(result.fallbackReasons.some(fallback => fallback.includes(reason)), result.fallbackReasons.join("; "));
   });
 });
 

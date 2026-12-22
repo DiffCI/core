@@ -69,7 +69,30 @@ export function isGoDiscoveryIgnoredPath(path: string): boolean {
 interface GoModuleConfig {
   Module?: { Path: string };
   Require?: Array<{ Path: string }>;
-  Replace?: unknown[];
+  Replace?: Array<{ Old?: { Path?: string }; New?: { Path?: string; Version?: string } }>;
+}
+
+function offlineGoEnvironment(gowork: string): NodeJS.ProcessEnv {
+  return { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: gowork };
+}
+
+function goBuildEnvironment(directory: string, env: NodeJS.ProcessEnv): Record<string, string> | undefined {
+  const context = JSON.parse(execFileSync("go", ["env", "-json", "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"], {
+    cwd: directory, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
+    windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"],
+  })) as Record<string, string>;
+  if (["GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"].some(key => typeof context[key] !== "string")) return undefined;
+  const flags = context.GOFLAGS.trim();
+  // Only one -tags= option with a comma-separated tag list is modelled.
+  if (flags && !/^-tags=(?:[\p{L}\p{N}_.]+(?:,[\p{L}\p{N}_.]+)*)?$/u.test(flags)) return undefined;
+  return { GOOS: context.GOOS, GOARCH: context.GOARCH, CGO_ENABLED: context.CGO_ENABLED, GOFLAGS: flags };
+}
+
+function goList(directory: string, env: NodeJS.ProcessEnv, patterns: string[]): string {
+  return execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...patterns], {
+    cwd: directory, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"],
+  });
 }
 
 interface GoWorkspaceFile {
@@ -226,18 +249,29 @@ function addGoBuildContextBlocker(
   if (uncovered.length) result.blockers.push(`Go files outside the active build context require full validation: ${uncovered.slice(0, 20).join(", ")}`);
 }
 
-export function analyzeGoMetadata(
-  context: AdapterContext, output: string, options: { buildContext?: boolean; coveredGoFiles?: Set<string> } = {},
-): AdapterContribution {
+interface GoMetadataOptions {
+  buildContext?: boolean;
+  coveredGoFiles?: Set<string>;
+  independent?: boolean;
+}
+
+export function analyzeGoMetadata(context: AdapterContext, output: string, options: GoMetadataOptions = {}): AdapterContribution {
+  return analyzeGoPackages(context, parseGoList(output), options);
+}
+
+function analyzeGoPackages(context: AdapterContext, all: GoPackage[], options: GoMetadataOptions): AdapterContribution {
   const result = contribution(goAdapter);
-  const all = parseGoList(output);
   if (all.some((pkg) => pkg.Module?.Replace?.Dir && internalPath(context.repoPath, pkg.Module.Replace.Dir) === undefined)) result.blockers.push("Go local module replacement lies outside the repository");
   if (all.some((pkg) => pkg.Error || pkg.Incomplete || pkg.DepsErrors?.length)) result.blockers.push("Go package metadata contains errors");
   const workspace = context.files.includes("go.work");
-  const packages = all.filter((pkg) => !pkg.ForTest && !pkg.ImportPath.endsWith(".test") && !pkg.Standard
-    && (!workspace || pkg.Module?.Main) && internalPath(context.repoPath, pkg.Dir) !== undefined);
+  const basePackages = all.filter(pkg => !pkg.ForTest && !pkg.ImportPath.endsWith(".test") && !pkg.Standard);
+  const packages = basePackages.filter(pkg => (!workspace || pkg.Module?.Main)
+    && (!options.independent || pkg.Module?.Main || pkg.Module?.Replace?.Dir)
+    && internalPath(context.repoPath, pkg.Dir) !== undefined);
+  const byImport = new Map(basePackages.map(pkg => [pkg.ImportPath, pkg]));
   const anchors = new Map<string, string>();
   const members = new Map<string, string[]>();
+  const replacementInputs = new Map<string, string[]>();
   for (const pkg of packages) {
     // Associate inactive files with their package conservatively. They are not runnable
     // tests, but edits (including build constraints) must still select that package and
@@ -259,6 +293,7 @@ export function analyzeGoMetadata(
     anchors.set(pkg.ImportPath, sources[0]);
     members.set(pkg.ImportPath, sources);
     result.sourcePaths.push(...sources);
+    if (options.independent && replaced) replacementInputs.set(pkg.ImportPath, [...sources]);
     // cgo, assembly/objects, plugins and go:generate hide inputs of this package only (#78). They are
     // scoped to the package directory (graph.ts): a change that reaches the package, or that the package
     // reaches, still falls back; changes elsewhere stay selective. A package at the repository root has
@@ -288,20 +323,36 @@ export function analyzeGoMetadata(
       const asset = internalPath(context.repoPath, resolve(pkg.Dir, file));
       if (asset === undefined) { result.blockers.push("Go embedded file escapes repository"); continue; }
       result.assetPaths.push(asset);
-      result.edges.push({ from: sources[0], to: asset, kind: "asset" });
+      const inputs = replacementInputs.get(pkg.ImportPath);
+      if (inputs) inputs.push(asset);
+      else result.edges.push({ from: sources[0], to: asset, kind: "asset" });
     }
   }
   for (const pkg of packages) {
     const anchor = anchors.get(pkg.ImportPath);
-    if (!anchor) continue;
+    if (!anchor || replacementInputs.has(pkg.ImportPath)) continue;
     // A package is the selection unit: every member shares package-level dependencies.
     for (const file of members.get(pkg.ImportPath) ?? []) {
       if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "import" }, { from: file, to: anchor, kind: "import" });
     }
     const replaced = Boolean(pkg.Module?.Replace?.Dir);
-    for (const imported of [...(pkg.Imports ?? []), ...(replaced ? [] : [...(pkg.TestImports ?? []), ...(pkg.XTestImports ?? [])])]) {
+    const pending = [...(pkg.Imports ?? []), ...(replaced ? [] : [...(pkg.TestImports ?? []), ...(pkg.XTestImports ?? [])])];
+    const visited = new Set<string>();
+    while (pending.length) {
+      const imported = pending.pop()!;
+      if (visited.has(imported)) continue;
+      visited.add(imported);
+      const inputs = replacementInputs.get(imported);
       const target = anchors.get(imported);
-      if (target && target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
+      if (inputs) {
+        for (const input of inputs) result.edges.push({ from: anchor, to: input, kind: "import" });
+      } else if (target) {
+        if (target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
+        continue;
+      }
+      // Dependencies reached through a replacement are specific to the importing build.
+      // Attach them to that importer so the replaced module's own test graph stays independent.
+      if (options.independent) pending.push(...(byImport.get(imported)?.Imports ?? []));
     }
   }
   if (workspace && all.some(pkg => pkg.Module && !pkg.Module.Main && pkg.Imports?.some(imported => anchors.has(imported.split(" [", 1)[0]!)))) {
@@ -312,7 +363,7 @@ export function analyzeGoMetadata(
   // sets the caller checks the union instead (analyzeGoTagSets).
   if (options.buildContext !== false) addGoBuildContextBlocker(context, result, options.coveredGoFiles);
   const main = packages.find(pkg => pkg.Module?.Main && pkg.Module.Dir && internalPath(context.repoPath, pkg.Module.Dir) === "")?.Module;
-  if (main?.Path && !result.blockers.length) {
+  if (!options.independent && main?.Path && !result.blockers.length) {
     const byImport = new Map(all.filter(pkg => !pkg.ForTest && !pkg.ImportPath.endsWith(".test")).map(pkg => [pkg.ImportPath, pkg]));
     const versions: Record<string, string> = {};
     const closures: Record<string, string[]> = {};
@@ -345,60 +396,111 @@ export function analyzeGoMetadata(
   return result;
 }
 
-/** Analyze independent modules separately: published dependencies never become local graph edges. */
+/** Analyze each module's actual build so only local module instances contribute source ownership. */
 function independentModules(context: AdapterContext, nestedRoots: string[]): AdapterContribution {
   const result = contribution(goAdapter);
   const roots = ["", ...nestedRoots.map(root => root.slice(0, -1))].sort((a, b) => b.length - a.length);
   const owner = (path: string) => roots.find(root => !root || path === root || path.startsWith(`${root}/`))!;
   const paths = new Set<string>();
+  const modules = new Map<string, { directory: string; physicalDirectory: string; config: GoModuleConfig }>();
   const physicalRoot = realpathSync.native(context.repoPath);
-  const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: "off" };
+  const tracked = new Set(context.files);
+  const env = offlineGoEnvironment("off");
   result.goTestModules = {};
   for (const root of [...roots].sort()) {
     const directory = resolve(context.repoPath, root);
-    const prefix = (path: string) => root ? `${root}/${path}` : path;
     const manifest = resolve(directory, "go.mod");
-    if (internalPath(physicalRoot, realpathSync.native(directory)) === undefined || internalPath(physicalRoot, realpathSync.native(manifest)) === undefined
-      || internalPath(realpathSync.native(directory), realpathSync.native(manifest)) === undefined) {
+    const physicalDirectory = realpathSync.native(directory);
+    const physicalManifest = realpathSync.native(manifest);
+    if (internalPath(physicalRoot, physicalDirectory) === undefined || internalPath(physicalDirectory, physicalManifest) === undefined) {
       result.blockers.push("Go independent module directory or manifest lies outside the repository; full validation required");
       return result;
     }
     const run = (args: string[]) => execFileSync("go", args, { cwd: directory, env, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     const config = JSON.parse(run(["mod", "edit", "-json"])) as GoModuleConfig;
-    if (!config.Module?.Path || paths.has(config.Module.Path) || config.Replace?.length || realpathSync.native(run(["-C", ".", "env", "GOMOD"]).trim()) !== realpathSync.native(manifest)) {
-      result.blockers.push("Go independent modules require unique module paths, module mode and no replacements; full validation required");
+    if (!config.Module?.Path || paths.has(config.Module.Path) || realpathSync.native(run(["-C", ".", "env", "GOMOD"]).trim()) !== physicalManifest) {
+      result.blockers.push("Go independent modules require unique module paths and module mode; full validation required");
       return result;
     }
     paths.add(config.Module.Path);
-    const files = context.files.filter(file => owner(file) === root).map(file => root ? file.slice(root.length + 1) : file);
-    const local = goAdapter.analyze({ ...context, repoPath: directory, files, profile: { ...context.profile } });
-    result.blockers.push(...local.blockers.map(reason => `Go module ${root || "."}: ${reason}`));
-    if (local.blockers.length) return result;
-    if ([...local.sourcePaths, ...local.assetPaths].some(file => !files.includes(file) || owner(prefix(file)) !== root
-      || internalPath(realpathSync.native(directory), realpathSync.native(resolve(directory, file))) === undefined)) {
+    modules.set(root, { directory, physicalDirectory, config });
+  }
+  const physicalOwners = [...modules].sort(([, left], [, right]) => right.physicalDirectory.length - left.physicalDirectory.length);
+  for (const [root, { directory, config }] of modules) {
+    const replacementRoots = new Map<string, Set<string>>();
+    for (const { Old, New } of config.Replace ?? []) {
+      if (!Old?.Path || !New?.Path || New.Version || isAbsolute(New.Path)) {
+        result.blockers.push("Go independent module replacements must use relative local paths; full validation required");
+        return result;
+      }
+      const target = internalPath(context.repoPath, resolve(directory, New.Path));
+      const targetModule = target === undefined ? undefined : modules.get(target);
+      if (target === undefined || !targetModule || target === root) {
+        result.blockers.push("Go independent module replacement must target another discovered module inside the repository; full validation required");
+        return result;
+      }
+      const known = replacementRoots.get(Old.Path) ?? new Set<string>();
+      known.add(target);
+      replacementRoots.set(Old.Path, known);
+    }
+    const build = goBuildEnvironment(directory, env);
+    if (!build) {
+      result.blockers.push(`Go module ${root || "."}: Go custom build flags or incomplete build context require full validation`);
+      return result;
+    }
+    const packages = parseGoList(goList(directory, { ...env, GOFLAGS: build.GOFLAGS }, ["./..."]));
+    if (packages.some(pkg => {
+      if (pkg.ForTest || pkg.ImportPath.endsWith(".test")) return false;
+      const module = pkg.Module;
+      const replacement = module?.Replace?.Dir;
+      if (!module?.Main && !replacement) return false;
+      const packagePath = internalPath(context.repoPath, pkg.Dir);
+      if (packagePath === undefined) return true;
+      const packageRoot = owner(packagePath);
+      if (module.Main) return packageRoot !== root || module.Path !== config.Module?.Path;
+      const target = replacement && internalPath(context.repoPath, replacement);
+      return target !== packageRoot || !replacementRoots.get(module?.Path ?? "")?.has(packageRoot);
+    })) {
       result.blockers.push("Go independent module files have unavailable or ambiguous ownership; full validation required");
       return result;
     }
-    if (result.executionEnv && JSON.stringify(result.executionEnv) !== JSON.stringify(local.executionEnv)) {
+    const files = context.files.filter(file => owner(file) === root);
+    const local = analyzeGoPackages({ ...context, files }, packages, { independent: true });
+    result.blockers.push(...local.blockers.map(reason => `Go module ${root || "."}: ${reason}`));
+    if (local.blockers.length) return result;
+    const acceptedRoots = new Set([root, ...[...replacementRoots.values()].flatMap(roots => [...roots])]);
+    if ([...local.sourcePaths, ...local.assetPaths].some(file => {
+      const fileRoot = owner(file);
+      if (!tracked.has(file) || !acceptedRoots.has(fileRoot)) return true;
+      const physicalFile = realpathSync.native(resolve(context.repoPath, file));
+      const physicalOwner = physicalOwners.find(([, module]) => internalPath(module.physicalDirectory, physicalFile) !== undefined);
+      return physicalOwner?.[0] !== fileRoot;
+    }) || local.testFiles.some(file => owner(file) !== root)) {
+      result.blockers.push("Go independent module files have unavailable or ambiguous ownership; full validation required");
+      return result;
+    }
+    if (result.executionEnv && JSON.stringify(result.executionEnv) !== JSON.stringify(build)) {
       result.blockers.push("Go independent modules have different build environments; full validation required");
       return result;
     }
-    result.executionEnv = local.executionEnv;
-    result.sourcePaths.push(...local.sourcePaths.map(prefix));
-    result.assetPaths.push(...local.assetPaths.map(prefix));
-    result.testFiles.push(...local.testFiles.map(prefix));
-    result.edges.push(...local.edges.map(edge => ({ ...edge, from: prefix(edge.from), to: prefix(edge.to) })));
+    result.executionEnv = build;
+    result.sourcePaths.push(...local.sourcePaths);
+    result.assetPaths.push(...local.assetPaths);
+    result.testFiles.push(...local.testFiles);
+    result.edges.push(...local.edges);
     for (const [test, target] of Object.entries(local.testPackages)) {
-      result.testPackages[prefix(test)] = root ? `./${root}${target === "." ? "" : `/${target.slice(2)}`}` : target;
-      result.goTestModules[prefix(test)] = root || ".";
+      result.testPackages[test] = target;
+      result.goTestModules[test] = root || ".";
     }
   }
+  result.sourcePaths = [...new Set(result.sourcePaths)];
+  result.assetPaths = [...new Set(result.assetPaths)];
   result.executionEnv = { ...result.executionEnv, GOWORK: "off", GO111MODULE: "on" };
   return result;
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "12", kind: "language",
+  id: "go", version: "13", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
@@ -444,22 +546,14 @@ export const goAdapter: RepositoryAdapter = {
         failure.blockers.push("Go workspace file lies outside the repository; full validation required");
         return failure;
       }
-      const env = { ...process.env, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: workspace ? workspaceFile : "off", ...(workspace ? { GO111MODULE: "on" } : {}) };
-      const buildEnv = JSON.parse(execFileSync("go", ["env", "-json", "GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"], {
-        cwd: context.repoPath, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
-        windowsHide: true, env, stdio: ["ignore", "pipe", "pipe"],
-      })) as Record<string, string>;
-      if (["GOOS", "GOARCH", "CGO_ENABLED", "GOFLAGS"].some((key) => typeof buildEnv[key] !== "string")) {
+      const gowork = workspace ? workspaceFile : "off";
+      const env = { ...offlineGoEnvironment(gowork), ...(workspace ? { GO111MODULE: "on" } : {}) };
+      const buildEnv = goBuildEnvironment(context.repoPath, env);
+      if (!buildEnv) {
         failure.blockers.push("Go custom build flags or incomplete build context require full validation");
         return failure;
       }
-      const flags = buildEnv.GOFLAGS.trim();
-      // Only one -tags= option with a comma-separated list of build tags is modelled. Quoted values,
-      // repeated options and all other flags stay conservative rather than being parsed as a shell.
-      if (flags && !/^-tags=(?:[\p{L}\p{N}_.]+(?:,[\p{L}\p{N}_.]+)*)?$/u.test(flags)) {
-        failure.blockers.push("Go custom build flags or incomplete build context require full validation");
-        return failure;
-      }
+      const flags = buildEnv.GOFLAGS;
       // Declared tag sets (#82) replace GOFLAGS' single -tags=: two sources for the build context would
       // disagree about what `go test` compiles, so their combination stays conservative.
       if (tagSets && flags) {
@@ -473,13 +567,8 @@ export const goAdapter: RepositoryAdapter = {
         return failure;
       }
       // No repository code is executed and module manifests must not be modified.
-      const list = (gowork: string) => flagSets.map(goflags => execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...layout.patterns], {
-        cwd: context.repoPath, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
-        windowsHide: true,
-        env: { ...env, GOFLAGS: goflags, GOWORK: gowork },
-        stdio: ["ignore", "pipe", "pipe"],
-      }));
-      const outputs = layout.externalUses ? listWorkspaceWithExternalRequirements(context.repoPath, env, layout.externalUses, list) : list(env.GOWORK);
+      const list = (gowork: string) => flagSets.map(goflags => goList(context.repoPath, { ...env, GOFLAGS: goflags, GOWORK: gowork }, layout.patterns));
+      const outputs = layout.externalUses ? listWorkspaceWithExternalRequirements(context.repoPath, env, layout.externalUses, list) : list(gowork);
       if (typeof outputs === "string") {
         failure.blockers.push(outputs);
         return failure;
@@ -505,7 +594,7 @@ export const goAdapter: RepositoryAdapter = {
       }
       // Commands run from the checkout root. Empty GOWORK overrides inherited settings while
       // allowing Go to discover this checkout's workspace instead of storing an absolute path.
-      result.executionEnv = { GOOS: buildEnv.GOOS, GOARCH: buildEnv.GOARCH, CGO_ENABLED: buildEnv.CGO_ENABLED, GOFLAGS: flags,
+      result.executionEnv = { ...buildEnv,
         ...(workspace ? { GOWORK: "", GO111MODULE: "on" } : {}) };
       return result;
     } catch {
