@@ -904,7 +904,7 @@ export function directoryWalkers(filePath: string, tests: readonly string[], rea
       // `["src/git", "src/repo"]`) cannot name its directory in its own arguments. Core's
       // repo-agnostic-engine test was skipped that way (2026-12-18): then a directory the test names
       // anywhere counts. A walk with a literal path keeps the narrow #369 rule.
-      contentNamesPath(/["'`]/.test(walk.arguments) ? walk.arguments : walkerContent, test, filePath, pattern, true, true, bases)
+      contentNamesPath(/[\x22\x27\x60]/.test(walk.arguments) ? walk.arguments : walkerContent, test, filePath, pattern, true, true, bases)
       && directoryFiltersAllow(filePath, walk.filters),
     );
   });
