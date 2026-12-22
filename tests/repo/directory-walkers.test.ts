@@ -68,7 +68,7 @@ const base = {
 };
 
 /** Commits `base`, then `head`, and analyses the delta like analyzeCheckout. */
-async function analyzeChange(head: Record<string, string>): Promise<ImpactResult> {
+async function analyzeChange(head: Record<string, string>, files: Record<string, string> = base): Promise<ImpactResult> {
   const dir = join(tmpdir(), `diffci-walkers-${randomUUID()}`);
   const write = (entries: Record<string, string>) => {
     for (const [path, content] of Object.entries(entries)) {
@@ -79,7 +79,7 @@ async function analyzeChange(head: Record<string, string>): Promise<ImpactResult
   try {
     mkdirSync(dir, { recursive: true });
     execSync("git init -q && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
-    write(base);
+    write(files);
     execSync("git add -A && git commit -qm base", { cwd: dir });
     const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     write(head);
@@ -132,5 +132,61 @@ describe("tests that walk a directory", () => {
     assert.ok(selected(impact).includes("tests/scripts/only-walk.test.ts"));
     assert.ok(!selected(impact).includes("tests/scripts/types-only.test.ts"));
     assert.ok(!selected(impact).includes("tests/scripts/glob-only.test.ts"));
+  });
+});
+
+const helperFiles = {
+  "package.json": base["package.json"],
+  "tsconfig.json": base["tsconfig.json"],
+  "src/entry.ts": "export const entry = 1;\n",
+  "scripts/src/entry.ts": "export const entry = 1;\n",
+  "scripts/scan.mjs": [
+    "import { readdirSync } from 'node:fs';",
+    "import { dirname, join, resolve } from 'node:path';",
+    "import { fileURLToPath } from 'node:url';",
+    "const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');",
+    "function collect(dir) {",
+    "  return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {",
+    "    const file = join(dir, entry.name);",
+    "    return entry.isDirectory() ? collect(file) : file;",
+    "  });",
+    "}",
+    "export const names = () => collect(join(root, 'src'));",
+  ].join("\n"),
+  "scripts/bridge.mjs": "export { names } from './scan.mjs';\n",
+  "scripts/program.mjs": "import { readdirSync } from 'node:fs';\nreaddirSync('src');\n",
+  "scripts/url.mjs": "import { readdirSync } from 'node:fs';\nreaddirSync(new URL('../src/', import.meta.url)).filter(name => name.endsWith('.ts'));\n",
+  "scripts/library.mjs": [
+    "import { readdirSync } from 'node:fs';",
+    "import { join } from 'node:path';",
+    "export const scan = (root) => readdirSync(join(root, 'src'));",
+    "export const fromCaller = () => readdirSync(join(process.cwd(), 'src'));",
+  ].join("\n"),
+  "scripts/whole-repo.mjs": "import { readdirSync } from 'node:fs';\nreaddirSync(new URL('../', import.meta.url));\n",
+  "tests/import-helper.test.ts": "import { names } from '../scripts/bridge.mjs';\nnames();\n",
+  "tests/direct.test.ts": "import '../src/entry';\n",
+  "tests/exec-helper.test.ts": "import { execFileSync } from 'node:child_process';\nexecFileSync(process.execPath, ['scripts/program.mjs']);\n",
+  "tests/library.test.ts": "import { scan, fromCaller } from '../scripts/library.mjs';\nscan('/tmp');\nfromCaller();\n",
+  "tests/url.test.ts": "import '../scripts/url.mjs';\n",
+  "tests/whole-repo.test.ts": "import '../scripts/whole-repo.mjs';\n",
+};
+
+describe("directory listings in test helpers (#547)", () => {
+  it("adds the tests that import or execute a helper listing a changed source directory", async () => {
+    const impact = await analyzeChange({ "src/entry.ts": "export const entry = 2;\n" }, helperFiles);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(selected(impact), ["tests/direct.test.ts", "tests/exec-helper.test.ts", "tests/import-helper.test.ts", "tests/url.test.ts"]);
+  });
+
+  it("keeps an anchored listing scoped to its named directory", async () => {
+    const impact = await analyzeChange({ "scripts/src/entry.ts": "export const entry = 2;\n" }, helperFiles);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(selected(impact), []);
+  });
+
+  it("honours a helper's suffix filter when a file is added", async () => {
+    const impact = await analyzeChange({ "src/added.js": "export const added = true;\n" }, helperFiles);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(selected(impact), ["tests/exec-helper.test.ts", "tests/import-helper.test.ts"]);
   });
 });
