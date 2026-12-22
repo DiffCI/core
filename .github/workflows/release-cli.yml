@@ -13,16 +13,17 @@ env:
   DO_NOT_TRACK: "1"
 
 jobs:
-  # One approval for the whole release, given while CI and the build run, instead of a pause in the middle before
-  # the MCP Registry step (about 10 minutes of 0.3.101's 22). The cli-release environment requires a reviewer and
-  # admits cli-release-v* tags only; nothing that publishes starts before it.
+  # The cli-release environment admits cli-release-v* tags only; nothing that publishes starts before this job. It has
+  # no required reviewer since 2026-12-22: the release starts from a tag the maintainer pushes with their own
+  # credentials and publishes only after Core CI passes, and 0.3.102 spent 20 of its 40 minutes waiting for the click.
+  # Adding a reviewer to the environment brings the approval back with no workflow change.
   approve-release:
-    name: Approve the release
+    name: Admit the release tag
     runs-on: ubuntu-26.04
     environment: cli-release
     steps:
-      - name: Record the approval
-        run: echo "Release $GITHUB_REF_NAME approved for $GITHUB_SHA"
+      - name: Record the release
+        run: echo "Release $GITHUB_REF_NAME admitted for $GITHUB_SHA"
 
   # Tag the release right after pushing its commit (npm run release:tag): this job holds publishing until the
   # commit's Core CI push run has passed, so CI, the build and the approval overlap instead of running in turn.

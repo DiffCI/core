@@ -7,6 +7,7 @@
 // never have), so a release commit that main has moved past with a workflow change fails with
 // "Resource not accessible by integration" (0.3.48, 2026-11-16). The workflow accepts tags that already exist.
 //
+// npm run release:push pushes a release commit and then runs this; run it alone after pushing any other way.
 // Usage: npm run release:tag   (right after pushing the release commit: the workflow waits for its Core CI run to
 // pass before publishing anything, so there is no need to watch CI first)
 import { execFileSync } from "node:child_process";
