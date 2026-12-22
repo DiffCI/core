@@ -304,7 +304,7 @@ export function analyzeGoMetadata(
       if (target && target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
     }
   }
-  if (workspace && all.some(pkg => pkg.Module && !pkg.Module.Main && pkg.Imports?.some(imported => anchors.has(imported)))) {
+  if (workspace && all.some(pkg => pkg.Module && !pkg.Module.Main && pkg.Imports?.some(imported => anchors.has(imported.split(" [", 1)[0]!)))) {
     result.blockers.push("Go external dependency imports a workspace package; full validation required");
   }
   if (!result.sourcePaths.length) result.blockers.push("Go analysis found no local packages");

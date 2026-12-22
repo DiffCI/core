@@ -204,7 +204,7 @@ test("a Go workspace with cached external dependencies selects and executes with
   });
 });
 
-test("a cached external dependency that imports a workspace package requires full validation", { skip }, async () => {
+for (const recompiled of [false, true]) test(`a cached external dependency that imports a workspace package requires full validation${recompiled ? " when recompiled for a test" : ""}`, { skip }, async () => {
   const { modulePath, require, sums, seed } = cachedWorkspaceDependency(
     'package shared\nimport "example.com/a"\nfunc Value() int { return a.Value() }\n',
   );
@@ -212,6 +212,12 @@ test("a cached external dependency that imports a workspace package requires ful
     "go.work.sum": sums,
     "b/go.mod": tree["b/go.mod"].replace("require example.com/a v0.0.0\n", require),
     "b/b.go": `package b\nimport "${modulePath}"\nfunc Value() int { return shared.Value() }\n`,
+    // b's own test makes Go list shared only as "shared [b.test]", importing "a [b.test]".
+    ...(recompiled ? {
+      "a/a.go": 'package a\nimport "example.com/b"\nfunc Value() int { return b.Value() }\n',
+      "b/b.go": "package b\nfunc Value() int { return 1 }\n",
+      "b/external_test.go": `package b_test\nimport "${modulePath}"\nvar _ = shared.Value\n`,
+    } : {}),
   }, (root, files, container) => {
     seed(join(container, "module-cache"));
     const result = goAdapter.analyze({ repoPath: root, files, profile: analyzeRepository({ repoPath: root }) });
