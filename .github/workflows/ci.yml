@@ -284,7 +284,7 @@ jobs:
         working-directory: packages/diffci-cli
         run: npm run package:smoke
 
-  # The Vitest plugin (#331): runs real Vitest, at the minimum supported 3.2 and the current version, in
+  # The Vitest plugin (#331): runs real Vitest, at the minimum supported 4.1 and the current version, in
   # throwaway Git repositories and checks which test files actually ran.
   vitest-plugin:
     name: Vitest plugin (${{ matrix.os }})

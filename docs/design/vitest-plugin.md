@@ -59,7 +59,7 @@ The hook:
 3. On a selective plan, narrows the run to the selected files. **Done:** the plugin wraps each project's
    public `TestProject.globTestFiles()` (Vitest 3.1 and later), which every run uses to find test files, and
    drops the files the plan names as skipped. Reporters, coverage, sharding and project handling stay Vitest's.
-   Tests prove it on 3.1.4 and 5.1.2. The two routes considered first:
+   Tests prove it on 4.1.12 and 5.1.2. The two routes considered first:
    - **Narrow the run directly** (`vitest.globTestSpecifications` plus `runTestSpecifications`, or
      `runTestFiles` from Vitest 4.1). This is documented for one-off runs but drives the run itself.
    - **Set `vitest.config` filters before globbing.** This is preferred, because Vitest keeps its own
@@ -71,7 +71,8 @@ The hook:
 5. Watch mode is out of scope for the first slice. When enabled in watch mode, the plugin prints that it is
    inactive and changes nothing.
 
-**Minimum versions:** Vitest 3.2.6, the first 3.x release with the fix for GHSA-5xrq-8626-4rwp (`configureVitest` itself needs 3.1). Node 22.12, Vitest 5's floor, already within Core's
+**Minimum versions:** Vitest 4.1.12 and 5.0.3, the first releases of each line with the fixes for GHSA-82fw-gwwq-j7x9 and
+GHSA-qxg6-89mg-rqv8, which Vitest 3 never got (`configureVitest` itself needs 3.1). Node 22.12, Vitest 5's floor, already within Core's
 own range.
 
 ## 2. Dependencies on Core
@@ -119,7 +120,7 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 - **Location:** `packages/diffci-vitest/`, published as `@diffci.com/vitest`.
 - **Release files:** every file is listed in `release-files.json`, as for `packages/diffci-cli`.
 - **Dependencies:**
-  - a `peerDependency` on `vitest >=3.2.6 <6`;
+  - a `peerDependency` on `vitest ^4.1.12 || ^5.0.3`;
   - a regular dependency on `@diffci.com/core`. Core is not published to npm, so, as in the CLI, it is pinned
     to a Core commit and bundled into the package (`bundleDependencies`).
 - **Versioning:** the package's own semver. It starts at 0.x while Vitest's advanced API is still marked
@@ -147,7 +148,7 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 
 ## 5. Testing
 
-- **Synthetic repositories** in `tests/`, run against the minimum (3.2) and current (5.x) Vitest:
+- **Synthetic repositories** in `tests/`, run against the minimum (4.1) and current (5.x) Vitest:
   - a selective change;
   - a fixture read by path;
   - a `vi.mock` target;
