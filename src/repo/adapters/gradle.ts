@@ -311,12 +311,14 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   }
 
   if (!result.sourcePaths.length) result.blockers.push("Gradle build contains no Java or Kotlin sources");
+  // Commands run through the wrapper, which pins the Gradle version the repository builds with (#68 step 3).
+  result.gradleWrapper = context.files.includes("gradlew");
   return result;
 }
 
 /** Not registered in REPOSITORY_ADAPTERS yet: that is step 4 of #68, after dependencies and commands. */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "2", kind: "language",
+  id: "gradle", version: "3", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };

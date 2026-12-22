@@ -935,8 +935,8 @@ export async function buildDependencyGraph(
     if (cargoOnly) dependentsOnly.add(reason);
   }
   profile.adapters = contributions.map(({ id, version, blockers }) => ({ id, version, blockers }));
-  // Rust test targets are not Go packages; other adapters keep their existing routing here.
-  profile.goTestPackages = Object.assign({}, ...contributions.filter((item) => item.id !== "rust").map((item) => item.testPackages));
+  // Rust test targets and Gradle project paths are not Go packages; other adapters keep their existing routing here.
+  profile.goTestPackages = Object.assign({}, ...contributions.filter((item) => item.id !== "rust" && item.id !== "gradle").map((item) => item.testPackages));
   profile.goTestEnvironment = contributions.find((item) => item.id === "go")?.executionEnv;
   profile.goTestModules = contributions.find((item) => item.id === "go")?.goTestModules;
   profile.goTestTagSets = contributions.find((item) => item.id === "go")?.goTestTagSets;
@@ -947,6 +947,11 @@ export async function buildDependencyGraph(
     embeds: [...new Set(goContribution.assetPaths)].sort(),
   } : undefined;
   profile.mavenTestModules = Object.assign({}, ...contributions.filter((item) => item.id === "maven").map((item) => item.testPackages));
+  const gradleContribution = contributions.find((item) => item.id === "gradle");
+  if (gradleContribution) {
+    profile.gradleTestProjects = { ...gradleContribution.testPackages };
+    profile.gradleWrapper = gradleContribution.gradleWrapper === true;
+  }
   const rustContribution = contributions.find(item => item.id === "rust");
   if (rustContribution) {
     profile.rustTestPackages = { ...rustContribution.testPackages };
@@ -977,7 +982,7 @@ export async function buildDependencyGraph(
   profile.testFilePaths = [...new Set([...profile.testFilePaths, ...adapterTests])].sort();
   if (profile.testUniverse) {
     profile.testUniverse.discoveredTestFiles = profile.testFilePaths.length;
-    const runners: Record<string, string> = { go: "go test", maven: "Maven", python: "pytest", rust: "cargo test", zig: "zig build" };
+    const runners: Record<string, string> = { go: "go test", maven: "Maven", gradle: "Gradle", python: "pytest", rust: "cargo test", zig: "zig build" };
     const adapterRunners = contributions.flatMap((item) => runners[item.id] ? [runners[item.id]!] : []);
     if (adapterRunners.length) profile.testUniverse.adapterRunners = adapterRunners;
     profile.testUniverse.blindSpot = (profile.testUniverse.declaredFrameworks.length > 0 || adapterRunners.length > 0) && profile.testFilePaths.length === 0;

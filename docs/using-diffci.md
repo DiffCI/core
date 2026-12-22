@@ -957,7 +957,7 @@ _Source roots (#89): a plain relative `<sourceDirectory>` is followed like a `<t
 
 ### Gradle
 
-_In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes and follows project dependencies declared in each build file's own `dependencies { }` block (`implementation project(':core')`, `api(project(":core"))`, `testImplementation(testFixtures(project(":core")))`, `implementation(projects.core)`, any configuration, transitively), but isn't registered yet, so Gradle repositories don't use it today. These are the reasons it will report. Gradle is never executed; build files are read statically, and only simple forms are trusted._
+_In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes and follows project dependencies declared in each build file's own `dependencies { }` block (`implementation project(':core')`, `api(project(":core"))`, `testImplementation(testFixtures(project(":core")))`, `implementation(projects.core)`, any configuration, transitively), and plans `./gradlew :a:test :b:test --continue` through the committed wrapper for the projects whose tests are selected (`:test` for the root project), but isn't registered yet, so Gradle repositories don't use it today. These are the reasons it will report. Gradle is never executed; build files are read statically, and only simple forms are trusted._
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
@@ -1108,6 +1108,10 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `Maven test files require verified reactor module metadata` | A selected `.java`/`.kt` test with no reactor module | Run the full suite |
 | `Mixed Maven/JavaScript selective execution requires separate CI jobs` | Selected Java tests and JavaScript tests in one change | Run each toolchain's tests in its own job, or run the full suite |
 | `Invalid Maven reactor module target` | A module path that is absolute or contains `..` | Run the full suite |
+| `Gradle test files require verified subproject metadata` | Selected `.java`/`.kt` tests where only some have a Gradle project recorded by the Gradle adapter | Run the full suite |
+| `Mixed Gradle/JavaScript selective execution requires separate CI jobs` | Selected Gradle tests and JavaScript tests in one change | Run each toolchain's tests in its own job, or run the full suite |
+| `Gradle test commands require the Gradle wrapper (gradlew) at the repository root` | A Gradle build without a committed `gradlew` | Commit the wrapper (`gradle wrapper`), or run the full suite |
+| `Invalid Gradle project target` | A recorded project path that isn't `:` or `:name(:name)*` | Run the full suite |
 | `Non-isolated or ambiguous Vitest isolation requires full validation` | `test: { isolate: false }`, `poolOptions.threads.isolate: false`, or an `isolate` value that isn't the literal `true` | Run the full suite. Test files share state, so a subset isn't safe |
 | `Selected test has no declared Vitest project` | A selected file that no inline Vitest project includes | Run the full suite, or add the file's glob to a project |
 | `Vitest project selection exceeds the safe command length` | A single test path over 3000 characters in a project | Run the full suite |

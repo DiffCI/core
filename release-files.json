@@ -324,6 +324,7 @@
     "tests/planner/check-narrowing.test.ts",
     "tests/planner/input-patterns.test.ts",
     "tests/planner/native-selection.test.ts",
+    "tests/planner/gradle-test-command.test.ts",
     "tests/planner/pipeline-steps.test.ts",
     "tests/planner/python-checks.test.ts",
     "tests/planner/repo-agnostic-engine.test.ts",

@@ -62,6 +62,10 @@ export interface RepositoryProfile {
   goDependencyPaths?: { sources: string[]; embeds: string[] };
   /** Maven/JUnit test file to owning reactor module (repo-relative, "." for root). */
   mavenTestModules?: Record<string, string>;
+  /** Gradle test file to owning project path (":" for the root project, ":services:api"), #68. */
+  gradleTestProjects?: Record<string, string>;
+  /** Whether the repository commits the Gradle wrapper (`gradlew`), which runs its pinned Gradle version. */
+  gradleWrapper?: boolean;
   /** Cargo target source to owning package name and target, verified by metadata. */
   rustTestPackages?: Record<string, string>;
   rustTestTargets?: Record<string, { name: string; kind: "lib" | "bin" | "test" | "bench" | "example"; requiredFeatures?: string[] }>;

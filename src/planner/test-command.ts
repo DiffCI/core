@@ -615,6 +615,21 @@ export function planSelectiveTestCommands(
     return { commands: [...jsPlan.commands, ...groups.map(group => group.commandSpec)], groups: [...jsPlan.groups, ...groups], unroutedPaths: [] };
   }
   const javaPaths = selectedPaths.filter((path) => path.endsWith(".java") || path.endsWith(".kt"));
+  // Gradle (#68 step 3): one `./gradlew :project:test` task per selected project, through the wrapper the
+  // repository commits. Selection is per project: Gradle finds test classes by scanning, not by file name.
+  const gradleProjects = profile.gradleTestProjects ?? {};
+  if (javaPaths.some((path) => Object.hasOwn(gradleProjects, path))) {
+    const refuse = (reason: string, unrouted: readonly string[] = javaPaths): SelectiveTestCommandPlan => ({ commands: [], groups: [], unroutedPaths: [...unrouted], refusalReason: reason });
+    const unclaimed = javaPaths.filter((path) => !Object.hasOwn(gradleProjects, path));
+    if (unclaimed.length) return refuse("Gradle test files require verified subproject metadata", unclaimed);
+    if (selectedPaths.length !== javaPaths.length) return refuse("Mixed Gradle/JavaScript selective execution requires separate CI jobs", selectedPaths);
+    if (!profile.gradleWrapper) return refuse("Gradle test commands require the Gradle wrapper (gradlew) at the repository root");
+    const projects = [...new Set(javaPaths.map((path) => gradleProjects[path]!))].sort();
+    if (projects.some((project) => !/^:(?:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*)?$/.test(project))) return refuse("Invalid Gradle project target");
+    const commandSpec: CommandSpec = { executable: "./gradlew", args: [...projects.map((project) => project === ":" ? ":test" : `${project}:test`), "--continue"] };
+    const group: SelectiveTestCommandGroup = { runnerId: "gradle:test", label: "Gradle project tests", paths: [...javaPaths].sort(), commandSpec };
+    return { commands: [commandSpec], groups: [group], unroutedPaths: [] };
+  }
   if (javaPaths.length) {
     const modules = profile.mavenTestModules ?? {};
     const unclaimed = javaPaths.filter((path) => !Object.hasOwn(modules, path));
