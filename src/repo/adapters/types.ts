@@ -48,6 +48,7 @@ export interface AdapterContribution {
   executionEnv?: Record<string, string>;
   goModuleDependencies?: RepositoryProfile["goModuleDependencies"];
   goTestModules?: RepositoryProfile["goTestModules"];
+  goTestTagSets?: RepositoryProfile["goTestTagSets"];
   /** The interpreter the adapter analysed with and its runner should use, such as ["python3"]. */
   interpreter?: string[];
   /** Source files with a computed runtime module load. The shared impact analyzer selects the tests

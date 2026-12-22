@@ -863,7 +863,15 @@ This first step requires distinct module paths and no replacements. Dependencies
 
 For CLI verification, supply the repository's full command covering every independent module, for example with `--full-command`. DiffCI does not infer root-only `go test ./...` as the complete suite for these layouts, because that command never enters nested modules. A declared package test script still takes precedence; explicit `root-module` scope retains root-only inference.
 
-`GOFLAGS` may be empty or contain one `-tags=...` option with comma-separated build tags, such as `GOFLAGS=-tags=integration` or `GOFLAGS=-tags=integration,smoke`. DiffCI reads the effective value through `go env`, uses it for offline `go list`, and pins it in the selected `go test` command's environment. Other options, repeated flags and quoted tag lists still require full validation. This models one active tag set; declaring additional tag sets in `diffci.json` is not supported yet. Files outside the analyzed build context still require full validation.
+`GOFLAGS` may be empty or contain one `-tags=...` option with comma-separated build tags, such as `GOFLAGS=-tags=integration` or `GOFLAGS=-tags=integration,smoke`. DiffCI reads the effective value through `go env`, uses it for offline `go list`, and pins it in the selected `go test` command's environment. Other options, repeated flags and quoted tag lists still require full validation. Files outside the analyzed build context still require full validation.
+
+To test under several tag sets, as a CI that runs both `go test ./...` and `go test -tags=integration ./...` does, declare them in `diffci.json` instead of `GOFLAGS` (#82):
+
+```json
+{ "go": { "tags": [[], ["integration"]] } }
+```
+
+`[]` is the default build context. DiffCI runs `go list` once per set and merges the packages: a `//go:build integration` test file becomes a test under the second set, and a Go file falls back as outside the build context only when no set includes it. A selected package runs once under each set that compiles its selected tests, each with that set's `GOFLAGS=-tags=…` pinned (`Go package tests` and `Go package tests (tags: integration)`). Declared sets cannot be combined with a non-empty `GOFLAGS`, or with independent nested modules. With more than one set, `go.mod` edits are not narrowed by module dependencies. Without the declaration, a test behind an inactive tag is not a test: DiffCI matches `go test ./...` as it runs without tags.
 
 Simple `go.work` workspaces are supported when every module is inside the repository, every non-fixture `go.mod` belongs to the workspace, and module requirements refer only to other workspace modules. Standard-library imports are supported. Workspace and module replacements, external module requirements and `go.scope: root-module` combined with a workspace still require full validation. External requirements are kept unsupported to avoid checksum-file writes during metadata analysis.
 
@@ -897,6 +905,10 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 | `Changes in a Go module outside the declared root-module scope require full validation` | Edit `tools/main.go` with `go.scope` set | No |
 | `Go metadata unavailable: install Go and repository dependencies before analysis (go list must succeed offline)` | Run without Go installed or without downloaded modules | No |
 | `Go custom build flags or incomplete build context require full validation` | Set `GOFLAGS=-race` or combine `-tags=integration` with other flags | No |
+| `Go build tag sets in diffci.json cannot be combined with GOFLAGS; full validation required` | Declare `"go": { "tags": … }` and also set `GOFLAGS=-tags=integration` | Fix: put every tag set in `go.tags` and leave `GOFLAGS` empty |
+| `Go build tag sets with independent nested modules require full validation` | Declare `go.tags` in a repository with a root `go.mod` and `tools/go.mod` | No |
+| `Go …: build tag sets disagree on its package; full validation required` | go list reports one test file in different package directories under two tag sets | No |
+| `Invalid go.tags: expected a list of distinct build tag sets, such as [[], ["integration"]]` | `"go": { "tags": ["integration"] }` or the same set twice | Fix: give a list of tag lists, each set once |
 | `Go local module replacement lies outside the repository` | `replace example.com/x => ../x` | No |
 | `Go package metadata contains errors` | A package that does not compile | No |
 | `Go package contains files outside the repository` | A symlinked package directory | No |
@@ -1087,6 +1099,7 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `Go test files require verified package metadata` | A selected `_test.go` file with no package from `go list` | Run the full suite |
 | `Invalid Go package target` | A Go package path outside the module or containing `..` | Run the full suite |
 | `Go test files require verified module ownership` | A selected test lacks valid independent-module ownership | Run the full suite |
+| `Go test files require verified build tag set metadata` | A selected test has no recorded tag set under declared `go.tags`, as in a profile cached before the declaration | Run the full suite, or re-analyse |
 | `Go package target lies outside its owning module` | The recorded package target disagrees with the selected test's module | Run the full suite |
 | `Zig test roots require a statically read build.zig step` | A selected `.zig` test root with no step recorded by the Zig adapter | Run the full suite |
 | `Invalid Zig test target` | A recorded Zig step, package or file that starts with `-` or contains `..` | Run the full suite |

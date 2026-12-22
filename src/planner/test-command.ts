@@ -587,15 +587,30 @@ export function planSelectiveTestCommands(
       group.push(path);
       byModule.set(module, group);
     }
+    // Declared build tag sets (#82): a package runs once under each set that compiles a selected test of it,
+    // with that set's GOFLAGS pinned, as the repository's CI runs it.
+    const tagSets = profile.goTestTagSets;
+    if (tagSets && goPaths.some(path => !tagSets[path]?.length || tagSets[path]!.some(flags => flags !== "" && !/^-tags=[\p{L}\p{N}_.]+(?:,[\p{L}\p{N}_.]+)*$/u.test(flags)))) {
+      return { commands: [], groups: [], unroutedPaths: goPaths, refusalReason: "Go test files require verified build tag set metadata" };
+    }
     const groups: SelectiveTestCommandGroup[] = [];
-    for (const [module, paths] of [...byModule].sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [module, modulePaths] of [...byModule].sort(([a], [b]) => a.localeCompare(b))) {
       const local = (target: string) => module === "." ? target : target === `./${module}` ? "." : `.${target.slice(module.length + 2)}`;
-      const targets = [...new Set(paths.map(path => local(packages[path]!)))].sort();
-      const commandSpec: CommandSpec = {
-        executable: "go", args: [...(module === "." ? [] : ["-C", module]), "test", "-mod=readonly", "-json", "-count=1", ...targets],
-        env: { ...profile.goTestEnvironment, GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: profile.goTestEnvironment?.GOWORK ?? "off" },
-      };
-      groups.push({ runnerId: module === "." ? "go:test" : `go:test:${module}`, label: module === "." ? "Go package tests" : `Go module ${module} tests`, paths: [...paths].sort(), commandSpec });
+      const byFlags = new Map<string | undefined, string[]>();
+      for (const path of modulePaths) for (const flags of tagSets ? tagSets[path]! : [undefined]) byFlags.set(flags, [...(byFlags.get(flags) ?? []), path]);
+      for (const [flags, paths] of [...byFlags].sort(([a], [b]) => (a ?? "").localeCompare(b ?? ""))) {
+        const targets = [...new Set(paths.map(path => local(packages[path]!)))].sort();
+        const commandSpec: CommandSpec = {
+          executable: "go", args: [...(module === "." ? [] : ["-C", module]), "test", "-mod=readonly", "-json", "-count=1", ...targets],
+          env: { ...profile.goTestEnvironment, ...(flags !== undefined ? { GOFLAGS: flags } : {}), GOTOOLCHAIN: "local", GOPROXY: "off", GOSUMDB: "off", GONOPROXY: "none", GOVCS: "*:off", GOWORK: profile.goTestEnvironment?.GOWORK ?? "off" },
+        };
+        const tags = flags ? flags.slice("-tags=".length).replace(/,/g, ", ") : undefined;
+        groups.push({
+          runnerId: `${module === "." ? "go:test" : `go:test:${module}`}${flags ? `:${flags}` : ""}`,
+          label: `${module === "." ? "Go package tests" : `Go module ${module} tests`}${tags ? ` (tags: ${tags})` : ""}`,
+          paths: [...paths].sort(), commandSpec,
+        });
+      }
     }
     return { commands: [...jsPlan.commands, ...groups.map(group => group.commandSpec)], groups: [...jsPlan.groups, ...groups], unroutedPaths: [] };
   }
