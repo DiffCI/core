@@ -265,10 +265,19 @@ function analyzeGoPackages(context: AdapterContext, all: GoPackage[], options: G
   if (all.some((pkg) => pkg.Error || pkg.Incomplete || pkg.DepsErrors?.length)) result.blockers.push("Go package metadata contains errors");
   const workspace = context.files.includes("go.work");
   const basePackages = all.filter(pkg => !pkg.ForTest && !pkg.ImportPath.endsWith(".test") && !pkg.Standard);
+  const byImport = new Map(basePackages.map(pkg => [pkg.ImportPath, pkg]));
+  // Dependencies of an external test can be listed only in their recompiled variant.
+  for (const pkg of all) {
+    if (!pkg.ForTest || pkg.Standard || !pkg.Module || pkg.Module.Main) continue;
+    const importPath = pkg.ImportPath.split(" [", 1)[0]!;
+    if (byImport.has(importPath)) continue;
+    const base = { ...pkg, ImportPath: importPath, Imports: pkg.Imports?.map(name => name.split(" [", 1)[0]!) };
+    byImport.set(importPath, base);
+    basePackages.push(base);
+  }
   const packages = basePackages.filter(pkg => (!workspace || pkg.Module?.Main)
     && (!options.independent || pkg.Module?.Main || pkg.Module?.Replace?.Dir)
     && internalPath(context.repoPath, pkg.Dir) !== undefined);
-  const byImport = new Map(basePackages.map(pkg => [pkg.ImportPath, pkg]));
   const anchors = new Map<string, string>();
   const members = new Map<string, string[]>();
   const replacementInputs = new Map<string, string[]>();
@@ -450,7 +459,7 @@ function independentModules(context: AdapterContext, nestedRoots: string[]): Ada
     }
     const packages = parseGoList(goList(directory, { ...env, GOFLAGS: build.GOFLAGS }, ["./..."]));
     if (packages.some(pkg => {
-      if (pkg.ForTest || pkg.ImportPath.endsWith(".test")) return false;
+      if (pkg.ImportPath.endsWith(".test")) return false;
       const module = pkg.Module;
       const replacement = module?.Replace?.Dir;
       if (!module?.Main && !replacement) return false;

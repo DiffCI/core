@@ -134,6 +134,33 @@ for (const changed of ["value.go", "tools/value.go"]) {
   });
 }
 
+for (const changed of ["helper/h.go", "leaf/value.go"]) {
+  test(`a recompiled test-only replacement selects the test when ${changed} changes (#537)`, { skip }, async () => {
+    const helper = 'package helper\nimport ("example.com/project/leaf"; "example.com/tools/q")\nfunc Value() int { return leaf.Value() + q.Value() }\n';
+    const leaf = "package leaf\nfunc Value() int { return 1 }\n";
+    await fixture({
+      "go.mod": tree["go.mod"] + "\nrequire example.com/tools v0.0.0\nreplace example.com/tools => ./tools\n",
+      "tools/go.mod": tree["tools/go.mod"] + "\nrequire example.com/project v0.0.0\nreplace example.com/project => ../\n",
+      "helper/h.go": helper,
+      "leaf/value.go": leaf,
+      "tools/q/q.go": "package q\nfunc Value() int { return 1 }\n",
+      "tools/q/internal_test.go": 'package q\nimport "testing"\nfunc TestInternal(t *testing.T) {}\n',
+      "tools/q/external_test.go": 'package q_test\nimport ("testing"; "example.com/project/helper")\nfunc TestHelper(t *testing.T) { if helper.Value() != 2 { t.Fatal("changed helper") } }\n',
+    }, async root => {
+      const modified = changed === "helper/h.go" ? helper.replace("q.Value()", "q.Value() + 1") : leaf.replace("return 1", "return 2");
+      const result = await plan(root, { [changed]: modified });
+      assert.equal(result.mode, "SELECTIVE", result.fallbackReasons.join("; "));
+      assert.deepEqual(result.selectedTests, ["tools/q/external_test.go", "tools/q/internal_test.go"]);
+      const command = result.commandSpecs[0]!;
+      assert.deepEqual(command.args, ["-C", "tools", "test", "-mod=readonly", "-json", "-count=1", "./q"]);
+      const output = spawnSync(command.executable, command.args, { cwd: root, env: { ...process.env, ...command.env }, encoding: "utf8", windowsHide: true, timeout: 60_000 });
+      assert.equal(output.error, undefined);
+      assert.equal(output.status, 1, output.stderr);
+      assert.match(output.stdout, /changed helper/);
+    });
+  });
+}
+
 test("transitive replacements are resolved in the importing module's build (#537)", { skip }, async () => {
   const shared = "package shared\nfunc Value() int { return 1 }\n";
   await fixture({
