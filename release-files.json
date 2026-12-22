@@ -210,6 +210,7 @@
     "src/cli.ts",
     "src/git/ci-config-paths.ts",
     "src/git/git-diff.ts",
+    "src/git/working-tree.ts",
     "src/git/types.ts",
     "src/git/ci-config-findings.ts",
     "src/git/vitest-config-change.ts",
