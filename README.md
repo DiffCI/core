@@ -6,6 +6,12 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![CI time saved by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fci-time-saved.json)](https://diffci.com/case-studies/dogfood-record#ci-time-saved)
 [![Red builds prevented by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fred-builds-prevented.json)](https://diffci.com/case-studies/dogfood-record)
+[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16835/badge)](https://www.bestpractices.dev/projects/16835)
+[![npm provenance](https://img.shields.io/badge/npm-SLSA%20provenance-brightgreen?logo=npm)](https://www.npmjs.com/package/@diffci.com/diffci#provenance)
+[![mcptry](https://mcptry.com/badge/io.github.DiffCI/diffci)](https://mcptry.com/servers/io.github.DiffCI/diffci)
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-DiffCI%20change%20impact-blue?logo=github)](https://github.com/marketplace/actions/diffci-change-impact)
+[![GitLab CI/CD Catalog](https://img.shields.io/badge/GitLab%20CI%2FCD%20Catalog-diffci-FC6D26?logo=gitlab)](https://gitlab.com/explore/catalog/diffci/diffci)
+[![Sponsor](https://img.shields.io/badge/sponsor-DiffCI-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/DiffCI)
 
 **Verification for AI coding agents.** DiffCI tells Claude Code, Codex, Cursor (or you) which tests and checks a change affects, runs them before the push instead of letting them fail at the full CI gate afterwards, and leaves a receipt of what ran and what was skipped. MIT licensed, runs locally, never uploads your code or reports unless you configure it (it does count runs by default: [usage counting](docs/telemetry.md)), and falls back to the full suite whenever the evidence is incomplete.
 
@@ -55,9 +61,6 @@ DiffCI doesn't replace your CI, your test runner or your required checks. It rea
 
 Releases are published with npm provenance, and the project holds the OpenSSF Best Practices badge ([security policy](SECURITY.md)):
 
-[![OpenSSF Best Practices](https://www.bestpractices.dev/projects/16835/badge)](https://www.bestpractices.dev/projects/16835)
-[![npm provenance](https://img.shields.io/badge/npm-SLSA%20provenance-brightgreen?logo=npm)](https://www.npmjs.com/package/@diffci.com/diffci#provenance)
-
 ## Why
 
 Coding agents pass the narrow check they picked and miss wider breakage, then rerun the whole suite when they are unsure. We measured this on our own agent-built production app (about 1,100 commits in two months, most of them co-authored by Claude):
@@ -80,8 +83,6 @@ npx "@diffci.com/diffci@latest" gpu-gate suggest owner/repo
 ```
 
 ## MCP server
-
-[![mcptry](https://mcptry.com/badge/io.github.DiffCI/diffci)](https://mcptry.com/servers/io.github.DiffCI/diffci)
 
 This repository contains DiffCI's MCP server. It is implemented in
 [`packages/diffci-cli/src/client/mcp.ts`](packages/diffci-cli/src/client/mcp.ts)
@@ -157,9 +158,6 @@ Installing the plugin does not make an agent use it. Paste the
 into `CLAUDE.md` or `AGENTS.md` so it runs DiffCI before pushing.
 
 ## GitHub Action
-
-[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-DiffCI%20change%20impact-blue?logo=github)](https://github.com/marketplace/actions/diffci-change-impact)
-[![GitLab CI/CD Catalog](https://img.shields.io/badge/GitLab%20CI%2FCD%20Catalog-diffci-FC6D26?logo=gitlab)](https://gitlab.com/explore/catalog/diffci/diffci)
 
 The public [`action.yml`](action.yml) ("DiffCI change impact") shows, in the
 job summary of every pull request, which tests the change affects and why, or
@@ -300,8 +298,6 @@ Add your team to [ADOPTERS.md](ADOPTERS.md) with a pull request, and show the ba
 ```
 
 ## Sponsors
-
-[![Sponsor](https://img.shields.io/badge/sponsor-DiffCI-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/DiffCI)
 
 DiffCI Core is supported by its [GitHub Sponsors](https://github.com/sponsors/DiffCI). Sponsorship funds maintenance, broader language and CI support, and reproducible benchmarks.
 
