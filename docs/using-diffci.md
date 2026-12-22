@@ -929,6 +929,24 @@ _Module resource and dependency impact contributed by [@FredApps](https://github
 _Source roots (#89): a plain relative `<sourceDirectory>` is followed like a `<testSourceDirectory>`, and `build-helper-maven-plugin` executions in the module's own `<build><plugins>` are read: `add-test-source` roots (`src/it/java`) hold tests named as Surefire or Failsafe expect, and `add-source` roots hold main sources. Goals that add no directory (`parse-version`, `reserve-network-port`, ...) are ignored._
 | `Maven …: unresolved dependency coordinates require full validation` | Use a `${property}` version DiffCI cannot resolve | No |
 
+### Gradle
+
+_In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes, but isn't registered yet, so Gradle repositories don't use it today. These are the reasons it will report. Gradle is never executed; build files are read statically, and only simple forms are trusted._
+
+| Reason | Example change | Narrow |
+| --- | --- | --- |
+| `Gradle analysis found no settings.gradle or settings.gradle.kts` | A single build file with no settings file | Add a `settings.gradle(.kts)` |
+| `Gradle build contains no Java or Kotlin sources` | Settings that include only resource or Groovy projects | No |
+| `Gradle …: included builds require full validation` | `includeBuild("build-logic")` or `includeFlat` | No |
+| `Gradle …: dynamic project layout requires full validation` | Includes built in a loop, condition or directory scan, a custom `projectDir` or `buildFileName` | List every project in plain `include(":a", ":b")` calls in the default layout |
+| `Gradle …: include with a computed project name requires full validation` | `include(":$name")` or `include(modules)` | Use string literals |
+| `Gradle …: unsupported project name … requires full validation` | `include("../core")` | Use a `:`-separated project path |
+| `Gradle buildSrc or build-logic convention plugins require full validation` | A `buildSrc/` or `build-logic/` directory | No |
+| `Gradle …: custom sourceSets require full validation` | `sourceSets { main { java.srcDir("gen") } }` | No |
+| `Gradle …: script plugins require full validation` | `apply from: "gradle/shared.gradle"` | No |
+| `Gradle …: cross-project dependencies are not followed yet; full validation required` | `implementation(project(":core"))`, `projects.core` or `evaluationDependsOn` | Not yet: the next step of #68 follows them |
+| `Gradle …: JVM sources outside src/{main,test}/{java,kotlin} require full validation` | Groovy or Scala sources, a `src/integrationTest/java` root, or Java in a directory settings doesn't include | Move the files under a default source set |
+
 ### Python
 
 These appear only in Python projects: a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`, or, when the root has no pytest configuration, a subdirectory that has one (such as `api/pytest.ini` beside a TypeScript app). A test under such a directory follows that directory's pytest settings, as pytest does when it is given the test's path. Parsing uses the `python3` on PATH, so an interpreter older than the project's `requires-python` can fail on newer syntax (`Python file could not be parsed`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
