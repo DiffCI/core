@@ -12,6 +12,6 @@ export { inferPipeline } from "./ci-inference/infer.js";
 export { GraphCache, buildGraphCacheKey } from "./cache/graph-cache.js";
 export { analyzeCheckout } from "./analyze.js";
 export { measure, estimateImpact } from "./measurement.js";
-export type { ExecutionPlan, CommandSpec } from "./planner/types.js";
-export type { ImpactResult } from "./repo/impact-types.js";
+export type { ExecutionPlan, CommandSpec, CIPlannerInput } from "./planner/types.js";
+export type { ImpactResult, TestImpact, ImpactReason, ImpactEvidence } from "./repo/impact-types.js";
 export type { DependencyGraphResult, RepositoryProfile } from "./repo/types.js";

@@ -101,11 +101,12 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
   Core delegates test selection to the repository (`nativeTestSelection`) and selects nothing itself. The
   plugin is an explicit opt-in, so it asks Core for its own selection with `testSelection: "diffci"`, which
   the repository config already supports. That must be accepted as an option, not only read from
-  `diffci.json`.
+  `diffci.json`. **Done:** `CIPlannerInput.testSelection: "diffci"`. It changes the plan only, never the
+  graph, so cached graphs stay valid.
 - **Per-test reasons as data.** `explain()` returns text. The plugin needs, for each selected path, the edge
   that reached it. `impact.affectedTests[]` already carries `reasons` and `evidence` (`TestImpact` in
   `src/repo/impact-types.ts`); `TestImpact` and `ImpactReason` only need to be exported from the package
-  root.
+  root. **Done:** they are, with `ImpactEvidence` and `CIPlannerInput`.
 
 ## 3. Package layout and release
 

@@ -150,6 +150,13 @@ describe("planner with delegated test selection", () => {
     assert.equal(plan.tasks.find((t) => t.id === "lint")?.status, "RUN");
   });
 
+  it("plans its own selection when the caller asks for it (#331)", () => {
+    const plan = new DefaultCIPlanner(registry as never).plan({ delta, impact, profile: profile({ tool: "vitest", evidence: "script test: vitest --changed" }), testSelection: "diffci" } as never);
+    assert.equal(plan.testSelection, undefined);
+    assert.deepEqual(plan.selectedTests, ["src/a.test.ts"]);
+    assert.deepEqual(plan.skippedTests, ["src/b.test.ts"]);
+  });
+
   it("still plans its own selection when the repository has none", () => {
     const plan = new DefaultCIPlanner(registry as never).plan({ delta, impact, profile: profile() } as never);
     assert.equal(plan.testSelection, undefined);

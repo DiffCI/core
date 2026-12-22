@@ -90,6 +90,10 @@ export interface CIPlannerInput {
   delta: GitDelta;
   impact: ImpactResult;
   profile: RepositoryProfile;
+  /** "diffci" makes DiffCI select tests even where the repository's own tooling narrows them
+   * (profile.nativeTestSelection), for a caller the user explicitly opted into, such as the Vitest plugin
+   * (#331, docs/design/vitest-plugin.md). It changes the plan only, never the graph, so graph caches stay valid. */
+  testSelection?: "diffci";
 }
 
 export interface CIPlanner {
