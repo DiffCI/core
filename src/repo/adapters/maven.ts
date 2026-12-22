@@ -2,14 +2,19 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
-interface Coordinates { groupId: string; artifactId: string; }
+interface Coordinates { groupId: string; artifactId: string; version?: string; }
 interface Pom {
   path: string;
   dir: string;
   groupId?: string;
   artifactId?: string;
+  version?: string;
   parent?: Coordinates;
   dependencies: Coordinates[];
+  /** The POM's own `<properties>`, outside profiles (#89). */
+  properties: Record<string, string>;
+  /** Names a profile's `<properties>` defines: a profile may or may not be active, so these never resolve. */
+  profileProperties: Set<string>;
   /** The module's Java main root relative to the repository, or undefined when it can't be resolved for certain. */
   mainRoot?: string;
   /** Every `<sourceDirectory>` the POM declares, including those inside profiles. */
@@ -104,6 +109,24 @@ function tags(xml: string, name: string): string[] {
 
 function first(xml: string, name: string): string | undefined { return tags(xml, name)[0]; }
 
+/** The child elements of `<properties>` blocks: `<library.name>library</library.name>`. */
+function propertyEntries(xml: string): Array<[string, string]> {
+  return tags(xml, "properties").flatMap(block => [...block.matchAll(/<([A-Za-z_][\w.-]*)\b[^>]*>([\s\S]*?)<\/\1>/g)].map(match => [match[1]!, match[2]!.trim()] as [string, string]));
+}
+
+/** `-Dname=value` and `-D name=value` entries of `.mvn/maven.config`, which Maven adds to every build (#89). */
+export function mavenConfigProperties(source: string): Record<string, string> {
+  const properties: Record<string, string> = {};
+  const tokens = source.split(/\s+/).filter(Boolean);
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    const entry = token === "-D" ? tokens[++i] : token.startsWith("-D") ? token.slice(2) : undefined;
+    const match = entry === undefined ? null : /^([^=]+)=(.*)$/.exec(entry);
+    if (match) properties[match[1]!] = match[2]!.replace(/^(["'])(.*)\1$/, "$2");
+  }
+  return properties;
+}
+
 /** Drops `<!-- ... -->` comments in one left-to-right pass. An unterminated comment is kept, as before. */
 function stripXmlComments(source: string): string {
   let out = "";
@@ -139,12 +162,19 @@ function parsePom(path: string, source: string): Pom {
   const dependencies = tags(xml, "dependency")
     .map(value => ({ groupId: first(value, "groupId") ?? "", artifactId: first(value, "artifactId") ?? "" }))
     .filter(value => value.artifactId);
+  // Model properties (#89). Plugin configuration can hold its own `<properties>` (Surefire's), which are not
+  // model properties, so <build> and <reporting> are left out; a profile's are recorded as never resolving.
+  const modelXml = withoutProfiles.replace(/<(build|reporting)\b[^>]*>[\s\S]*?<\/\1>/g, "");
+  const profileXml = tags(xml, "profiles").map(block => block.replace(/<(build|reporting)\b[^>]*>[\s\S]*?<\/\1>/g, "")).join("");
   return {
     path, dir,
     groupId: first(identity, "groupId") ?? first(parent ?? "", "groupId"),
     artifactId: first(identity, "artifactId"),
-    parent: parent === undefined ? undefined : { groupId: first(parent, "groupId") ?? "", artifactId: first(parent, "artifactId") ?? "" },
+    version: first(identity, "version") ?? first(parent ?? "", "version"),
+    parent: parent === undefined ? undefined : { groupId: first(parent, "groupId") ?? "", artifactId: first(parent, "artifactId") ?? "", version: first(parent, "version") },
     dependencies,
+    properties: Object.fromEntries(propertyEntries(modelXml)),
+    profileProperties: new Set(propertyEntries(profileXml).map(([name]) => name)),
     mainRoot: profileMainRoot ? undefined : resolveDeclaredRoot(dir, declaredMainRoots, DEFAULT_MAIN_ROOT),
     declaredMainRoots, profileMainRoot,
     testRoot: profileTestRoot ? undefined : resolveDeclaredRoot(dir, declaredTestRoots, DEFAULT_TEST_ROOT),
@@ -218,6 +248,41 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
     inherited.set(pom, declared);
   }
 
+  // ${property} references in dependency coordinates (#89), resolved in the module's context as Maven
+  // interpolates its effective model: `-D` entries of .mvn/maven.config first (user properties win), then
+  // project.* and project.parent.*, then <properties> from the module up through its local parents (the
+  // nearest wins). A property any profile in the chain defines, one an external parent might define, and
+  // env.* / settings.* values stay unresolved, and the caller falls back. `-D` flags passed on CI's own
+  // command line can't be seen statically.
+  const configPath = ".mvn/maven.config";
+  const userProperties = context.files.includes(configPath) ? mavenConfigProperties(readFileSync(context.repoPath + "/" + configPath, "utf8")) : {};
+  const lineage = (pom: Pom): Pom[] => {
+    const chain = [pom];
+    let parent = pom.parent && findPom(pom.parent);
+    while (parent && !chain.includes(parent)) { chain.push(parent); parent = parent.parent && findPom(parent.parent); }
+    return chain;
+  };
+  const interpolate = (value: string, pom: Pom, depth = 0): string => {
+    if (!value.includes("${") || depth > 10) return value;
+    const builtins: Record<string, string | undefined> = {
+      "project.groupId": pom.groupId, "pom.groupId": pom.groupId,
+      "project.artifactId": pom.artifactId, "pom.artifactId": pom.artifactId,
+      "project.version": pom.version, "pom.version": pom.version,
+      "project.parent.groupId": pom.parent?.groupId, "project.parent.artifactId": pom.parent?.artifactId, "project.parent.version": pom.parent?.version,
+    };
+    const lookup = (name: string): string | undefined => {
+      if (Object.hasOwn(userProperties, name)) return userProperties[name];
+      if (builtins[name] !== undefined) return builtins[name];
+      for (const ancestor of lineage(pom)) {
+        if (ancestor.profileProperties.has(name)) return undefined;
+        if (Object.hasOwn(ancestor.properties, name)) return ancestor.properties[name];
+      }
+      return undefined;
+    };
+    const next = value.replace(/\$\{([^}]+)\}/g, (reference, name: string) => lookup(name) ?? reference);
+    return next === value ? value : interpolate(next, pom, depth + 1);
+  };
+
   for (const pom of poms) {
     if (pom.mainRoot === undefined || pom.testRoot === undefined) result.blockers.push(`Maven ${pom.path}: custom source roots require full validation`);
 
@@ -261,12 +326,13 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
       }
     }
     for (const dependency of [...pom.dependencies, ...(inherited.get(pom) ?? [])]) {
-      const groupId = dependency.groupId.replace(/\$\{project\.groupId\}/g, pom.groupId ?? "").replace(/\$\{pom\.groupId\}/g, pom.groupId ?? "");
-      if (/\$\{/.test(groupId) || /\$\{/.test(dependency.artifactId)) {
+      const groupId = interpolate(dependency.groupId, pom);
+      const artifactId = interpolate(dependency.artifactId, pom);
+      if (/\$\{/.test(groupId) || /\$\{/.test(artifactId)) {
         result.blockers.push(`Maven ${pom.path}: unresolved dependency coordinates require full validation`);
         continue;
       }
-      const target = findPom({ groupId, artifactId: dependency.artifactId });
+      const target = findPom({ groupId, artifactId });
       const targetAnchor = target && anchors.get(target);
       if (anchor && targetAnchor && targetAnchor !== anchor) result.edges.push({ from: anchor, to: targetAnchor, kind: "import" });
     }
@@ -276,7 +342,7 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
 }
 
 export const mavenAdapter: RepositoryAdapter = {
-  id: "maven", version: "4", kind: "language",
+  id: "maven", version: "5", kind: "language",
   detect: ({ files }) => files.includes("pom.xml") && files.some(file => file.endsWith(".java") || file.endsWith(".kt")),
   analyze: analyzeMaven,
 };

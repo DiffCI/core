@@ -366,9 +366,24 @@ for (const [element, declared, path] of [["sourceDirectory", "${source.root}", "
   });
 }
 
-test("Maven unresolved interpolated dependency coordinates require full validation", async () => {
+// #89: a property the POM defines resolves (maven-properties.test.ts covers the chain and maven.config).
+test("Maven dependency coordinates interpolated from the POM's own properties narrow", async () => {
   const root = fixture(mavenSafetyFixture({
     "application/pom.xml": "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>application</artifactId><version>1</version><properties><library.name>library</library.name></properties><dependencies><dependency><groupId>example</groupId><artifactId>${library.name}</artifactId><version>1</version></dependency></dependencies></project>",
+  }));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.ok(!graph.adapterBlockers?.some(reason => /unresolved dependency coordinates/i.test(reason)), graph.adapterBlockers?.join("; "));
+    const plan = mavenSafetyPlan(graph, "library/src/main/java/example/Library.java");
+    assert.equal(plan.mode, "SELECTIVE");
+    assert.ok(plan.selectedTests.includes("application/src/test/java/example/AppTest.java"));
+    assert.ok(plan.skippedTests.includes("unrelated/src/test/java/example/OtherTest.java"));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Maven unresolved interpolated dependency coordinates require full validation", async () => {
+  const root = fixture(mavenSafetyFixture({
+    "application/pom.xml": "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>application</artifactId><version>1</version><dependencies><dependency><groupId>example</groupId><artifactId>${library.name}</artifactId><version>1</version></dependency></dependencies></project>",
   }));
   try {
     const graph = await buildDependencyGraph({ repoPath: root });
