@@ -964,6 +964,8 @@ _Module resource and dependency impact contributed by [@FredApps](https://github
 
 _Source roots (#89): a plain relative `<sourceDirectory>` is followed like a `<testSourceDirectory>`, and `build-helper-maven-plugin` executions in the module's own `<build><plugins>` are read: `add-test-source` roots (`src/it/java`) hold tests named as Surefire or Failsafe expect, and `add-source` roots hold main sources. Goals that add no directory (`parse-version`, `reserve-network-port`, ...) are ignored._
 
+_Modules without checked-in sources: when a module holds only sources its build generates, or only bundles dependencies, a module that depends on it is linked to the modules behind it. Entries in `<dependencyManagement>` alone add no such link._
+
 _Properties (#89): `${…}` in a dependency's `groupId` or `artifactId` resolves as Maven interpolates the module's model: `-D` entries of `.mvn/maven.config` first, then `project.groupId`/`artifactId`/`version` and `project.parent.*`, then `<properties>` from the module up its parent chain (the nearest wins). DiffCI reads cached fixed-release parents without invoking Maven. It uses the default local repository when settings are absent or readable without a `localRepository` override, or the repository set by `-Dmaven.repo.local` in `.mvn/maven.config`. The graph records whether each external parent was read or missing. A missing parent requires full validation when its group matches a reactor group or one is a dotted prefix of the other. Unresolved coordinates and unverified source roots also require full validation. Graphs that consult external parents are not cached. `-D` flags passed on CI's own command line can't be seen. Dependency versions do not affect in-repository edges._
 
 ### Gradle

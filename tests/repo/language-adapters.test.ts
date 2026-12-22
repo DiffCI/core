@@ -319,6 +319,57 @@ test("Maven discovers the default Surefire Test prefix without an empty selectiv
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+const mavenLibrary = "library/src/main/java/example/Library.java";
+const mavenDependency = (artifactId: string) => `<dependency><groupId>example</groupId><artifactId>${artifactId}</artifactId><version>1</version></dependency>`;
+/** `application` reaches `library` only through `generated`, whose sources exist only after a build. */
+function mavenSourcelessFixture(generated: string, extra: Record<string, string> = {}): Record<string, string> {
+  return mavenSafetyFixture({
+    "pom.xml": "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><modules><module>library</module><module>generated</module><module>application</module><module>unrelated</module></modules></project>",
+    "generated/pom.xml": `<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>generated</artifactId><version>1</version>${generated}</project>`,
+    "application/pom.xml": `<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>application</artifactId><version>1</version><dependencies>${mavenDependency("generated")}</dependencies></project>`,
+    ...extra,
+  });
+}
+
+for (const [name, files] of Object.entries({
+  "a module with only generated sources": mavenSourcelessFixture(`<dependencies>${mavenDependency("library")}</dependencies>`),
+  "a POM-packaged dependency bundle": mavenSourcelessFixture(`<packaging>pom</packaging><dependencies>${mavenDependency("library")}</dependencies>`),
+  "a self-closing dependencyManagement": mavenSourcelessFixture(`<dependencyManagement/><dependencies>${mavenDependency("library")}</dependencies><profiles><profile><id>p</id><dependencyManagement></dependencyManagement></profile></profiles>`),
+  "a chain of source-free modules": mavenSourcelessFixture(`<dependencies>${mavenDependency("second")}</dependencies>`, {
+    "second/pom.xml": `<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>second</artifactId><version>1</version><dependencies>${mavenDependency("generated")}${mavenDependency("library")}</dependencies></project>`,
+  }),
+  "dependencies the source-free module inherits": mavenSourcelessFixture("<parent><groupId>example</groupId><artifactId>base</artifactId><version>1</version><relativePath>../base/pom.xml</relativePath></parent>", {
+    "base/pom.xml": `<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>base</artifactId><version>1</version><packaging>pom</packaging><dependencies>${mavenDependency("library")}</dependencies></project>`,
+  }),
+})) {
+  test(`Maven follows dependencies through ${name}`, async () => {
+    const root = fixture(files);
+    try {
+      const plan = mavenSafetyPlan(await buildDependencyGraph({ repoPath: root }), mavenLibrary);
+      assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+      assert.ok(plan.selectedTests.includes("application/src/test/java/example/AppTest.java"));
+      assert.ok(plan.skippedTests.includes("unrelated/src/test/java/example/OtherTest.java"));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test("Maven dependencyManagement in a source-free BOM links no modules", async () => {
+  const root = fixture(mavenSourcelessFixture(`<packaging>pom</packaging><dependencyManagement><dependencies>${mavenDependency("library")}${mavenDependency("application")}${mavenDependency("unrelated")}</dependencies></dependencyManagement>`));
+  try {
+    const plan = mavenSafetyPlan(await buildDependencyGraph({ repoPath: root }), mavenLibrary);
+    assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+    assert.deepEqual(plan.selectedTests, ["library/src/test/java/example/LibraryTest.java"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Maven generator input in a source-free module requires full validation", async () => {
+  const changed = "generated/api/openapi.yaml";
+  const root = fixture(mavenSourcelessFixture("", { [changed]: "openapi: 3.0.0" }));
+  try {
+    assert.equal(mavenSafetyPlan(await buildDependencyGraph({ repoPath: root }), changed).mode, "FULL");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 for (const scope of ["main", "test"]) {
   test(`Maven ${scope} resource changes select owning and downstream module tests`, async () => {
     const changed = `library/src/${scope}/resources/settings.json`;
