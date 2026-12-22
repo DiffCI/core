@@ -8,6 +8,7 @@ import { rustAdapter } from "./adapters/rust.js";
 import type { AdapterContribution } from "./adapters/types.js";
 import { rustTestInvocation } from "./adapters/rust-invocation.js";
 import { pythonAdapter } from "./adapters/python.js";
+import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
 import { extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
@@ -919,7 +920,7 @@ export async function buildDependencyGraph(
     }
     return tested;
   };
-  const unmodeledLanguageFiles = contributions.length ? files.filter((file) => ((!pythonModeled && /\.py$/.test(file)) || (!rustModeled && !rustConfined && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven") && /\.(?:java|kt)$/.test(file)) && !fixtureOnly(file)) : [];
+  const unmodeledLanguageFiles = contributions.length ? files.filter((file) => ((!pythonModeled && /\.py$/.test(file)) || (!rustModeled && !rustConfined && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven" || item.id === "gradle") && /\.(?:java|kt)$/.test(file)) && !fixtureOnly(file)) : [];
   if (unmodeledLanguageFiles.length) {
     const reason = "Unmodeled languages alongside an adapter require full validation";
     adapterBlockers.push(reason);
@@ -1908,10 +1909,11 @@ export function classifyRepositoryProject(repoPath: string): { capable: boolean;
   if (files.includes("go.mod") || files.includes("go.work")) return { capable: true, reason: "Go module or workspace (package-level analysis)" };
   if (files.some((file) => file.endsWith(".vue"))) return { capable: true, reason: "Vue single-file components" };
   if (files.includes("pom.xml") && files.some((file) => file.endsWith(".java") || file.endsWith(".kt"))) return { capable: true, reason: "Maven reactor (module-level Java analysis)" };
+  if (gradleAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Gradle multi-project build (project-level Java and Kotlin analysis)" };
   if (rustAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Cargo workspace (crate-level Rust analysis)" };
   if (pythonAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Python project tested with pytest (file-level import analysis)" };
   if (files.includes("build.zig")) return { capable: true, reason: "Zig package (module-level analysis of build.zig)" };
-  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Python project, Cargo workspace or root Zig package found" };
+  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Gradle build, Python project, Cargo workspace or root Zig package found" };
 }
 
 export interface TypeScriptProjectCapability {

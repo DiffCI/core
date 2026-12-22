@@ -2,13 +2,14 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { rustAdapter } from "./rust.js";
 import { goAdapter } from "./go.js";
+import { gradleAdapter } from "./gradle.js";
 import { mavenAdapter } from "./maven.js";
 import { pythonAdapter } from "./python.js";
 import { vueAdapter } from "./vue.js";
 import { zigAdapter } from "./zig.js";
 import type { RepositoryAdapter } from "./types.js";
 
-export const REPOSITORY_ADAPTERS: readonly RepositoryAdapter[] = [vueAdapter, goAdapter, mavenAdapter, pythonAdapter, rustAdapter, zigAdapter];
+export const REPOSITORY_ADAPTERS: readonly RepositoryAdapter[] = [vueAdapter, goAdapter, mavenAdapter, gradleAdapter, pythonAdapter, rustAdapter, zigAdapter];
 
 /** Never follows symlinks or scans dependency/build output directories. */
 export function adapterFiles(root: string, exclusions: readonly string[] = []): string[] {
