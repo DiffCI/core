@@ -145,6 +145,15 @@ function stripXmlComments(source: string): string {
   }
 }
 
+export function mavenTargetContainsModule(dir: string, source: string): boolean {
+  const target = join(dir, "target");
+  return tags(stripXmlComments(source), "module").some(module => {
+    // Maven can interpolate a property or decode XML text before resolving the path.
+    if (/\$\{|[<&]/.test(module)) return true;
+    return contained(target, resolve(dir, module.replace(/\\/g, "/")));
+  });
+}
+
 function parsePom(path: string, source: string): Pom {
   // Commented-out elements are not part of the model: an old <artifactId> in a comment must not
   // become the module's identity.

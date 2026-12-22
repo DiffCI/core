@@ -402,7 +402,9 @@ test("Maven unresolved interpolated dependency coordinates require full validati
 
 test("Maven target output does not change module ownership or test selection (#542)", async () => {
   const sourceInTargetPackage = "library/src/main/java/example/target/TargetCode.java";
-  const root = fixture(mavenSafetyFixture({ [sourceInTargetPackage]: "package example.target; public class TargetCode {}" }));
+  const files = mavenSafetyFixture({ [sourceInTargetPackage]: "package example.target; public class TargetCode {}" });
+  files["pom.xml"] = files["pom.xml"]!.replace("</modules>", "<!-- <module>target</module> --></modules>");
+  const root = fixture(files);
   try {
     const clean = await buildDependencyGraph({ repoPath: root });
     const expected = mavenSafetyPlan(clean, sourceInTargetPackage);
@@ -424,6 +426,33 @@ test("Maven target output does not change module ownership or test selection (#5
     assert.deepEqual(actual.commandSpecs, expected.commandSpecs);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+for (const [declaration, moduleDir] of [["target", "target"], ["./target", "target"], ["target/app", "target/app"]] as const) {
+  test(`Maven keeps a reactor module declared as ${declaration} (#542)`, async () => {
+    const files = mavenSafetyFixture();
+    files["pom.xml"] = files["pom.xml"]!.replace("<module>application</module>", `<module>${declaration}</module>`);
+    for (const [path, content] of Object.entries(files)) {
+      if (!path.startsWith("application/")) continue;
+      files[path.replace(/^application/, moduleDir)] = content;
+      delete files[path];
+    }
+
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const moduleTest = `${moduleDir}/src/test/java/example/AppTest.java`;
+      const upstreamPlan = mavenSafetyPlan(graph, "library/src/main/java/example/Library.java");
+      assert.equal(upstreamPlan.mode, "SELECTIVE");
+      assert.deepEqual([...upstreamPlan.selectedTests].sort(), ["library/src/test/java/example/LibraryTest.java", moduleTest]);
+      assert.deepEqual(upstreamPlan.commandSpecs[0]?.args, ["-pl", `library,${moduleDir}`, "-am", "test"]);
+
+      const modulePlan = mavenSafetyPlan(graph, `${moduleDir}/src/main/java/example/App.java`);
+      assert.equal(modulePlan.mode, "SELECTIVE");
+      assert.deepEqual(modulePlan.selectedTests, [moduleTest]);
+      assert.deepEqual(modulePlan.commandSpecs[0]?.args, ["-pl", moduleDir, "-am", "test"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
 
 function mavenParentFixture(parentDependencies: string, childGroup = ""): Record<string, string> {
   return mavenSafetyFixture({
