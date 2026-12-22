@@ -23,6 +23,7 @@ interface GradleProject {
 const SETTINGS_FILES = ["settings.gradle.kts", "settings.gradle"];
 const BUILD_FILES = ["build.gradle.kts", "build.gradle"];
 const JVM_SOURCE = /\.(?:java|kt|groovy|scala)$/;
+const TEST_FIXTURES_PLUGIN = /^(?:`java-test-fixtures`|id\s*\(\s*(["'])java-test-fixtures\1\s*\)|id\s+(["'])java-test-fixtures\2)\s*;?$/;
 
 /** Removes `//` and `/* *\/` comments outside string literals, so commented-out includes don't count. */
 export function stripGradleComments(source: string): string {
@@ -225,6 +226,14 @@ function inProject(project: GradleProject, pattern: string): RegExp {
   return new RegExp(`^${prefix}${pattern}`);
 }
 
+/** Trust an unconditional declaration in a simple leading plugins block of the owning build file. */
+function appliesTestFixtures(text: string): boolean {
+  const block = /^\s*plugins\s*\{([^{}]*)\}/.exec(text)?.[1];
+  if (!block || /"""|'''|\//.test(block)) return false;
+  const lines = block.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  return lines.some((line, index) => TEST_FIXTURES_PLUGIN.test(line) && !/^(?:\.|apply\b|version\b)/.test(lines[index + 1] ?? ""));
+}
+
 export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const result = contribution(gradleAdapter);
   const settingsFile = SETTINGS_FILES.find(file => context.files.includes(file));
@@ -245,12 +254,13 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   // configuration, in the Groovy or Kotlin DSL. Each becomes an edge between the projects' anchors, so a
   // change reaches the tests of every project that depends on its project, transitively.
   const dependsOn = new Map<GradleProject, string[]>();
+  const fixtureProjects = new Set<GradleProject>();
   for (const project of projects) {
-    for (const name of BUILD_FILES) {
-      const path = project.dir ? `${project.dir}/${name}` : name;
-      if (!context.files.includes(path)) continue;
+    const buildFiles = BUILD_FILES.map(name => project.dir ? `${project.dir}/${name}` : name).filter(path => context.files.includes(path));
+    for (const path of buildFiles) {
       const source = read(path);
       const text = stripGradleComments(source);
+      if (buildFiles.length === 1 && appliesTestFixtures(text)) fixtureProjects.add(project);
       if (/\bsourceSets\b/.test(text)) result.blockers.push(`Gradle ${path}: custom sourceSets require full validation`);
       if (/\bapply\s*\(?\s*from\b/.test(text)) result.blockers.push(`Gradle ${path}: script plugins require full validation`);
       const dependencies = gradleProjectDependencies(path, source, project, projects);
@@ -266,7 +276,8 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
     const project = owningProject(projects, file);
     if (JVM_SOURCE.test(file)) {
       if (/^(?:buildSrc|build-logic)\//.test(file)) continue;
-      if (!/\.(?:java|kt)$/.test(file) || !inProject(project, "src/(?:main|test)/(?:java|kotlin)/").test(file)) {
+      const sourceSets = fixtureProjects.has(project) ? "main|test|testFixtures" : "main|test";
+      if (!/\.(?:java|kt)$/.test(file) || !inProject(project, `src/(?:${sourceSets})/(?:java|kotlin)/`).test(file)) {
         // Groovy, Scala, or Java/Kotlin outside the default source sets may still be compiled and run.
         if (!inProject(project, "src/(?:main|test)/resources/").test(file)) outside.add(project.path);
         continue;
@@ -320,7 +331,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Registered in REPOSITORY_ADAPTERS (#68 step 4). */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "4", kind: "language",
+  id: "gradle", version: "5", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };
