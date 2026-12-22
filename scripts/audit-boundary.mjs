@@ -17,6 +17,11 @@ const sourceRoots = [
     prefix: 'packages/diffci-cli/src/',
     allowsPackage: (specifier) => ['yaml', 'saxes', '@diffci.com/core'].includes(specifier) || specifier.startsWith('@diffci.com/core/'),
   },
+  {
+    // The Vitest plugin (#331) imports only Core's package root; Vitest itself reaches it as the caller.
+    prefix: 'packages/diffci-vitest/src/',
+    allowsPackage: (specifier) => specifier === '@diffci.com/core',
+  },
 ];
 function files(dir) {
   return readdirSync(dir).flatMap(name => {
