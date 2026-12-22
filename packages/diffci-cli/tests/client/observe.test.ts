@@ -146,6 +146,32 @@ describe("client-side observation", () => {
     }
   });
 
+  it("selects tests in a repository that delegates to Turborepo when DIFFCI_TEST_SELECTION=diffci (#447)", async () => {
+    const repoPath = createFixtureRepo();
+    try {
+      write(repoPath, "package.json", JSON.stringify({ name: "fixture", version: "1.0.0", devDependencies: { vitest: "^1.0.0", turbo: "^2.0.0" }, scripts: { test: "turbo run test" } }, null, 2));
+      write(repoPath, "turbo.json", JSON.stringify({ tasks: { test: {} } }, null, 2));
+      git(repoPath, "add -A");
+      git(repoPath, 'commit --quiet -m "run tests through turbo"');
+      const base = git(repoPath, "rev-parse HEAD").trim();
+      write(repoPath, "src/alpha.ts", "export const alpha = () => 42;\n");
+      git(repoPath, "add -A");
+      git(repoPath, 'commit --quiet -m "change alpha"');
+      const head = git(repoPath, "rev-parse HEAD").trim();
+      const delegated = await observe({ repoPath, env: {}, version: "test", baseOverride: base, headOverride: head });
+      assert.equal(delegated.status, "OBSERVED", delegated.reason);
+      assert.equal(delegated.result?.testSelection?.tool, "turbo");
+      assert.deepEqual(delegated.result?.selectedTests, []);
+      const own = await observe({ repoPath, env: { DIFFCI_TEST_SELECTION: "diffci" }, version: "test", baseOverride: base, headOverride: head });
+      assert.equal(own.status, "OBSERVED", own.reason);
+      assert.equal(own.result?.testSelection, undefined);
+      assert.equal(own.result?.mode, "SELECTIVE");
+      assert.deepEqual(own.result?.selectedTests, ["test/alpha.test.ts"]);
+    } finally {
+      rmSync(repoPath, { recursive: true, force: true });
+    }
+  });
+
   it("keeps a GitLab subgroup project's full path as the repository name", async () => {
     const repoPath = createFixtureRepo();
     try {

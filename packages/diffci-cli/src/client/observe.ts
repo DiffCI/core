@@ -493,7 +493,12 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     // this additive field for #365; absent data simply follows the ordinary command plan below.
     // Newer than some bundled engines, which never set it. The repository's own tool selects tests, so
     // DiffCI proposes none and verify runs the repository's test command (checks and reuse still apply).
-    const nativeSelection = (profile as typeof profile & { nativeTestSelection?: { tool: string; evidence: string } }).nativeTestSelection;
+    // DIFFCI_TEST_SELECTION=diffci makes DiffCI select tests even where the repository's own tool would
+    // (#447), as diffci.json `testSelection: "diffci"` does, without editing the checkout: a replay of a
+    // Turborepo or Nx repository then measures DiffCI's selection instead of reporting every plan as delegated.
+    const nativeSelection = options.env.DIFFCI_TEST_SELECTION === "diffci"
+      ? undefined
+      : (profile as typeof profile & { nativeTestSelection?: { tool: string; evidence: string } }).nativeTestSelection;
     const workflowTestCommands = impact.fallbackRequired || nativeSelection ? [] : (impact as typeof impact & {
       workflowTestCommands?: Array<{ workflow: string; job: string; command: string }>;
     }).workflowTestCommands ?? [];

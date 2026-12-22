@@ -29,6 +29,10 @@ typecheck, repository scripts), result reuse and red-build prevention are planne
 `"testSelection": "diffci"` in `diffci.json` to make DiffCI select anyway, or `"repository"` to hand tests to
 the repository whatever it runs.
 
+To get DiffCI's own selection without editing the repository, for example when replaying someone else's
+repository, set the environment variable `DIFFCI_TEST_SELECTION=diffci` for `diffci observe` or `verify`.
+It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
+
 ## Jest: `--changedSince` and `--onlyChanged`
 
 - **Selects:** [Jest's flags](https://jestjs.io/docs/cli#--changedsince) run
