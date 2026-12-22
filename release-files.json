@@ -374,6 +374,7 @@
     "tests/repo/maven-pom-comments.test.ts",
     "tests/repo/maven-test-source-directory.test.ts",
     "tests/repo/gradle-subprojects.test.ts",
+    "tests/repo/gradle-registered.test.ts",
     "tests/repo/graph.project-references.test.ts",
     "tests/repo/graph.test.ts",
     "tests/repo/import-ref-extraction.test.ts",

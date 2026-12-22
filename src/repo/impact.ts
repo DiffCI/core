@@ -2099,7 +2099,7 @@ export class ImpactAnalyzer {
   private fullSuiteUniverse(profile: RepositoryProfile, graph: DependencyGraph): ScriptUniverse | undefined {
     if (!this.repositoryFiles || !this.readRepositoryFile) return undefined;
     const owned = (record: Record<string, string> | undefined) => Object.keys(record ?? {}).length > 0;
-    if (profile.workspaceTestPackages?.length || profile.vueScope || owned(profile.goTestPackages) || owned(profile.mavenTestModules)) return undefined;
+    if (profile.workspaceTestPackages?.length || profile.vueScope || owned(profile.goTestPackages) || owned(profile.mavenTestModules) || owned(profile.gradleTestProjects)) return undefined;
     if (typeof profile.packageJson.scripts.test !== "string") return undefined;
     const files = this.repositoryFiles;
     return modelTestScriptUniverse({

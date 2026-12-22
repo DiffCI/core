@@ -1861,15 +1861,17 @@ export function createTestFileMatcher(
 export function testFileMatcherForProfile(profile: {
   goTestPackages?: Record<string, string>;
   rustTestPackages?: Record<string, string>;
+  gradleTestProjects?: Record<string, string>;
   testPatterns?: readonly string[];
   testExcludePatterns?: readonly string[];
   testAuthoritativePatterns?: readonly string[];
   testIgnoreRegexSources?: readonly string[];
   testRoots?: readonly string[];
 }): TestFileMatcher {
-  const adapterTests = new Set([...Object.keys(profile.goTestPackages ?? {}), ...Object.keys(profile.rustTestPackages ?? {})]);
+  // Adapter-reported tests are tests whatever their names: Gradle runs every class in a test source set.
+  const adapterTests = new Set([...Object.keys(profile.goTestPackages ?? {}), ...Object.keys(profile.rustTestPackages ?? {}), ...Object.keys(profile.gradleTestProjects ?? {})]);
   if (adapterTests.size) {
-    const jsMatcher = testFileMatcherForProfile({ ...profile, goTestPackages: undefined, rustTestPackages: undefined });
+    const jsMatcher = testFileMatcherForProfile({ ...profile, goTestPackages: undefined, rustTestPackages: undefined, gradleTestProjects: undefined });
     const matcher = ((path: string) => adapterTests.has(path) || jsMatcher(path)) as TestFileMatcher;
     Object.defineProperty(matcher, "patterns", { value: jsMatcher.patterns });
     return matcher;

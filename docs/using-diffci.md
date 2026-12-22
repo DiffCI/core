@@ -957,11 +957,12 @@ _Source roots (#89): a plain relative `<sourceDirectory>` is followed like a `<t
 
 ### Gradle
 
-_In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes and follows project dependencies declared in each build file's own `dependencies { }` block (`implementation project(':core')`, `api(project(":core"))`, `testImplementation(testFixtures(project(":core")))`, `implementation(projects.core)`, any configuration, transitively), and plans `./gradlew :a:test :b:test --continue` through the committed wrapper for the projects whose tests are selected (`:test` for the root project), but isn't registered yet, so Gradle repositories don't use it today. These are the reasons it will report. Gradle is never executed; build files are read statically, and only simple forms are trusted._
+_Experimental ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter is new and has not yet been replayed on a real project's history, so check its plans before relying on them. It maps files to the subprojects `settings.gradle(.kts)` includes and follows project dependencies declared in each build file's own `dependencies { }` block (`implementation project(':core')`, `api(project(":core"))`, `testImplementation(testFixtures(project(":core")))`, `implementation(projects.core)`, any configuration, transitively), and plans `./gradlew :a:test :b:test --continue` through the committed wrapper for the projects whose tests are selected (`:test` for the root project). A changed build file, settings file, `gradle.properties`, version catalog, wrapper or resource requires full validation. Gradle is never executed; build files are read statically, and only simple forms are trusted._
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
 | `Gradle analysis found no settings.gradle or settings.gradle.kts` | A single build file with no settings file | Add a `settings.gradle(.kts)` |
+| `Gradle and Maven builds in one repository require full validation` | A `pom.xml` at the root beside `settings.gradle(.kts)` | No |
 | `Gradle build contains no Java or Kotlin sources` | Settings that include only resource or Groovy projects | No |
 | `Gradle …: included builds require full validation` | `includeBuild("build-logic")` or `includeFlat` | No |
 | `Gradle …: dynamic project layout requires full validation` | Includes built in a loop, condition or directory scan, a custom `projectDir` or `buildFileName` | List every project in plain `include(":a", ":b")` calls in the default layout |
