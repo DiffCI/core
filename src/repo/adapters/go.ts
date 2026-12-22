@@ -122,8 +122,9 @@ function workspacePatterns(context: AdapterContext, env: NodeJS.ProcessEnv): str
  * includes it, and each test file records the sets that compile it, so the planner runs its package once per
  * such set. Module-dependency narrowing (go.mod edits) is kept for a single set only. */
 export function analyzeGoTagSets(context: AdapterContext, outputs: string[], flagSets: string[]): AdapterContribution {
+  const coveredGoFiles = new Set<string>();
   if (outputs.length === 1) {
-    const single = analyzeGoMetadata(context, outputs[0]!);
+    const single = analyzeGoMetadata(context, outputs[0]!, { coveredGoFiles });
     single.goTestTagSets = Object.fromEntries(single.testFiles.map(test => [test, [flagSets[0]!]]));
     return single;
   }
@@ -131,7 +132,7 @@ export function analyzeGoTagSets(context: AdapterContext, outputs: string[], fla
   const tagSets: Record<string, string[]> = {};
   const edges = new Set<string>();
   outputs.forEach((output, index) => {
-    const part = analyzeGoMetadata(context, output, { buildContext: false });
+    const part = analyzeGoMetadata(context, output, { buildContext: false, coveredGoFiles });
     for (const reason of part.blockers) if (!result.blockers.includes(reason)) result.blockers.push(reason);
     for (const blocker of part.subjectBlockers ?? []) {
       const known = (result.subjectBlockers ??= []);
@@ -154,18 +155,21 @@ export function analyzeGoTagSets(context: AdapterContext, outputs: string[], fla
   });
   result.sourcePaths = [...new Set(result.sourcePaths)];
   result.assetPaths = [...new Set(result.assetPaths)];
-  const unmodeled = goFilesOutsideBuildContext(context, result);
-  if (unmodeled.length) result.blockers.push(`Go files outside the active build context require full validation: ${unmodeled.slice(0, 20).join(", ")}`);
+  addGoBuildContextBlocker(context, result, coveredGoFiles);
   result.goTestTagSets = tagSets;
   return result;
 }
 
-function goFilesOutsideBuildContext(context: AdapterContext, result: AdapterContribution): string[] {
-  const modeled = new Set([...result.sourcePaths, ...result.assetPaths]);
-  return context.files.filter(file => file.endsWith(".go") && !modeled.has(file) && !isGoDiscoveryIgnoredPath(file));
+function addGoBuildContextBlocker(
+  context: AdapterContext, result: AdapterContribution, coveredGoFiles = new Set([...result.sourcePaths, ...result.assetPaths]),
+): void {
+  const uncovered = context.files.filter(file => file.endsWith(".go") && !coveredGoFiles.has(file) && !isGoDiscoveryIgnoredPath(file));
+  if (uncovered.length) result.blockers.push(`Go files outside the active build context require full validation: ${uncovered.slice(0, 20).join(", ")}`);
 }
 
-export function analyzeGoMetadata(context: AdapterContext, output: string, options: { buildContext?: boolean } = {}): AdapterContribution {
+export function analyzeGoMetadata(
+  context: AdapterContext, output: string, options: { buildContext?: boolean; coveredGoFiles?: Set<string> } = {},
+): AdapterContribution {
   const result = contribution(goAdapter);
   const all = parseGoList(output);
   if (all.some((pkg) => pkg.Module?.Replace?.Dir && internalPath(context.repoPath, pkg.Module.Replace.Dir) === undefined)) result.blockers.push("Go local module replacement lies outside the repository");
@@ -181,11 +185,16 @@ export function analyzeGoMetadata(context: AdapterContext, output: string, optio
     // that module and cannot run from the root, so they are neither selectable tests nor modelled sources.
     const replaced = Boolean(pkg.Module?.Replace?.Dir);
     const testFiles = replaced ? [] : [...(pkg.TestGoFiles ?? []), ...(pkg.XTestGoFiles ?? [])];
-    const files = [...(pkg.GoFiles ?? []), ...(pkg.CgoFiles ?? []), ...testFiles, ...(pkg.IgnoredGoFiles ?? [])];
+    const activeFiles = [...(pkg.GoFiles ?? []), ...(pkg.CgoFiles ?? []), ...testFiles];
+    const files = [...activeFiles, ...(pkg.IgnoredGoFiles ?? [])];
     const paths = files.map((file) => internalPath(context.repoPath, resolve(pkg.Dir, file)));
     if (paths.some((p) => p === undefined)) { result.blockers.push("Go package contains files outside the repository"); continue; }
     const sources = paths as string[];
     if (!sources.length) continue;
+    // IgnoredGoFiles retain package edges but cannot cover a file under a declared tag set.
+    if (options.coveredGoFiles) {
+      for (const source of sources.slice(0, activeFiles.length)) options.coveredGoFiles.add(source);
+    }
     anchors.set(pkg.ImportPath, sources[0]);
     members.set(pkg.ImportPath, sources);
     result.sourcePaths.push(...sources);
@@ -237,8 +246,7 @@ export function analyzeGoMetadata(context: AdapterContext, output: string, optio
   if (!result.sourcePaths.length) result.blockers.push("Go analysis found no local packages");
   // Ignored files/build tags, generation and testdata can change the runnable universe. With several tag
   // sets the caller checks the union instead (analyzeGoTagSets).
-  const unmodeled = options.buildContext === false ? [] : goFilesOutsideBuildContext(context, result);
-  if (unmodeled.length) result.blockers.push(`Go files outside the active build context require full validation: ${unmodeled.slice(0, 20).join(", ")}`);
+  if (options.buildContext !== false) addGoBuildContextBlocker(context, result, options.coveredGoFiles);
   const main = packages.find(pkg => pkg.Module?.Main && pkg.Module.Dir && internalPath(context.repoPath, pkg.Module.Dir) === "")?.Module;
   if (main?.Path && !result.blockers.length) {
     const byImport = new Map(all.filter(pkg => !pkg.ForTest && !pkg.ImportPath.endsWith(".test")).map(pkg => [pkg.ImportPath, pkg]));
@@ -326,7 +334,7 @@ function independentModules(context: AdapterContext, nestedRoots: string[]): Ada
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "10", kind: "language",
+  id: "go", version: "11", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
