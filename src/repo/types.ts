@@ -62,6 +62,8 @@ export interface RepositoryProfile {
   goDependencyPaths?: { sources: string[]; embeds: string[] };
   /** Maven/JUnit test file to owning reactor module (repo-relative, "." for root). */
   mavenTestModules?: Record<string, string>;
+  /** The Maven dependency graph depends on whether external parent POMs are cached locally. */
+  mavenExternalParentResolution?: boolean;
   /** Gradle test file to owning project path (":" for the root project, ":services:api"), #68. */
   gradleTestProjects?: Record<string, string>;
   /** Whether the repository commits the Gradle wrapper (`gradlew`), which runs its pinned Gradle version. */

@@ -23,7 +23,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 22: nested Cargo roots without a root Cargo.toml are confined scopes (#363, #377).
 // 23: `spawn` edges to Node entry points tests run, and computed records for ones DiffCI cannot resolve (#363).
 // 24: Zig adapter: build.zig modules and test steps; zigSources, zigAssets, zigTestTargets (#456).
-export const GRAPH_CACHE_SCHEMA_VERSION = "24";
+// 25: Maven external parent resolution is machine-local and cannot reuse an older graph.
+export const GRAPH_CACHE_SCHEMA_VERSION = "25";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
@@ -83,12 +84,13 @@ export class GraphCache {
       return undefined;
     }
 
-    if (!parsed || parsed.cacheSchemaVersion !== GRAPH_CACHE_SCHEMA_VERSION) return undefined;
+    if (!parsed || parsed.cacheSchemaVersion !== GRAPH_CACHE_SCHEMA_VERSION || parsed.profile?.mavenExternalParentResolution) return undefined;
     if (typeof parsed.cacheKey === "string" && parsed.cacheKey !== key) return undefined;
     return parsed;
   }
 
   save(key: string, result: DependencyGraphResult): void {
+    if (result.profile?.mavenExternalParentResolution) return;
     this.ensureDir();
     const payload = JSON.stringify({ ...result, cacheSchemaVersion: GRAPH_CACHE_SCHEMA_VERSION }, null, 2);
     writeFileSync(this.cachePath(key), payload);

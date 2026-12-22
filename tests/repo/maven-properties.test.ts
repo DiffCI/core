@@ -58,6 +58,32 @@ async function analyze(files: Record<string, string>) {
 
 const unresolved = /application\/pom\.xml: unresolved dependency coordinates require full validation/;
 
+test("Maven reads an external parent's dependencies and properties from the local repository (#89)", async () => {
+  const files = reactor({ dependency: "<groupId>example</groupId><artifactId>unrelated-external</artifactId>" });
+  files["application/pom.xml"] = '<project><parent><groupId>cached.example</groupId><artifactId>parent</artifactId><version>1.0</version><relativePath/></parent><groupId>example</groupId><artifactId>application</artifactId></project>';
+  files[".mvn/maven.config"] = "-Dmaven.repo.local=.maven-cache\n";
+  const cachePath = ".maven-cache/cached/example/parent/1.0/parent-1.0.pom";
+  files[cachePath] = '<project><groupId>cached.example</groupId><artifactId>parent</artifactId><version>1.0</version><packaging>pom</packaging><properties><target>library</target></properties><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>${target}</artifactId><version>1.0</version></dependency></dependencies></project>';
+  const cached = await analyze(files);
+  assert.equal(cached.impact.fallbackRequired, false, cached.impact.fallbackReasons.join("; "));
+  assert.deepEqual(cached.tests, ["application/src/test/java/example/AppTest.java", "library/src/test/java/example/LibraryTest.java"]);
+  assert.equal(cached.graph.profile.mavenExternalParentResolution, true);
+
+  const parent = files[cachePath]!;
+  files[cachePath] = parent.replace("</project>", "<build><testSourceDirectory>src/custom</testSourceDirectory></build></project>");
+  const customRoot = await analyze(files);
+  assert.ok(customRoot.impact.fallbackReasons.some(reason => reason.includes("application/pom.xml: custom source roots")));
+
+  files[cachePath] = parent.replace("<version>1.0</version>", "<version>2.0</version>");
+  const mismatch = await analyze(files);
+  assert.ok(mismatch.impact.fallbackReasons.some(reason => reason.includes("application/pom.xml: external parent POM unavailable")));
+
+  delete files[cachePath];
+  const missing = await analyze(files);
+  assert.equal(missing.impact.fallbackRequired, true);
+  assert.ok(missing.impact.fallbackReasons.some(reason => reason.includes("application/pom.xml: external parent POM unavailable")));
+});
+
 describe("Maven property interpolation in dependency coordinates (#89)", () => {
   for (const [name, options] of [
     ["the module's own property", { applicationExtra: "<properties><lib>library</lib></properties>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],

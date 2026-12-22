@@ -183,6 +183,8 @@ test("Maven plan uses the repository's declared CI lifecycle and profiles", asyn
 
 test("Spring gs-multi-module shape selects application when library changes", async () => {
   const root = fixture({
+    ".mvn/maven.config": "-Dmaven.repo.local=.maven-cache\n",
+    ".maven-cache/org/springframework/boot/spring-boot-starter-parent/3.5.11/spring-boot-starter-parent-3.5.11.pom": "<project><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.11</version><packaging>pom</packaging></project>",
     "pom.xml": `<project><groupId>org.springframework</groupId><artifactId>gs-multi-module</artifactId><version>0.0.1-SNAPSHOT</version><packaging>pom</packaging><modules><module>library</module><module>application</module></modules></project>`,
     "library/pom.xml": `<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.11</version></parent><groupId>com.example</groupId><artifactId>library</artifactId><version>0.0.1-SNAPSHOT</version></project>`,
     "library/src/main/java/com/example/service/MyService.java": "package com.example.service; public class MyService {}",

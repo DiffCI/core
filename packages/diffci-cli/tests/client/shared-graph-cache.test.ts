@@ -232,12 +232,15 @@ describe("RemoteGraphCache and LayeredGraphCache", () => {
     }
   });
 
-  it("never shares a Go graph or an empty graph", async () => {
+  it("never shares a Go graph, a graph with external Maven parents, or an empty graph", async () => {
     const server = fakeServer();
     const cache = new LayeredGraphCache({ repoPath, remote: new RemoteGraphCache({ baseUrl: "https://x.test/c", token: "dci_t", fetchImpl: server.fetchImpl }) });
     const go = graphFixture(repoPath);
     (go.profile as { adapters?: unknown }).adapters = [{ id: "go", version: "1", blockers: [] }];
     cache.save(KEY, go);
+    const maven = graphFixture(repoPath);
+    maven.profile.mavenExternalParentResolution = true;
+    cache.save(KEY, maven);
     const empty = graphFixture(repoPath);
     empty.graph.nodes = [];
     cache.save(KEY, empty);

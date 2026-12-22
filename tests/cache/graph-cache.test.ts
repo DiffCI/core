@@ -58,6 +58,13 @@ describe("GraphCache", () => {
     assert.equal(loaded!.confidence, "COMPLETE");
   });
 
+  it("does not persist graphs that depend on the machine's Maven repository", () => {
+    const cache = new GraphCache({ cacheDir });
+    const key = buildGraphCacheKey({ commitSha: "maven" });
+    cache.save(key, { ...minimalGraph, profile: { ...minimalGraph.profile, mavenExternalParentResolution: true } });
+    assert.equal(cache.load(key), undefined);
+  });
+
   it("invalidates a cached key", () => {
     const cache = new GraphCache({ cacheDir });
     const key = buildGraphCacheKey({ commitSha: "abc" });
