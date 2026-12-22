@@ -12,7 +12,7 @@ nothing anywhere.
 ```yaml
 version: 2.1
 orbs:
-  diffci: diffci/diffci@0.3.103
+  diffci: diffci/diffci@0.3.104
 workflows:
   build:
     jobs:
@@ -46,7 +46,7 @@ what the workflow runs or decides.
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `node-tag` | `lts` | Tag of the `cimg/node` image (Node 22 or later) |
-| `cli-version` | `0.3.103` | Exact published `@diffci.com/diffci` version |
+| `cli-version` | `0.3.104` | Exact published `@diffci.com/diffci` version |
 | `default-branch` | `main` | The repository's default branch |
 | `base-revision` | empty | Base for default-branch pipelines; pass `<< pipeline.git.base_revision >>` |
 | `redact-paths` | `false` | Replace every path in the report with a stable 12-character digest |
