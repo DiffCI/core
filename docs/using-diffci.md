@@ -888,6 +888,7 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 | `Go independent module replacement must target another discovered module inside the repository; full validation required` | A replacement points outside the repository or to a directory without a discovered module | No |
 | `Go independent module directory or manifest lies outside the repository; full validation required` | A module directory or manifest link escapes its ownership boundary | No |
 | `Go independent module files have unavailable or ambiguous ownership; full validation required` | A source or embed cannot be assigned to the listed module | No |
+| `Go module …: Go custom build flags or incomplete build context require full validation` | A nested module's `GOFLAGS` holds more than one `-tags=` option or any other flag, or its Go build settings cannot be read | Yes: use only one `-tags=…` option in `GOFLAGS` |
 | `Go independent modules have different build environments; full validation required` | Module metadata was analyzed with inconsistent build settings | No |
 | `Go workspace file lies outside the repository; full validation required` | A linked `go.work` resolves outside the checkout | No |
 | `Go workspace module lies outside the repository; full validation required` | An absolute, relative or linked `use` directory resolves outside the checkout | No |
