@@ -142,8 +142,6 @@ describe("Gradle subproject mapping (#68)", () => {
     ["Java in a directory settings does not include", { "tools/src/main/java/example/Tool.java": java("Tool") }, /Gradle root project: JVM sources outside/],
     ["custom sourceSets", { "core/build.gradle.kts": "sourceSets { main { java.srcDir(\"gen\") } }\n" }, /core\/build.gradle.kts: custom sourceSets/],
     ["a script plugin", { "services/api/build.gradle": "apply from: '../../gradle/shared.gradle'\n" }, /script plugins/],
-    ["a project dependency (step 2)", { "services/api/build.gradle": "dependencies { implementation project(':core') }\n" }, /cross-project dependencies are not followed yet/],
-    ["a type-safe project accessor (step 2)", { "services/api/build.gradle": "dependencies { implementation projects.core }\n" }, /cross-project dependencies are not followed yet/],
     ["buildSrc", { "buildSrc/src/main/kotlin/conventions.gradle.kts": "plugins { java }\n" }, /buildSrc or build-logic/],
   ] as const) {
     test(`falls back for ${name}`, () => {
@@ -168,11 +166,130 @@ describe("Gradle subproject mapping (#68)", () => {
     assert.match(analyze({ "core/src/main/java/A.java": java("A") }).blockers.join("; "), /no settings.gradle/);
   });
 
+  test("a project with no build file is still a project", () => {
+    const files = build(`include(":core", ":services:api")\n`);
+    delete files["services/api/build.gradle"];
+    assert.deepEqual(analyze(files).blockers, []);
+  });
+
   test("detects a settings file next to Java or Kotlin, and nothing else", () => {
     const detect = (files: string[]) => gradleAdapter.detect({ repoPath: "", files, profile: {} as RepositoryProfile });
     assert.equal(detect(["settings.gradle.kts", "app/src/main/kotlin/A.kt"]), true);
     assert.equal(detect(["settings.gradle", "src/main/java/A.java"]), true);
     assert.equal(detect(["pom.xml", "src/main/java/A.java"]), false);
     assert.equal(detect(["settings.gradle", "README.md"]), false);
+  });
+});
+
+/** The tests a change reaches by walking edges backwards, as the impact analyzer does. */
+function selected(result: AdapterContribution, changed: string): string[] {
+  const importers = new Map<string, string[]>();
+  for (const edge of result.edges) importers.set(edge.to, [...(importers.get(edge.to) ?? []), edge.from]);
+  const seen = new Set([changed]);
+  const queue = [changed];
+  while (queue.length) for (const next of importers.get(queue.pop()!) ?? []) if (!seen.has(next)) { seen.add(next); queue.push(next); }
+  return result.testFiles.filter(test => seen.has(test)).sort();
+}
+
+const layered = (buildFiles: Record<string, string>): Record<string, string> => ({
+  "settings.gradle.kts": `include(":util", ":core", ":app", ":other", ":shared-test-kit")\n`,
+  "util/src/main/java/example/Util.java": java("Util"),
+  "util/src/test/java/example/UtilTest.java": java("UtilTest"),
+  "core/src/main/java/example/Core.java": java("Core"),
+  "core/src/test/java/example/CoreTest.java": java("CoreTest"),
+  "app/src/main/kotlin/example/App.kt": "package example\nclass App",
+  "app/src/test/kotlin/example/AppTest.kt": "package example\nclass AppTest",
+  "other/src/main/java/example/Other.java": java("Other"),
+  "other/src/test/java/example/OtherTest.java": java("OtherTest"),
+  "shared-test-kit/src/main/resources/fixtures/data.json": "{}",
+  ...buildFiles,
+});
+
+describe("Gradle project dependencies (#68 step 2)", () => {
+  const chain = {
+    "core/build.gradle": "dependencies {\n  implementation project(':util')\n}\n",
+    "app/build.gradle.kts": "dependencies {\n    implementation(project(\":core\"))\n}\n",
+  };
+
+  test("a change reaches the tests of every project that depends on its project, transitively", () => {
+    const result = analyze(layered(chain));
+    assert.deepEqual(result.blockers, []);
+    assert.deepEqual(selected(result, "util/src/main/java/example/Util.java"), [
+      "app/src/test/kotlin/example/AppTest.kt", "core/src/test/java/example/CoreTest.java", "util/src/test/java/example/UtilTest.java",
+    ]);
+    assert.deepEqual(selected(result, "core/src/main/java/example/Core.java"), ["app/src/test/kotlin/example/AppTest.kt", "core/src/test/java/example/CoreTest.java"]);
+    assert.deepEqual(selected(result, "app/src/main/kotlin/example/App.kt"), ["app/src/test/kotlin/example/AppTest.kt"]);
+    assert.deepEqual(selected(result, "other/src/main/java/example/Other.java"), ["other/src/test/java/example/OtherTest.java"]);
+  });
+
+  for (const [name, declaration] of [
+    ["Groovy api", "api project(':core')"],
+    ["Groovy parentheses", "testImplementation(project(':core'))"],
+    ["Groovy double quotes", "implementation project(\":core\")"],
+    ["Groovy map form", "implementation project(path: ':core', configuration: 'default')"],
+    ["Kotlin named arguments", "implementation(project(path = \":core\", configuration = \"default\"))"],
+    ["test fixtures", "testImplementation(testFixtures(project(\":core\")))"],
+    ["a platform", "implementation(platform(project(\":core\")))"],
+    ["a type-safe accessor", "implementation(projects.core)"],
+    ["a declaration with exclusions", "implementation(project(\":core\")) {\n    exclude(group = \"org.example\")\n  }"],
+    ["a single-line block", null],
+  ] as const) {
+    test(`follows ${name}`, () => {
+      const app = declaration === null ? "dependencies { implementation(project(\":core\")) }\n" : `dependencies {\n  ${declaration}\n}\n`;
+      const result = analyze(layered({ "app/build.gradle.kts": app }));
+      assert.deepEqual(result.blockers, []);
+      assert.deepEqual(selected(result, "core/src/main/java/example/Core.java"), ["app/src/test/kotlin/example/AppTest.kt", "core/src/test/java/example/CoreTest.java"]);
+    });
+  }
+
+  test("maps a kebab-case project to its camelCase accessor, and reaches a resource-only project", () => {
+    const result = analyze(layered({ "app/build.gradle.kts": "dependencies {\n  testImplementation(projects.sharedTestKit)\n}\n" }));
+    assert.deepEqual(result.blockers, []);
+    assert.deepEqual(selected(result, "shared-test-kit/src/main/resources/fixtures/data.json"), ["app/src/test/kotlin/example/AppTest.kt"]);
+  });
+
+  test("resolves a path without a leading colon relative to the declaring project", () => {
+    const result = analyze({
+      "settings.gradle": "include ':services', ':services:model', ':services:api'\n",
+      "services/model/src/main/java/example/Model.java": java("Model"),
+      "services/api/src/test/java/example/ApiTest.java": java("ApiTest"),
+      "services/build.gradle": "",
+      "services/api/build.gradle": "dependencies {\n  implementation project(':services:model')\n}\n",
+    });
+    assert.deepEqual(result.blockers, []);
+    assert.deepEqual(selected(result, "services/model/src/main/java/example/Model.java"), ["services/api/src/test/java/example/ApiTest.java"]);
+    const relative = analyze({
+      "settings.gradle": "include ':services', ':services:model', ':services:api'\n",
+      "services/src/test/java/example/ServicesTest.java": java("ServicesTest"),
+      "services/model/src/main/java/example/Model.java": java("Model"),
+      "services/build.gradle": "dependencies {\n  implementation project('model')\n}\n",
+    });
+    assert.deepEqual(relative.blockers, []);
+    assert.deepEqual(selected(relative, "services/model/src/main/java/example/Model.java"), ["services/src/test/java/example/ServicesTest.java"]);
+  });
+
+  for (const [name, buildFiles, reason] of [
+    ["a project settings does not include", { "app/build.gradle.kts": "dependencies {\n  implementation(project(\":missing\"))\n}\n" }, /a project settings does not include/],
+    ["an unknown accessor", { "app/build.gradle.kts": "dependencies {\n  implementation(projects.missing)\n}\n" }, /a project settings does not include/],
+    ["an interpolated path", { "app/build.gradle.kts": "val name = \"core\"\ndependencies {\n  implementation(project(\":$name\"))\n}\n" }, /outside a plain dependencies declaration/],
+    ["dependencies in subprojects {}", { "build.gradle": "subprojects {\n  dependencies {\n    implementation project(':util')\n  }\n}\n" }, /outside a plain dependencies declaration/],
+    ["dependencies in allprojects {}", { "build.gradle.kts": "allprojects {\n  dependencies { implementation(project(\":util\")) }\n}\n" }, /outside a plain dependencies declaration/],
+    ["configure(...)", { "build.gradle.kts": "configure(listOf(project(\":app\"))) { }\n" }, /outside a plain dependencies declaration/],
+    ["two declarations on one line", { "app/build.gradle.kts": "dependencies {\n  implementation(project(\":core\")); implementation(project(\":util\"))\n}\n" }, /outside a plain dependencies declaration/],
+    ["a declaration spread over lines", { "app/build.gradle.kts": "dependencies {\n  implementation(\n    project(\":core\")\n  )\n}\n" }, /outside a plain dependencies declaration/],
+    ["a dependency built in a loop", { "app/build.gradle.kts": "dependencies {\n  listOf(\":core\").forEach { implementation(project(it)) }\n}\n" }, /outside a plain dependencies declaration/],
+    ["evaluationDependsOn", { "app/build.gradle": "evaluationDependsOn(':core')\n" }, /evaluationDependsOn/],
+  ] as const) {
+    test(`falls back for ${name}`, () => {
+      const result = analyze(layered(buildFiles));
+      assert.ok(result.blockers.some(blocker => reason.test(blocker)), result.blockers.join("; "));
+    });
+  }
+
+  test("ignores project references in comments and strings", () => {
+    const result = analyze(layered({
+      "app/build.gradle.kts": "// implementation(project(\":other\"))\ndescription = \"uses project(':core') at runtime\"\ndependencies {\n  /* api(project(\":other\")) */\n  implementation(project(\":core\"))\n}\n",
+    }));
+    assert.ok(!result.blockers.some(blocker => /outside a plain/.test(blocker)), result.blockers.join("; "));
   });
 });

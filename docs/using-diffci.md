@@ -931,7 +931,7 @@ _Source roots (#89): a plain relative `<sourceDirectory>` is followed like a `<t
 
 ### Gradle
 
-_In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes, but isn't registered yet, so Gradle repositories don't use it today. These are the reasons it will report. Gradle is never executed; build files are read statically, and only simple forms are trusted._
+_In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes and follows project dependencies declared in each build file's own `dependencies { }` block (`implementation project(':core')`, `api(project(":core"))`, `testImplementation(testFixtures(project(":core")))`, `implementation(projects.core)`, any configuration, transitively), but isn't registered yet, so Gradle repositories don't use it today. These are the reasons it will report. Gradle is never executed; build files are read statically, and only simple forms are trusted._
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
@@ -944,7 +944,9 @@ _In progress ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapt
 | `Gradle buildSrc or build-logic convention plugins require full validation` | A `buildSrc/` or `build-logic/` directory | No |
 | `Gradle …: custom sourceSets require full validation` | `sourceSets { main { java.srcDir("gen") } }` | No |
 | `Gradle …: script plugins require full validation` | `apply from: "gradle/shared.gradle"` | No |
-| `Gradle …: cross-project dependencies are not followed yet; full validation required` | `implementation(project(":core"))`, `projects.core` or `evaluationDependsOn` | Not yet: the next step of #68 follows them |
+| `Gradle …: a project reference outside a plain dependencies declaration requires full validation` | `project(":x")` in `subprojects {}`, `allprojects {}` or `configure(...)`, a computed path (`project(":$name")`), a dependency built in a loop, spread over several lines, or two on one line | Declare each project dependency on its own line in the project's own top-level `dependencies { }` block |
+| `Gradle …: dependency on a project settings does not include requires full validation` | `implementation(project(":missing"))` or an accessor such as `projects.missing` that matches no included project | Include the project in settings, or fix the path |
+| `Gradle …: evaluationDependsOn requires full validation` | `evaluationDependsOn(":core")` | No |
 | `Gradle …: JVM sources outside src/{main,test}/{java,kotlin} require full validation` | Groovy or Scala sources, a `src/integrationTest/java` root, or Java in a directory settings doesn't include | Move the files under a default source set |
 
 ### Python
