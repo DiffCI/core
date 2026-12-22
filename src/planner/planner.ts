@@ -104,7 +104,7 @@ export class DefaultCIPlanner implements CIPlanner {
     const mode = fallbackRequired ? "FULL" : "SELECTIVE";
     // A repository whose own scripts already select tests keeps that selection. DiffCI does not run a
     // second one on top: it hands the test layer back and keeps the checks, reuse and red-build work.
-    const native = profile.nativeTestSelection;
+    const native = input.testSelection === "diffci" ? undefined : profile.nativeTestSelection;
     if (native) {
       const reason = `Test selection is delegated to the repository's own \`${native.tool}\` (${native.evidence}); DiffCI plans checks, reuse and red-build prevention`;
       const baseTasks = this.buildTasks(fallbackRequired, fallbackReasons, changedPaths, impact, allTestPaths, allTestPaths);
