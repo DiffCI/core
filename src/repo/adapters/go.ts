@@ -326,7 +326,7 @@ function independentModules(context: AdapterContext, nestedRoots: string[]): Ada
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "9", kind: "language",
+  id: "go", version: "10", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
