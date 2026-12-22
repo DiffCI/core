@@ -523,6 +523,7 @@
     "docs/design/check-result-reuse.md",
     "docs/design/push-boundary-reuse.md",
     "docs/design/e2e-coverage-map.md",
+    "docs/design/vitest-plugin.md",
     "docs/research/2026-10-28-seeded-regression-plan.md",
     "docs/research/2026-10-28-fallback-replay.md",
     "packages/diffci-cli/tests/client/selected-coverage.test.ts",
