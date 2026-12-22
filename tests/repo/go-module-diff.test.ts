@@ -193,7 +193,8 @@ test("Go base metadata preparation restores selection from a head-only cache wit
     assert.equal(f.git("status", "--porcelain"), "");
     assert.equal(readFileSync(join(f.root, "go.mod"), "utf8"), manifest("v1.1.0"));
     assert.equal(readFileSync(join(f.root, "go.sum"), "utf8"), f.headSum);
-    assert.ok(cold.fallbackReasons.some(reason => reason.startsWith("Missing offline Go base module metadata")), cold.fallbackReasons.join("; "));
+    const reason = cold.fallbackReasons.find(item => item.startsWith("Missing offline Go base module metadata"));
+    assert.match(reason ?? "", /go list -m -mod=readonly -json all/, cold.fallbackReasons.join("; "));
   }, { baseMetadataOnProxy: true });
 });
 
