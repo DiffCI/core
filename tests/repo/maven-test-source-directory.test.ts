@@ -71,16 +71,47 @@ test("Maven ignores test-named files under src/test/java once <testSourceDirecto
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Maven still falls back for a custom <sourceDirectory> next to a resolvable <testSourceDirectory>", async () => {
-  const root = fixture(reactor("<sourceDirectory>src/java</sourceDirectory><testSourceDirectory>tests</testSourceDirectory>", "application/tests/example/AppTest.java"));
+// #89: a relative <sourceDirectory> is followed like a <testSourceDirectory>.
+for (const declared of ["src/java", "${project.basedir}/src/java", "${basedir}/src/java/"]) {
+  test(`Maven follows a relative <sourceDirectory> next to a <testSourceDirectory> (${declared}) (#89)`, async () => {
+    const files = reactor(`<sourceDirectory>${declared}</sourceDirectory><testSourceDirectory>tests</testSourceDirectory>`, "application/tests/example/AppTest.java");
+    files["application/src/java/example/Helper.java"] = "package example; public class Helper {}";
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.adapterBlockers, []);
+      const impact = new ImpactAnalyzer().analyze(delta("application/src/java/example/Helper.java"), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.deepEqual(impact.affectedTests.map((item) => item.path), ["application/tests/example/AppTest.java"]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test("Maven follows a <testSourceDirectory> written from ${project.basedir} (#89)", async () => {
+  const root = fixture(reactor("<testSourceDirectory>${project.basedir}/tests</testSourceDirectory>", "application/tests/example/AppTest.java"));
   try {
     const graph = await buildDependencyGraph({ repoPath: root });
-    assert.ok(graph.adapterBlockers?.some((reason) => blocker.test(reason)), graph.adapterBlockers?.join("; "));
+    assert.deepEqual(graph.adapterBlockers, []);
+    assert.equal(graph.profile.mavenTestModules?.["application/tests/example/AppTest.java"], "application");
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 for (const [name, build] of [
-  ["a property", "<testSourceDirectory>${project.basedir}/tests</testSourceDirectory>"],
+  ["a property", "<sourceDirectory>${source.root}</sourceDirectory>"],
+  ["a path outside the module", "<sourceDirectory>../shared/src</sourceDirectory>"],
+  ["a declaration inside a profile", "<profiles><profile><id>alt</id><build><sourceDirectory>src/alt</sourceDirectory></build></profile></profiles>"],
+]) {
+  test(`Maven falls back for a <sourceDirectory> with ${name} (#89)`, async () => {
+    const root = fixture(reactor(build, "application/src/test/java/example/AppTest.java"));
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.ok(graph.adapterBlockers?.some((reason) => blocker.test(reason)), graph.adapterBlockers?.join("; "));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const [name, build] of [
+  ["a property", "<testSourceDirectory>${tests.dir}</testSourceDirectory>"],
   ["an absolute path", "<testSourceDirectory>/srv/tests</testSourceDirectory>"],
   ["a Windows drive", "<testSourceDirectory>C:/tests</testSourceDirectory>"],
   ["a backslash separator", "<testSourceDirectory>tests\\example</testSourceDirectory>"],
@@ -121,6 +152,14 @@ function inheriting(parentBuild: string, childBuild: string, testPath: string): 
   return files;
 }
 
+test("Maven falls back for a module that inherits a custom <sourceDirectory> from a local parent (#89)", async () => {
+  const root = fixture(inheriting("<sourceDirectory>src/java</sourceDirectory>", "", "application/src/test/java/example/AppTest.java"));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.ok(graph.adapterBlockers?.some((reason) => reason.startsWith("Maven application/pom.xml:") && blocker.test(reason)), graph.adapterBlockers?.join("; "));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("Maven falls back for a module that inherits a custom <testSourceDirectory> from a local parent", async () => {
   const root = fixture(inheriting("<testSourceDirectory>tests</testSourceDirectory>", "", "application/tests/example/AppTest.java"));
   try {
@@ -147,18 +186,73 @@ for (const [name, parentBuild, childBuild, testPath] of [
 
 const outsideRoots = /Java sources outside the standard roots require full validation/;
 
+const helper = (goal: string, sources: string, where: (plugins: string) => string = (plugins) => plugins) =>
+  where(`<plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><executions><execution><id>it</id><phase>generate-test-sources</phase><goals><goal>${goal}</goal></goals><configuration><sources>${sources}</sources></configuration></execution></executions></plugin></plugins>`);
+
+// #89: build-helper-maven-plugin's add-test-source and add-source roots are read, so src/it/java narrows.
+for (const source of ["src/it/java", "${project.basedir}/src/it/java"]) {
+  test(`Maven follows a build-helper add-test-source root (${source}) (#89)`, async () => {
+    const files = reactor(helper("add-test-source", `<source>${source}</source>`), "application/src/test/java/example/AppTest.java");
+    files["application/src/it/java/example/AppIT.java"] = "package example; class AppIT {}";
+    files["application/src/it/java/example/ItSupport.java"] = "package example; class ItSupport {}";
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.adapterBlockers, []);
+      assert.equal(graph.profile.mavenTestModules?.["application/src/it/java/example/AppIT.java"], "application");
+      assert.equal(graph.profile.mavenTestModules?.["application/src/it/java/example/ItSupport.java"], undefined, "a support class is a source, not a test");
+      const impact = new ImpactAnalyzer().analyze(delta("library/src/main/java/example/Library.java"), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.deepEqual(impact.affectedTests.map((item) => item.path).sort(), [
+        "application/src/it/java/example/AppIT.java", "application/src/test/java/example/AppTest.java", "library/src/test/java/example/LibraryTest.java",
+      ]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test("Maven follows a build-helper add-source root as main sources, not tests (#89)", async () => {
+  const files = reactor(helper("add-source", "<source>src/generated/java</source>"), "application/src/test/java/example/AppTest.java");
+  files["application/src/generated/java/example/GeneratedTest.java"] = "package example; public class GeneratedTest {}";
+  const root = fixture(files);
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    assert.equal(graph.profile.mavenTestModules?.["application/src/generated/java/example/GeneratedTest.java"], undefined);
+    const impact = new ImpactAnalyzer().analyze(delta("application/src/generated/java/example/GeneratedTest.java"), graph, graph.profile);
+    assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+    assert.deepEqual(impact.affectedTests.map((item) => item.path), ["application/src/test/java/example/AppTest.java"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// A build-helper configuration this static read can't follow keeps the #327 rule: Java outside the known roots falls back.
+for (const [name, build] of [
+  ["inside a profile", helper("add-test-source", "<source>src/it/java</source>", (plugins) => `<profiles><profile><id>it</id><build>${plugins}</build></profile></profiles>`)],
+  ["inside pluginManagement", helper("add-test-source", "<source>src/it/java</source>", (plugins) => `<pluginManagement>${plugins}</pluginManagement>`)],
+  ["with an add-resource goal", helper("add-resource", "<source>src/it/java</source>")],
+  ["with a source from another property", helper("add-test-source", "<source>${it.dir}</source>")],
+  ["with a source outside the module", helper("add-test-source", "<source>../shared/it</source>")],
+  ["with sources outside the execution", "<plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><configuration><sources><source>src/it/java</source></sources></configuration><executions><execution><goals><goal>add-test-source</goal></goals></execution></executions></plugin></plugins>"],
+]) {
+  test(`Maven falls back for a build-helper root ${name} (#89)`, async () => {
+    const files = reactor(build, "application/src/test/java/example/AppTest.java");
+    files["application/src/it/java/example/AppIT.java"] = "package example; class AppIT {}";
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.ok(graph.adapterBlockers?.includes("Maven application/pom.xml: Java sources outside the standard roots require full validation"), graph.adapterBlockers?.join("; "));
+      assert.equal(new ImpactAnalyzer().analyze(delta("library/src/main/java/example/Library.java"), graph, graph.profile).fallbackRequired, true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
 // #327: Java or Kotlin that Maven may compile and run from a root DiffCI doesn't know falls back, for a library
 // change and for a change to that file itself.
-for (const [label, extra, buildHelper] of [
-  ["a src/it/java test root added by build-helper-maven-plugin", "application/src/it/java/example/AppIT.java", true],
-  ["a test root set by a parent POM outside the repository", "application/src/integration/java/example/AppIT.java", false],
-  ["a Kotlin file outside the roots", "application/src/it/kotlin/example/AppIT.kt", false],
+for (const [label, extra] of [
+  ["a test root set by a parent POM outside the repository", "application/src/integration/java/example/AppIT.java"],
+  ["a Kotlin file outside the roots", "application/src/it/kotlin/example/AppIT.kt"],
 ] as const) {
   test(`Maven falls back for ${label} (#327)`, async () => {
-    const build = buildHelper
-      ? "<plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><executions><execution><goals><goal>add-test-source</goal></goals><configuration><sources><source>src/it/java</source></sources></configuration></execution></executions></plugin></plugins>"
-      : "";
-    const files = reactor(build, "application/src/test/java/example/AppTest.java");
+    const files = reactor("", "application/src/test/java/example/AppTest.java");
     files[extra] = "package example; class AppIT {}";
     if (label.includes("parent POM")) {
       files["application/pom.xml"] = files["application/pom.xml"]!.replace("<project>", "<project><parent><groupId>com.acme</groupId><artifactId>company-parent</artifactId><version>3</version></parent>");
@@ -198,13 +292,33 @@ test("A file under a resolved <testSourceDirectory> is inside the roots (#327)",
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Maven falls back for Java under resources when build-helper-maven-plugin could add it as a root (#327)", async () => {
-  const build = "<plugins><plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><executions><execution><goals><goal>add-test-source</goal></goals><configuration><sources><source>src/test/resources/java</source></sources></configuration></execution></executions></plugin></plugins>";
-  const files = reactor(build, "application/src/test/java/example/AppTest.java");
+test("Maven follows a build-helper root under resources: its Java is a test source, not an asset (#89)", async () => {
+  const files = reactor(helper("add-test-source", "<source>src/test/resources/java</source>"), "application/src/test/java/example/AppTest.java");
+  files["application/src/test/resources/java/example/ResourceIT.java"] = "package example; class ResourceIT {}";
+  const root = fixture(files);
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    assert.equal(graph.profile.mavenTestModules?.["application/src/test/resources/java/example/ResourceIT.java"], "application");
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Maven falls back for Java under resources when build-helper adds roots it can't read (#327)", async () => {
+  const files = reactor(helper("add-test-resource", "<source>src/test/resources</source>"), "application/src/test/java/example/AppTest.java");
   files["application/src/test/resources/java/example/ResourceIT.java"] = "package example; class ResourceIT {}";
   const root = fixture(files);
   try {
     const graph = await buildDependencyGraph({ repoPath: root });
     assert.deepEqual(graph.adapterBlockers, ["Maven application/pom.xml: Java sources outside the standard roots require full validation"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Maven ignores build-helper goals that add no directory (#89)", async () => {
+  const files = reactor(helper("parse-version", ""), "application/src/test/java/example/AppTest.java");
+  files["application/src/test/resources/compile/Input.java"] = "class Input {}";
+  const root = fixture(files);
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

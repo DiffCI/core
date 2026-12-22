@@ -10,32 +10,88 @@ interface Pom {
   artifactId?: string;
   parent?: Coordinates;
   dependencies: Coordinates[];
-  customSourceRoots: boolean;
+  /** The module's Java main root relative to the repository, or undefined when it can't be resolved for certain. */
+  mainRoot?: string;
+  /** Every `<sourceDirectory>` the POM declares, including those inside profiles. */
+  declaredMainRoots: string[];
+  /** Whether a `<sourceDirectory>` sits inside a profile, which may or may not be active. */
+  profileMainRoot: boolean;
   /** The module's Java test root relative to the repository, or undefined when it can't be resolved for certain. */
   testRoot?: string;
   /** Every `<testSourceDirectory>` the POM declares, including those inside profiles. */
   declaredTestRoots: string[];
   /** Whether a `<testSourceDirectory>` sits inside a profile, which may or may not be active. */
   profileTestRoot: boolean;
-  /** Whether the POM configures build-helper-maven-plugin, which can add any folder, resources included, as a source root. */
+  /** Roots build-helper-maven-plugin's `add-source` and `add-test-source` add, read from the POM (#89). */
+  helperMainRoots: string[];
+  helperTestRoots: string[];
+  /** Whether the POM configures build-helper-maven-plugin in a way not read above (a profile, pluginManagement,
+   * a directory-adding goal other than add-source/add-test-source, an unresolvable path), so it may add any
+   * folder, resources included, as a source root. */
   buildHelper: boolean;
 }
 
+const DEFAULT_MAIN_ROOT = "src/main/java";
 const DEFAULT_TEST_ROOT = "src/test/java";
 
 /**
- * Resolves a `<testSourceDirectory>` to a repository path. Only a plain relative path inside the module
- * resolves; a `${property}`, an absolute path, a path leaving the module, or several declarations (a
- * profile can override the root) don't, so the caller falls back. Never guess (#163).
+ * Resolves one declared source root to a repository path. Only a plain relative path inside the module
+ * resolves, optionally written from `${project.basedir}` or `${basedir}` (Maven's own defaults are); another
+ * `${property}`, an absolute path or a path leaving the module doesn't, so the caller falls back. Never guess (#163).
  */
-function resolveTestRoot(dir: string, declared: string[]): string | undefined {
-  const roots = [...new Set(declared)];
-  if (roots.length > 1) return undefined;
-  const root = roots[0] ?? DEFAULT_TEST_ROOT;
+function resolveRoot(dir: string, declared: string): string | undefined {
+  const root = declared.replace(/^\$\{(?:project\.)?basedir\}(?:\/|$)/, "");
   if (!root || root.includes("${") || root.startsWith("/") || /^[A-Za-z]:/.test(root) || root.includes("\\")) return undefined;
   const local = posix.normalize(root).replace(/\/+$/, "");
   if (local === "." || local === ".." || local.startsWith("../")) return undefined;
   return dir ? `${dir}/${local}` : local;
+}
+
+/** A `<sourceDirectory>` or `<testSourceDirectory>`: several declarations (a profile can override the root) don't resolve. */
+function resolveDeclaredRoot(dir: string, declared: string[], fallback: string): string | undefined {
+  const roots = [...new Set(declared)];
+  if (roots.length > 1) return undefined;
+  return resolveRoot(dir, roots[0] ?? fallback);
+}
+
+/** build-helper-maven-plugin goals that add no source or resource directory. */
+const BUILD_HELPER_INERT_GOALS = new Set([
+  "parse-version", "regex-property", "regex-properties", "timestamp-property", "bsh-property", "maven-version",
+  "reserve-network-port", "released-version", "attach-artifact", "cpu-count", "uptodate-property",
+  "uptodate-properties", "rootlocation", "local-ip", "hostname", "remove-project-artifact",
+]);
+
+/**
+ * The roots build-helper-maven-plugin adds through `add-source` and `add-test-source` executions in the
+ * module's own `<build><plugins>` (#89: `src/it/java`). Undefined when the plugin is configured in a way
+ * this static read can't follow: inside a profile or `pluginManagement`, a directory-adding goal other than
+ * those two (`add-resource`, ...), an execution without its own `<sources>`, or a path that doesn't resolve.
+ */
+function buildHelperRoots(xml: string, dir: string): { main: string[]; test: string[] } | undefined {
+  const name = "build-helper-maven-plugin";
+  const occurrences = (text: string) => text.split(name).length - 1;
+  const plain = xml.replace(/<(profiles|pluginManagement)\b[^>]*>[\s\S]*?<\/\1>/g, "");
+  if (occurrences(plain) !== occurrences(xml)) return undefined;
+  const roots = { main: [] as string[], test: [] as string[] };
+  for (const plugin of tags(plain, "plugin").filter(block => first(block, "artifactId") === name)) {
+    const executions = tags(plugin, "execution");
+    // Configuration outside the executions would apply to each of them; keep that case conservative.
+    if (tags(plugin.replace(/<executions\b[^>]*>[\s\S]*?<\/executions>/g, ""), "source").length) return undefined;
+    for (const execution of executions) {
+      for (const goal of tags(execution, "goal")) {
+        if (BUILD_HELPER_INERT_GOALS.has(goal)) continue;
+        if (goal !== "add-source" && goal !== "add-test-source") return undefined;
+        const sources = tags(execution, "source");
+        if (!sources.length) return undefined;
+        for (const source of sources) {
+          const root = resolveRoot(dir, source);
+          if (root === undefined) return undefined;
+          roots[goal === "add-source" ? "main" : "test"].push(root);
+        }
+      }
+    }
+  }
+  return roots;
 }
 
 function tags(xml: string, name: string): string[] {
@@ -72,10 +128,14 @@ function parsePom(path: string, source: string): Pom {
   // Nested plugin/dependency coordinates are not the project's own identity. In
   // particular, a dependency's ${project.groupId} must not shadow an inherited ID.
   const identity = own.replace(/<(dependencies|dependencyManagement|build|profiles|reporting|properties)\b[^>]*>[\s\S]*?<\/\1>/g, "");
-  // A profile's <testSourceDirectory> applies only when that profile is active, which this static
-  // adapter can't tell, so such a POM falls back.
+  // A profile's <sourceDirectory> or <testSourceDirectory> applies only when that profile is active, which
+  // this static adapter can't tell, so such a POM falls back.
+  const withoutProfiles = xml.replace(/<profiles\b[^>]*>[\s\S]*?<\/profiles>/g, "");
   const declaredTestRoots = tags(xml, "testSourceDirectory");
-  const profileTestRoot = declaredTestRoots.length !== tags(xml.replace(/<profiles\b[^>]*>[\s\S]*?<\/profiles>/g, ""), "testSourceDirectory").length;
+  const profileTestRoot = declaredTestRoots.length !== tags(withoutProfiles, "testSourceDirectory").length;
+  const declaredMainRoots = tags(xml, "sourceDirectory");
+  const profileMainRoot = declaredMainRoots.length !== tags(withoutProfiles, "sourceDirectory").length;
+  const helper = xml.includes("build-helper-maven-plugin") ? buildHelperRoots(xml, dir) : { main: [], test: [] };
   const dependencies = tags(xml, "dependency")
     .map(value => ({ groupId: first(value, "groupId") ?? "", artifactId: first(value, "artifactId") ?? "" }))
     .filter(value => value.artifactId);
@@ -85,10 +145,13 @@ function parsePom(path: string, source: string): Pom {
     artifactId: first(identity, "artifactId"),
     parent: parent === undefined ? undefined : { groupId: first(parent, "groupId") ?? "", artifactId: first(parent, "artifactId") ?? "" },
     dependencies,
-    customSourceRoots: tags(xml, "sourceDirectory").some(root => root !== "src/main/java"),
-    testRoot: profileTestRoot ? undefined : resolveTestRoot(dir, declaredTestRoots),
+    mainRoot: profileMainRoot ? undefined : resolveDeclaredRoot(dir, declaredMainRoots, DEFAULT_MAIN_ROOT),
+    declaredMainRoots, profileMainRoot,
+    testRoot: profileTestRoot ? undefined : resolveDeclaredRoot(dir, declaredTestRoots, DEFAULT_TEST_ROOT),
     declaredTestRoots, profileTestRoot,
-    buildHelper: xml.includes("build-helper-maven-plugin"),
+    helperMainRoots: helper?.main ?? [],
+    helperTestRoots: helper?.test ?? [],
+    buildHelper: helper === undefined,
   };
 }
 
@@ -101,7 +164,7 @@ function owningPom(poms: Pom[], file: string): Pom | undefined {
  * module's Java test root or src/test/kotlin.
  */
 function isTest(pom: Pom, path: string): boolean {
-  const roots = [pom.testRoot!, pom.dir ? `${pom.dir}/src/test/kotlin` : "src/test/kotlin"];
+  const roots = [pom.testRoot!, pom.dir ? `${pom.dir}/src/test/kotlin` : "src/test/kotlin", ...pom.helperTestRoots];
   return roots.some(root => path.startsWith(root + "/")) &&
     /^(?:Test.*|IT.*|.*(?:Test|Tests|TestCase|IT|ITCase))\.(?:java|kt)$/.test(posix.basename(path));
 }
@@ -118,18 +181,22 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
   const resources = new Map<Pom, string[]>();
   const anchors = new Map<Pom, string>();
 
-  // A module that declares no <testSourceDirectory> inherits the nearest local parent's. Unless that is
-  // the default root, fall back rather than assume src/test/java.
+  // A module that declares no <sourceDirectory> or <testSourceDirectory> inherits the nearest local parent's.
+  // Unless that is the default root, fall back rather than assume src/main/java or src/test/java.
   for (const pom of poms) {
-    if (pom.declaredTestRoots.length) continue;
-    const visited = new Set<Pom>([pom]);
-    let ancestor = pom.parent && findPom(pom.parent);
-    while (ancestor && !visited.has(ancestor) && !ancestor.declaredTestRoots.length) {
-      visited.add(ancestor);
-      ancestor = ancestor.parent && findPom(ancestor.parent);
+    for (const [declared, profile, fallback, clear] of [
+      [(p: Pom) => p.declaredTestRoots, (p: Pom) => p.profileTestRoot, DEFAULT_TEST_ROOT, () => { pom.testRoot = undefined; }],
+      [(p: Pom) => p.declaredMainRoots, (p: Pom) => p.profileMainRoot, DEFAULT_MAIN_ROOT, () => { pom.mainRoot = undefined; }],
+    ] as const) {
+      if (declared(pom).length) continue;
+      const visited = new Set<Pom>([pom]);
+      let ancestor = pom.parent && findPom(pom.parent);
+      while (ancestor && !visited.has(ancestor) && !declared(ancestor).length) {
+        visited.add(ancestor);
+        ancestor = ancestor.parent && findPom(ancestor.parent);
+      }
+      if (ancestor && !visited.has(ancestor) && (profile(ancestor) || resolveDeclaredRoot("", declared(ancestor), fallback) !== fallback)) clear();
     }
-    if (ancestor && !visited.has(ancestor) &&
-      (ancestor.profileTestRoot || resolveTestRoot("", ancestor.declaredTestRoots) !== DEFAULT_TEST_ROOT)) pom.testRoot = undefined;
   }
 
   // A child inherits every local ancestor's <dependencies> (#89). Each ancestor's declarations are added
@@ -152,12 +219,15 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
   }
 
   for (const pom of poms) {
-    if (pom.customSourceRoots || pom.testRoot === undefined) result.blockers.push(`Maven ${pom.path}: custom source roots require full validation`);
+    if (pom.mainRoot === undefined || pom.testRoot === undefined) result.blockers.push(`Maven ${pom.path}: custom source roots require full validation`);
 
     const owned = context.files.filter(file => owningPom(poms, file) === pom);
+    // Declared roots (#89): <sourceDirectory>, <testSourceDirectory> and build-helper's add-source/add-test-source.
+    const roots = [pom.mainRoot, pom.testRoot, ...pom.helperMainRoots, ...pom.helperTestRoots].filter((root): root is string => root !== undefined);
     const sources = owned.filter(file => /\.(?:java|kt)$/.test(file) &&
-      (/\/src\/(?:main|test)\/(?:java|kotlin)\//.test("/" + file) || (pom.testRoot !== undefined && file.startsWith(pom.testRoot + "/"))));
-    const assets = owned.filter(file => /\/src\/(?:main|test)\/resources\//.test("/" + file));
+      (/\/src\/(?:main|test)\/(?:java|kotlin)\//.test("/" + file) || roots.some(root => file.startsWith(root + "/"))));
+    const sourceSet = new Set(sources);
+    const assets = owned.filter(file => /\/src\/(?:main|test)\/resources\//.test("/" + file) && !sourceSet.has(file));
     // Java or Kotlin outside every root DiffCI recognises may still be compiled and run by Maven: a test root
     // added by build-helper-maven-plugin, or one set by a parent POM outside the repository. Fail closed (#327).
     // Resources (archetype templates, compiler-test inputs) and the Maven wrapper's downloader are not sources,
@@ -206,7 +276,7 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
 }
 
 export const mavenAdapter: RepositoryAdapter = {
-  id: "maven", version: "3", kind: "language",
+  id: "maven", version: "4", kind: "language",
   detect: ({ files }) => files.includes("pom.xml") && files.some(file => file.endsWith(".java") || file.endsWith(".kt")),
   analyze: analyzeMaven,
 };

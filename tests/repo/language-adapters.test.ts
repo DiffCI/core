@@ -344,8 +344,9 @@ test("Maven resource-only dependency modules propagate resource changes to consu
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-// A plain relative <testSourceDirectory> resolves (maven-test-source-directory.test.ts); an interpolated one doesn't.
-for (const [element, declared, path] of [["sourceDirectory", "src/java", "src/java/example/App.java"], ["testSourceDirectory", "${project.basedir}/tests", "tests/example/BehaviorTest.java"]]) {
+// A plain relative root resolves, also from ${project.basedir} (maven-test-source-directory.test.ts); one
+// interpolated from another property doesn't.
+for (const [element, declared, path] of [["sourceDirectory", "${source.root}", "src/java/example/App.java"], ["testSourceDirectory", "${test.root}/tests", "tests/example/BehaviorTest.java"]]) {
   test(`Maven custom ${element} requires full validation`, async () => {
     const files = mavenSafetyFixture({
       "application/pom.xml": `<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>application</artifactId><version>1</version><build><${element}>${declared}</${element}></build></project>`,
