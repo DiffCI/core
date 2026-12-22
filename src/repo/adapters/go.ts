@@ -141,11 +141,24 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
     anchors.set(pkg.ImportPath, sources[0]);
     members.set(pkg.ImportPath, sources);
     result.sourcePaths.push(...sources);
-    if (pkg.CgoFiles?.length) result.blockers.push(`Go ${pkg.ImportPath}: cgo dependencies require full validation`);
-    if (pkg.SFiles?.length || pkg.SysoFiles?.length) result.blockers.push(`Go ${pkg.ImportPath}: native assembly/object dependencies require full validation`);
-    if ([...(pkg.Imports ?? []), ...(pkg.TestImports ?? []), ...(pkg.XTestImports ?? [])].includes("plugin")) result.blockers.push(`Go ${pkg.ImportPath}: runtime plugins require full validation`);
+    // cgo, assembly/objects, plugins and go:generate hide inputs of this package only (#78). They are
+    // scoped to the package directory (graph.ts): a change that reaches the package, or that the package
+    // reaches, still falls back; changes elsewhere stay selective. A package at the repository root has
+    // no narrower directory, so its blockers stay global.
+    const scopedBlocker = (path: string, reason: string) => {
+      result.blockers.push(reason);
+      (result.subjectBlockers ??= []).push({ path, reason });
+    };
+    if (pkg.CgoFiles?.length) scopedBlocker(sources[0], `Go ${pkg.ImportPath}: cgo dependencies require full validation`);
+    if (pkg.SFiles?.length || pkg.SysoFiles?.length) scopedBlocker(sources[0], `Go ${pkg.ImportPath}: native assembly/object dependencies require full validation`);
+    if ([...(pkg.Imports ?? []), ...(pkg.TestImports ?? []), ...(pkg.XTestImports ?? [])].includes("plugin")) scopedBlocker(sources[0], `Go ${pkg.ImportPath}: runtime plugins require full validation`);
     for (const file of sources) {
-      if (/^\s*\/\/go:(?:generate|linkname)\b/m.test(readFileSync(resolve(context.repoPath, file), "utf8"))) result.blockers.push(`Go ${file}: generated or linked dependencies require full validation`);
+      const text = readFileSync(resolve(context.repoPath, file), "utf8");
+      // go:linkname can reach into any package (including this repository's), so it stays global.
+      if (/^\s*\/\/go:linkname\b/m.test(text)) result.blockers.push(`Go ${file}: linked dependencies require full validation`);
+      // go:generate output is committed and listed by go list as ordinary source. Accepted gap: a
+      // generator that reads Go files of a package this one neither imports nor is imported by.
+      else if (/^\s*\/\/go:generate\b/m.test(text)) scopedBlocker(file, `Go ${file}: generated dependencies require full validation`);
     }
     const dir = internalPath(context.repoPath, pkg.Dir)!;
     for (const test of testFiles) {
@@ -265,7 +278,7 @@ function independentModules(context: AdapterContext, nestedRoots: string[]): Ada
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "8", kind: "language",
+  id: "go", version: "9", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);

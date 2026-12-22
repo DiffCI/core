@@ -860,7 +860,9 @@ export async function buildDependencyGraph(
       return rel && !rel.startsWith("../") && rel !== ".." && !isAbsolute(rel) ? rel : undefined;
     } catch { return undefined; }
   };
-  for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) addScope(reason, item.id === "vue" ? vueScope(path) : packageScope(path));
+  // A Go package is a directory (#78): its blockers are scoped to the directory of the file that names them.
+  const goScope = (path: string) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
+  for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) addScope(reason, item.id === "vue" ? vueScope(path) : item.id === "go" ? goScope(path) : packageScope(path));
   for (const item of adapterResults) {
     for (const { directory, reason, files: reaching } of item.directoryBlockers ?? []) {
       if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
