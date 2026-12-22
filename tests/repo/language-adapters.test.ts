@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { adapterFiles } from "../../src/repo/adapters/index.js";
 import { buildDependencyGraph, classifyRepositoryProject, hydrateDependencyGraph } from "../../src/repo/graph.js";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { analyzeGoMetadata, goAdapter } from "../../src/repo/adapters/go.js";
@@ -504,6 +505,55 @@ for (const [declaration, moduleDir] of [["target", "target"], ["./target", "targ
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 }
+
+for (const [name, moduleDir, declare] of [
+  // The POM beside target/ says nothing about it; the reactor root declares the module.
+  ["the reactor root", "library/target", (files: Record<string, string>) => {
+    files["pom.xml"] = files["pom.xml"]!.replace("<module>application</module>", "<module>library/target</module>");
+  }],
+  ["a sibling module", "library/target", (files: Record<string, string>) => {
+    files["pom.xml"] = files["pom.xml"]!.replace("<module>application</module>", "<module>aggregator</module>");
+    files["aggregator/pom.xml"] = "<project><groupId>example</groupId><artifactId>aggregator</artifactId><version>1</version><packaging>pom</packaging><modules><module>../library/target</module></modules></project>";
+  }],
+  ["a module that is itself under target/", "library/target/app", (files: Record<string, string>) => {
+    files["pom.xml"] = files["pom.xml"]!.replace("<module>application</module>", "<module>unrelated/target</module>");
+    files["unrelated/target/pom.xml"] = "<project><groupId>example</groupId><artifactId>aggregator</artifactId><version>1</version><packaging>pom</packaging><modules><module>../../library/target/app</module></modules></project>";
+  }],
+  ["a property in the reactor root", "library/target", (files: Record<string, string>) => {
+    files["pom.xml"] = files["pom.xml"]!.replace("<module>application</module>", "<module>${app.dir}</module>");
+  }],
+] as const) {
+  test(`Maven keeps a module under target/ declared by ${name} (#545)`, async () => {
+    const files = mavenSafetyFixture();
+    declare(files);
+    for (const [path, content] of Object.entries(files)) {
+      if (!path.startsWith("application/")) continue;
+      files[path.replace(/^application/, moduleDir)] = content;
+      delete files[path];
+    }
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const moduleTest = `${moduleDir}/src/test/java/example/AppTest.java`;
+      const upstreamPlan = mavenSafetyPlan(graph, "library/src/main/java/example/Library.java");
+      assert.equal(upstreamPlan.mode, "SELECTIVE", upstreamPlan.fallbackReasons.join("; "));
+      assert.deepEqual([...upstreamPlan.selectedTests].sort(), ["library/src/test/java/example/LibraryTest.java", moduleTest]);
+      assert.deepEqual(mavenSafetyPlan(graph, `${moduleDir}/src/main/java/example/App.java`).selectedTests, [moduleTest]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test("Maven ignores module declarations in POMs generated under target/ (#545)", async () => {
+  const files = mavenSafetyFixture({
+    "unrelated/target/generated/pom.xml": "<project><groupId>example</groupId><artifactId>generated</artifactId><version>1</version><modules><module>../../../library/target</module></modules></project>",
+    "library/target/pom.xml": "<project><groupId>example</groupId><artifactId>copy</artifactId><version>1</version></project>",
+    "library/target/src/test/java/example/CopyTest.java": "package example; public class CopyTest {}",
+  });
+  const root = fixture(files);
+  try {
+    assert.deepEqual(adapterFiles(root).filter((path) => path.includes("target/")), []);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 function mavenParentFixture(parentDependencies: string, childGroup = ""): Record<string, string> {
   return mavenSafetyFixture({

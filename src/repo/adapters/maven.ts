@@ -166,8 +166,8 @@ function stripXmlComments(source: string): string {
   }
 }
 
-export function mavenTargetContainsModule(dir: string, source: string): boolean {
-  const target = join(dir, "target");
+/** Whether the POM in `dir` declares, or could declare, a reactor module at or under the `target` directory. */
+export function mavenPomDeclaresModuleUnder(target: string, dir: string, source: string): boolean {
   return tags(stripXmlComments(source), "module").some(module => {
     // Maven can interpolate a property or decode XML text before resolving the path.
     if (/\$\{|[<&]/.test(module)) return true;
