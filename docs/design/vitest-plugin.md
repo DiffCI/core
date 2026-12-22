@@ -71,7 +71,7 @@ The hook:
 5. Watch mode is out of scope for the first slice. When enabled in watch mode, the plugin prints that it is
    inactive and changes nothing.
 
-**Minimum versions:** Vitest 3.1, for `configureVitest`. Node 22.12, Vitest 5's floor, already within Core's
+**Minimum versions:** Vitest 3.2.6, the first 3.x release with the fix for GHSA-5xrq-8626-4rwp (`configureVitest` itself needs 3.1). Node 22.12, Vitest 5's floor, already within Core's
 own range.
 
 ## 2. Dependencies on Core
@@ -119,7 +119,7 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 - **Location:** `packages/diffci-vitest/`, published as `@diffci.com/vitest`.
 - **Release files:** every file is listed in `release-files.json`, as for `packages/diffci-cli`.
 - **Dependencies:**
-  - a `peerDependency` on `vitest >=3.1 <6`;
+  - a `peerDependency` on `vitest >=3.2.6 <6`;
   - a regular dependency on `@diffci.com/core`. Core is not published to npm, so, as in the CLI, it is pinned
     to a Core commit and bundled into the package (`bundleDependencies`).
 - **Versioning:** the package's own semver. It starts at 0.x while Vitest's advanced API is still marked
@@ -147,7 +147,7 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 
 ## 5. Testing
 
-- **Synthetic repositories** in `tests/`, run against the minimum (3.1) and current (5.x) Vitest:
+- **Synthetic repositories** in `tests/`, run against the minimum (3.2) and current (5.x) Vitest:
   - a selective change;
   - a fixture read by path;
   - a `vi.mock` target;

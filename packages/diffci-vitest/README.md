@@ -70,7 +70,7 @@ Nothing leaves the machine: the plugin makes no network calls and sends no telem
 
 ## Requirements
 
-- Vitest 3.1 or later, below 6. The plugin is tested on 3.1 and 5.x.
+- Vitest 3.2.6 or later, below 6. The plugin is tested on 3.2 and 5.x.
 - Git, with the project inside a Git repository.
 - Node 22.5 or later.
 

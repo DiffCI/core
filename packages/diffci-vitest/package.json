@@ -44,7 +44,7 @@
     "test": "tsx --test \"tests/**/*.test.ts\""
   },
   "peerDependencies": {
-    "vitest": ">=3.1.0 <6"
+    "vitest": ">=3.2.6 <6"
   },
   "dependencies": {
     "@diffci.com/core": "git+https://github.com/DiffCI/core.git#5c9d7fb1acf8a3c43bace6f85eb564f60d130b63"
@@ -54,7 +54,10 @@
     "tsx": "^4.23.15",
     "typescript": "^5.8.3",
     "vitest": "^5.1.2",
-    "vitest-min": "npm:vitest@^3.1.4"
+    "vitest-min": "npm:vitest@^3.2.7"
+  },
+  "overrides": {
+    "tinypool": "^2.1.2"
   },
   "bundleDependencies": [
     "@diffci.com/core"

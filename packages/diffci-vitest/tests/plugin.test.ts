@@ -12,10 +12,10 @@ import { diffciAffected } from "../src/index.js";
 
 const packageDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** Vitest versions under test: the current one, and the minimum (3.1) when installed as vitest-min. */
+/** Vitest versions under test: the current one, and the minimum (3.2) when installed as vitest-min. */
 const vitestDirs: Array<[string, string]> = [["current", join(packageDir, "node_modules", "vitest")]];
 const minDir = join(packageDir, "node_modules", "vitest-min");
-if (existsSync(minDir)) vitestDirs.push(["3.1", minDir]);
+if (existsSync(minDir)) vitestDirs.push(["3.2", minDir]);
 
 function ensureBuilt(): void {
   if (!existsSync(join(packageDir, "dist", "src", "index.js"))) {
