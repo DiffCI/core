@@ -64,8 +64,12 @@ export interface DiffCiRepositoryConfig {
   inputs?: DeclaredInput[];
   /** Paths the repository declares affect no tests, each with its reason; see DeclaredNoTestInput. */
   selectsNoTests?: DeclaredNoTestInput[];
-  /** Explicitly limit Go selection to the root module's `go test ./...` universe. */
-  go?: { scope: "root-module" };
+  /** `scope`: explicitly limit Go selection to the root module's `go test ./...` universe.
+   * `crossLanguage` (#77): the repository states that every way its Go and JavaScript/TypeScript reach each
+   * other without an import (an E2E spec calling the Go server, a Go test serving the JS build, a shared
+   * schema) is declared in `inputs`. It lifts the mixed Go/JavaScript blocker, and JS/TS source files in the
+   * dependency graph are no longer unknown Go runtime inputs. A reason is required: the plan shows it. */
+  go?: { scope?: "root-module"; crossLanguage?: { because: string } };
   /** One package's default Vitest suite; paths are relative to the repository/package respectively. */
   vue?: { packageRoot: string; testConfig: string };
   /** Match the Maven lifecycle and profiles used by this repository's CI job. */
@@ -139,6 +143,11 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
   const validRegistries = Array.isArray(registries) && registries.length > 0 && registries.every((entry: unknown) => entry !== null && typeof entry === "object"
     && safePath((entry as Record<string, unknown>).module) && typeof (entry as Record<string, unknown>).export === "string"
     && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test((entry as Record<string, unknown>).export as string));
+  // Malformed is an error, as for `inputs`: the declaration is a claim only the repository can make.
+  const goCrossLanguage = go !== null && typeof go === "object" ? go.crossLanguage as Record<string, unknown> | undefined : undefined;
+  const validGoCrossLanguage = goCrossLanguage !== null && typeof goCrossLanguage === "object" && !Array.isArray(goCrossLanguage)
+    && Object.keys(goCrossLanguage).every((key) => key === "because")
+    && typeof goCrossLanguage.because === "string" && goCrossLanguage.because.trim().length > 0;
   const companions = record.companions as Record<string, unknown> | undefined;
   const validCompanions = companions !== null && typeof companions === "object" && !Array.isArray(companions)
     && (companions.mode === undefined || companions.mode === "warn" || companions.mode === "off")
@@ -157,7 +166,11 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
       ? { inputs: (inputs as DeclaredInput[]).map(({ files, tests, exclusive, because }) => ({ files: [...files], tests: [...tests],
         ...(exclusive ? { exclusive } : {}), ...(because !== undefined ? { because: because.trim() } : {}) })) }
       : inputs !== undefined && !validInputs ? { configurationError: "Invalid inputs: each entry needs non-empty files and tests glob lists, and an exclusive entry a because reason" } : {}),
-    ...(go?.scope === "root-module" ? { go: { scope: "root-module" as const } } : {}),
+    ...(validGoCrossLanguage || go?.scope === "root-module" ? { go: {
+      ...(go?.scope === "root-module" ? { scope: "root-module" as const } : {}),
+      ...(validGoCrossLanguage ? { crossLanguage: { because: ((go!.crossLanguage as Record<string, unknown>).because as string).trim() } } : {}),
+    } } : {}),
+    ...(go?.crossLanguage !== undefined && !validGoCrossLanguage ? { configurationError: 'Invalid go.crossLanguage: expected { "because": "<how Go and JavaScript reach each other, declared in inputs>" }' } : {}),
     ...(validVue ? { vue: { packageRoot: vue.packageRoot as string, testConfig: vue.testConfig as string } } : record.vue !== undefined ? { configurationError: "Invalid Vue package/suite scope" } : {}),
     ...(record.computedImports === "follow-path-literals" ? { computedImports: "follow-path-literals" as const }
       : record.computedImports !== undefined ? { configurationError: "Invalid computedImports: the only supported value is follow-path-literals" } : {}),
