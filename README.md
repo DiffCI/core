@@ -4,6 +4,8 @@
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/DiffCI/core/badge)](https://scorecard.dev/viewer/?uri=github.com/DiffCI/core)
 [![npm](https://img.shields.io/npm/v/@diffci.com/diffci)](https://www.npmjs.com/package/@diffci.com/diffci)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI time saved by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fci-time-saved.json)](https://diffci.com/case-studies/dogfood-record#ci-time-saved)
+[![Red builds prevented by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fred-builds-prevented.json)](https://diffci.com/case-studies/dogfood-record)
 
 **Verification for AI coding agents.** DiffCI tells Claude Code, Codex, Cursor (or you) which tests and checks a change affects, runs them before the push instead of letting them fail at the full CI gate afterwards, and leaves a receipt of what ran and what was skipped. MIT licensed, runs locally, never uploads your code or reports unless you configure it (it does count runs by default: [usage counting](docs/telemetry.md)), and falls back to the full suite whenever the evidence is incomplete.
 
@@ -22,9 +24,6 @@ Run it in any Git checkout with Node.js 22.5+. [What the output means](docs/usin
 [![DiffCI demo video](docs/demo-video.jpg)](https://www.youtube.com/watch?v=ychCnVVRQq0)
 
 ▶ [Watch the demo on YouTube](https://www.youtube.com/watch?v=ychCnVVRQq0)
-
-[![CI time saved by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fci-time-saved.json)](https://diffci.com/case-studies/dogfood-record#ci-time-saved)
-[![Red builds prevented by DiffCI](https://img.shields.io/endpoint?url=https%3A%2F%2Fdiffci.com%2Fbadges%2Fred-builds-prevented.json)](https://diffci.com/case-studies/dogfood-record)
 
 This repository's own CI runs only the tests DiffCI selects, with the full suite every night as the safety net. The CI time badge is the test-step runner time DiffCI has saved on Core and DiffCI.com since November 28, net of DiffCI's own planning and recomputed daily ([how it's measured](https://diffci.com/case-studies/dogfood-record#ci-time-saved)).
 
