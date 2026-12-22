@@ -152,23 +152,51 @@ function inheriting(parentBuild: string, childBuild: string, testPath: string): 
   return files;
 }
 
-test("Maven falls back for a module that inherits a custom <sourceDirectory> from a local parent (#89)", async () => {
-  const root = fixture(inheriting("<sourceDirectory>src/java</sourceDirectory>", "", "application/src/test/java/example/AppTest.java"));
+test("Maven resolves inherited main and test roots relative to the child module (#543)", async () => {
+  const source = "application/source/example/App.java";
+  const testPath = "application/tests/example/AppTest.java";
+  const files = inheriting("<sourceDirectory>./source/</sourceDirectory><testSourceDirectory>tests</testSourceDirectory>", "", testPath);
+  files[source] = files["application/src/main/java/example/App.java"]!;
+  delete files["application/src/main/java/example/App.java"];
+  files["application/src/test/java/example/StaleTest.java"] = "package example; class StaleTest {}";
+  const root = fixture(files);
   try {
     const graph = await buildDependencyGraph({ repoPath: root });
-    assert.ok(graph.adapterBlockers?.some((reason) => reason.startsWith("Maven application/pom.xml:") && blocker.test(reason)), graph.adapterBlockers?.join("; "));
+    assert.deepEqual(graph.adapterBlockers, []);
+    assert.equal(graph.profile.mavenTestModules?.[testPath], "application");
+    assert.equal(graph.profile.mavenTestModules?.["application/src/test/java/example/StaleTest.java"], undefined);
+    const analyzer = new ImpactAnalyzer();
+    const appImpact = analyzer.analyze(delta(source), graph, graph.profile);
+    assert.equal(appImpact.fallbackRequired, false, appImpact.fallbackReasons.join("; "));
+    assert.deepEqual(appImpact.affectedTests.map((item) => item.path), [testPath]);
+    const libraryImpact = analyzer.analyze(delta("library/src/main/java/example/Library.java"), graph, graph.profile);
+    assert.equal(libraryImpact.fallbackRequired, false, libraryImpact.fallbackReasons.join("; "));
+    assert.deepEqual(libraryImpact.affectedTests.map((item) => item.path).sort(), [testPath, "library/src/test/java/example/LibraryTest.java"]);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Maven falls back for a module that inherits a custom <testSourceDirectory> from a local parent", async () => {
-  const root = fixture(inheriting("<testSourceDirectory>tests</testSourceDirectory>", "", "application/tests/example/AppTest.java"));
-  try {
-    const graph = await buildDependencyGraph({ repoPath: root });
-    assert.ok(graph.adapterBlockers?.some((reason) => reason.startsWith("Maven application/pom.xml:") && blocker.test(reason)), graph.adapterBlockers?.join("; "));
-    const impact = new ImpactAnalyzer().analyze(delta("library/src/main/java/example/Library.java"), graph, graph.profile);
-    assert.equal(impact.fallbackRequired, true);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
+for (const [name, parentBuild, parentProfiles = ""] of [
+  ["a property", "<testSourceDirectory>${tests.dir}</testSourceDirectory>"],
+  ["a basedir expression", "<testSourceDirectory>${project.basedir}/tests</testSourceDirectory>"],
+  ["an absolute path", "<testSourceDirectory>/srv/tests</testSourceDirectory>"],
+  ["an escaping path", "<testSourceDirectory>../tests</testSourceDirectory>"],
+  ["an XML entity", "<testSourceDirectory>&#116;ests</testSourceDirectory>"],
+  ["multiple declarations", "<testSourceDirectory>tests</testSourceDirectory><testSourceDirectory>other</testSourceDirectory>"],
+  ["a profile", "<testSourceDirectory>tests</testSourceDirectory>", "<profiles><profile><id>it</id><build><testSourceDirectory>tests</testSourceDirectory></build></profile></profiles>"],
+  ["plugin configuration", "<plugins><plugin><artifactId>example-plugin</artifactId><configuration><testSourceDirectory>tests</testSourceDirectory></configuration></plugin></plugins>"],
+]) {
+  test(`Maven falls back when a parent root depends on ${name} (#543)`, async () => {
+    const files = inheriting(parentBuild, "", "application/src/test/java/example/AppTest.java");
+    files["pom.xml"] = files["pom.xml"]!.replace("</project>", `${parentProfiles}</project>`);
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.ok(graph.adapterBlockers?.some((reason) => reason.startsWith("Maven application/pom.xml:") && blocker.test(reason)), graph.adapterBlockers?.join("; "));
+      const impact = new ImpactAnalyzer().analyze(delta("library/src/main/java/example/Library.java"), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, true);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
 
 for (const [name, parentBuild, childBuild, testPath] of [
   ["the parent declares the default root", "<testSourceDirectory>src/test/java</testSourceDirectory>", "", "application/src/test/java/example/AppTest.java"],
