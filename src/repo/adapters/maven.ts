@@ -29,6 +29,8 @@ interface Pom {
   declaredTestRoots: string[];
   /** Whether a `<testSourceDirectory>` sits inside a profile, which may or may not be active. */
   profileTestRoot: boolean;
+  /** Unadorned elements declared directly under the project's own `<build>`. */
+  projectBuildElements: Set<string>;
   /** Roots build-helper-maven-plugin's `add-source` and `add-test-source` add, read from the POM (#89). */
   helperMainRoots: string[];
   helperTestRoots: string[];
@@ -113,6 +115,23 @@ function tags(xml: string, name: string): string[] {
 
 function first(xml: string, name: string): string | undefined { return tags(xml, name)[0]; }
 
+/** Verify that an inherited declaration is a model field, not a same-named plugin parameter. */
+function projectBuildElements(xml: string): Set<string> {
+  if (/<!DOCTYPE\b/.test(xml)) return new Set();
+  const elements = new Set<string>();
+  const parents: string[] = [];
+  for (const [tag, closing, name] of xml.matchAll(/<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w.:-]+)(?:[^<>"']|"[^"]*"|'[^']*')*>/g)) {
+    if (!name) continue;
+    if (closing) {
+      if (parents.pop() !== name) return new Set();
+    } else if (!tag.endsWith("/>")) {
+      if (parents.length === 2 && parents[0] === "project" && parents[1] === "build" && /^<\w+\s*>$/.test(tag)) elements.add(name);
+      parents.push(name);
+    }
+  }
+  return parents.length ? new Set() : elements;
+}
+
 /** The child elements of `<properties>` blocks: `<library.name>library</library.name>`. */
 function propertyEntries(xml: string): Array<[string, string]> {
   return tags(xml, "properties").flatMap(block => [...block.matchAll(/<([A-Za-z_][\w.-]*)\b[^>]*>([\s\S]*?)<\/\1>/g)].map(match => [match[1]!, match[2]!.trim()] as [string, string]));
@@ -187,6 +206,7 @@ function parsePom(path: string, source: string): Pom {
     declaredMainRoots, profileMainRoot,
     testRoot: profileTestRoot ? undefined : resolveDeclaredRoot(dir, declaredTestRoots, DEFAULT_TEST_ROOT),
     declaredTestRoots, profileTestRoot,
+    projectBuildElements: declaredMainRoots.length || declaredTestRoots.length ? projectBuildElements(xml) : new Set(),
     helperMainRoots: helper?.main ?? [],
     helperTestRoots: helper?.test ?? [],
     buildHelper: helper === undefined,
@@ -329,16 +349,20 @@ export function analyzeMaven(context: AdapterContext, userHome = homedir()): Ada
   const resources = new Map<Pom, string[]>();
   const anchors = new Map<Pom, string>();
 
-  // A module that declares no <sourceDirectory> or <testSourceDirectory> inherits the nearest parent's.
-  // Unless that is the default root, fall back rather than assume src/main/java or src/test/java.
+  // Maven inherits the nearest declaration before translating paths against the child's base directory.
   for (const pom of poms) {
-    for (const [declared, profile, fallback, clear] of [
-      [(p: Pom) => p.declaredTestRoots, (p: Pom) => p.profileTestRoot, DEFAULT_TEST_ROOT, () => { pom.testRoot = undefined; }],
-      [(p: Pom) => p.declaredMainRoots, (p: Pom) => p.profileMainRoot, DEFAULT_MAIN_ROOT, () => { pom.mainRoot = undefined; }],
+    for (const [root, declared, profile, element, fallback] of [
+      ["testRoot", "declaredTestRoots", "profileTestRoot", "testSourceDirectory", DEFAULT_TEST_ROOT],
+      ["mainRoot", "declaredMainRoots", "profileMainRoot", "sourceDirectory", DEFAULT_MAIN_ROOT],
     ] as const) {
-      if (declared(pom).length) continue;
-      const ancestor = lineageByPom.get(pom)!.slice(1).find(ancestor => declared(ancestor).length);
-      if (ancestor && (profile(ancestor) || resolveDeclaredRoot("", declared(ancestor), fallback) !== fallback)) clear();
+      if (pom[declared].length) continue;
+      const ancestor = lineageByPom.get(pom)!.slice(1).find(parent => parent[declared].length);
+      if (!ancestor) continue;
+      const roots = ancestor[declared];
+      if (!ancestor[profile] && resolveDeclaredRoot("", roots, fallback) === fallback) continue;
+      const value = roots[0]!;
+      pom[root] = localPoms.has(ancestor) && !ancestor[profile] && ancestor.projectBuildElements.has(element)
+        && roots.length === 1 && !/\$\{|[<>&]/.test(value) ? resolveRoot(pom.dir, value) : undefined;
     }
     if (lineageByPom.get(pom)!.some(ancestor => externalPoms.has(ancestor)
       && (ancestor.buildHelper || ancestor.helperMainRoots.length || ancestor.helperTestRoots.length))) {
@@ -438,7 +462,7 @@ export function analyzeMaven(context: AdapterContext, userHome = homedir()): Ada
 }
 
 export const mavenAdapter: RepositoryAdapter = {
-  id: "maven", version: "6", kind: "language",
+  id: "maven", version: "7", kind: "language",
   detect: ({ files }) => files.includes("pom.xml") && files.some(file => file.endsWith(".java") || file.endsWith(".kt")),
   analyze: analyzeMaven,
 };
