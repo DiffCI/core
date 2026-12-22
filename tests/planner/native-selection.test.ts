@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 import { strict as assert } from "node:assert";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
+import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { detectNativeTestSelection } from "../../src/repo/native-selection.js";
 import { readRepositoryConfig } from "../../src/repo/repo-config.js";
 import { DefaultCIPlanner } from "../../src/planner/planner.js";
@@ -45,6 +49,69 @@ describe("native test selection detection", () => {
 
   it("finds nothing in a repository with none of these tools", () => {
     assert.equal(detectNativeTestSelection(input({ devDependencies: ["mocha"], scripts: { test: "mocha" } })), undefined);
+  });
+});
+
+describe("moon (#449)", () => {
+  const input = (over: object = {}) => ({ scripts: {}, dependencies: [], devDependencies: [], moonWorkspace: true, ...over });
+  const workflow = (command: string) => ({ workflowCommands: [{ workflow: "ci.yml", command }] });
+
+  it("delegates when a gating script runs moon ci, moon check or an affected moon run", () => {
+    assert.deepEqual(detectNativeTestSelection(input({ scripts: { test: "moon run :test --affected" } })), { tool: "moon", evidence: "script test: moon run :test --affected" });
+    assert.equal(detectNativeTestSelection(input({ scripts: { ci: "moon ci" } }))?.tool, "moon");
+    assert.equal(detectNativeTestSelection(input({ scripts: { check: "pnpm moon check --all" } }))?.tool, "moon");
+  });
+
+  it("delegates when only a CI workflow step runs moon", () => {
+    assert.deepEqual(detectNativeTestSelection(input(workflow("moon ci"))), { tool: "moon", evidence: "workflow ci.yml: moon ci" });
+    assert.equal(detectNativeTestSelection(input(workflow("git fetch --depth 100\nmoon ci --base origin/main")))?.tool, "moon");
+    assert.equal(detectNativeTestSelection(input(workflow("moon run web:test-unit api:test --affected")))?.tool, "moon");
+  });
+
+  it("does not count moon commands that narrow no tests", () => {
+    assert.equal(detectNativeTestSelection(input({ scripts: { test: "moon run :test" } })), undefined, "no --affected");
+    assert.equal(detectNativeTestSelection(input({ scripts: { build: "moon ci" } })), undefined, "a build script gates no tests");
+    assert.equal(detectNativeTestSelection(input(workflow("moon run app:build --affected"))), undefined, "a build target");
+    assert.equal(detectNativeTestSelection(input(workflow("moon setup && moon sync"))), undefined);
+  });
+
+  it("needs a moon workspace: .moon/workspace.yml alone narrows nothing, and moon outside one is not moon", () => {
+    assert.equal(detectNativeTestSelection(input({ scripts: { test: "vitest run" } })), undefined);
+    assert.equal(detectNativeTestSelection(input({ moonWorkspace: false, scripts: { ci: "moon ci" }, ...workflow("moon ci") })), undefined);
+  });
+});
+
+describe("moon detection in a repository (#449)", () => {
+  const repo = (files: Record<string, string>) => {
+    const root = mkdtempSync(join(tmpdir(), "diffci-moon-"));
+    for (const [path, content] of Object.entries(files)) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), content);
+    }
+    return root;
+  };
+  const ciWorkflow = "on: pull_request\njobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: moon ci\n";
+
+  it("delegates a moon workspace whose CI runs moon ci", () => {
+    const root = repo({ ".moon/workspace.yml": "projects:\n  - 'apps/*'\n", ".github/workflows/ci.yml": ciWorkflow, "package.json": JSON.stringify({ name: "x", scripts: { test: "vitest run" } }) });
+    try {
+      assert.deepEqual(analyzeRepository({ repoPath: root }).nativeTestSelection, { tool: "moon", evidence: "workflow ci.yml: moon ci" });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps DiffCI's selection when .moon/ is only for builds and tests run plain vitest", () => {
+    const build = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: moon run app:build --affected\n      - run: npx vitest run\n";
+    const root = repo({ ".moon/workspace.yml": "projects:\n  - 'apps/*'\n", ".github/workflows/build.yml": build, "package.json": JSON.stringify({ name: "x", scripts: { test: "vitest run" } }) });
+    try {
+      assert.equal(analyzeRepository({ repoPath: root }).nativeTestSelection, undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("does not delegate on a moon ci step without a moon workspace", () => {
+    const root = repo({ ".github/workflows/ci.yml": ciWorkflow, "package.json": JSON.stringify({ name: "x", scripts: { test: "vitest run" } }) });
+    try {
+      assert.equal(analyzeRepository({ repoPath: root }).nativeTestSelection, undefined);
+    } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });
 

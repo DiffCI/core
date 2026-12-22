@@ -19,6 +19,7 @@ import { readRepositoryConfig } from "./repo-config.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { LOCKFILE_NAMES } from "./lockfiles.js";
 import { detectNativeTestSelection } from "./native-selection.js";
+import { workflowRunCommands } from "./workflow-test-steps.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -522,7 +523,14 @@ export function analyzeRepository(
   testFileCount = testFilePaths.length;
 
   // A monorepo often declares Vitest or Jest only in its packages, so a package's tool counts too.
-  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies })
+  // moon is often called only from CI, so its workflow steps count as well (#449). Static read only.
+  const moonWorkspace = existsSync(join(repoPath, ".moon", "workspace.yml")) || existsSync(join(repoPath, ".moon", "workspace.yaml"));
+  const workflowCommands = moonWorkspace ? workflows.flatMap(({ path }) => {
+    let text: string;
+    try { text = readFileSync(join(repoPath, path), "utf8"); } catch { return []; }
+    return workflowRunCommands(text).map((command) => ({ workflow: basename(path), command }));
+  }) : [];
+  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies, moonWorkspace, workflowCommands })
     ?? workspaceTestPackages.map((suite) => suite.profile.nativeTestSelection).find((found) => found !== undefined);
   const nativeTestSelection = diffciConfig.testSelection === "diffci" ? undefined
     : diffciConfig.testSelection === "repository" ? detectedNative ?? { tool: "repository" as const, evidence: "diffci.json testSelection" }
