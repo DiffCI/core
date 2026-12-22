@@ -22,7 +22,8 @@ export function adapterFiles(root: string, exclusions: readonly string[] = []): 
       // Cargo writes to `target/`, never `build/`: beside a Cargo.toml, `build/` is source (a build
       // script's modules, Storytold's `crates/text/build/web_fonts.rs`), and `target/` is output.
       const cargo = (entry.name === "target" || entry.name === "build") && existsSync(join(dir, "Cargo.toml"));
-      if (entry.isDirectory() && (entry.name === "build" ? cargo : !ignored.has(entry.name) && !cargo)) walk(join(dir, entry.name), path);
+      const mavenOutput = entry.name === "target" && existsSync(join(dir, "pom.xml"));
+      if (entry.isDirectory() && (entry.name === "build" ? cargo : !ignored.has(entry.name) && !cargo && !mavenOutput)) walk(join(dir, entry.name), path);
       else if (entry.isFile()) files.push(path);
     }
   }

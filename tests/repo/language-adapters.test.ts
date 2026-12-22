@@ -400,6 +400,31 @@ test("Maven unresolved interpolated dependency coordinates require full validati
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("Maven target output does not change module ownership or test selection (#542)", async () => {
+  const sourceInTargetPackage = "library/src/main/java/example/target/TargetCode.java";
+  const root = fixture(mavenSafetyFixture({ [sourceInTargetPackage]: "package example.target; public class TargetCode {}" }));
+  try {
+    const clean = await buildDependencyGraph({ repoPath: root });
+    const expected = mavenSafetyPlan(clean, sourceInTargetPackage);
+    assert.equal(expected.mode, "SELECTIVE", expected.fallbackReasons.join("; "));
+    assert.ok(expected.selectedTests.includes("library/src/test/java/example/LibraryTest.java"));
+
+    for (const output of ["target", "library/target"]) {
+      const generated = join(root, output, "META-INF/maven/example/generated");
+      mkdirSync(generated, { recursive: true });
+      writeFileSync(join(generated, "pom.xml"), "<project><groupId>example</groupId><artifactId>generated</artifactId><build><sourceDirectory>${generated.sources}</sourceDirectory></build></project>");
+      writeFileSync(join(generated, "Generated.java"), "package example; class Generated {} ");
+    }
+
+    const built = await buildDependencyGraph({ repoPath: root });
+    const actual = mavenSafetyPlan(built, sourceInTargetPackage);
+    assert.deepEqual(built.adapterBlockers, clean.adapterBlockers);
+    assert.equal(actual.mode, expected.mode);
+    assert.deepEqual(actual.selectedTests, expected.selectedTests);
+    assert.deepEqual(actual.commandSpecs, expected.commandSpecs);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 function mavenParentFixture(parentDependencies: string, childGroup = ""): Record<string, string> {
   return mavenSafetyFixture({
     "pom.xml": "<project><modelVersion>4.0.0</modelVersion><groupId>example</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><modules><module>library</module><module>application-parent</module><module>application</module><module>unrelated</module></modules></project>",
