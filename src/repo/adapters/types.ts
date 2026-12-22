@@ -46,6 +46,8 @@ export interface AdapterContribution {
   /** Zig test roots to the commands that run their test compilation (adapters/zig.ts). */
   zigTestTargets?: Record<string, Array<{ package: string; step?: string; file?: string }>>;
   executionEnv?: Record<string, string>;
+  /** Gradle: whether the repository commits the wrapper script `gradlew` at its root. */
+  gradleWrapper?: boolean;
   goModuleDependencies?: RepositoryProfile["goModuleDependencies"];
   goTestModules?: RepositoryProfile["goTestModules"];
   goTestTagSets?: RepositoryProfile["goTestTagSets"];
