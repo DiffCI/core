@@ -32,6 +32,8 @@ export const RELEASE_BUMP_FILES = new Set([
   "integrations/azure-devops/DiffCIObserve/index.js",
   "integrations/azure-devops/DiffCIObserve/task.json",
   "integrations/azure-devops/vss-extension.json",
+  "integrations/circleci/README.md",
+  "integrations/circleci/orb.yml",
   "integrations/gitlab/README.md",
   "integrations/gitlab/templates/observe/template.yml",
   "integrations/muse-plugin/.muse-plugin/plugin.json",

@@ -1,0 +1,230 @@
+version: 2.1
+
+description: >
+  DiffCI change impact for CircleCI: says which tests and checks a change affects, and why, or that the
+  full suite is needed and why. Observation only. It runs no tests, skips or cancels nothing, changes
+  nothing in the checkout, sends nothing, and never fails the workflow unless fail-on-error is set.
+
+display:
+  home_url: https://diffci.com
+  source_url: https://github.com/DiffCI/core/tree/main/integrations/circleci
+
+executors:
+  default:
+    description: Node 22 or later with git and bash. Pin a tag or digest in production.
+    parameters:
+      tag:
+        description: Tag of the cimg/node image.
+        type: string
+        default: lts
+    docker:
+      - image: cimg/node:<< parameters.tag >>
+
+commands:
+  observe:
+    description: >
+      Analyse the change in an existing checkout with DiffCI and keep the summary and JSON report as
+      artifacts. Needs Node 22 or later, git and bash on the executor.
+    parameters:
+      repository-path:
+        description: The checkout to observe.
+        type: string
+        default: .
+      cli-version:
+        description: Exact published @diffci.com/diffci version to run.
+        type: string
+        default: "0.3.102"
+      default-branch:
+        description: >
+          The repository's default branch. A pipeline on any other branch is compared from its merge base
+          with this branch, the range a pull request from the branch has.
+        type: string
+        default: main
+      base-revision:
+        description: >
+          Optional base commit for pipelines on the default branch. Pass the pipeline value
+          pipeline.git.base_revision to compare from the commit the previous pipeline on the branch built; when empty or unusable,
+          the head commit's parent is used.
+        type: string
+        default: ""
+      redact-paths:
+        description: Replace every file path in the report with a stable 12-character digest.
+        type: boolean
+        default: false
+      artifact-path:
+        description: Directory the report and summary are written to, outside the checkout.
+        type: string
+        default: /tmp/diffci
+      fail-on-error:
+        description: Fail the step when DiffCI refuses or errors. For debugging the setup only.
+        type: boolean
+        default: false
+    steps:
+      - run:
+          name: DiffCI change impact
+          when: always
+          environment:
+            DIFFCI_REPO: << parameters.repository-path >>
+            DIFFCI_CLI_VERSION: << parameters.cli-version >>
+            DIFFCI_DEFAULT_BRANCH: << parameters.default-branch >>
+            DIFFCI_BASE_REVISION: << parameters.base-revision >>
+            DIFFCI_REDACT: << parameters.redact-paths >>
+            DIFFCI_ARTIFACT_DIR: << parameters.artifact-path >>
+            DIFFCI_FAIL_ON_ERROR: << parameters.fail-on-error >>
+          shell: /bin/bash
+          command: |
+            # Never stop at the first failing command: every problem ends in finish(), which decides.
+            set +e -uo pipefail
+            out="$DIFFCI_ARTIFACT_DIR"
+            mkdir -p "$out"
+            finish() {
+              echo "$1" > "$out/diffci-status.txt"
+              echo "DiffCI observation: $1"
+              if [ "$1" != "OBSERVED" ] && [ "$DIFFCI_FAIL_ON_ERROR" = "true" ]; then exit 1; fi
+              exit 0
+            }
+            refuse() {
+              echo "DiffCI: $1" >&2
+              finish ERROR
+            }
+
+            semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+            [[ "$DIFFCI_CLI_VERSION" =~ $semver ]] || refuse "cli-version must be an exact semver version"
+            branch_pattern='^[A-Za-z0-9._/-]+$'
+            if [[ ! "$DIFFCI_DEFAULT_BRANCH" =~ $branch_pattern ]] || [[ "$DIFFCI_DEFAULT_BRANCH" == -* ]] || [[ "$DIFFCI_DEFAULT_BRANCH" == *..* ]]; then
+              refuse "default-branch is not a valid branch name"
+            fi
+
+            repo="$(cd "$DIFFCI_REPO" 2>/dev/null && pwd)" || refuse "repository-path $DIFFCI_REPO does not exist; run the checkout step first"
+            if [ "$(git -C "$repo" rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then
+              refuse "repository-path $repo is not a git checkout; run the checkout step first, or set repository-path to where it cloned"
+            fi
+            head="$(git -C "$repo" rev-parse --verify --quiet 'HEAD^{commit}')" || refuse "HEAD could not be resolved"
+
+            # A shallow or blobless clone can miss the base commit. Fetching adds objects and moves no
+            # branch, HEAD or file, so the checkout being observed is unchanged.
+            if [ "$(git -C "$repo" rev-parse --is-shallow-repository)" = "true" ]; then
+              git -C "$repo" fetch --quiet --no-tags --unshallow origin || echo "DiffCI: fetching the full history failed; the base commit may be missing" >&2
+            fi
+
+            base=""
+            branch="${CIRCLE_BRANCH:-}"
+            if [ -n "$branch" ] && [ "$branch" != "$DIFFCI_DEFAULT_BRANCH" ]; then
+              # A feature branch: the commits it adds over the default branch, as a pull request would show.
+              tracking="refs/remotes/origin/$DIFFCI_DEFAULT_BRANCH"
+              if ! git -C "$repo" rev-parse --verify --quiet "$tracking" > /dev/null; then
+                git -C "$repo" fetch --quiet --no-tags origin "+refs/heads/$DIFFCI_DEFAULT_BRANCH:$tracking" || true
+              fi
+              common="$(git -C "$repo" merge-base "$tracking" "$head" 2>/dev/null || true)"
+              if [ -n "$common" ] && [ "$common" != "$head" ]; then base="$common"; fi
+            elif [ -n "$DIFFCI_BASE_REVISION" ]; then
+              # The default branch: from the commit the previous pipeline built, when it is an ancestor.
+              # A force push leaves it off the branch, and the head's parent is used instead.
+              if [[ "$DIFFCI_BASE_REVISION" =~ ^[0-9a-f]{40}$ ]] \
+                && git -C "$repo" cat-file -e "$DIFFCI_BASE_REVISION^{commit}" 2>/dev/null \
+                && git -C "$repo" merge-base --is-ancestor "$DIFFCI_BASE_REVISION" "$head" \
+                && [ "$DIFFCI_BASE_REVISION" != "$head" ]; then
+                base="$DIFFCI_BASE_REVISION"
+              fi
+            fi
+            if [ -z "$base" ]; then
+              base="$(git -C "$repo" rev-parse --verify --quiet "$head^")" \
+                || refuse "the head commit has no parent in this checkout, so there is no range to analyse"
+            fi
+            echo "DiffCI: comparing ${base:0:12}..${head:0:12}"
+
+            # The CLI is installed and the report written outside the checkout, so the project's lockfile,
+            # node_modules and working tree are untouched.
+            work="$(mktemp -d)"
+            report="$work/diffci-observation.json"
+            summary="$work/diffci-summary.md"
+            args=(observe --no-send --repo "$repo" --base "$base" --head "$head" --out "$report" --summary-out "$summary")
+            if [ "$DIFFCI_REDACT" = "true" ]; then args+=(--redact-paths); fi
+            (
+              cd "$work" || exit 1
+              DIFFCI_SURFACE=circleci-orb npx --yes --ignore-scripts --no-audit --fund=false \
+                --package "@diffci.com/diffci@$DIFFCI_CLI_VERSION" diffci "${args[@]}"
+            ) || echo "DiffCI: the CLI exited with an error" >&2
+
+            [ -f "$report" ] || finish ERROR
+            cp "$report" "$out/"
+            if [ -f "$summary" ]; then
+              cp "$summary" "$out/"
+              cat "$summary"
+            fi
+            finish "$(node -p 'require(process.argv[1]).status' "$report" 2>/dev/null || echo ERROR)"
+      - store_artifacts:
+          path: << parameters.artifact-path >>
+          destination: diffci
+
+jobs:
+  observe:
+    description: >
+      Check out the project and run the observe command in a job of its own, beside your existing jobs.
+      Observation only: it never decides the workflow's result.
+    parameters:
+      node-tag:
+        description: Tag of the cimg/node image (Node 22 or later).
+        type: string
+        default: lts
+      cli-version:
+        description: Exact published @diffci.com/diffci version to run.
+        type: string
+        default: "0.3.102"
+      default-branch:
+        description: The repository's default branch.
+        type: string
+        default: main
+      base-revision:
+        description: Optional base commit for default-branch pipelines, such as the pipeline value pipeline.git.base_revision.
+        type: string
+        default: ""
+      redact-paths:
+        description: Replace every file path in the report with a stable 12-character digest.
+        type: boolean
+        default: false
+    executor:
+      name: default
+      tag: << parameters.node-tag >>
+    resource_class: small
+    steps:
+      - checkout
+      - observe:
+          cli-version: << parameters.cli-version >>
+          default-branch: << parameters.default-branch >>
+          base-revision: << parameters.base-revision >>
+          redact-paths: << parameters.redact-paths >>
+
+examples:
+  observe-every-change:
+    description: >
+      Add the observer as its own job beside your existing ones. It needs no other job and no other job
+      needs it, so it never changes what your workflow runs or decides.
+    usage:
+      version: 2.1
+      orbs:
+        diffci: diffci/diffci@0.3.102
+      workflows:
+        build:
+          jobs:
+            - test
+            - diffci/observe:
+                base-revision: << pipeline.git.base_revision >>
+  observe-in-an-existing-job:
+    description: Run the command after your own checkout, in a job that already has Node 22 or later.
+    usage:
+      version: 2.1
+      orbs:
+        diffci: diffci/diffci@0.3.102
+      jobs:
+        impact:
+          docker:
+            - image: cimg/node:lts
+          steps:
+            - checkout
+            - diffci/observe:
+                default-branch: main
+      workflows:
+        build:
+          jobs:
+            - impact

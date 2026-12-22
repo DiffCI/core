@@ -29,5 +29,5 @@ test("anything else needs a normal, verified push", () => {
 test("no source, test, script or workflow file is on the version-bump list", () => {
   const code = [...RELEASE_BUMP_FILES].filter((file: string) => /^(src|tests|scripts|\.github)\/|^packages\/diffci-cli\/(src|tests)\//.test(file));
   assert.deepEqual(code, []);
-  assert.equal(RELEASE_BUMP_FILES.size, 23);
+  assert.equal(RELEASE_BUMP_FILES.size, 25);
 });

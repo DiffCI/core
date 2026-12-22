@@ -54,6 +54,12 @@ assert(action.includes('"@diffci.com/diffci@$DIFFCI_CLI_VERSION"'), "GitHub Acti
 const gitlabComponent = readText("integrations/gitlab/templates/observe/template.yml");
 assert(gitlabComponent.includes(`default: "${version}"`), "GitLab component must default to the CLI package version.");
 assert(gitlabComponent.includes('"@diffci.com/diffci@$DIFFCI_CLI_VERSION"'), "GitLab component must use the validated CLI version.");
+// CircleCI orb (2026-12-22): every pin in the orb and its README is the CLI version.
+for (const relativePath of ["integrations/circleci/orb.yml", "integrations/circleci/README.md"]) {
+  const pins = [...readText(relativePath).matchAll(/(?:diffci\/diffci@|cli-version` \| `|default: ")(\d+\.\d+\.\d+)/g)].map((match) => match[1]);
+  assert(pins.length > 0 && pins.every((pin) => pin === version), `${relativePath} must pin the CLI package version everywhere (found ${[...new Set(pins)].join(", ") || "none"}).`);
+}
+assert(readText("integrations/circleci/orb.yml").includes('--package "@diffci.com/diffci@$DIFFCI_CLI_VERSION"'), "CircleCI orb must use the validated CLI version.");
 const checkPlanExample = readText("examples/github-actions-check-plan.yml");
 assert(checkPlanExample.includes(`DIFFCI_CLI_VERSION: "${version}"`), "check-plan example must pin the CLI package version.");
 assert(checkPlanExample.includes('"@diffci.com/diffci@$DIFFCI_CLI_VERSION"'), "check-plan example must install the pinned CLI version.");

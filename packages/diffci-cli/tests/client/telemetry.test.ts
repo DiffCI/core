@@ -135,10 +135,10 @@ test("each CI wrapper's surface is counted as itself, and unknown values as cli"
   globalThis.fetch = async (_url, init) => { bodies.push(JSON.parse(String(init?.body))); return new Response(null, { status: 200 }); };
   console.error = () => {};
   try {
-    for (const surface of ["github-action", "gitlab-component", "azure-devops-task", "something-else"]) {
+    for (const surface of ["github-action", "gitlab-component", "azure-devops-task", "circleci-orb", "something-else"]) {
       await recordUsage("observe", "observed", "0.3.54", {}, { ...env, DIFFCI_SURFACE: surface });
     }
-    assert.deepEqual(bodies.map((body) => body.surface), ["github-action", "gitlab-component", "azure-devops-task", "cli"]);
+    assert.deepEqual(bodies.map((body) => body.surface), ["github-action", "gitlab-component", "azure-devops-task", "circleci-orb", "cli"]);
   } finally { globalThis.fetch = originalFetch; console.error = originalError; rmSync(home, { recursive: true, force: true }); }
 });
 
