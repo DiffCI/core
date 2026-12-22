@@ -902,10 +902,13 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 | `Go embedded file escapes repository` | `//go:embed` of a symlink to a file outside the checkout | No |
 | `Go analysis found no local packages` | A `go.mod` with no `.go` files | No |
 | `Go files outside the active build context require full validation: …` | Edit `x_windows.go` while analysing on Linux | No |
-| `Go …: cgo dependencies require full validation` | `import "C"` in a package | No |
-| `Go …: native assembly/object dependencies require full validation` | Add `x_amd64.s` | No |
-| `Go …: runtime plugins require full validation` | `import "plugin"` | No |
-| `Go …: generated or linked dependencies require full validation` | A `//go:generate` or `//go:linkname` directive | No |
+| `Go …: cgo dependencies require full validation` | Edit a package that has `import "C"`, a package it imports, or a package importing it | Yes - scoped to the package directory: changes that don't reach it stay selective |
+| `Go …: native assembly/object dependencies require full validation` | Edit a package with `x_amd64.s`, or one it reaches or that reaches it | Yes - scoped to the package directory |
+| `Go …: runtime plugins require full validation` | Edit a package with `import "plugin"`, or one it reaches or that reaches it | Yes - scoped to the package directory |
+| `Go …: generated dependencies require full validation` | Edit a package with a `//go:generate` directive, or one it reaches or that reaches it | Yes - scoped to the package directory |
+| `Go …: linked dependencies require full validation` | A `//go:linkname` directive anywhere | No |
+
+_Package-scoped Go blockers (#78): cgo, assembly/object files, `plugin` and `//go:generate` decide a change only when a changed file, or a file it depends on or that depends on it, lies in the blocking package's directory (subdirectories included). One `mockgen` or `stringer` line no longer makes every change fall back. A package at the repository root, and packages of independent nested modules, keep these blockers global. Accepted gap: a generator that reads Go files of a package the generating package neither imports nor is imported by._
 | `Go runtime inputs outside source/embed metadata require full validation: …` | Edit `config.yaml` beside a Go package that a test opens | No |
 | `Changes in Go discovery-excluded paths require full validation, including runtime test data` | Edit a `testdata` file of a package without `_test.go` files, a file under a `_`-prefixed directory, a `_`/`.`-prefixed directory inside the `testdata` tree, `testdata` that `go:embed` embeds, or `testdata` that code outside the owning package names | No - plain owned `testdata` selects the owning package's tests instead (see below) |
 
