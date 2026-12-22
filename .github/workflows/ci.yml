@@ -279,6 +279,31 @@ jobs:
         working-directory: packages/diffci-cli
         run: npm run package:smoke
 
+  # The Vitest plugin (#331): runs real Vitest, at the minimum supported 3.1 and the current version, in
+  # throwaway Git repositories and checks which test files actually ran.
+  vitest-plugin:
+    name: Vitest plugin (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-26.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      GIT_SSH_COMMAND: ${{ matrix.os == 'windows-latest' && 'cmd.exe /d /s /c exit 1' || '/bin/false' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/diffci-vitest/package-lock.json
+      # Scripts stay on: the pinned @diffci.com/core git dependency builds its dist/ in `prepare`.
+      - working-directory: packages/diffci-vitest
+        run: npm ci --no-audit --fund=false
+      - working-directory: packages/diffci-vitest
+        run: npm run typecheck
+      - working-directory: packages/diffci-vitest
+        run: npm test
+
   # The nightly full run is the safety net for selective push runs, so its failure must reach a person: it opens
   # (or comments on) an issue labelled nightly-full-suite, and the next passing full run closes it. A manual run on
   # main counts too: it also runs the full suite.

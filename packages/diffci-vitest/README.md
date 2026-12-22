@@ -1,0 +1,87 @@
+# @diffci.com/vitest
+
+A Vitest plugin that runs only the test files your uncommitted change affects, using
+[DiffCI](https://github.com/DiffCI/core)'s dependency graph. When DiffCI can't be sure, it runs everything and
+says why.
+
+> Status: first slice of [#331](https://github.com/DiffCI/core/issues/331). Not published to npm yet.
+
+## Use
+
+```js
+// vitest.config.js
+import { defineConfig } from "vitest/config";
+import { diffciAffected } from "@diffci.com/vitest";
+
+export default defineConfig({
+  plugins: [diffciAffected()],
+});
+```
+
+The plugin does nothing until you opt in, either per run:
+
+```sh
+DIFFCI_AFFECTED=1 vitest run
+```
+
+or in the config, with `diffciAffected({ enabled: true })`.
+
+With the plugin on, a run looks like this:
+
+```text
+[diffci] running 1 of 2 test files for this change
+  tests/a.test.js: Affected test: tests/a.test.js due to DEPENDENCY
+```
+
+## What it selects
+
+The plugin compares the working tree, including staged, unstaged and untracked files, with `HEAD` (or the
+`base` option) and asks DiffCI Core for a plan. Besides the import graph Vitest's own `--changed` follows,
+DiffCI also counts:
+
+- fixtures a test reads by path;
+- `vi.mock` targets a test never imports;
+- tsconfig `paths` and workspace package `exports`.
+
+## When everything runs
+
+The plugin never narrows a run on uncertain evidence:
+
+- **Full plan.** When DiffCI falls back to the full suite, for example after a Vitest config edit, every test
+  runs, with the reason printed.
+- **Unknown files.** It drops only the files the plan names as skipped. A test file DiffCI does not know about
+  still runs.
+- **Errors.** If the plugin fails, for example outside a Git repository or with a base that doesn't exist, it
+  prints the error and runs everything.
+- **Watch mode.** The plugin is not supported in watch mode yet. There it prints that it is inactive and
+  changes nothing.
+
+A change that reaches no test file runs none and passes, as `vitest --changed` does.
+
+Nothing leaves the machine: the plugin makes no network calls and sends no telemetry.
+
+## Options
+
+| Option    | Default                     | Meaning                                               |
+| --------- | --------------------------- | ----------------------------------------------------- |
+| `enabled` | `DIFFCI_AFFECTED` is `1`    | Turn the plugin on.                                   |
+| `base`    | `HEAD`                      | The commit to compare the working tree with.          |
+| `log`     | Vitest's logger             | Where the plugin's messages go.                       |
+
+## Requirements
+
+- Vitest 3.1 or later, below 6. The plugin is tested on 3.1 and 5.x.
+- Git, with the project inside a Git repository.
+- Node 22.5 or later.
+
+## Projects
+
+With Vitest `projects`, inline projects inherit the plugin from the root config. A project with its own config
+file needs the plugin in that file. The plan is computed once per process for the whole repository, and each
+project keeps only its own selected files.
+
+The design is in [docs/design/vitest-plugin.md](https://github.com/DiffCI/core/blob/main/docs/design/vitest-plugin.md).
+
+## License
+
+MIT

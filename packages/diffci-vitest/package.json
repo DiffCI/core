@@ -1,0 +1,62 @@
+{
+  "name": "@diffci.com/vitest",
+  "version": "0.1.0",
+  "description": "Vitest plugin: run only the tests a change affects, using DiffCI's dependency graph, with full fallback",
+  "keywords": [
+    "vitest",
+    "vitest-plugin",
+    "test-selection",
+    "test-impact-analysis",
+    "affected-tests"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DiffCI/core.git",
+    "directory": "packages/diffci-vitest"
+  },
+  "bugs": {
+    "url": "https://github.com/DiffCI/core/issues"
+  },
+  "homepage": "https://diffci.com/",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "pretest": "npm run build",
+    "test": "tsx --test \"tests/**/*.test.ts\""
+  },
+  "peerDependencies": {
+    "vitest": ">=3.1.0 <6"
+  },
+  "dependencies": {
+    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#5c9d7fb1acf8a3c43bace6f85eb564f60d130b63"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.12",
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2",
+    "vitest-min": "npm:vitest@^3.1.4"
+  },
+  "bundleDependencies": [
+    "@diffci.com/core"
+  ]
+}

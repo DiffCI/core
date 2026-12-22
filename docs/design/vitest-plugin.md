@@ -1,7 +1,7 @@
 # Design: a Vitest plugin that runs only the affected tests
 
-Status: accepted (2026-12-22) on #331. The Core pieces below are marked **Done** as they land; the plugin
-package is not written yet. The Vitest facts below were checked against
+Status: accepted (2026-12-22) on #331. The first slice is written: the Core pieces and the plugin package
+(`packages/diffci-vitest`) are marked **Done**. The plugin is not published to npm yet. The Vitest facts below were checked against
 vitest.dev on 2026-12-22, when Vitest 5.1.2 was current. A point the docs don't settle is marked **unconfirmed**.
 
 ## Goal
@@ -56,7 +56,10 @@ The hook:
 
 1. Returns early unless the plugin is enabled. This keeps "leave Vitest alone otherwise".
 2. Computes the plan for the change (section 2).
-3. On a selective plan, narrows the run to the selected files. Two routes are possible:
+3. On a selective plan, narrows the run to the selected files. **Done:** the plugin wraps each project's
+   public `TestProject.globTestFiles()` (Vitest 3.1 and later), which every run uses to find test files, and
+   drops the files the plan names as skipped. Reporters, coverage, sharding and project handling stay Vitest's.
+   Tests prove it on 3.1.4 and 5.1.2. The two routes considered first:
    - **Narrow the run directly** (`vitest.globTestSpecifications` plus `runTestSpecifications`, or
      `runTestFiles` from Vitest 4.1). This is documented for one-off runs but drives the run itself.
    - **Set `vitest.config` filters before globbing.** This is preferred, because Vitest keeps its own
@@ -117,7 +120,8 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 - **Release files:** every file is listed in `release-files.json`, as for `packages/diffci-cli`.
 - **Dependencies:**
   - a `peerDependency` on `vitest >=3.1 <6`;
-  - a regular dependency on `@diffci.com/core`, pinned to a released version rather than a Git commit.
+  - a regular dependency on `@diffci.com/core`. Core is not published to npm, so, as in the CLI, it is pinned
+    to a Core commit and bundled into the package (`bundleDependencies`).
 - **Versioning:** the package's own semver. It starts at 0.x while Vitest's advanced API is still marked
   experimental.
 - **Publishing:** npm trusted publishing (OIDC) from a tagged workflow, like the CLI. There is no npm token
@@ -125,16 +129,17 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 
 ## 4. Multi-project setups
 
-- **One plan for the whole repository.** The plugin computes the plan once, against the Git root, and maps
-  selected paths to each project with `project.matchesTestGlob`. Vitest's `projects`, and the deprecated
+- **One plan for the whole repository.** The plugin computes the plan once, against the Git root. Each
+  project's own `globTestFiles()` result is filtered against it, so a file stays in the project Vitest put it in. Vitest's `projects`, and the deprecated
   `workspace` setting (deprecated since 3.2), become a list of `TestProject` objects.
-- **Hook calls are unconfirmed.** Whether `configureVitest` runs once per project or once for the root is
-  **unconfirmed**. Since Vitest 5 shares one Vite server across inline projects, the hook may run only once.
-  The plugin memoizes the plan per process, so either answer is safe.
-- **A project with no selected tests runs none.** This is the same as `--project` filtering.
+- **Hook calls.** With a plugin in the root config only, Vitest 5 still narrows each inline project (tested).
+  The plugin memoizes the plan per process and wraps each project once, so however often the hook runs is
+  safe.
+- **A project with no selected tests runs none.** This is the same as `--project` filtering. A run that
+  narrows to no files passes (`passWithNoTests`), as `vitest --changed` does.
 - **Monorepos with Vitest per package**, for example `pnpm -r test`:
-  - each package's Vitest process computes the same repository-wide plan, which is cached through
-    `GraphCache` on disk;
+  - each package's Vitest process computes the same repository-wide plan. The first slice builds the graph
+    in each process; sharing it through `GraphCache` on disk is later work;
   - each process keeps only its own files.
 - **Any doubt runs every project.** A config Core cannot read, such as a computed `include` or a project
   defined in code, is already a precise fallback reason in Core's test discovery (`src/repo/test-discovery.ts`). Each project then runs in
@@ -157,13 +162,13 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 
 ## First slice
 
-1. Move the working-tree snapshot into Core, and export the override and the reason types.
-2. Write `packages/diffci-vitest` as a plugin that:
+1. **Done.** Move the working-tree snapshot into Core, and export the override and the reason types.
+2. **Done.** Write `packages/diffci-vitest` as a plugin that:
    - runs only `vitest run`;
    - narrows the run on a selective plan;
    - prints the reasons, or the fallback reason;
    - changes nothing when the plugin is disabled.
-3. Add the tests above.
+3. **Done**, except the real public repository: add the tests above. They run in CI on Linux and Windows.
 
 Later: watch mode, using `onFilterWatchedSpecification`; coverage limited to the selected files; and a
 `--base` range for CI.
