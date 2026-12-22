@@ -8,8 +8,9 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * only simple, recognisable forms are trusted, and anything else records a blocker so the full suite runs.
  * Gradle itself is never executed.
  *
- * Cross-project dependencies (`implementation project(":core")`) are step 2. Until then a build that
- * declares any records a blocker, so an unfollowed edge never reads as "nothing affected".
+ * Step 2 follows project dependencies (`implementation project(":core")`, `api(projects.core)`) declared
+ * in a build file's own top-level `dependencies` block; any other project reference is a blocker, so an
+ * unfollowed edge never reads as "nothing affected".
  */
 
 interface GradleProject {
@@ -122,6 +123,98 @@ export function parseGradleSettings(file: string, source: string): GradleSetting
   return { projects, blockers: [...new Set(blockers)] };
 }
 
+/** Lines of the build file's top-level `dependencies { }` blocks that sit directly in the block. String
+ * contents are skipped when counting braces. */
+function dependencyLines(text: string): string[] {
+  const lines: string[] = [];
+  let depth = 0;
+  let inDependencies = false;
+  let blockDepth = 0;
+  let line = "";
+  let lineDepth = 0;
+  const flush = () => {
+    if (inDependencies && lineDepth === blockDepth + 1 && line.trim()) lines.push(line);
+    line = "";
+    lineDepth = depth;
+  };
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!;
+    if (char === "\"" || char === "'") {
+      let j = i + 1;
+      while (j < text.length && text[j] !== char && text[j] !== "\n") j += text[j] === "\\" ? 2 : 1;
+      line += text.slice(i, j + 1);
+      i = j;
+      continue;
+    }
+    if (char === "\n") { flush(); continue; }
+    if (char === "{") {
+      if (depth === 0 && /\bdependencies\s*$/.test(text.slice(Math.max(0, i - 40), i))) {
+        inDependencies = true;
+        blockDepth = 0;
+        line = "";
+        lineDepth = 1;
+        depth++;
+        continue;
+      }
+      depth++;
+    } else if (char === "}") {
+      depth--;
+      if (inDependencies && depth === blockDepth) { flush(); inDependencies = false; continue; }
+    }
+    line += char;
+  }
+  flush();
+  return lines;
+}
+
+/** One declaration: `implementation project(':core')`, `api(project(":core"))`,
+ * `testImplementation(testFixtures(project(":core")))`, `implementation(projects.services.api)`, or the
+ * `project(path: ':core', configuration: 'x')` form. A trailing `{ exclude(...) }` may follow. */
+const PROJECT_DEPENDENCY = /^\s*[A-Za-z_]\w*\s*\(?\s*(?:(?:testFixtures|platform|enforcedPlatform)\s*\(\s*)?(?:project\s*\(\s*(?:path\s*[:=]\s*)?(["'])([A-Za-z0-9_.:-]+)\1\s*(?:,\s*(?:configuration\s*[:=]\s*)?(["'])[^"'$]*\3\s*)?\)|projects((?:\s*\.\s*[A-Za-z_]\w*)+))\s*\)*\s*(?:\{.*)?$/;
+const PROJECT_REFERENCE = /\bproject\s*\(|\bprojects\s*\./g;
+
+/** Gradle's type-safe project accessor for a project path: `:services:my-api` → `services.myApi`. */
+function accessor(path: string): string {
+  return path.slice(1).split(":").map(name => name.replace(/[-_]+([A-Za-z0-9])/g, (_, next: string) => next.toUpperCase())).join(".");
+}
+
+/** Resolves `project("x")` the way Gradle does: absolute with a leading colon, else relative to `from`. */
+function resolveProjectPath(from: GradleProject, path: string): string {
+  if (path.startsWith(":")) return path;
+  return from.path === ":" ? `:${path}` : `${from.path}:${path}`;
+}
+
+/** Project paths a build file's own `dependencies` depend on. Any project reference elsewhere (a
+ * `subprojects {}` block, a computed path, an unknown project) is a blocker, never a guess. */
+export function gradleProjectDependencies(file: string, source: string, from: GradleProject, projects: GradleProject[]): { targets: string[]; blockers: string[] } {
+  const text = stripGradleComments(source);
+  const known = new Set(projects.map(project => project.path));
+  const byAccessor = new Map(projects.filter(project => project.path !== ":").map(project => [accessor(project.path), project.path]));
+  const targets: string[] = [];
+  const blockers: string[] = [];
+  let followed = 0;
+  for (const line of dependencyLines(text)) {
+    if (!(line.match(PROJECT_REFERENCE)?.length)) continue;
+    const match = PROJECT_DEPENDENCY.exec(line);
+    if (!match || line.match(PROJECT_REFERENCE)!.length !== 1) continue;
+    const target = match[4] !== undefined ? byAccessor.get(match[4].replace(/\s/g, "").slice(1)) : resolveProjectPath(from, match[2]!);
+    if (target === undefined || !known.has(target)) {
+      blockers.push(`Gradle ${file}: dependency on a project settings does not include requires full validation`);
+      continue;
+    }
+    followed++;
+    targets.push(target);
+  }
+  // Every reference must have been a followed declaration: one in `subprojects {}`, `allprojects {}`,
+  // `configure(...)`, a computed path, or a dependency spread over several lines is not.
+  const code = text.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1/g, quoted => quoted[0] + " ".repeat(quoted.length - 2) + quoted[0]);
+  if ((code.match(PROJECT_REFERENCE)?.length ?? 0) > followed + blockers.length) {
+    blockers.push(`Gradle ${file}: a project reference outside a plain dependencies declaration requires full validation`);
+  }
+  if (/\bevaluationDependsOn\b/.test(text)) blockers.push(`Gradle ${file}: evaluationDependsOn requires full validation`);
+  return { targets: [...new Set(targets)].filter(target => target !== from.path).sort(), blockers: [...new Set(blockers)] };
+}
+
 function owningProject(projects: GradleProject[], file: string): GradleProject {
   return projects.filter(project => !project.dir || file.startsWith(project.dir + "/"))
     .sort((a, b) => b.dir.length - a.dir.length)[0]!;
@@ -146,17 +239,21 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
     result.blockers.push("Gradle buildSrc or build-logic convention plugins require full validation");
   }
 
+  // Project dependencies (#68 step 2): `implementation`, `api`, `testImplementation` and any other
+  // configuration, in the Groovy or Kotlin DSL. Each becomes an edge between the projects' anchors, so a
+  // change reaches the tests of every project that depends on its project, transitively.
+  const dependsOn = new Map<GradleProject, string[]>();
   for (const project of projects) {
     for (const name of BUILD_FILES) {
       const path = project.dir ? `${project.dir}/${name}` : name;
       if (!context.files.includes(path)) continue;
-      const text = stripGradleComments(read(path));
+      const source = read(path);
+      const text = stripGradleComments(source);
       if (/\bsourceSets\b/.test(text)) result.blockers.push(`Gradle ${path}: custom sourceSets require full validation`);
       if (/\bapply\s*\(?\s*from\b/.test(text)) result.blockers.push(`Gradle ${path}: script plugins require full validation`);
-      // Step 2 of #68 follows these; until then an unfollowed edge must not read as "nothing affected".
-      if (/\bproject\s*\(|\bprojects\s*\.|\bevaluationDependsOn\b/.test(text)) {
-        result.blockers.push(`Gradle ${path}: cross-project dependencies are not followed yet; full validation required`);
-      }
+      const dependencies = gradleProjectDependencies(path, source, project, projects);
+      result.blockers.push(...dependencies.blockers);
+      dependsOn.set(project, [...(dependsOn.get(project) ?? []), ...dependencies.targets]);
     }
   }
 
@@ -191,12 +288,26 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   }
 
   // Selection is per subproject: every file of a project reaches every other, as the compiler sees them.
+  // A resource-only project still gets an anchor, so a change to it reaches the projects that depend on it.
+  const anchors = new Map<string, string>();
   for (const project of projects) {
     const sources = members.get(project) ?? [];
-    const anchor = sources[0];
+    const anchor = sources[0] ?? resources.get(project)?.[0];
     if (!anchor) continue;
-    for (const file of sources.slice(1)) result.edges.push({ from: anchor, to: file, kind: "import" }, { from: file, to: anchor, kind: "import" });
-    for (const file of resources.get(project) ?? []) result.edges.push({ from: anchor, to: file, kind: "asset" });
+    anchors.set(project.path, anchor);
+    for (const file of sources) {
+      if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "import" }, { from: file, to: anchor, kind: "import" });
+    }
+    for (const file of resources.get(project) ?? []) {
+      if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "asset" });
+    }
+  }
+  for (const project of projects) {
+    const anchor = anchors.get(project.path);
+    for (const target of new Set(dependsOn.get(project) ?? [])) {
+      const targetAnchor = anchors.get(target);
+      if (anchor && targetAnchor && targetAnchor !== anchor) result.edges.push({ from: anchor, to: targetAnchor, kind: "import" });
+    }
   }
 
   if (!result.sourcePaths.length) result.blockers.push("Gradle build contains no Java or Kotlin sources");
@@ -205,7 +316,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Not registered in REPOSITORY_ADAPTERS yet: that is step 4 of #68, after dependencies and commands. */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "1", kind: "language",
+  id: "gradle", version: "2", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };
