@@ -278,3 +278,43 @@ jobs:
       - if: matrix.shard == 1
         working-directory: packages/diffci-cli
         run: npm run package:smoke
+
+  # The nightly full run is the safety net for selective push runs, so its failure must reach a person: it opens
+  # (or comments on) an issue labelled nightly-full-suite, and the next passing full run closes it. A manual run on
+  # main counts too: it also runs the full suite.
+  nightly-notice:
+    name: Report the full run
+    needs: [check, cli-package]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-26.04
+    permissions:
+      issues: write
+    steps:
+      - name: Open, update or close the nightly-full-suite issue
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          CLI_RESULT: ${{ needs.cli-package.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          label=nightly-full-suite
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --label "$label" --state open --json number --jq '.[0].number // empty')
+          short=${GITHUB_SHA:0:7}
+          if [ "$CHECK_RESULT" = "success" ] && [ "$CLI_RESULT" = "success" ]; then
+            if [ -n "$open" ]; then
+              gh issue close "$open" --repo "$GITHUB_REPOSITORY" --comment "The full run passed again on $short: $RUN_URL"
+            fi
+            echo "Full run passed on $short"
+            exit 0
+          fi
+          body=$(printf '%s\n\n%s' \
+            "The full test run failed on $short (Core tests: $CHECK_RESULT, CLI package: $CLI_RESULT): $RUN_URL" \
+            "If a commit since the last green full run passed its push run with a narrowed selection, this is a DiffCI miss: find that commit, compare its push run's selection, and record it.")
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --label "$label" --title "Full test run failing on main" --body "$body"
+          fi
+          exit 1

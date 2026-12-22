@@ -88,3 +88,13 @@ test("the Muse digest workflow reads its commit input only through the environme
   const workflow = parse(readFileSync(new URL("muse-digest.yml", directory), "utf8"));
   for (const step of workflow.jobs.digest.steps as Step[]) assert.ok(!(step.run ?? "").includes("${{"), "no expression in a run script");
 });
+
+test("a failed full run on main opens an issue, with only the issues scope", () => {
+  const workflow = parse(readFileSync(new URL("ci.yml", directory), "utf8"));
+  const notice = workflow.jobs["nightly-notice"];
+  assert.deepEqual(notice.permissions, { issues: "write" });
+  assert.deepEqual(notice.needs, ["check", "cli-package"]);
+  assert.match(notice.if, /schedule/);
+  assert.ok(!notice.steps.some((step: Step) => step.uses?.startsWith("actions/checkout@")), "no checkout next to a write token");
+  assert.ok(!notice.steps.some((step: Step) => (step.run ?? "").includes("${{")), "values reach the script only through the environment");
+});
