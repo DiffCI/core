@@ -52,6 +52,9 @@ export interface RepositoryProfile {
   /** Independently analyzed modules: repository-relative module directory per test ("." for root). */
   goTestModules?: Record<string, string>;
   goTestEnvironment?: Record<string, string>;
+  /** Declared build tag sets (diffci.json go.tags, #82): per Go test file, the GOFLAGS values ("" or
+   * "-tags=a,b") of the sets that compile it. Absent means one build context, `goTestEnvironment`'s. */
+  goTestTagSets?: Record<string, string[]>;
   /** Complete external module closure per local package anchor, from offline go list. */
   goModuleDependencies?: { modulePath: string; versions: Record<string, string>; packages: Record<string, string[]> };
   /** Exact source/embed ownership reported by Go metadata, not generic graph membership.

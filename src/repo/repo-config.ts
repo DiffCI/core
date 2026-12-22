@@ -68,8 +68,10 @@ export interface DiffCiRepositoryConfig {
    * `crossLanguage` (#77): the repository states that every way its Go and JavaScript/TypeScript reach each
    * other without an import (an E2E spec calling the Go server, a Go test serving the JS build, a shared
    * schema) is declared in `inputs`. It lifts the mixed Go/JavaScript blocker, and JS/TS source files in the
-   * dependency graph are no longer unknown Go runtime inputs. A reason is required: the plan shows it. */
-  go?: { scope?: "root-module"; crossLanguage?: { because: string } };
+   * dependency graph are no longer unknown Go runtime inputs. A reason is required: the plan shows it.
+   * `tags` (#82): the build tag sets the repository's CI tests under, such as `[[], ["integration"]]`. Go is
+   * analysed once per set, and a selected package runs once under each set that compiles its tests. */
+  go?: { scope?: "root-module"; crossLanguage?: { because: string }; tags?: string[][] };
   /** One package's default Vitest suite; paths are relative to the repository/package respectively. */
   vue?: { packageRoot: string; testConfig: string };
   /** Match the Maven lifecycle and profiles used by this repository's CI job. */
@@ -148,6 +150,12 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
   const validGoCrossLanguage = goCrossLanguage !== null && typeof goCrossLanguage === "object" && !Array.isArray(goCrossLanguage)
     && Object.keys(goCrossLanguage).every((key) => key === "because")
     && typeof goCrossLanguage.because === "string" && goCrossLanguage.because.trim().length > 0;
+  // Malformed is an error, as for `inputs`: a dropped tag set would leave its tests silently unselected.
+  // Tag names follow GOFLAGS' accepted `-tags=` syntax (adapters/go.ts); a set's order does not matter.
+  const goTags = go !== null && typeof go === "object" ? go.tags : undefined;
+  const validGoTags = Array.isArray(goTags) && goTags.length > 0 && goTags.length <= 8
+    && goTags.every((set: unknown) => Array.isArray(set) && set.every((tag: unknown) => typeof tag === "string" && /^[\p{L}\p{N}_.]+$/u.test(tag)) && new Set(set).size === set.length)
+    && new Set(goTags.map((set: string[]) => [...set].sort().join(","))).size === goTags.length;
   const companions = record.companions as Record<string, unknown> | undefined;
   const validCompanions = companions !== null && typeof companions === "object" && !Array.isArray(companions)
     && (companions.mode === undefined || companions.mode === "warn" || companions.mode === "off")
@@ -166,11 +174,13 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
       ? { inputs: (inputs as DeclaredInput[]).map(({ files, tests, exclusive, because }) => ({ files: [...files], tests: [...tests],
         ...(exclusive ? { exclusive } : {}), ...(because !== undefined ? { because: because.trim() } : {}) })) }
       : inputs !== undefined && !validInputs ? { configurationError: "Invalid inputs: each entry needs non-empty files and tests glob lists, and an exclusive entry a because reason" } : {}),
-    ...(validGoCrossLanguage || go?.scope === "root-module" ? { go: {
+    ...(go?.scope === "root-module" || validGoCrossLanguage || validGoTags ? { go: {
       ...(go?.scope === "root-module" ? { scope: "root-module" as const } : {}),
       ...(validGoCrossLanguage ? { crossLanguage: { because: ((go!.crossLanguage as Record<string, unknown>).because as string).trim() } } : {}),
+      ...(validGoTags ? { tags: (goTags as string[][]).map((set) => [...set].sort()) } : {}),
     } } : {}),
     ...(go?.crossLanguage !== undefined && !validGoCrossLanguage ? { configurationError: 'Invalid go.crossLanguage: expected { "because": "<how Go and JavaScript reach each other, declared in inputs>" }' } : {}),
+    ...(goTags !== undefined && !validGoTags ? { configurationError: 'Invalid go.tags: expected a list of distinct build tag sets, such as [[], ["integration"]]' } : {}),
     ...(validVue ? { vue: { packageRoot: vue.packageRoot as string, testConfig: vue.testConfig as string } } : record.vue !== undefined ? { configurationError: "Invalid Vue package/suite scope" } : {}),
     ...(record.computedImports === "follow-path-literals" ? { computedImports: "follow-path-literals" as const }
       : record.computedImports !== undefined ? { configurationError: "Invalid computedImports: the only supported value is follow-path-literals" } : {}),

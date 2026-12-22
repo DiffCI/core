@@ -117,7 +117,55 @@ function workspacePatterns(context: AdapterContext, env: NodeJS.ProcessEnv): str
   return modules.map(module => module.directory ? `./${module.directory}/...` : "./...");
 }
 
-export function analyzeGoMetadata(context: AdapterContext, output: string): AdapterContribution {
+/** Analyses one `go list` output per declared build tag set (#82) and merges them. `flagSets[i]` is the GOFLAGS
+ * value output `i` was listed with ("" or "-tags=a,b"). A file is outside the build context only when no set
+ * includes it, and each test file records the sets that compile it, so the planner runs its package once per
+ * such set. Module-dependency narrowing (go.mod edits) is kept for a single set only. */
+export function analyzeGoTagSets(context: AdapterContext, outputs: string[], flagSets: string[]): AdapterContribution {
+  if (outputs.length === 1) {
+    const single = analyzeGoMetadata(context, outputs[0]!);
+    single.goTestTagSets = Object.fromEntries(single.testFiles.map(test => [test, [flagSets[0]!]]));
+    return single;
+  }
+  const result = contribution(goAdapter);
+  const tagSets: Record<string, string[]> = {};
+  const edges = new Set<string>();
+  outputs.forEach((output, index) => {
+    const part = analyzeGoMetadata(context, output, { buildContext: false });
+    for (const reason of part.blockers) if (!result.blockers.includes(reason)) result.blockers.push(reason);
+    for (const blocker of part.subjectBlockers ?? []) {
+      const known = (result.subjectBlockers ??= []);
+      if (!known.some(item => item.path === blocker.path && item.reason === blocker.reason)) known.push(blocker);
+    }
+    result.sourcePaths.push(...part.sourcePaths);
+    result.assetPaths.push(...part.assetPaths);
+    for (const edge of part.edges) {
+      const key = `${edge.from}\0${edge.to}\0${edge.kind}`;
+      if (!edges.has(key)) { edges.add(key); result.edges.push(edge); }
+    }
+    for (const test of part.testFiles) {
+      (tagSets[test] ??= []).push(flagSets[index]!);
+      if (!result.testFiles.includes(test)) result.testFiles.push(test);
+    }
+    for (const [test, target] of Object.entries(part.testPackages)) {
+      if (result.testPackages[test] !== undefined && result.testPackages[test] !== target) result.blockers.push(`Go ${test}: build tag sets disagree on its package; full validation required`);
+      result.testPackages[test] = target;
+    }
+  });
+  result.sourcePaths = [...new Set(result.sourcePaths)];
+  result.assetPaths = [...new Set(result.assetPaths)];
+  const unmodeled = goFilesOutsideBuildContext(context, result);
+  if (unmodeled.length) result.blockers.push(`Go files outside the active build context require full validation: ${unmodeled.slice(0, 20).join(", ")}`);
+  result.goTestTagSets = tagSets;
+  return result;
+}
+
+function goFilesOutsideBuildContext(context: AdapterContext, result: AdapterContribution): string[] {
+  const modeled = new Set([...result.sourcePaths, ...result.assetPaths]);
+  return context.files.filter(file => file.endsWith(".go") && !modeled.has(file) && !isGoDiscoveryIgnoredPath(file));
+}
+
+export function analyzeGoMetadata(context: AdapterContext, output: string, options: { buildContext?: boolean } = {}): AdapterContribution {
   const result = contribution(goAdapter);
   const all = parseGoList(output);
   if (all.some((pkg) => pkg.Module?.Replace?.Dir && internalPath(context.repoPath, pkg.Module.Replace.Dir) === undefined)) result.blockers.push("Go local module replacement lies outside the repository");
@@ -187,9 +235,9 @@ export function analyzeGoMetadata(context: AdapterContext, output: string): Adap
     }
   }
   if (!result.sourcePaths.length) result.blockers.push("Go analysis found no local packages");
-  // Ignored files/build tags, generation and testdata can change the runnable universe.
-  const modeled = new Set([...result.sourcePaths, ...result.assetPaths]);
-  const unmodeled = context.files.filter(file => file.endsWith(".go") && !modeled.has(file) && !isGoDiscoveryIgnoredPath(file));
+  // Ignored files/build tags, generation and testdata can change the runnable universe. With several tag
+  // sets the caller checks the union instead (analyzeGoTagSets).
+  const unmodeled = options.buildContext === false ? [] : goFilesOutsideBuildContext(context, result);
   if (unmodeled.length) result.blockers.push(`Go files outside the active build context require full validation: ${unmodeled.slice(0, 20).join(", ")}`);
   const main = packages.find(pkg => pkg.Module?.Main && pkg.Module.Dir && internalPath(context.repoPath, pkg.Module.Dir) === "")?.Module;
   if (main?.Path && !result.blockers.length) {
@@ -298,7 +346,12 @@ export const goAdapter: RepositoryAdapter = {
       const reason = "Go modules without a root go.mod are not modelled; a change that reaches one requires full validation";
       return { ...failure, confinedOnly: true, directoryBlockers: nestedRoots.map(root => ({ directory: root.slice(0, -1), reason })) };
     }
+    const tagSets = context.profile.diffciConfig?.go?.tags;
     if (!workspace && rooted && nestedRoots.length && !scoped) {
+      if (tagSets) {
+        failure.blockers.push("Go build tag sets with independent nested modules require full validation");
+        return failure;
+      }
       try { return independentModules(context, nestedRoots); }
       catch {
         failure.blockers.push("Go independent module metadata unavailable: every module must resolve offline; full validation required");
@@ -335,28 +388,35 @@ export const goAdapter: RepositoryAdapter = {
         failure.blockers.push("Go custom build flags or incomplete build context require full validation");
         return failure;
       }
+      // Declared tag sets (#82) replace GOFLAGS' single -tags=: two sources for the build context would
+      // disagree about what `go test` compiles, so their combination stays conservative.
+      if (tagSets && flags) {
+        failure.blockers.push("Go build tag sets in diffci.json cannot be combined with GOFLAGS; full validation required");
+        return failure;
+      }
+      const flagSets = tagSets ? tagSets.map(set => set.length ? `-tags=${set.join(",")}` : "") : [flags];
       const patterns = workspace ? workspacePatterns(context, { ...env, GOFLAGS: flags }) : ["./..."];
       if (typeof patterns === "string") {
         failure.blockers.push(patterns);
         return failure;
       }
       // No repository code is executed and module manifests must not be modified.
-      const output = execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...patterns], {
+      const outputs = flagSets.map(goflags => execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...patterns], {
         cwd: context.repoPath, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
-        env: { ...env, GOFLAGS: flags },
+        env: { ...env, GOFLAGS: goflags },
         stdio: ["ignore", "pipe", "pipe"],
-      });
+      }));
       const excluded = (file: string) => nestedRoots.some(root => file.startsWith(root));
       const scopedContext = scoped ? { ...context, files: context.files.filter(file => !excluded(file)) } : context;
-      const result = analyzeGoMetadata(scopedContext, output);
+      const result = tagSets ? analyzeGoTagSets(scopedContext, outputs, flagSets) : analyzeGoMetadata(scopedContext, outputs[0]!);
       if (scoped) {
         // A local replacement makes a nested module part of the root module's build. When it points at a
         // nested module root inside the repository, go list already reports the packages the root build
         // uses (with their Dir inside the checkout), so that module is modelled rather than excluded:
         // changes to those packages select their importers, and its other files (its own tests, packages
         // the root does not use, its go.mod) stay outside source metadata and fall back (#81).
-        const replaceDirs = new Set(parseGoList(output).flatMap(pkg => {
+        const replaceDirs = new Set(outputs.flatMap(parseGoList).flatMap(pkg => {
           const dir = pkg.Module?.Replace?.Dir;
           if (!dir) return [];
           const internal = internalPath(context.repoPath, dir);
