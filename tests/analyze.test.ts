@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { analyzeCheckout } from "../src/analyze.js";
+import { analyzeCheckout, analyzeWorkingTree } from "../src/analyze.js";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "diffci-core-checkout-"));
@@ -118,4 +118,50 @@ test("an E2E coverage map is reported beside the plan and never changes it (#359
     assert.deepEqual(stale.e2eCoverageMap?.fromMap, [{ spec: "e2e/value.spec.ts", changedFiles: ["src/value.js"] }]);
     assert.deepEqual(stale.plan.selectedTests, result.plan.selectedTests);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// #331: the Vitest plugin plans uncommitted changes without the CLI.
+test("working-tree analysis plans staged, unstaged and untracked changes and changes nothing", async () => {
+  const f = fixture();
+  try {
+    writeFileSync(join(f.root, "src/value.js"), "export const value = 3;\n");
+    writeFileSync(join(f.root, "src/other.js"), "export const other = 1;\n");
+    writeFileSync(join(f.root, "src/other.test.js"), "import { other } from './other.js';\nif (other < 1) throw new Error('bad');\n");
+    f.git("add", "src/other.test.js");
+    const index = readFileSync(join(f.root, ".git", "index"));
+    const result = await analyzeWorkingTree({ repoPath: f.root });
+    assert.equal(result.base, f.head);
+    assert.equal(result.snapshot.changed, true);
+    assert.equal(result.snapshot.baseSha, f.head);
+    assert.equal(result.head, result.snapshot.commitSha);
+    assert.equal(result.plan.mode, "SELECTIVE", result.plan.fallbackReasons.join("; "));
+    assert.ok(result.plan.selectedTests.includes("src/value.test.js"));
+    assert.ok(result.plan.selectedTests.includes("src/other.test.js"));
+    // The user's index, HEAD and working tree are untouched.
+    assert.deepEqual(readFileSync(join(f.root, ".git", "index")), index);
+    assert.equal(f.git("rev-parse", "HEAD"), f.head);
+    // The fixture's git() trims, so the first line loses its leading space.
+    const status = f.git("status", "--porcelain");
+    assert.match(status, /^ ?M src\/value\.js$/m);
+    assert.match(status, /^A  src\/other\.test\.js$/m);
+    assert.match(status, /^\?\? src\/other\.js$/m);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("working-tree analysis against an older base includes committed changes too", async () => {
+  const f = fixture();
+  try {
+    const clean = await analyzeWorkingTree({ repoPath: f.root, base: f.base });
+    assert.equal(clean.snapshot.changed, false);
+    assert.ok(clean.plan.selectedTests.includes("src/value.test.js"));
+    const none = await analyzeWorkingTree({ repoPath: f.root });
+    assert.deepEqual(none.plan.selectedTests, []);
+    await assert.rejects(analyzeWorkingTree({ repoPath: f.root, base: "not-a-revision" }));
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test("Core's working-tree snapshot stays identical to the CLI's copy until the CLI imports it (#331)", () => {
+  const body = (path: string) => readFileSync(join(import.meta.dirname, "..", path), "utf8").replace(/\r\n/g, "\n")
+    .replace(/^(?:\/\/.*\n)+/, "").trim();
+  assert.equal(body("src/git/working-tree.ts"), body("packages/diffci-cli/src/client/working-tree.ts"));
 });

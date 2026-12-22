@@ -1,6 +1,7 @@
 # Design: a Vitest plugin that runs only the affected tests
 
-Status: proposal (2026-12-22) for review on #331. No code yet. The Vitest facts below were checked against
+Status: accepted (2026-12-22) on #331. The Core pieces below are marked **Done** as they land; the plugin
+package is not written yet. The Vitest facts below were checked against
 vitest.dev on 2026-12-22, when Vitest 5.1.2 was current. A point the docs don't settle is marked **unconfirmed**.
 
 ## Goal
@@ -96,7 +97,9 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 - **A working-tree entry point.** `analyzeCheckout` requires a clean checkout at `--head`. A local Vitest
   run needs uncommitted changes. The snapshot code lives in the CLI. The proposal is to move it into Core
   as `analyzeWorkingTree({ repoPath, base })`, with the CLI importing it from there so there is one
-  implementation.
+  implementation. **Done in Core:** `analyzeWorkingTree({ repoPath, base?, testSelection? })` and
+  `src/git/working-tree.ts`. The CLI still uses its own copy, because it gets Core from a pinned commit; it switches
+  to Core's at its next pin bump. Until then a test keeps the two copies identical.
 - **A test-selection override.** When a gating script already uses `vitest --changed` or `vitest related`,
   Core delegates test selection to the repository (`nativeTestSelection`) and selects nothing itself. The
   plugin is an explicit opt-in, so it asks Core for its own selection with `testSelection: "diffci"`, which
