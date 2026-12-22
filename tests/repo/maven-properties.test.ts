@@ -67,7 +67,7 @@ test("Maven reads an external parent's dependencies and properties from the loca
   const cached = await analyze(files);
   assert.equal(cached.impact.fallbackRequired, false, cached.impact.fallbackReasons.join("; "));
   assert.deepEqual(cached.tests, ["application/src/test/java/example/AppTest.java", "library/src/test/java/example/LibraryTest.java"]);
-  assert.equal(cached.graph.profile.mavenExternalParentResolution, true);
+  assert.deepEqual(cached.graph.profile.mavenExternalParents, [{ pom: "application/pom.xml", coordinates: "cached.example:parent:1.0", status: "read" }]);
 
   const parent = files[cachePath]!;
   files[cachePath] = parent.replace("</project>", "<build><testSourceDirectory>src/custom</testSourceDirectory></build></project>");
@@ -76,12 +76,19 @@ test("Maven reads an external parent's dependencies and properties from the loca
 
   files[cachePath] = parent.replace("<version>1.0</version>", "<version>2.0</version>");
   const mismatch = await analyze(files);
-  assert.ok(mismatch.impact.fallbackReasons.some(reason => reason.includes("application/pom.xml: external parent POM unavailable")));
+  assert.ok(mismatch.impact.fallbackReasons.some(reason => reason.includes("application/pom.xml: invalid cached external parent POM")));
 
   delete files[cachePath];
   const missing = await analyze(files);
-  assert.equal(missing.impact.fallbackRequired, true);
-  assert.ok(missing.impact.fallbackReasons.some(reason => reason.includes("application/pom.xml: external parent POM unavailable")));
+  assert.equal(missing.impact.fallbackRequired, false, missing.impact.fallbackReasons.join("; "));
+  assert.ok(cached.tests.every(file => missing.tests.includes(file)));
+  assert.deepEqual(missing.graph.profile.mavenExternalParents, [{ pom: "application/pom.xml", coordinates: "cached.example:parent:1.0", status: "missing" }]);
+
+  files["application/pom.xml"] = files["application/pom.xml"]!.replace("</project>",
+    "<dependencies><dependency><groupId>example</groupId><artifactId>${parent.property}</artifactId></dependency></dependencies></project>");
+  const unresolvedCoordinate = await analyze(files);
+  assert.equal(unresolvedCoordinate.impact.fallbackRequired, true);
+  assert.ok(unresolvedCoordinate.impact.fallbackReasons.some(reason => unresolved.test(reason)));
 });
 
 describe("Maven property interpolation in dependency coordinates (#89)", () => {

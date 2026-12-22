@@ -93,7 +93,7 @@ export function deriveSharedGraphCacheKey(input: {
 /** Go metadata and external Maven parents depend on the local environment. */
 function isUncacheable(result: DependencyGraphResult): boolean {
   const profile = result.profile;
-  return (profile && "mavenExternalParentResolution" in profile && profile.mavenExternalParentResolution === true)
+  return (profile && "mavenExternalParents" in profile && Array.isArray(profile.mavenExternalParents) && profile.mavenExternalParents.length > 0)
     || result.profile?.adapters?.some((adapter) => adapter.id === "go") === true || result.graph.nodes.length === 0;
 }
 

@@ -260,10 +260,7 @@ for (const [label, extra] of [
     const root = fixture(files);
     try {
       const graph = await buildDependencyGraph({ repoPath: root });
-      assert.ok(graph.adapterBlockers?.includes("Maven application/pom.xml: Java sources outside the standard roots require full validation"));
-      if (label.includes("parent POM")) {
-        assert.ok(graph.adapterBlockers?.includes("Maven application/pom.xml: external parent POM unavailable in the local repository; full validation required"));
-      }
+      assert.deepEqual(graph.adapterBlockers, ["Maven application/pom.xml: Java sources outside the standard roots require full validation"]);
       for (const changed of ["library/src/main/java/example/Library.java", extra]) {
         const impact = new ImpactAnalyzer().analyze(delta(changed), graph, graph.profile);
         assert.equal(impact.fallbackRequired, true, changed);

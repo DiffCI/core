@@ -84,13 +84,13 @@ export class GraphCache {
       return undefined;
     }
 
-    if (!parsed || parsed.cacheSchemaVersion !== GRAPH_CACHE_SCHEMA_VERSION || parsed.profile?.mavenExternalParentResolution) return undefined;
+    if (!parsed || parsed.cacheSchemaVersion !== GRAPH_CACHE_SCHEMA_VERSION || parsed.profile?.mavenExternalParents?.length) return undefined;
     if (typeof parsed.cacheKey === "string" && parsed.cacheKey !== key) return undefined;
     return parsed;
   }
 
   save(key: string, result: DependencyGraphResult): void {
-    if (result.profile?.mavenExternalParentResolution) return;
+    if (result.profile?.mavenExternalParents?.length) return;
     this.ensureDir();
     const payload = JSON.stringify({ ...result, cacheSchemaVersion: GRAPH_CACHE_SCHEMA_VERSION }, null, 2);
     writeFileSync(this.cachePath(key), payload);

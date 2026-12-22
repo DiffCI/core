@@ -61,7 +61,7 @@ describe("GraphCache", () => {
   it("does not persist graphs that depend on the machine's Maven repository", () => {
     const cache = new GraphCache({ cacheDir });
     const key = buildGraphCacheKey({ commitSha: "maven" });
-    cache.save(key, { ...minimalGraph, profile: { ...minimalGraph.profile, mavenExternalParentResolution: true } });
+    cache.save(key, { ...minimalGraph, profile: { ...minimalGraph.profile, mavenExternalParents: [{ pom: "pom.xml", coordinates: "example:parent:1.0", status: "missing" }] } });
     assert.equal(cache.load(key), undefined);
   });
 

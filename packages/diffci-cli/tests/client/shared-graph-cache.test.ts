@@ -239,7 +239,7 @@ describe("RemoteGraphCache and LayeredGraphCache", () => {
     (go.profile as { adapters?: unknown }).adapters = [{ id: "go", version: "1", blockers: [] }];
     cache.save(KEY, go);
     const maven = graphFixture(repoPath);
-    const profile = { ...maven.profile, mavenExternalParentResolution: true };
+    const profile = { ...maven.profile, mavenExternalParents: [{ pom: "pom.xml", coordinates: "example:parent:1.0", status: "read" as const }] };
     cache.save(KEY, { ...maven, profile });
     const empty = graphFixture(repoPath);
     empty.graph.nodes = [];

@@ -208,18 +208,18 @@ function contained(root: string, candidate: string): boolean {
   return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
 
-function cachedMavenParent(repository: string, parent: Coordinates): Pom | undefined {
+function cachedMavenParent(repository: string, parent: Coordinates): Pom | null | undefined {
   const { groupId, artifactId, version } = parent;
   if (!/^[\w-]+(?:\.[\w-]+)*$/.test(groupId) || !/^[\w-][\w.-]*$/.test(artifactId)
     || !version || !/^[\w-][\w.+-]*$/.test(version) || /-SNAPSHOT$/i.test(version)) return undefined;
   try {
     const root = realpathSync.native(repository);
     const file = realpathSync.native(join(root, ...groupId.split("."), artifactId, version, `${artifactId}-${version}.pom`));
-    if (!contained(root, file) || !statSync(file).isFile()) return undefined;
+    if (!contained(root, file) || !statSync(file).isFile()) return null;
     const xml = stripXmlComments(readFileSync(file, "utf8"));
-    if (!/<project\b[^>]*>[\s\S]*<\/project>\s*$/.test(xml) || /<!|<\/?[\w.-]+:/.test(xml) || first(xml, "packaging") !== "pom") return undefined;
+    if (!/<project\b[^>]*>[\s\S]*<\/project>\s*$/.test(xml) || /<!|<\/?[\w.-]+:/.test(xml) || first(xml, "packaging") !== "pom") return null;
     const pom = parsePom(`${groupId}:${artifactId}:${version}`, xml);
-    return pom.groupId === groupId && pom.artifactId === artifactId && pom.version === version ? pom : undefined;
+    return pom.groupId === groupId && pom.artifactId === artifactId && pom.version === version ? pom : null;
   } catch { return undefined; }
 }
 
@@ -245,8 +245,9 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
   const localRepository = conflictingEnvironment || repoOverride?.includes("${")
     ? undefined : repoOverride ? resolve(context.repoPath, repoOverride)
       : customSettings || existsSync(join(mavenHome, "settings.xml")) ? undefined : join(mavenHome, "repository");
-  const cached = new Map<string, Pom | undefined>();
+  const cached = new Map<string, Pom | null | undefined>();
   const externalPoms = new Set<Pom>();
+  const missingParents = new Set<Pom>();
   const localPoms = new Set(poms);
   const pomsByPath = new Map(poms.map(pom => [resolve(context.repoPath, pom.path), pom]));
   const lineageByPom = new Map<Pom, Pom[]>();
@@ -264,17 +265,22 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
       const reactorParent = fromCheckout && !outside ? byGA.get(`${ref.groupId}:${ref.artifactId}`) : undefined;
       let parent = matches(nearby) ? nearby : matches(reactorParent) ? reactorParent : undefined;
       if (!parent) {
-        context.profile.mavenExternalParentResolution = true;
-        if (localRepository && !outside) {
-          const key = `${ref.groupId}:${ref.artifactId}:${ref.version ?? ""}`;
-          if (!cached.has(key)) cached.set(key, cachedMavenParent(localRepository, ref));
-          parent = cached.get(key);
-          if (parent) externalPoms.add(parent);
-        }
-        if (!parent) {
-          result.blockers.push(`Maven ${pom.path}: external parent POM unavailable in the local repository; full validation required`);
+        const coordinates = `${ref.groupId}:${ref.artifactId}:${ref.version ?? ""}`;
+        if (localRepository && !outside && !cached.has(coordinates)) cached.set(coordinates, cachedMavenParent(localRepository, ref));
+        const candidate = outside ? undefined : cached.get(coordinates);
+        (context.profile.mavenExternalParents ??= []).push({
+          pom: pom.path, coordinates, status: candidate ? "read" : candidate === null ? "invalid" : "missing",
+        });
+        if (candidate === null) {
+          result.blockers.push(`Maven ${pom.path}: invalid cached external parent POM requires full validation`);
           break;
         }
+        if (!candidate) {
+          missingParents.add(pom);
+          break;
+        }
+        externalPoms.add(candidate);
+        parent = candidate;
       }
       if (lineage.includes(parent)) {
         result.blockers.push(`Maven ${pom.path}: cyclic parent POM inheritance requires full validation`);
@@ -379,6 +385,13 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
       // anchor so changes can reach tests in modules that depend on them.
       for (const file of resources.get(pom) ?? []) {
         if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "asset" });
+      }
+      // A cold cache leaves inherited reactor edges unknown. Keep every possible producer connected
+      // to this consumer so the cold plan cannot omit consumers selected by a resolved parent.
+      if (missingParents.has(pom)) {
+        for (const target of anchors.values()) {
+          if (target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
+        }
       }
     }
     for (const dependency of [...pom.dependencies, ...(inherited.get(pom) ?? [])]) {
