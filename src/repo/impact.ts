@@ -525,14 +525,14 @@ export class ImpactAnalyzer {
    * Whether an `exclusive` declaration (repo-config.ts) names `path` and its tests exist, so the declared
    * tests, already selected, stand in for reader resolution (2026-12-11). Records why in the plan.
    */
-  private exclusivelyDeclared(path: string, profile: RepositoryProfile, graph: DependencyGraph, evidence: ImpactEvidence[]): boolean {
+  private exclusivelyDeclared(path: string, profile: RepositoryProfile, graph: DependencyGraph, evidence?: ImpactEvidence[]): boolean {
     const entries = (profile.diffciConfig?.inputs ?? []).filter((input) => input.exclusive && input.files.some((glob) => matchesTestGlob(path, glob)));
     if (entries.length === 0) return false;
     const known = this.knownTestPaths(profile, graph);
     // Every exclusive entry naming the path must still match a test: a stale one is not evidence.
     if (!entries.every((input) => known.some((test) => input.tests.some((glob) => matchesTestGlob(test, glob))))) return false;
     for (const input of entries) {
-      evidence.push(makeEvidence("DECLARED_INPUT", path, `${path} is read only by its declared tests: ${input.because} (diffci.json inputs, exclusive)`));
+      evidence?.push(makeEvidence("DECLARED_INPUT", path, `${path} is read only by its declared tests: ${input.because} (diffci.json inputs, exclusive)`));
     }
     return true;
   }
@@ -2488,6 +2488,9 @@ export class ImpactAnalyzer {
   private collectHelperDirectoryTests(changes: readonly string[], graph: DependencyGraph, profile: RepositoryProfile, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[]): void {
     const read = this.readRepositoryFile;
     if (!read || !changes.length) return;
+    const eligible = changes.filter(path => !this.selectionNeutral.has(path) && !this.exclusivelyDeclared(path, profile, graph)
+      && (!declaredNoTests(path, profile) || this.declaredTests(path, profile, graph) !== undefined));
+    if (!eligible.length) return;
     const tests = new Set(this.knownTestPaths(profile, graph));
     const pending = [...tests];
     const seen = new Set(pending);
@@ -2500,7 +2503,7 @@ export class ImpactAnalyzer {
         pending.push(dependency);
       }
       if (tests.has(path) || !JS_TS_CODE.test(path)) continue;
-      const matched = helperDirectoryChanges(path, read(path), changes);
+      const matched = helperDirectoryChanges(path, read(path), eligible);
       if (!matched.length) continue;
       const dependents = graph.transitiveRuntimeDependentsOf?.(path, { reads: false }) ?? graph.transitiveDependentsOf(path, { reads: false });
       for (const test of dependents) {

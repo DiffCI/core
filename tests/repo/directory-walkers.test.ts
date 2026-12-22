@@ -189,4 +189,17 @@ describe("directory listings in test helpers (#547)", () => {
     assert.deepEqual(impact.fallbackReasons, []);
     assert.deepEqual(selected(impact), ["tests/exec-helper.test.ts", "tests/import-helper.test.ts"]);
   });
+
+  it("respects an exclusive reader declaration without removing direct importers", async () => {
+    const files = {
+      ...helperFiles,
+      "tests/declared.test.ts": "export const declared = true;\n",
+      "diffci.json": JSON.stringify({ inputs: [{
+        files: ["src/entry.ts"], tests: ["tests/declared.test.ts"], exclusive: true, because: "Declared reader of this entry as data",
+      }] }),
+    };
+    const impact = await analyzeChange({ "src/entry.ts": "export const entry = 2;\n" }, files);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(selected(impact), ["tests/declared.test.ts", "tests/direct.test.ts"]);
+  });
 });
