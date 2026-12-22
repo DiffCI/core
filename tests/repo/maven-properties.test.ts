@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+import { strict as assert } from "node:assert";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { describe, test } from "node:test";
+import { mavenConfigProperties } from "../../src/repo/adapters/maven.js";
+import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import type { GitDelta } from "../../src/git/types.js";
+
+// #89: ${property} references in dependency coordinates resolve from the POM chain and .mvn/maven.config.
+
+function fixture(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), "diffci-maven-properties-"));
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+  return root;
+}
+
+function delta(path: string): GitDelta {
+  return {
+    baseSha: "base", headSha: "head", files: [{ path, changeType: "modified" }], directories: [],
+    summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+    analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+  };
+}
+
+const java = (name: string) => `package example; public class ${name} {}`;
+
+/** A parent with library, application and unrelated modules; application depends on library through `dependency`. */
+function reactor(options: { parentExtra?: string; applicationExtra?: string; dependency: string; files?: Record<string, string> }): Record<string, string> {
+  return {
+    "pom.xml": `<project><groupId>example</groupId><artifactId>parent</artifactId><version>1.0</version><packaging>pom</packaging><modules><module>library</module><module>application</module><module>unrelated</module></modules>${options.parentExtra ?? ""}</project>`,
+    "library/pom.xml": "<project><parent><groupId>example</groupId><artifactId>parent</artifactId><version>1.0</version></parent><artifactId>library</artifactId></project>",
+    "library/src/main/java/example/Library.java": java("Library"),
+    "library/src/test/java/example/LibraryTest.java": java("LibraryTest"),
+    "application/pom.xml": `<project><parent><groupId>example</groupId><artifactId>parent</artifactId><version>1.0</version></parent><artifactId>application</artifactId>${options.applicationExtra ?? ""}<dependencies><dependency>${options.dependency}<version>1.0</version></dependency></dependencies></project>`,
+    "application/src/main/java/example/App.java": java("App"),
+    "application/src/test/java/example/AppTest.java": java("AppTest"),
+    "unrelated/pom.xml": "<project><parent><groupId>example</groupId><artifactId>parent</artifactId><version>1.0</version></parent><artifactId>unrelated</artifactId></project>",
+    "unrelated/src/main/java/example/Other.java": java("Other"),
+    "unrelated/src/test/java/example/OtherTest.java": java("OtherTest"),
+    ...options.files,
+  };
+}
+
+async function analyze(files: Record<string, string>) {
+  const root = fixture(files);
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    const impact = new ImpactAnalyzer().analyze(delta("library/src/main/java/example/Library.java"), graph, graph.profile);
+    return { graph, impact, tests: impact.affectedTests.map((item) => item.path).sort() };
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+const unresolved = /application\/pom\.xml: unresolved dependency coordinates require full validation/;
+
+describe("Maven property interpolation in dependency coordinates (#89)", () => {
+  for (const [name, options] of [
+    ["the module's own property", { applicationExtra: "<properties><lib>library</lib></properties>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["a property from the local parent", { parentExtra: "<properties><lib.group>example</lib.group></properties>", dependency: "<groupId>${lib.group}</groupId><artifactId>library</artifactId>" }],
+    ["a property built from another property", { parentExtra: "<properties><base>lib</base><lib>${base}rary</lib></properties>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["project.parent.groupId", { dependency: "<groupId>${project.parent.groupId}</groupId><artifactId>library</artifactId>" }],
+    ["project.groupId inherited from the parent", { dependency: "<groupId>${project.groupId}</groupId><artifactId>library</artifactId>" }],
+    ["a .mvn/maven.config user property", { dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>", files: { ".mvn/maven.config": "-T 1C\n-Dlib=library\n" } }],
+  ] as const) {
+    test(`resolves ${name}`, async () => {
+      const { graph, impact, tests } = await analyze(reactor(options));
+      assert.ok(!graph.adapterBlockers?.some((reason) => unresolved.test(reason)), graph.adapterBlockers?.join("; "));
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.deepEqual(tests, ["application/src/test/java/example/AppTest.java", "library/src/test/java/example/LibraryTest.java"]);
+    });
+  }
+
+  test("the module's property wins over its parent's, as in Maven", async () => {
+    const { impact, tests } = await analyze(reactor({
+      parentExtra: "<properties><lib>unrelated</lib></properties>",
+      applicationExtra: "<properties><lib>library</lib></properties>",
+      dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>",
+    }));
+    assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+    assert.ok(tests.includes("application/src/test/java/example/AppTest.java"));
+  });
+
+  test("a maven.config user property wins over the POM's", async () => {
+    const { impact, tests } = await analyze(reactor({
+      applicationExtra: "<properties><lib>unrelated</lib></properties>",
+      dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>",
+      files: { ".mvn/maven.config": "-D lib=library" },
+    }));
+    assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+    assert.ok(tests.includes("application/src/test/java/example/AppTest.java"));
+  });
+
+  for (const [name, options] of [
+    ["an undefined property", { dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["a property a profile defines", { applicationExtra: "<properties><lib>library</lib></properties><profiles><profile><id>alt</id><properties><lib>unrelated</lib></properties></profile></profiles>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["a property only a parent profile defines", { parentExtra: "<profiles><profile><id>alt</id><properties><lib>library</lib></properties></profile></profiles>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["an environment variable", { dependency: "<groupId>${env.GROUP}</groupId><artifactId>library</artifactId>" }],
+    ["a property that refers to itself", { applicationExtra: "<properties><lib>${lib}</lib></properties>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["a Surefire <properties> block, which is not a model property", { applicationExtra: "<build><plugins><plugin><artifactId>maven-surefire-plugin</artifactId><configuration><properties><lib>library</lib></properties></configuration></plugin></plugins></build>", dependency: "<groupId>example</groupId><artifactId>${lib}</artifactId>" }],
+    ["the deprecated unprefixed ${version}", { dependency: "<groupId>example</groupId><artifactId>library-${version}</artifactId>" }],
+  ] as const) {
+    test(`falls back for ${name}`, async () => {
+      const { graph, impact } = await analyze(reactor(options));
+      assert.ok(graph.adapterBlockers?.some((reason) => unresolved.test(reason)), graph.adapterBlockers?.join("; "));
+      assert.equal(impact.fallbackRequired, true);
+    });
+  }
+
+  test("reads -D entries from maven.config", () => {
+    assert.deepEqual(mavenConfigProperties("-T 1C -Dlib=library\n-D group=example -Dquoted=\"a b\" -Dempty= --batch-mode -DnoValue"), { lib: "library", group: "example", quoted: "\"a", empty: "" });
+    assert.deepEqual(mavenConfigProperties("-Dq='x'"), { q: "x" });
+  });
+});
