@@ -13,8 +13,12 @@ test-file selection belong at separate layers of the same CI pipeline.
 
 DiffCI does not select tests for a repository whose own tooling already narrows them by change:
 
-- **Nx, Turborepo and Lerna** select and cache by design, so declaring one counts: a dependency, a root
-  config file (`nx.json`, `turbo.json`, `lerna.json`), or a package script that calls it.
+- **Nx, Turborepo and Lerna** select and cache by design, so one counts when a script that runs or gates
+  tests (`test`, `ci`, `check`, `verify`, `validate`, `prepush`) calls it. A dependency or a root config file
+  (`nx.json`, `turbo.json`, `lerna.json`) on its own does not: a repository that uses Turbo for builds and
+  runs plain `vitest run` gets DiffCI's selection.
+- **moon** counts in a moon workspace (`.moon/workspace.yml`) when a test-gating script, or a GitHub Actions
+  step, runs `moon ci`, `moon check`, or `moon run` of a test task with `--affected` (see below).
 - **Vitest and Jest** narrow only when asked, so they count only when a gating script (`test`, `ci`,
   `check`, `verify`, ...) passes `--changed`, `related`, `--onlyChanged`, `--changedSince` or
   `--findRelatedTests`. A plain `vitest run` or `jest` runs every test, and DiffCI's selection applies.
@@ -75,6 +79,23 @@ the repository whatever it runs.
   invalidation, so keep it distinct from `--affected` package selection.
 - **Use it:** prefer Turbo for package-task orchestration and caching; pair it
   with DiffCI inside a selected test task when test-file selection is useful.
+
+## moon: `ci` and `run --affected`
+
+- **Selects:** [`moon ci`](https://moonrepo.dev/docs/commands/ci) runs the tasks affected by the changed
+  files, and [`moon run --affected`](https://moonrepo.dev/docs/commands/run) does the same for named
+  targets; like Nx and Turborepo it selects tasks, not individual test files.
+- **How DiffCI detects it:** only in a moon workspace (`.moon/workspace.yml`), and only from a command that
+  runs tests through moon: a test-gating `package.json` script running `moon ci`, `moon check` or
+  `moon run … --affected`, or a `run:` step in `.github/workflows/` running `moon ci`, `moon check`, or
+  `moon run` of a test-like target (`:test`, `app:test-unit`, `:ci`) with `--affected`. moon is often called
+  only from CI, and moon workspaces are not always JavaScript, so workflow steps count. The plan names the
+  evidence (`script test: moon run :test --affected`, `workflow ci.yml: moon ci`). A workspace that keeps
+  `.moon/` for builds while its tests run plain `vitest run` gets DiffCI's selection. DiffCI does not run
+  `moon` or read `.moon/cache`.
+- **Use it:** keep moon for task orchestration and caching; DiffCI still plans checks, result reuse and
+  red-build prevention. Set `"testSelection": "diffci"` in `diffci.json` if you want DiffCI to select test
+  files inside moon's test tasks instead.
 
 ## Predictive test selection services
 

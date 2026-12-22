@@ -137,6 +137,26 @@ export function workflowFeedsTests(workflowText: string, names: RegExp | ((text:
   return false;
 }
 
+/** The `run:` commands of every job that can run (a job with literal `if: false` cannot). Unreadable YAML
+ * yields none: callers use this as positive evidence only, never as proof that nothing runs. */
+export function workflowRunCommands(workflowText: string): string[] {
+  let document: unknown;
+  try { document = parse(workflowText); } catch { return []; }
+  const jobs = document && typeof document === "object" ? (document as { jobs?: unknown }).jobs : undefined;
+  if (!jobs || typeof jobs !== "object") return [];
+  const commands: string[] = [];
+  for (const job of Object.values(jobs as Record<string, unknown>)) {
+    if (!job || typeof job !== "object" || jobDisabled(job)) continue;
+    const steps = (job as { steps?: unknown }).steps;
+    if (!Array.isArray(steps)) continue;
+    for (const step of steps) {
+      const run = step && typeof step === "object" ? (step as { run?: unknown }).run : undefined;
+      if (typeof run === "string") commands.push(run);
+    }
+  }
+  return commands;
+}
+
 /** True unless every job in `workflowText` is made of recognised non-test steps. */
 export function workflowMayRunTests(workflowText: string | undefined, scripts: Readonly<Record<string, string>> = {}): boolean {
   if (workflowText === undefined) return true;
