@@ -202,10 +202,15 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             packages/diffci-cli/package-lock.json
+            packages/diffci-vitest/package-lock.json
       - run: npm ci --ignore-scripts
       # The CLI's own tests compile it with the CLI package's TypeScript, and the gate can select them.
       # Scripts stay on: the pinned @diffci.com/core git dependency builds its dist/ in `prepare`.
       - working-directory: packages/diffci-cli
+        run: npm ci --no-audit --fund=false
+      # The same for the Vitest plugin (#331): the gate can select its tests, which run Vitest and Core from its
+      # own node_modules.
+      - working-directory: packages/diffci-vitest
         run: npm ci --no-audit --fund=false
       - name: Resolve the published CLI release
         id: published_cli
