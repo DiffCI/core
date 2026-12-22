@@ -181,18 +181,23 @@ test("Maven plan uses the repository's declared CI lifecycle and profiles", asyn
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("Spring gs-multi-module shape selects application when library changes", async () => {
+for (const warm of [false, true]) test(`Spring gs-multi-module selects application with a ${warm ? "warm" : "cold"} parent cache`, async () => {
   const root = fixture({
-    "pom.xml": `<project><groupId>org.springframework</groupId><artifactId>gs-multi-module</artifactId><version>0.0.1-SNAPSHOT</version><packaging>pom</packaging><modules><module>library</module><module>application</module></modules></project>`,
+    ".mvn/maven.config": "-Dmaven.repo.local=.maven-cache\n",
+    ...(warm ? { ".maven-cache/org/springframework/boot/spring-boot-starter-parent/3.5.11/spring-boot-starter-parent-3.5.11.pom": "<project><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.11</version><packaging>pom</packaging></project>" } : {}),
+    "pom.xml": `<project><groupId>org.springframework</groupId><artifactId>gs-multi-module</artifactId><version>0.0.1-SNAPSHOT</version><packaging>pom</packaging><modules><module>library</module><module>application</module><module>unrelated</module></modules></project>`,
     "library/pom.xml": `<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.11</version></parent><groupId>com.example</groupId><artifactId>library</artifactId><version>0.0.1-SNAPSHOT</version></project>`,
     "library/src/main/java/com/example/service/MyService.java": "package com.example.service; public class MyService {}",
     "library/src/test/java/com/example/service/MyServiceTest.java": "package com.example.service; public class MyServiceTest {}",
     "application/pom.xml": `<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId><version>3.5.11</version></parent><groupId>com.example</groupId><artifactId>application</artifactId><version>0.0.1-SNAPSHOT</version><dependencies><dependency><groupId>com.example</groupId><artifactId>library</artifactId><version>\${project.version}</version></dependency></dependencies></project>`,
     "application/src/main/java/com/example/application/DemoApplication.java": "package com.example.application; public class DemoApplication {}",
     "application/src/test/java/com/example/application/DemoApplicationTest.java": "package com.example.application; public class DemoApplicationTest {}",
+    "unrelated/pom.xml": `<project><parent><groupId>org.springframework</groupId><artifactId>gs-multi-module</artifactId><version>0.0.1-SNAPSHOT</version></parent><groupId>com.example</groupId><artifactId>unrelated</artifactId></project>`,
+    "unrelated/src/test/java/com/example/unrelated/OtherTest.java": "package com.example.unrelated; public class OtherTest {}",
   });
   try {
     const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.profile.mavenExternalParents?.map(parent => parent.status), Array(2).fill(warm ? "read" : "missing"));
     const impact = new ImpactAnalyzer().analyze(delta("library/src/main/java/com/example/service/MyService.java"), graph, graph.profile);
     assert.equal(impact.fallbackRequired, false);
     assert.deepEqual(impact.affectedTests.map((item) => item.path), [

@@ -90,9 +90,11 @@ export function deriveSharedGraphCacheKey(input: {
   }
 }
 
-/** True for graphs that must not be shared: Go metadata depends on the local toolchain. */
+/** Go metadata and external Maven parents depend on the local environment. */
 function isUncacheable(result: DependencyGraphResult): boolean {
-  return result.profile?.adapters?.some((adapter) => adapter.id === "go") === true || result.graph.nodes.length === 0;
+  const profile = result.profile;
+  return (profile && "mavenExternalParents" in profile && Array.isArray(profile.mavenExternalParents) && profile.mavenExternalParents.length > 0)
+    || result.profile?.adapters?.some((adapter) => adapter.id === "go") === true || result.graph.nodes.length === 0;
 }
 
 function mapStrings(value: unknown, transform: (text: string) => string): unknown {

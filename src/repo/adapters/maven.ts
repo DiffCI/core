@@ -1,5 +1,6 @@
-import { readFileSync } from "node:fs";
-import { posix } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 interface Coordinates { groupId: string; artifactId: string; version?: string; }
@@ -9,7 +10,8 @@ interface Pom {
   groupId?: string;
   artifactId?: string;
   version?: string;
-  parent?: Coordinates;
+  packaging?: string;
+  parent?: Coordinates & { relativePath?: string };
   dependencies: Coordinates[];
   /** The POM's own `<properties>`, outside profiles (#89). */
   properties: Record<string, string>;
@@ -74,11 +76,13 @@ const BUILD_HELPER_INERT_GOALS = new Set([
  */
 function buildHelperRoots(xml: string, dir: string): { main: string[]; test: string[] } | undefined {
   const name = "build-helper-maven-plugin";
-  const occurrences = (text: string) => text.split(name).length - 1;
+  const configured = (text: string) => tags(text, "plugin").filter(block => first(block, "artifactId") === name
+    && /<(?:executions|configuration)\b[^>]*>/.test(block));
   const plain = xml.replace(/<(profiles|pluginManagement)\b[^>]*>[\s\S]*?<\/\1>/g, "");
-  if (occurrences(plain) !== occurrences(xml)) return undefined;
+  const plugins = configured(plain);
+  if (plugins.length !== configured(xml).length) return undefined;
   const roots = { main: [] as string[], test: [] as string[] };
-  for (const plugin of tags(plain, "plugin").filter(block => first(block, "artifactId") === name)) {
+  for (const plugin of plugins) {
     const executions = tags(plugin, "execution");
     // Configuration outside the executions would apply to each of them; keep that case conservative.
     if (tags(plugin.replace(/<executions\b[^>]*>[\s\S]*?<\/executions>/g, ""), "source").length) return undefined;
@@ -171,7 +175,11 @@ function parsePom(path: string, source: string): Pom {
     groupId: first(identity, "groupId") ?? first(parent ?? "", "groupId"),
     artifactId: first(identity, "artifactId"),
     version: first(identity, "version") ?? first(parent ?? "", "version"),
-    parent: parent === undefined ? undefined : { groupId: first(parent, "groupId") ?? "", artifactId: first(parent, "artifactId") ?? "", version: first(parent, "version") },
+    packaging: first(identity, "packaging"),
+    parent: parent === undefined ? undefined : {
+      groupId: first(parent, "groupId") ?? "", artifactId: first(parent, "artifactId") ?? "", version: first(parent, "version"),
+      relativePath: first(parent, "relativePath") ?? (/<relativePath\s*\/\s*>/.test(parent) ? "" : undefined),
+    },
     dependencies,
     properties: Object.fromEntries(propertyEntries(modelXml)),
     profileProperties: new Set(propertyEntries(profileXml).map(([name]) => name)),
@@ -199,7 +207,54 @@ function isTest(pom: Pom, path: string): boolean {
     /^(?:Test.*|IT.*|.*(?:Test|Tests|TestCase|IT|ITCase))\.(?:java|kt)$/.test(posix.basename(path));
 }
 
-export function analyzeMaven(context: AdapterContext): AdapterContribution {
+function contained(root: string, candidate: string): boolean {
+  const path = relative(root, candidate);
+  return path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path);
+}
+
+function cachedMavenParent(repository: string, parent: Coordinates): Pom | null | undefined {
+  const { groupId, artifactId, version } = parent;
+  if (!/^[\w-]+(?:\.[\w-]+)*$/.test(groupId) || !/^[\w-][\w.-]*$/.test(artifactId)
+    || !version || !/^[\w-][\w.+-]*$/.test(version) || /-SNAPSHOT$/i.test(version)) return undefined;
+  try {
+    const root = realpathSync.native(repository);
+    const file = realpathSync.native(join(root, ...groupId.split("."), artifactId, version, `${artifactId}-${version}.pom`));
+    if (!contained(root, file) || !statSync(file).isFile()) return null;
+    const xml = stripXmlComments(readFileSync(file, "utf8"));
+    if (!/<project\b[^>]*>[\s\S]*<\/project>\s*$/.test(xml) || /<!|<\/?[\w.-]+:/.test(xml) || first(xml, "packaging") !== "pom") return null;
+    const pom = parsePom(`${groupId}:${artifactId}:${version}`, xml);
+    return pom.groupId === groupId && pom.artifactId === artifactId && pom.version === version ? pom : null;
+  } catch { return undefined; }
+}
+
+function usesDefaultMavenRepository(settingsPath: string): boolean {
+  try {
+    const settings = stripXmlComments(readFileSync(settingsPath, "utf8")).trim().replace(/^<\?xml\s[^?]*\?>\s*/, "");
+    if (!/^<settings(?:\s[^<>]*)?(?:\/>|>[\s\S]*<\/settings>)$/.test(settings)) return false;
+    const stack: string[] = [];
+    let rootSeen = false;
+    for (const token of settings.match(/<[^>]*>|[^<]+|</g) ?? []) {
+      if (!token.startsWith("<")) {
+        if (!stack.length && token.trim()) return false;
+        continue;
+      }
+      const tag = /^<(\/?)([\w.-]+)(?:\s+[\w.:-]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(\/?)>$/.exec(token);
+      if (!tag || tag[2] === "localRepository") return false;
+      if (tag[1]) {
+        if (tag[3] || stack.pop() !== tag[2]) return false;
+      } else {
+        if (!stack.length) {
+          if (rootSeen || tag[2] !== "settings") return false;
+          rootSeen = true;
+        }
+        if (!tag[3]) stack.push(tag[2]!);
+      }
+    }
+    return stack.length === 0;
+  } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+}
+
+export function analyzeMaven(context: AdapterContext, userHome = homedir()): AdapterContribution {
   const result = contribution(mavenAdapter);
   const poms = context.files.filter(file => file === "pom.xml" || file.endsWith("/pom.xml"))
     .map(path => parsePom(path, readFileSync(context.repoPath + "/" + path, "utf8")));
@@ -207,11 +262,74 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
   const byGA = new Map(poms.filter(pom => pom.artifactId).map(pom => [`${pom.groupId ?? ""}:${pom.artifactId}`, pom]));
   const byArtifact = new Map(poms.filter(pom => pom.artifactId).map(pom => [pom.artifactId!, pom]));
   const findPom = (coordinates: Coordinates) => byGA.get(`${coordinates.groupId}:${coordinates.artifactId}`) ?? byArtifact.get(coordinates.artifactId);
+  const configPath = ".mvn/maven.config";
+  const config = context.files.includes(configPath) ? readFileSync(join(context.repoPath, configPath), "utf8") : "";
+  const userProperties = mavenConfigProperties(config);
+  const repoOverride = userProperties["maven.repo.local"];
+  const mavenHome = join(userHome, ".m2");
+  const settingsFlag = /(?:^|\s)(?:-s|--settings|-gs|--global-settings)(?:\s|=)/;
+  const customSettings = settingsFlag.test(config);
+  const conflictingEnvironment = [process.env.MAVEN_ARGS, process.env.MAVEN_OPTS, process.env.JAVA_TOOL_OPTIONS, process.env.JDK_JAVA_OPTIONS]
+    .some(value => value && (/maven\.repo\.local|user\.home/.test(value) || settingsFlag.test(value)));
+  // A committed -D setting identifies the repository for this invocation. With the default layout, a
+  // settings file can redirect reads, so do not guess its effective repository.
+  const localRepository = conflictingEnvironment || repoOverride?.includes("${")
+    ? undefined : repoOverride ? resolve(context.repoPath, repoOverride)
+      : customSettings || !usesDefaultMavenRepository(join(mavenHome, "settings.xml")) ? undefined : join(mavenHome, "repository");
+  const cached = new Map<string, Pom | null | undefined>();
+  const externalPoms = new Set<Pom>();
+  // A POM-only aggregator does not supply compiled classes to an inheriting module.
+  const reactorGroups = new Set(poms.filter(pom => pom.packaging !== "pom").map(pom => pom.groupId).filter((group): group is string => Boolean(group)));
+  const localPoms = new Set(poms);
+  const pomsByPath = new Map(poms.map(pom => [resolve(context.repoPath, pom.path), pom]));
+  const lineageByPom = new Map<Pom, Pom[]>();
+  for (const pom of poms) {
+    const lineage = [pom];
+    for (let child = pom; child.parent;) {
+      const ref = child.parent;
+      const fromCheckout = localPoms.has(child) && ref.relativePath !== "";
+      const relativeParent = resolve(context.repoPath, child.dir, ref.relativePath ?? "../pom.xml");
+      const outside = fromCheckout && !contained(context.repoPath, relativeParent)
+        && (ref.relativePath !== undefined || existsSync(relativeParent));
+      const nearby = fromCheckout && !outside ? pomsByPath.get(relativeParent) ?? pomsByPath.get(join(relativeParent, "pom.xml")) : undefined;
+      const matches = (candidate: Pom | undefined): candidate is Pom => candidate?.groupId === ref.groupId
+        && candidate.artifactId === ref.artifactId && (!ref.version || candidate.version === ref.version);
+      const reactorParent = fromCheckout && !outside ? byGA.get(`${ref.groupId}:${ref.artifactId}`) : undefined;
+      let parent = matches(nearby) ? nearby : matches(reactorParent) ? reactorParent : undefined;
+      if (!parent) {
+        const coordinates = `${ref.groupId}:${ref.artifactId}:${ref.version ?? ""}`;
+        if (localRepository && !outside && !cached.has(coordinates)) cached.set(coordinates, cachedMavenParent(localRepository, ref));
+        const candidate = outside ? undefined : cached.get(coordinates);
+        (context.profile.mavenExternalParents ??= []).push({
+          pom: pom.path, coordinates, status: candidate ? "read" : candidate === null ? "invalid" : "missing",
+        });
+        if (candidate === null) {
+          result.blockers.push(`Maven ${pom.path}: invalid cached external parent POM requires full validation`);
+          break;
+        }
+        if (!candidate) {
+          if ([...reactorGroups].some(group => group === ref.groupId || group.startsWith(`${ref.groupId}.`) || ref.groupId.startsWith(`${group}.`))) {
+            result.blockers.push(`Maven ${pom.path}: missing external parent POM shares a reactor group; full validation required`);
+          }
+          break;
+        }
+        externalPoms.add(candidate);
+        parent = candidate;
+      }
+      if (lineage.includes(parent)) {
+        result.blockers.push(`Maven ${pom.path}: cyclic parent POM inheritance requires full validation`);
+        break;
+      }
+      lineage.push(parent);
+      child = parent;
+    }
+    lineageByPom.set(pom, lineage);
+  }
   const members = new Map<Pom, string[]>();
   const resources = new Map<Pom, string[]>();
   const anchors = new Map<Pom, string>();
 
-  // A module that declares no <sourceDirectory> or <testSourceDirectory> inherits the nearest local parent's.
+  // A module that declares no <sourceDirectory> or <testSourceDirectory> inherits the nearest parent's.
   // Unless that is the default root, fall back rather than assume src/main/java or src/test/java.
   for (const pom of poms) {
     for (const [declared, profile, fallback, clear] of [
@@ -219,49 +337,27 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
       [(p: Pom) => p.declaredMainRoots, (p: Pom) => p.profileMainRoot, DEFAULT_MAIN_ROOT, () => { pom.mainRoot = undefined; }],
     ] as const) {
       if (declared(pom).length) continue;
-      const visited = new Set<Pom>([pom]);
-      let ancestor = pom.parent && findPom(pom.parent);
-      while (ancestor && !visited.has(ancestor) && !declared(ancestor).length) {
-        visited.add(ancestor);
-        ancestor = ancestor.parent && findPom(ancestor.parent);
-      }
-      if (ancestor && !visited.has(ancestor) && (profile(ancestor) || resolveDeclaredRoot("", declared(ancestor), fallback) !== fallback)) clear();
+      const ancestor = lineageByPom.get(pom)!.slice(1).find(ancestor => declared(ancestor).length);
+      if (ancestor && (profile(ancestor) || resolveDeclaredRoot("", declared(ancestor), fallback) !== fallback)) clear();
+    }
+    if (lineageByPom.get(pom)!.some(ancestor => externalPoms.has(ancestor)
+      && (ancestor.buildHelper || ancestor.helperMainRoots.length || ancestor.helperTestRoots.length))) {
+      result.blockers.push(`Maven ${pom.path}: external parent configures additional source roots; full validation required`);
     }
   }
 
-  // A child inherits every local ancestor's <dependencies> (#89). Each ancestor's declarations are added
+  // A child inherits every ancestor's <dependencies> (#89). Each ancestor's declarations are added
   // to the child as its own, a superset of Maven's effective model: dependencyManagement, plugin and
   // profile entries count too, so an edge may be extra but never missing. Coordinates are resolved in the
-  // child's context, as Maven interpolates the effective model. An external parent (spring-boot-starter-
-  // parent) can't be read and adds nothing local; a changed parent POM is a build-file change, planned
-  // in full elsewhere.
-  const inherited = new Map<Pom, Coordinates[]>();
-  for (const pom of poms) {
-    const visited = new Set<Pom>([pom]);
-    const declared: Coordinates[] = [];
-    let parent = pom.parent && findPom(pom.parent);
-    while (parent && !visited.has(parent)) {
-      declared.push(...parent.dependencies);
-      visited.add(parent);
-      parent = parent.parent && findPom(parent.parent);
-    }
-    inherited.set(pom, declared);
-  }
+  // child's context, as Maven interpolates the effective model.
+  const inherited = new Map(poms.map(pom => [pom, lineageByPom.get(pom)!.slice(1).flatMap(ancestor => ancestor.dependencies)]));
 
   // ${property} references in dependency coordinates (#89), resolved in the module's context as Maven
   // interpolates its effective model: `-D` entries of .mvn/maven.config first (user properties win), then
-  // project.* and project.parent.*, then <properties> from the module up through its local parents (the
-  // nearest wins). A property any profile in the chain defines, one an external parent might define, and
+  // project.* and project.parent.*, then <properties> from the module up through its parents (the
+  // nearest wins). A property any profile in the chain defines, and
   // env.* / settings.* values stay unresolved, and the caller falls back. `-D` flags passed on CI's own
   // command line can't be seen statically.
-  const configPath = ".mvn/maven.config";
-  const userProperties = context.files.includes(configPath) ? mavenConfigProperties(readFileSync(context.repoPath + "/" + configPath, "utf8")) : {};
-  const lineage = (pom: Pom): Pom[] => {
-    const chain = [pom];
-    let parent = pom.parent && findPom(pom.parent);
-    while (parent && !chain.includes(parent)) { chain.push(parent); parent = parent.parent && findPom(parent.parent); }
-    return chain;
-  };
   const interpolate = (value: string, pom: Pom, depth = 0): string => {
     if (!value.includes("${") || depth > 10) return value;
     const builtins: Record<string, string | undefined> = {
@@ -273,7 +369,7 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
     const lookup = (name: string): string | undefined => {
       if (Object.hasOwn(userProperties, name)) return userProperties[name];
       if (builtins[name] !== undefined) return builtins[name];
-      for (const ancestor of lineage(pom)) {
+      for (const ancestor of lineageByPom.get(pom)!) {
         if (ancestor.profileProperties.has(name)) return undefined;
         if (Object.hasOwn(ancestor.properties, name)) return ancestor.properties[name];
       }
@@ -342,7 +438,7 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
 }
 
 export const mavenAdapter: RepositoryAdapter = {
-  id: "maven", version: "5", kind: "language",
+  id: "maven", version: "6", kind: "language",
   detect: ({ files }) => files.includes("pom.xml") && files.some(file => file.endsWith(".java") || file.endsWith(".kt")),
   analyze: analyzeMaven,
 };
