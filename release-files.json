@@ -363,6 +363,7 @@
     "tests/repo/go-scope-local-replace.test.ts",
     "tests/repo/go-scoped-blockers.test.ts",
     "tests/repo/go-cross-language.test.ts",
+    "tests/repo/go-tag-sets.test.ts",
     "tests/repo/jest-rootdir-ignore-patterns.test.ts",
     "tests/repo/jest-rootdir-projects.test.ts",
     "tests/repo/dispatch-registry.test.ts",
