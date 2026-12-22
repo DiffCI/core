@@ -846,7 +846,8 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `Multiple runner configurations require completely understood test includes; full validation required` | Keep a config whose test suite is built dynamically (for example `defineConfig(() => …)`) beside another runner config | No. Vitest's documented implicit `include`, `configDefaults.exclude`, and same-file literal constants are understood. |
 | `Unmodeled languages alongside an adapter require full validation` | Add Python files to a Go repository. When every such file sits inside nested package directories or a top-level dot-directory such as `.agents/`, only changes that reach those directories fall back | No |
 | `Workspace package … is imported by … file(s) but DiffCI cannot map the import to the package's source files; point the package's types entry at a tsconfig outDir or declarationDir with a rootDir, or at source` | A workspace member imports another workspace package by name, and that package's `types` entry (or its export's `types` condition) points at build output that no `tsconfig*.json` in the package root maps back to source with `outDir`/`declarationDir` and `rootDir`, or points only at JavaScript. Installing or building does not help: built declarations are not source | Fix: give the package a tsconfig with `rootDir` and the output directory its `types` entry uses (as Sentry's `tsconfig.types.json` does), or point the entry at source |
-| `Mixed Go/JavaScript repositories require explicit cross-language dependencies; full validation required` | A repository with both `go.mod` and `package.json` tests | No |
+| `Mixed Go/JavaScript repositories require explicit cross-language dependencies; full validation required` | A repository with both `go.mod` and `package.json` tests | Declare the links: list every way Go and JavaScript reach each other in `inputs` and state it with `"go": { "crossLanguage": { "because": "…" } }` (see [Go beside JavaScript](#go-beside-javascript-or-typescript)) |
+| `Invalid go.crossLanguage: expected { "because": "<how Go and JavaScript reach each other, declared in inputs>" }` | `"go": { "crossLanguage": true }` | Fix: give `crossLanguage` exactly one non-empty `because` |
 
 ### Go
 
@@ -913,6 +914,19 @@ _Package-scoped Go blockers (#78): cgo, assembly/object files, `plugin` and `//g
 | `Changes in Go discovery-excluded paths require full validation, including runtime test data` | Edit a `testdata` file of a package without `_test.go` files, a file under a `_`-prefixed directory, a `_`/`.`-prefixed directory inside the `testdata` tree, `testdata` that `go:embed` embeds, or `testdata` that code outside the owning package names | No - plain owned `testdata` selects the owning package's tests instead (see below) |
 
 _Package testdata (#83): a plain `testdata/` input whose parent directory is a reported Go package with `_test.go` files selects that package's tests (reason `GO_TESTDATA`) instead of falling back - the go tool runs a package's tests with the package directory as the working directory. It falls back when code outside the owning package names the path or its `testdata` directory - any other reported Go package's test or ordinary source files (a helper package with no tests of its own included), or a test or source module outside the reported Go packages, such as a nested module or a Python helper - when a `_`-prefixed or `.`-prefixed directory lies on the way or below `testdata`, when the cached profile predates the package-test evidence, or when the file is embedded. A declared `inputs` entry adds its declared tests on top of the package's. Contributed by [Shounak Joshi (@shounakjoshi88-a11y)](https://github.com/shounakjoshi88-a11y) in [#85](https://github.com/DiffCI/core/pull/85); follow-ups in [#90](https://github.com/DiffCI/core/issues/90)._
+
+#### Go beside JavaScript or TypeScript
+
+A Go backend with a JavaScript or TypeScript frontend runs the full suite by default, because the two halves reach each other without imports: a Playwright spec calls the Go server over HTTP, a Go test serves the frontend build, or both read a shared OpenAPI or protobuf file. DiffCI cannot see those links. When you have declared each of them in `inputs`, say so:
+
+```json
+{
+  "go": { "crossLanguage": { "because": "web/e2e specs call the Go API over HTTP; nothing else crosses" } },
+  "inputs": [{ "files": ["server/**"], "tests": ["web/e2e/**/*.spec.ts"] }]
+}
+```
+
+Then a Go change selects its Go packages' tests plus the declared specs, and a JavaScript or TypeScript change selects only the tests that import it (including under `__tests__/` or `_`-prefixed directories, which only Go's own package discovery skips). The plan shows your `because` for each JS/TS file it narrows this way. A Go test that reads frontend files needs its own `inputs` entry the other way round (`"files": ["web/src/**"], "tests": ["server/**/*_test.go"]`). Files neither side models (a shared `openapi.yaml`, a `.proto` file, assets) and deleted or renamed-away sources still require full validation. The declaration is a claim only you can check: a link you leave out is a test DiffCI will not run.
 
 ### Maven
 

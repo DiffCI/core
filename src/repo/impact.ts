@@ -1051,17 +1051,32 @@ export class ImpactAnalyzer {
     const hasGoAdapter = profile.adapters?.some(adapter => adapter.id === "go");
     this.goEmbedPaths = new Set(hasGoAdapter ? profile.goDependencyPaths?.embeds : []);
     const goPackageTestDataOwner = hasGoAdapter ? this.mapGoPackageTestData(delta, profile) : new Map<string, string>();
+    let goCrossLanguageSources = new Set<string>();
     if (hasGoAdapter) {
       // go list models package sources and embeds, not arbitrary runtime reads. Neither a
       // familiar extension/directory nor membership in another adapter's graph proves ownership.
       // Check both identities of renames/copies, including files absent from the HEAD inventory.
       // Missing metadata in older cached profiles deliberately fails closed as well.
       const modeledPaths = new Set([...(profile.goDependencyPaths?.sources ?? []), ...this.goEmbedPaths]);
-      const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
-        .filter(path => !this.goModules?.paths.has(path) && !modeledPaths.has(path) && !goPackageTestDataOwner.has(path));
+      // `go.crossLanguage` (#77): the repository declares in `inputs` every way Go reaches its JavaScript, so
+      // JS/TS source the graph models is not an unknown Go runtime input. Other files (schemas, assets,
+      // deleted or renamed-away sources the graph no longer holds) stay unknown.
+      const crossLanguage = profile.diffciConfig?.go?.crossLanguage;
+      const jsSources = crossLanguage
+        ? new Set(graphResult.graph.nodes.filter(node => node.isSource && /\.(?:[cm]?[jt]sx?|vue)$/.test(node.path)).map(node => node.path))
+        : new Set<string>();
+      const goChangedPaths = [...new Set(delta.files.flatMap(allChangePaths))];
+      for (const path of goChangedPaths) {
+        if (jsSources.has(path)) evidence.push(makeEvidence("DECLARED_INPUT", path, `${path} reaches Go only through declared inputs: ${crossLanguage!.because} (diffci.json go.crossLanguage)`));
+      }
+      const unmodeledPaths = goChangedPaths
+        .filter(path => !this.goModules?.paths.has(path) && !modeledPaths.has(path) && !goPackageTestDataOwner.has(path) && !jsSources.has(path));
       if (unmodeledPaths.length) fallbackReasons.push(`Go runtime inputs outside source/embed metadata require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
+      goCrossLanguageSources = jsSources;
     }
-    if (hasGoAdapter && delta.files.some(file => allChangePaths(file).some(path => isGoDiscoveryIgnoredPath(path) && !goPackageTestDataOwner.has(path)))) {
+    // JS/TS sources under `_`/`.` directories (`__tests__/`, Next.js `_app.tsx`) are excluded only from Go's own
+    // package discovery; with `go.crossLanguage` the graph models them like any other JS source (#77).
+    if (hasGoAdapter && delta.files.some(file => allChangePaths(file).some(path => isGoDiscoveryIgnoredPath(path) && !goPackageTestDataOwner.has(path) && !goCrossLanguageSources.has(path)))) {
       fallbackReasons.push("Changes in Go discovery-excluded paths require full validation, including runtime test data");
     }
     const excludedGoRoots = profile.goExcludedModuleRoots ?? [];

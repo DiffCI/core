@@ -876,7 +876,10 @@ export async function buildDependencyGraph(
     }
   }
   if (profile.diffciConfig?.configurationError && !adapterBlockers.includes(profile.diffciConfig.configurationError)) adapterBlockers.push(profile.diffciConfig.configurationError);
-  if (contributions.some((item) => item.id === "go") && files.some((file) => /\.(?:[cm]?[jt]sx?|vue)$/.test(file))) {
+  // `go.crossLanguage` (#77): the repository declares its Go/JavaScript edges in `inputs`, so the graph plus
+  // those declarations is the whole picture. Without it the hidden edges (HTTP, served build output, shared
+  // schemas) make every change fall back.
+  if (contributions.some((item) => item.id === "go") && files.some((file) => /\.(?:[cm]?[jt]sx?|vue)$/.test(file)) && !profile.diffciConfig?.go?.crossLanguage) {
     adapterBlockers.push("Mixed Go/JavaScript repositories require explicit cross-language dependencies; full validation required");
   }
   const rustModeled = contributions.some((item) => item.id === "rust");
