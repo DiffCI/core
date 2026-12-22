@@ -853,7 +853,30 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 
 For one root module, a `go.mod` edit limited to versions of existing `require` entries can select only packages whose production or test imports reach affected modules. DiffCI compares both resolved build lists offline in temporary directories, including transitive version changes, and resolves readers of `go.mod` and changed `go.sum` files. Both revisions' metadata must already exist in the module cache. Other manifest fields, added or removed requirements, replacements, workspaces, nested modules, checksum-only edits, unrelated checksum changes and incomplete metadata retain full validation. A manifest reader outside modeled Go sources also retains full validation. Analysis does not fetch dependencies or update checkout manifests.
 
-This narrowing mainly benefits warm local module caches, such as agent development loops: a fresh CI runner that caches only head versions cannot resolve the base build list offline and correctly keeps the full run.
+A CI runner that caches only head versions can prepare the base build list before invoking DiffCI. Set
+`BASE_SHA` to the fetched base commit used for the DiffCI comparison, and use the same Go installation and
+module cache for both steps. Run the preparation as a separate Bash step with your normal Go module access.
+
+```bash
+(
+  set -eu
+  : "${BASE_SHA:?Set BASE_SHA to the base commit used by DiffCI}"
+  base_dir=$(mktemp -d)
+  trap 'rm -f -- "$base_dir/go.mod" "$base_dir/go.sum"; rmdir -- "$base_dir"' EXIT
+  git show "${BASE_SHA}:go.mod" > "$base_dir/go.mod"
+  if git cat-file -e "${BASE_SHA}:go.sum" 2>/dev/null; then
+    git show "${BASE_SHA}:go.sum" > "$base_dir/go.sum"
+  fi
+  if ! (cd "$base_dir" && GOWORK=off GO111MODULE=on GOFLAGS= GOTOOLCHAIN=local go list -m -mod=readonly -json all > /dev/null); then
+    printf '%s\n' 'Go base metadata preparation failed. DiffCI will check the cache offline.' >&2
+  fi
+)
+```
+
+`go list -m` warms the build-list metadata without downloading the base versions' source archives. The
+checkout's manifests stay untouched. DiffCI still requires full validation whenever the base or head
+build list cannot be resolved offline, including when a required private module is unavailable.
+See the [Go reference for listing modules](https://go.dev/ref/mod#go-list-m).
 
 `Go module file readers could not be resolved: …; full validation required` means dependency versions were understood, but readers of the manifest or checksum file could not be confined to modeled Go packages.
 
@@ -908,6 +931,7 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 | `Go modules without a root go.mod are not modelled; a change that reaches one requires full validation` | A repository in another language with Go tools in nested modules and no root `go.mod` or `go.work`, such as `tools/agent-shim/go.mod`. Go isn't modelled there: a change that reaches a module's directory falls back, and other changes are planned as if the repository had no Go | No |
 | `Go root-module scope with local replacements requires full validation` | A local `replace` with `go.scope` set whose directory is not a nested module root in the repository. `replace example.com/x => ./x`, where `x/go.mod` exists, is modelled instead: changes to the `x/` packages the root build uses select their importers, and other `x/` files (its own tests, unused packages) fall back as runtime inputs. In-repository replace targets were contributed by [@sarankumar1325](https://github.com/sarankumar1325) in [#110](https://github.com/DiffCI/core/pull/110) | No |
 | `Changes in a Go module outside the declared root-module scope require full validation` | Edit `tools/main.go` with `go.scope` set | No |
+| `Missing offline Go base module metadata requires full validation. Prepare it with go list -m all using the base manifests.` | A version-only root `go.mod` bump needs base metadata missing from the module cache | Run the base preparation step above before invoking DiffCI |
 | `Go metadata unavailable: install Go and repository dependencies before analysis (go list must succeed offline)` | Run without Go installed or without downloaded modules | No |
 | `Go custom build flags or incomplete build context require full validation` | Set `GOFLAGS=-race` or combine `-tags=integration` with other flags | No |
 | `Go build tag sets in diffci.json cannot be combined with GOFLAGS; full validation required` | Declare `"go": { "tags": … }` and also set `GOFLAGS=-tags=integration` | Fix: put every tag set in `go.tags` and leave `GOFLAGS` empty |

@@ -1002,6 +1002,11 @@ export class ImpactAnalyzer {
     this.rustOutsideFiles = new Set();
     this.cargoLock = undefined;
     this.goModules = undefined;
+    if (delta.analysis.goBaseModuleMetadataMissing) {
+      const message = "Missing offline Go base module metadata requires full validation. Prepare it with go list -m all using the base manifests.";
+      riskSignals.push({ level: "critical", reason: "DEPENDENCY_MANIFEST", message, paths: ["go.mod"] });
+      fallbackReasons.push(message);
+    }
     const goChange = delta.analysis.goModuleChange;
     const goDependencies = profile.goModuleDependencies;
     if (goChange && goDependencies && profile.adapters?.some(adapter => adapter.id === "go")

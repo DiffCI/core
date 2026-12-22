@@ -116,6 +116,8 @@ export interface GitDeltaAnalysis {
   cargoLockChangedPackages?: string[];
   /** Offline root Go build-list comparison; impact analysis also requires package dependency evidence. */
   goModuleChange?: import("../repo/go-module-diff.js").GoModuleChange;
+  /** A version-only root module edit needs base build-list metadata unavailable in the offline cache. */
+  goBaseModuleMetadataMissing?: true;
   /** With cargoLockChangedPackages: the root Cargo.toml changed only dependency pins, which the
    * lockfile diff covers (cargoManifestPinsOnly). */
   cargoManifestPinsOnly?: boolean;
