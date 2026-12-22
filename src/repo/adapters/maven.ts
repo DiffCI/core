@@ -10,6 +10,7 @@ interface Pom {
   groupId?: string;
   artifactId?: string;
   version?: string;
+  packaging?: string;
   parent?: Coordinates & { relativePath?: string };
   dependencies: Coordinates[];
   /** The POM's own `<properties>`, outside profiles (#89). */
@@ -75,11 +76,13 @@ const BUILD_HELPER_INERT_GOALS = new Set([
  */
 function buildHelperRoots(xml: string, dir: string): { main: string[]; test: string[] } | undefined {
   const name = "build-helper-maven-plugin";
-  const occurrences = (text: string) => text.split(name).length - 1;
+  const configured = (text: string) => tags(text, "plugin").filter(block => first(block, "artifactId") === name
+    && /<(?:executions|configuration)\b[^>]*>/.test(block));
   const plain = xml.replace(/<(profiles|pluginManagement)\b[^>]*>[\s\S]*?<\/\1>/g, "");
-  if (occurrences(plain) !== occurrences(xml)) return undefined;
+  const plugins = configured(plain);
+  if (plugins.length !== configured(xml).length) return undefined;
   const roots = { main: [] as string[], test: [] as string[] };
-  for (const plugin of tags(plain, "plugin").filter(block => first(block, "artifactId") === name)) {
+  for (const plugin of plugins) {
     const executions = tags(plugin, "execution");
     // Configuration outside the executions would apply to each of them; keep that case conservative.
     if (tags(plugin.replace(/<executions\b[^>]*>[\s\S]*?<\/executions>/g, ""), "source").length) return undefined;
@@ -172,6 +175,7 @@ function parsePom(path: string, source: string): Pom {
     groupId: first(identity, "groupId") ?? first(parent ?? "", "groupId"),
     artifactId: first(identity, "artifactId"),
     version: first(identity, "version") ?? first(parent ?? "", "version"),
+    packaging: first(identity, "packaging"),
     parent: parent === undefined ? undefined : {
       groupId: first(parent, "groupId") ?? "", artifactId: first(parent, "artifactId") ?? "", version: first(parent, "version"),
       relativePath: first(parent, "relativePath") ?? (/<relativePath\s*\/\s*>/.test(parent) ? "" : undefined),
@@ -223,7 +227,34 @@ function cachedMavenParent(repository: string, parent: Coordinates): Pom | null 
   } catch { return undefined; }
 }
 
-export function analyzeMaven(context: AdapterContext): AdapterContribution {
+function usesDefaultMavenRepository(settingsPath: string): boolean {
+  try {
+    const settings = stripXmlComments(readFileSync(settingsPath, "utf8")).trim().replace(/^<\?xml\s[^?]*\?>\s*/, "");
+    if (!/^<settings(?:\s[^<>]*)?(?:\/>|>[\s\S]*<\/settings>)$/.test(settings)) return false;
+    const stack: string[] = [];
+    let rootSeen = false;
+    for (const token of settings.match(/<[^>]*>|[^<]+|</g) ?? []) {
+      if (!token.startsWith("<")) {
+        if (!stack.length && token.trim()) return false;
+        continue;
+      }
+      const tag = /^<(\/?)([\w.-]+)(?:\s+[\w.:-]+\s*=\s*(?:"[^"]*"|'[^']*'))*\s*(\/?)>$/.exec(token);
+      if (!tag || tag[2] === "localRepository") return false;
+      if (tag[1]) {
+        if (tag[3] || stack.pop() !== tag[2]) return false;
+      } else {
+        if (!stack.length) {
+          if (rootSeen || tag[2] !== "settings") return false;
+          rootSeen = true;
+        }
+        if (!tag[3]) stack.push(tag[2]!);
+      }
+    }
+    return stack.length === 0;
+  } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT"; }
+}
+
+export function analyzeMaven(context: AdapterContext, userHome = homedir()): AdapterContribution {
   const result = contribution(mavenAdapter);
   const poms = context.files.filter(file => file === "pom.xml" || file.endsWith("/pom.xml"))
     .map(path => parsePom(path, readFileSync(context.repoPath + "/" + path, "utf8")));
@@ -235,7 +266,7 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
   const config = context.files.includes(configPath) ? readFileSync(join(context.repoPath, configPath), "utf8") : "";
   const userProperties = mavenConfigProperties(config);
   const repoOverride = userProperties["maven.repo.local"];
-  const mavenHome = join(homedir(), ".m2");
+  const mavenHome = join(userHome, ".m2");
   const settingsFlag = /(?:^|\s)(?:-s|--settings|-gs|--global-settings)(?:\s|=)/;
   const customSettings = settingsFlag.test(config);
   const conflictingEnvironment = [process.env.MAVEN_ARGS, process.env.MAVEN_OPTS, process.env.JAVA_TOOL_OPTIONS, process.env.JDK_JAVA_OPTIONS]
@@ -244,10 +275,11 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
   // settings file can redirect reads, so do not guess its effective repository.
   const localRepository = conflictingEnvironment || repoOverride?.includes("${")
     ? undefined : repoOverride ? resolve(context.repoPath, repoOverride)
-      : customSettings || existsSync(join(mavenHome, "settings.xml")) ? undefined : join(mavenHome, "repository");
+      : customSettings || !usesDefaultMavenRepository(join(mavenHome, "settings.xml")) ? undefined : join(mavenHome, "repository");
   const cached = new Map<string, Pom | null | undefined>();
   const externalPoms = new Set<Pom>();
-  const missingParents = new Set<Pom>();
+  // A POM-only aggregator does not supply compiled classes to an inheriting module.
+  const reactorGroups = new Set(poms.filter(pom => pom.packaging !== "pom").map(pom => pom.groupId).filter((group): group is string => Boolean(group)));
   const localPoms = new Set(poms);
   const pomsByPath = new Map(poms.map(pom => [resolve(context.repoPath, pom.path), pom]));
   const lineageByPom = new Map<Pom, Pom[]>();
@@ -276,7 +308,9 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
           break;
         }
         if (!candidate) {
-          missingParents.add(pom);
+          if ([...reactorGroups].some(group => group === ref.groupId || group.startsWith(`${ref.groupId}.`) || ref.groupId.startsWith(`${group}.`))) {
+            result.blockers.push(`Maven ${pom.path}: missing external parent POM shares a reactor group; full validation required`);
+          }
           break;
         }
         externalPoms.add(candidate);
@@ -385,13 +419,6 @@ export function analyzeMaven(context: AdapterContext): AdapterContribution {
       // anchor so changes can reach tests in modules that depend on them.
       for (const file of resources.get(pom) ?? []) {
         if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "asset" });
-      }
-      // A cold cache leaves inherited reactor edges unknown. Keep every possible producer connected
-      // to this consumer so the cold plan cannot omit consumers selected by a resolved parent.
-      if (missingParents.has(pom)) {
-        for (const target of anchors.values()) {
-          if (target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
-        }
       }
     }
     for (const dependency of [...pom.dependencies, ...(inherited.get(pom) ?? [])]) {
