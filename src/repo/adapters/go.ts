@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, relative, resolve } from "node:path";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 interface GoPackage {
@@ -71,14 +72,28 @@ interface GoModuleConfig {
   Replace?: unknown[];
 }
 
-/** A bounded workspace: in-repo modules, no replacements or external module requirements. */
-function workspacePatterns(context: AdapterContext, env: NodeJS.ProcessEnv): string[] | string {
-  const json = <T>(args: string[]): T => JSON.parse(execFileSync("go", args, {
-    cwd: context.repoPath, env, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
+interface GoWorkspaceFile {
+  Use?: Array<{ DiskPath: string }>;
+  Replace?: unknown[];
+}
+
+interface GoWorkspaceLayout {
+  patterns: string[];
+  externalUses?: string[];
+}
+
+function runGoEdit(repoPath: string, env: NodeJS.ProcessEnv, args: string[]): string {
+  return execFileSync("go", args, {
+    cwd: repoPath, env, encoding: "utf8", timeout: 10_000, maxBuffer: 1024 * 1024,
     windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-  })) as T;
+  });
+}
+
+/** A bounded workspace with in-repo modules and no replacements. */
+function workspaceLayout(context: AdapterContext, env: NodeJS.ProcessEnv): GoWorkspaceLayout | string {
+  const json = <T>(args: string[]): T => JSON.parse(runGoEdit(context.repoPath, env, args)) as T;
   // -json only reads the file; no work/use/sync or manifest-changing operations are run.
-  const work = json<{ Use?: Array<{ DiskPath: string }>; Replace?: unknown[] }>(["work", "edit", "-json", resolve(context.repoPath, "go.work")]);
+  const work = json<GoWorkspaceFile>(["work", "edit", "-json", resolve(context.repoPath, "go.work")]);
   if (work.Replace?.length) return "Go workspace replacements require full validation";
   if (!Array.isArray(work.Use) || !work.Use.length) return "Go workspace has no declared modules; full validation required";
   const physicalRoot = realpathSync.native(context.repoPath);
@@ -109,12 +124,56 @@ function workspacePatterns(context: AdapterContext, env: NodeJS.ProcessEnv): str
   const undeclared = context.files.filter(file => (file === "go.mod" || file.endsWith("/go.mod")) && !isGoDiscoveryIgnoredPath(file))
     .some(file => !directories.has(file === "go.mod" ? "" : file.slice(0, -"/go.mod".length)));
   if (undeclared) return "Go workspace has undeclared modules; full validation required";
-  // External requirements can cause go list to maintain go.work.sum even with -mod=readonly.
-  // Keep those workspaces unsupported until analysis can isolate their checksum writes.
-  if (modules.some(module => module.config.Require?.some(requirement => !paths.has(requirement.Path)))) {
-    return "Go workspace external module requirements require full validation";
+  const patterns = modules.map(module => module.directory ? `./${module.directory}/...` : "./...");
+  const external = modules.some(module => module.config.Require?.some(requirement => !paths.has(requirement.Path)));
+  return { patterns, ...(external ? { externalUses: work.Use.map(use => use.DiskPath) } : {}) };
+}
+
+function readWorkspaceSum(path: string, root: string): Buffer | undefined {
+  let physicalPath: string;
+  try { physicalPath = realpathSync.native(path); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
   }
-  return modules.map(module => module.directory ? `./${module.directory}/...` : "./...");
+  if (internalPath(root, physicalPath) === undefined) throw new Error("Workspace checksum file lies outside its directory");
+  return readFileSync(physicalPath);
+}
+
+/** Go can update go.work.sum during go list even with -mod=readonly. Check in a disposable workspace first. */
+function listWorkspaceWithExternalRequirements(
+  repoPath: string, env: NodeJS.ProcessEnv, uses: string[], list: (workspace: string) => string[],
+): string[] | string {
+  const directory = mkdtempSync(join(tmpdir(), "diffci-go-workspace-"));
+  try {
+    const work = join(directory, "go.work");
+    const sumFile = `${work}.sum`;
+    const originalSum = join(repoPath, "go.work.sum");
+    const checksum = readWorkspaceSum(originalSum, realpathSync.native(repoPath));
+    if (checksum) writeFileSync(sumFile, checksum);
+    writeFileSync(work, readFileSync(join(repoPath, "go.work")));
+
+    // Preserve the workspace directives and redirect member paths back to the checkout.
+    const absoluteUses = uses.map(use => resolve(repoPath, use));
+    const scratchEnv = { ...env, GOWORK: "off" };
+    runGoEdit(repoPath, scratchEnv, [
+      "work", "edit", ...uses.map(use => `-dropuse=${use}`), ...absoluteUses.map(use => `-use=${use}`), work,
+    ]);
+    const redirected = JSON.parse(runGoEdit(repoPath, scratchEnv, ["work", "edit", "-json", work])) as GoWorkspaceFile;
+    const expected = new Set(absoluteUses);
+    if (redirected.Replace?.length || redirected.Use?.length !== uses.length
+      || redirected.Use.some(use => !isAbsolute(use.DiskPath) || !expected.delete(resolve(use.DiskPath)))) {
+      return "Go workspace could not be isolated for offline metadata; full validation required";
+    }
+    const outputs = list(work);
+    const updated = readWorkspaceSum(sumFile, realpathSync.native(directory));
+    if (checksum ? !updated?.equals(checksum) : updated !== undefined) {
+      return "Go workspace checksums are incomplete; full validation required";
+    }
+    return outputs;
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 }
 
 /** Analyses one `go list` output per declared build tag set (#82) and merges them. `flagSets[i]` is the GOFLAGS
@@ -174,7 +233,9 @@ export function analyzeGoMetadata(
   const all = parseGoList(output);
   if (all.some((pkg) => pkg.Module?.Replace?.Dir && internalPath(context.repoPath, pkg.Module.Replace.Dir) === undefined)) result.blockers.push("Go local module replacement lies outside the repository");
   if (all.some((pkg) => pkg.Error || pkg.Incomplete || pkg.DepsErrors?.length)) result.blockers.push("Go package metadata contains errors");
-  const packages = all.filter((pkg) => !pkg.ForTest && !pkg.ImportPath.endsWith(".test") && !pkg.Standard && internalPath(context.repoPath, pkg.Dir) !== undefined);
+  const workspace = context.files.includes("go.work");
+  const packages = all.filter((pkg) => !pkg.ForTest && !pkg.ImportPath.endsWith(".test") && !pkg.Standard
+    && (!workspace || pkg.Module?.Main) && internalPath(context.repoPath, pkg.Dir) !== undefined);
   const anchors = new Map<string, string>();
   const members = new Map<string, string[]>();
   for (const pkg of packages) {
@@ -242,6 +303,9 @@ export function analyzeGoMetadata(
       const target = anchors.get(imported);
       if (target && target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
     }
+  }
+  if (workspace && all.some(pkg => pkg.Module && !pkg.Module.Main && pkg.Imports?.some(imported => anchors.has(imported.split(" [", 1)[0]!)))) {
+    result.blockers.push("Go external dependency imports a workspace package; full validation required");
   }
   if (!result.sourcePaths.length) result.blockers.push("Go analysis found no local packages");
   // Ignored files/build tags, generation and testdata can change the runnable universe. With several tag
@@ -334,7 +398,7 @@ function independentModules(context: AdapterContext, nestedRoots: string[]): Ada
 }
 
 export const goAdapter: RepositoryAdapter = {
-  id: "go", version: "11", kind: "language",
+  id: "go", version: "12", kind: "language",
   detect: ({ files }) => files.some((file) => file === "go.mod" || file === "go.work" || file.endsWith(".go")),
   analyze(context) {
     const failure = contribution(this);
@@ -403,18 +467,23 @@ export const goAdapter: RepositoryAdapter = {
         return failure;
       }
       const flagSets = tagSets ? tagSets.map(set => set.length ? `-tags=${set.join(",")}` : "") : [flags];
-      const patterns = workspace ? workspacePatterns(context, { ...env, GOFLAGS: flags }) : ["./..."];
-      if (typeof patterns === "string") {
-        failure.blockers.push(patterns);
+      const layout = workspace ? workspaceLayout(context, { ...env, GOFLAGS: flags }) : { patterns: ["./..."] };
+      if (typeof layout === "string") {
+        failure.blockers.push(layout);
         return failure;
       }
       // No repository code is executed and module manifests must not be modified.
-      const outputs = flagSets.map(goflags => execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...patterns], {
+      const list = (gowork: string) => flagSets.map(goflags => execFileSync("go", ["list", "-mod=readonly", "-deps", "-test", "-json", ...layout.patterns], {
         cwd: context.repoPath, encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024,
         windowsHide: true,
-        env: { ...env, GOFLAGS: goflags },
+        env: { ...env, GOFLAGS: goflags, GOWORK: gowork },
         stdio: ["ignore", "pipe", "pipe"],
       }));
+      const outputs = layout.externalUses ? listWorkspaceWithExternalRequirements(context.repoPath, env, layout.externalUses, list) : list(env.GOWORK);
+      if (typeof outputs === "string") {
+        failure.blockers.push(outputs);
+        return failure;
+      }
       const excluded = (file: string) => nestedRoots.some(root => file.startsWith(root));
       const scopedContext = scoped ? { ...context, files: context.files.filter(file => !excluded(file)) } : context;
       const result = tagSets ? analyzeGoTagSets(scopedContext, outputs, flagSets) : analyzeGoMetadata(scopedContext, outputs[0]!);

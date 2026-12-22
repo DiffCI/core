@@ -873,7 +873,7 @@ To test under several tag sets, as a CI that runs both `go test ./...` and `go t
 
 `[]` is the default build context. DiffCI runs `go list` once per set and merges the packages: a `//go:build integration` test file becomes a test under the second set, and a Go file falls back as outside the build context only when no set includes it. A selected package runs once under each set that compiles its selected tests, each with that set's `GOFLAGS=-tags=…` pinned (`Go package tests` and `Go package tests (tags: integration)`). Declared sets cannot be combined with a non-empty `GOFLAGS`, or with independent nested modules. With more than one set, `go.mod` edits are not narrowed by module dependencies. Without the declaration, a test behind an inactive tag is not a test: DiffCI matches `go test ./...` as it runs without tags.
 
-Simple `go.work` workspaces are supported when every module is inside the repository, every non-fixture `go.mod` belongs to the workspace, and module requirements refer only to other workspace modules. Standard-library imports are supported. Workspace and module replacements, external module requirements and `go.scope: root-module` combined with a workspace still require full validation. External requirements are kept unsupported to avoid checksum-file writes during metadata analysis.
+`go.work` workspaces are supported when every member is inside the repository and every non-fixture `go.mod` belongs to the workspace. External dependencies must already resolve offline with the checkout's module and workspace checksums. DiffCI checks them through a temporary copy of `go.work` and its checksum file, and requires full validation if Go adds or changes workspace checksums. Workspace and module replacements and `go.scope: root-module` combined with a workspace still require full validation.
 
 DiffCI reads the workspace and module files through Go's read-only `edit -json` commands, lists all declared modules offline, and connects cross-module package imports. Selected tests run from the repository root using explicit package paths, with `GOWORK=""` and `GO111MODULE=on`. Empty `GOWORK` overrides inherited settings and discovers `go.work` from the execution checkout, so serialized plans can run from another checkout path. Changes to `go.work` or `go.work.sum` still require the full suite.
 
@@ -892,7 +892,9 @@ _The runtime-input check (`Go runtime inputs outside source/embed metadata …`)
 | `Go workspace module manifest lies outside the repository; full validation required` | A module's `go.mod` is linked outside the checkout | No |
 | `Go workspace replacements require full validation` | Any `replace` directive in `go.work` | No |
 | `Go workspace module replacements require full validation` | Any `replace` directive in a workspace module's `go.mod` | No |
-| `Go workspace external module requirements require full validation` | A module requires a dependency not listed in the workspace | No |
+| `Go workspace checksums are incomplete; full validation required` | Cached dependencies still require Go to update `go.work.sum` | Yes. Prepare the workspace checksums before running DiffCI |
+| `Go workspace could not be isolated for offline metadata; full validation required` | The temporary workspace could not reproduce the checkout's member paths | No |
+| `Go external dependency imports a workspace package; full validation required` | A cached package imports a package from a workspace member | No |
 | `Go workspace has undeclared modules; full validation required` | A non-fixture `go.mod` is not included by a workspace `use` directive | Yes: declare every module |
 | `Go workspace with root-module scope requires full validation` | Combine `go.work` and `"go": { "scope": "root-module" }` | No |
 | `Go workspace has no declared modules; full validation required` | An empty workspace | No |
