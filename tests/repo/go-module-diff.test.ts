@@ -2,10 +2,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { goModuleChange } from "../../src/repo/go-module-diff.js";
 import { goAdapter } from "../../src/repo/adapters/go.js";
@@ -28,10 +29,10 @@ function hash(files: Record<string, string>): string {
   return `h1:${createHash("sha256").update(rows).digest("base64")}`;
 }
 
-async function fixture(run: (f: { root: string; cache: string; baseSum: string; headSum: string; git: (...args: string[]) => string }) => Promise<void> | void,
-  options: { transitive?: boolean; reader?: string; testOnly?: boolean; embed?: boolean } = {}) {
+async function fixture(run: (f: { root: string; cache: string; proxy: string; baseSum: string; headSum: string; git: (...args: string[]) => string }) => Promise<void> | void,
+  options: { transitive?: boolean; reader?: string; testOnly?: boolean; embed?: boolean; baseMetadataOnProxy?: boolean } = {}) {
   const directory = mkdtempSync(join(tmpdir(), "diffci-go-version-test-"));
-  const root = join(directory, "repo"), cache = join(directory, "cache");
+  const root = join(directory, "repo"), cache = join(directory, "cache"), proxy = join(directory, "proxy");
   const keys = ["GOMODCACHE", "GOENV", "GOFLAGS", "GO111MODULE", "GOTOOLCHAIN", "CGO_ENABLED", "GONOPROXY", "GOPROXY", "GOSUMDB", "GOWORK"];
   const original = Object.fromEntries(keys.map(key => [key, process.env[key]]));
   const checksums: Record<string, string> = {};
@@ -42,11 +43,15 @@ async function fixture(run: (f: { root: string; cache: string; baseSum: string; 
         const mod = `module ${path}\n\ngo 1.16\n${usesTransitive ? `\nrequire ${transitive} ${version}\n` : ""}`;
         const source = `package value\n${usesTransitive ? `import dep "${transitive}"\nfunc Value() int { return dep.Value() }\n` : `func Value() int { return ${version === "v1.0.0" ? 1 : 2} }\n`}`;
         const files = { "go.mod": mod, "value.go": source };
-        for (const [name, content] of Object.entries(files)) write(cache, `${path}@${version}/${name}`, content);
+        const proxyOnly = options.baseMetadataOnProxy && version === "v1.0.0";
+        const metadata = proxyOnly ? proxy : join(cache, "cache/download");
         const zipHash = hash(Object.fromEntries(Object.entries(files).map(([name, content]) => [`${path}@${version}/${name}`, content])));
-        write(cache, `cache/download/${path}/@v/${version}.mod`, mod);
-        write(cache, `cache/download/${path}/@v/${version}.info`, JSON.stringify({ Version: version, Time: "2020-01-01T00:00:00Z" }));
-        write(cache, `cache/download/${path}/@v/${version}.ziphash`, zipHash);
+        write(metadata, `${path}/@v/${version}.mod`, mod);
+        write(metadata, `${path}/@v/${version}.info`, JSON.stringify({ Version: version, Time: "2020-01-01T00:00:00Z" }));
+        if (!proxyOnly) {
+          for (const [name, content] of Object.entries(files)) write(cache, `${path}@${version}/${name}`, content);
+          write(metadata, `${path}/@v/${version}.ziphash`, zipHash);
+        }
         checksums[`${path} ${version}`] = `${path} ${version} ${zipHash}\n${path} ${version}/go.mod ${hash({ "go.mod": mod })}\n`;
       }
     }
@@ -66,7 +71,7 @@ async function fixture(run: (f: { root: string; cache: string; baseSum: string; 
     if (options.embed) write(root, "root_test.go", 'package project\nimport (_ "embed"; "testing")\n//go:embed go.mod\nvar contents string\nfunc TestManifest(t *testing.T) { if contents == "" { t.Fatal("empty") } }\n');
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
     git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.com");
-    await run({ root, cache, baseSum, headSum, git });
+    await run({ root, cache, proxy, baseSum, headSum, git });
   } finally {
     for (const key of keys) { if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key]; }
     assert.equal(dirname(directory), tmpdir());
@@ -162,6 +167,35 @@ test("Go missing offline module metadata retains the full run", { skip }, async 
     const { plan } = await bump(f);
     assert.equal(plan.mode, "FULL");
   });
+});
+
+test("Go base metadata preparation restores selection from a head-only cache without source archives (#539)", { skip }, async () => {
+  await fixture(async f => {
+    const baseCacheEntry = join(f.cache, `cache/download/${modulePath}/@v/v1.0.0`);
+    // A configured proxy can serve the base metadata, but analysis must still stay offline.
+    process.env.GOPROXY = pathToFileURL(f.proxy).href;
+    const { base, head, plan: cold } = await bump(f);
+    assert.equal(cold.mode, "FULL");
+    assert.equal(existsSync(`${baseCacheEntry}.mod`), false);
+
+    const preparation = join(dirname(f.root), "prepare-base");
+    for (const file of ["go.mod", "go.sum"]) write(preparation, file, `${f.git("show", `${base}:${file}`)}\n`);
+    execFileSync("go", ["list", "-m", "-mod=readonly", "-json", "all"], {
+      cwd: preparation, windowsHide: true, timeout: 30_000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(existsSync(`${baseCacheEntry}.mod`), true);
+    assert.equal(existsSync(`${baseCacheEntry}.zip`), false);
+    assert.equal(existsSync(join(f.cache, `${modulePath}@v1.0.0`)), false);
+
+    const { plan: warm } = await analyzeCheckout({ repoPath: f.root, base, head });
+    assert.equal(warm.mode, "SELECTIVE", warm.fallbackReasons.join("; "));
+    assert.deepEqual(warm.selectedTests, ["a/value_test.go"]);
+    assert.equal(f.git("status", "--porcelain"), "");
+    assert.equal(readFileSync(join(f.root, "go.mod"), "utf8"), manifest("v1.1.0"));
+    assert.equal(readFileSync(join(f.root, "go.sum"), "utf8"), f.headSum);
+    const reason = cold.fallbackReasons.find(item => item.startsWith("Missing offline Go base module metadata"));
+    assert.match(reason ?? "", /go list -m -mod=readonly -json all/, cold.fallbackReasons.join("; "));
+  }, { baseMetadataOnProxy: true });
 });
 
 for (const evidence of ["missing", "mismatched"]) test(`Go ${evidence} package dependency evidence retains full validation`, { skip }, async () => {

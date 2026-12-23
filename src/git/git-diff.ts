@@ -1194,7 +1194,9 @@ export async function analyzeGitDelta(
       && filesWithBinary.filter(file => file.path === "go.sum" || file.oldPath === "go.sum").every(file => file.path === "go.sum" && file.changeType === "modified")) {
       const inventories = [listFilesAtSha(baseSha, repoPath), listFilesAtSha(headSha, repoPath)];
       if (inventories.every(files => files.includes("go.mod") && !files.includes("go.work") && !files.some(path => path.endsWith("/go.mod") && !isGoDiscoveryIgnoredPath(path)))) {
-        analysis.goModuleChange = goModuleChange(repoPath ?? process.cwd(), readFileAtSha(baseSha, "go.mod", repoPath), readFileAtSha(headSha, "go.mod", repoPath), readFileAtSha(baseSha, "go.sum", repoPath), readFileAtSha(headSha, "go.sum", repoPath));
+        const change = goModuleChange(repoPath ?? process.cwd(), readFileAtSha(baseSha, "go.mod", repoPath), readFileAtSha(headSha, "go.mod", repoPath), readFileAtSha(baseSha, "go.sum", repoPath), readFileAtSha(headSha, "go.sum", repoPath));
+        if (change && "baseMetadataMissing" in change) analysis.goBaseModuleMetadataMissing = true;
+        else analysis.goModuleChange = change;
       }
     }
     if (narrowed.size > 0) {

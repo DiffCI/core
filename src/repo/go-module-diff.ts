@@ -46,7 +46,7 @@ function sums(text: string): Map<string, string> {
 
 /** Fail closed: resolve both build lists offline, in disposable copies, never in the checkout. */
 export function goModuleChange(repoPath: string, baseMod: string | undefined, headMod: string | undefined,
-  baseSum: string | undefined, headSum: string | undefined): GoModuleChange | undefined {
+  baseSum: string | undefined, headSum: string | undefined): GoModuleChange | { baseMetadataMissing: true } | undefined {
   if (baseMod === undefined || headMod === undefined) return undefined;
   const directory = mkdtempSync(join(tmpdir(), "diffci-go-mod-"));
   try {
@@ -63,6 +63,10 @@ export function goModuleChange(repoPath: string, baseMod: string | undefined, he
     const normalized = (value: typeof before) => ({ ...value, Require: [...(value.Require ?? [])].sort((a, b) => a.Path.localeCompare(b.Path)).map(({ Version: _version, ...rest }) => rest) });
     if (JSON.stringify(normalized(before)) !== JSON.stringify(normalized(after))) return undefined;
     if (!(before.Require ?? []).some(a => after.Require?.some(b => a.Path === b.Path && a.Version !== b.Version))) return undefined;
+    const oldSums = sums(baseSum ?? ""), newSums = sums(headSum ?? "");
+    const changedSums = [...new Set([...oldSums.keys(), ...newSums.keys()])].filter(key => oldSums.get(key) !== newSums.get(key));
+    // A version's checksum is immutable, even when it cannot be resolved offline.
+    if (changedSums.some(key => oldSums.has(key) && newSums.has(key))) return undefined;
     const resolve = (mod: string, sum: string | undefined) => {
       writeFileSync(join(directory, "go.mod"), mod);
       writeFileSync(join(directory, "go.sum"), sum ?? "");
@@ -71,14 +75,20 @@ export function goModuleChange(repoPath: string, baseMod: string | undefined, he
       if (modules.some(m => !m.Path || m.Error || m.Replace || (!m.Main && !m.Version))) throw new Error("Incomplete build list");
       return Object.fromEntries(modules.filter(m => !m.Main).map(m => [m.Path, m.Version!]));
     };
-    const base = resolve(baseMod, baseSum), head = resolve(headMod, headSum);
+    let base: GoModuleChange["versions"];
+    try {
+      base = resolve(baseMod, baseSum);
+    } catch (error) {
+      const result = error as { status?: number; stderr?: string } | undefined;
+      if (result?.status === 1 && typeof result.stderr === "string"
+        && /^go: (?:[^\r\n]+: )?module lookup disabled by GOPROXY=off\r?$/m.test(result.stderr)) return { baseMetadataMissing: true };
+      return undefined;
+    }
+    const head = resolve(headMod, headSum);
     const changed = new Set([...Object.keys(base), ...Object.keys(head)].filter(path => base[path] !== head[path]));
     if (!changed.size) return undefined;
-    const oldSums = sums(baseSum ?? ""), newSums = sums(headSum ?? "");
-    for (const key of new Set([...oldSums.keys(), ...newSums.keys()])) {
-      if (oldSums.get(key) === newSums.get(key)) continue;
-      // A version's checksum is immutable. Cleanup unrelated to the resolved version changes is unknown.
-      if (oldSums.has(key) && newSums.has(key)) return undefined;
+    // Cleanup unrelated to the resolved version changes is unknown.
+    for (const key of changedSums) {
       const [path, rawVersion] = key.split(" ");
       const version = rawVersion!.replace(/\/go\.mod$/, "");
       if (!changed.has(path!) || (base[path!] !== version && head[path!] !== version)) return undefined;
