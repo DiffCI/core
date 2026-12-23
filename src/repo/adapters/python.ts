@@ -741,17 +741,21 @@ export function declaredPythonDependencies(allFiles: readonly string[], read: (p
     if (file.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
     const base = posix.basename(file);
     const requirements = /^requirements[^/]*\.(?:txt|in)$/.test(base) || (/\.(?:txt|in)$/.test(base) && posix.basename(posix.dirname(file)) === "requirements");
-    if (!requirements && !["pyproject.toml", "setup.py", "setup.cfg"].includes(base)) continue;
+    if (!requirements && !["pyproject.toml", "setup.py", "setup.cfg"].includes(base) && !(pytestDirs && base === "Pipfile")) continue;
     const text = read(file);
     if (text === undefined) continue;
+    const dir = posix.dirname(file);
+    // A requirements/dev.txt can configure a backend below the directory containing requirements/.
+    const owner = requirements && posix.basename(dir) === "requirements" ? posix.dirname(dir) : dir;
+    const pytestDir = owner === "." ? "" : owner;
+    if (pytestDirs && (base === "pyproject.toml" || base === "Pipfile")
+      && /^[ \t]*(["']?)pytest(?:[-_.]+django)?\1[ \t]*=/im.test(text)) pytestDirs.push(pytestDir);
+    if (base === "Pipfile") continue;
     const add = (name: string | undefined) => {
       if (!name) return;
       const normalized = normalizeDistribution(name);
       names.add(normalized);
-      if (pytestDirs && (normalized === "pytest" || normalized === "pytest_django")) {
-        const dir = posix.dirname(file);
-        pytestDirs.push(dir === "." ? "" : dir);
-      }
+      if (normalized === "pytest" || normalized === "pytest_django") pytestDirs?.push(pytestDir);
     };
     if (requirements || base === "setup.cfg") for (const match of text.matchAll(/^[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*(?:\[[^\]]*\])?[ \t]*(?:[<>=!~;@#]|$)/gm)) add(match[1]);
     if (base !== "setup.cfg") for (const match of text.matchAll(/["']([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*(?:\[[^\]]*\])?[ \t]*(?:[<>=!~;@][^"'\n]*)?["']/g)) add(match[1]);
@@ -1453,6 +1457,12 @@ function djangoTestLabels(
   }
   for (const path of files) {
     const root = owner(path);
+    // An app can replace Django's test command. The command module itself isn't a test.
+    if (path.endsWith("/management/commands/test.py")) {
+      tests.delete(path);
+      for (const dir of root === undefined ? roots : [root]) reasons.set(dir, `custom Django test command in ${path}`);
+      continue;
+    }
     if (root === undefined) continue;
     const entry = parsed[path];
     const base = posix.basename(path);

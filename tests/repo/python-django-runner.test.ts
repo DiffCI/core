@@ -176,6 +176,54 @@ describe("Django test labels (#87)", { skip: pythonInterpreter(process.cwd()) ? 
     assert.equal(plan("plain/manage.py").djangoAdvisory, undefined);
   });
 
+  for (const [path, contents] of [
+    ["requirements.txt", "Django\n"],
+    ["Dockerfile", "FROM python\n"],
+    [".github/workflows/ci.yml", "name: ci\n"],
+    ["shop/data.json", "{}\n"],
+    ["config/settings.py", "LOGIN_URL = '/login/'\n"],
+  ] as const) {
+    it("withholds an otherwise valid label alongside " + path, async (t) => {
+      const { plan } = await fixture(t, { ...project(), [path]: contents });
+      assert.equal(plan("shop/prices.py").djangoAdvisory?.groups.length, 1);
+      const mixed = plan("shop/prices.py", path);
+      const reason = mixed.fallbackReasons.find((message) => !message.startsWith("Django project detected in "));
+      assert.ok(reason, mixed.fallbackReasons.join("\n"));
+      assert.deepEqual(mixed.djangoAdvisory, { groups: [], refusalReason: reason });
+      assert.deepEqual(mixed.commandSpecs, []);
+    });
+  }
+
+  for (const [manifest, contents] of [
+    ["backend/pyproject.toml", '[tool.poetry.group.dev.dependencies]\npytest-django = "^4.8"\n'],
+    ["backend/Pipfile", '[dev-packages]\npytest-django = "*"\n'],
+    ["requirements/dev.txt", "pytest-django>=4.8\n"],
+  ] as const) {
+    it("recognises pytest dependencies in " + manifest, async (t) => {
+      const { plan } = await fixture(t, { ...project("backend/"), ...project("other/"), [manifest]: contents });
+      const result = plan("backend/shop/prices.py");
+      assert.deepEqual(result.djangoAdvisory?.groups, []);
+      assert.match(result.djangoAdvisory?.refusalReason ?? "", /pytest/);
+      const sibling = plan("other/shop/prices.py");
+      assert.equal(sibling.djangoAdvisory?.groups.length, manifest.startsWith("backend/") ? 1 : 0);
+    });
+  }
+
+  it("excludes a replacement test command and refuses labels only for its project", async (t) => {
+    const command = "one/shop/management/commands/test.py";
+    const { profile, plan } = await fixture(t, {
+      ...project("one/"), ...project("two/"),
+      "one/shop/management/__init__.py": "",
+      "one/shop/management/commands/__init__.py": "",
+      [command]: "from django.core.management.commands.test import Command as Base\nclass Command(Base): pass\n",
+    });
+    assert.ok(!profile.testFilePaths.includes(command));
+    const result = plan("one/shop/prices.py");
+    assert.deepEqual(result.djangoAdvisory?.groups, []);
+    assert.ok(result.djangoAdvisory?.refusalReason?.includes(command));
+    assert.equal(plan("two/shop/prices.py").djangoAdvisory?.groups[0]?.cwd, "two");
+  });
+
   it("keeps an unrelated pytest suite runnable and refuses a mixed subset", async (t) => {
     const { plan } = await fixture(t, {
       ...project("backend/"),

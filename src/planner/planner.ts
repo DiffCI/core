@@ -7,9 +7,13 @@ import type { CIPlanner, CIPlannerInput, CommandSpec, ExecutionPlan, PlanEvidenc
 const PLAN_VERSION = "5.0.0";
 
 /** Advisory only. A partial list of labels could be mistaken for the whole affected set. */
-function djangoAdvisory(profile: RepositoryProfile, affected: string[]): ExecutionPlan["djangoAdvisory"] {
+function djangoAdvisory(profile: RepositoryProfile, impact: ImpactResult): ExecutionPlan["djangoAdvisory"] {
   const routes = profile.djangoTestLabels;
+  const affected = impact.affectedTests.map((test) => test.path);
   if (!routes || !affected.some((path) => Object.hasOwn(routes, path))) return;
+  // The Django blocker is expected. Any other cause can leave gaps in the affected files.
+  const refusalReason = impact.fallbackReasons.find((reason) => !/^Django project detected in .+ requires full validation$/.test(reason));
+  if (refusalReason) return { groups: [], refusalReason };
   const [executable, ...args] = profile.pythonInterpreter ?? [];
   if (!executable) return { groups: [], refusalReason: "No Python interpreter found for manage.py test" };
   const byProject = new Map<string, { paths: string[]; labels: string[] }>();
@@ -149,7 +153,7 @@ export class DefaultCIPlanner implements CIPlanner {
         testSelection: { owner: "REPOSITORY", tool: native.tool, evidence: native.evidence, reason },
       };
     }
-    const advisory = fallbackRequired && profile.djangoTestLabels ? djangoAdvisory(profile, impact.affectedTests.map((t) => t.path)) : undefined;
+    const advisory = fallbackRequired && profile.djangoTestLabels ? djangoAdvisory(profile, impact) : undefined;
     const selectedTests = fallbackRequired ? allTestPaths : impact.affectedTests.map((t) => t.path);
     const skippedTests = fallbackRequired ? [] : allTestPaths.filter((p) => !selectedTests.includes(p));
     const tasks = this.buildTasks(fallbackRequired, fallbackReasons, changedPaths, impact, selectedTests, allTestPaths);
