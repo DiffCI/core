@@ -31,7 +31,8 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * is recorded for the shared computed-import selector: every test that reaches it runs on code changes,
  * while an unreachable benchmark or helper does not block the repository. Full validation remains for no
  * Python interpreter, a file that does not parse, and pytest configuration this reader cannot follow. An
- * unresolved first-party module scopes validation to its importer and any unlocated package directories. Ruff's or
+ * unresolved first-party module scopes validation to its importer and any unlocated package directories. An import
+ * found under no known root depends on every file in the repository it could name (#553). Ruff's or
  * Tach's import maps could replace the `ast` script later; neither is needed for correctness.
  */
 
@@ -896,6 +897,18 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     dirs.push(dir);
     packageDirs.set(name, dirs);
   }
+  // Every directory that could be the unknown root of a top-level name: it holds `name.py` or a `name/`
+  // directory with Python files, and is not itself a package. Includes modules and namespace packages,
+  // which have no __init__.py for `packageDirs` to find.
+  const possibleRoots = new Map<string, Set<string>>();
+  for (const path of [...files, ...pythonDirs]) {
+    const parent = posix.dirname(path);
+    if (isPackageDir(parent)) continue;
+    const name = posix.basename(path, ".py");
+    let dirs = possibleRoots.get(name);
+    if (!dirs) possibleRoots.set(name, dirs = new Set());
+    dirs.add(parent === "." ? "" : parent);
+  }
   const firstParty = new Set<string>();
   for (const file of files) {
     for (const root of roots) {
@@ -950,6 +963,14 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     }
     return targets;
   };
+  /**
+   * The files an import would reach if one of its `possibleRoots` were on sys.path. The build may put any of
+   * them there, so all of them count: when none is, the extra edge selects a test too many, never too few.
+   */
+  const locateModule = (parts: string[], names: readonly string[]): string[] => [...possibleRoots.get(parts[0]!) ?? []].flatMap((root) => {
+    const target = resolveModule([root], parts);
+    return target ? [...target, ...names.flatMap((name) => resolveModule([root], [...parts, name]) ?? [])] : [];
+  });
   /** Whether some segment of the module path exists nowhere under any of `bases`: the code is absent, not mis-resolved (#454). */
   const pathAbsent = (bases: readonly string[], parts: string[]): boolean => bases.every((base) =>
     parts.some((_, index) => !moduleFiles(base, parts.slice(0, index + 1)) && !isNamespaceDir(base, parts.slice(0, index + 1))));
@@ -1095,9 +1116,11 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       if (!target) {
         const top = parts[0]!;
         const reason = `Unresolved first-party Python import in ${file}: ${module}`;
+        const located = locateModule(parts, names);
+        add(located);
         // Check bare imports too. An unrecognised root hides even the package initializer.
         if (!firstParty.has(top)) {
-          const candidates = layout.mappedPackages?.get(top) ?? packageDirs.get(top);
+          const candidates = layout.mappedPackages?.get(top) ?? (located.length ? undefined : packageDirs.get(top));
           if (candidates) recordMissing(reason, false, candidates);
           continue;
         }
@@ -1121,8 +1144,8 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       // Plugins named by `-p` in addopts are imported before any test is collected.
       for (const plugin of settings.plugins ?? []) {
         const parts = plugin.split(".");
-        const target = resolveAbsolute(roots, parts);
-        if (target) add(target);
+        const target = resolveAbsolute(roots, parts) ?? locateModule(parts, []);
+        if (target.length) add(target);
         else if (!plugin || firstParty.has(parts[0]!)) {
           const blocker = `Unresolved pytest plugin in addopts: -p ${plugin}`;
           if (!blockers.includes(blocker)) blockers.push(blocker);

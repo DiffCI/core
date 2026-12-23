@@ -659,13 +659,13 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     });
   }
 
-  it("falls back for changes in an unlocated package or its importer, and keeps unrelated changes selective (#553)", async () => {
+  it("falls back for changes in a package missing the imported module or in its importer, and keeps unrelated changes selective (#553)", async () => {
     const root = fixture({
       "setup.py": "setup(package_dir={'': choose_root()})\n",
       "custom/engine/__init__.py": "",
       "custom/engine/compiler.py": "",
       "alternate/engine/__init__.py": "",
-      "tests/test_models.py": "import engine\nfrom engine.compiler import compile\nimport external\n",
+      "tests/test_models.py": "from engine._generated import compile\nimport external\n",
       "other/util.py": "",
       "other/test_util.py": "import util\n",
     });
@@ -675,11 +675,9 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
       for (const path of ["custom/engine/compiler.py", "alternate/engine/__init__.py", "tests/test_models.py"]) {
         const impact = analyze(path);
         assert.equal(impact.fallbackRequired, true, path);
-        for (const name of ["engine", "engine.compiler"]) {
-          assert.ok(impact.fallbackReasons.includes("Unresolved first-party Python import in tests/test_models.py: " + name), impact.fallbackReasons.join("; "));
-        }
+        assert.ok(impact.fallbackReasons.includes("Unresolved first-party Python import in tests/test_models.py: engine._generated"), impact.fallbackReasons.join("; "));
       }
-      assert.equal(graph.scopedAdapterBlockers?.length, 2, "a genuinely external import adds no blocker");
+      assert.equal(graph.scopedAdapterBlockers?.length, 1, "a genuinely external import adds no blocker");
       const other = analyze("other/util.py");
       assert.equal(other.fallbackRequired, false, other.fallbackReasons.join("; "));
       assert.deepEqual(other.affectedTests.map((test) => test.path), ["other/test_util.py"]);
@@ -687,6 +685,51 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  // Poetry's `from` is one of many settings DiffCI doesn't read; the import itself names the file.
+  const poetry = '[tool.poetry]\npackages = [{ include = "shop", from = "lib" }]\n';
+  for (const [layout, files, changed] of [
+    ["a package", { "lib/shop/__init__.py": "", "lib/shop/cart.py": "", "tests/test_a.py": "from shop.cart import total\n" }, "lib/shop/cart.py"],
+    ["a package's initializer", { "lib/shop/__init__.py": "", "lib/shop/cart.py": "", "tests/test_a.py": "from shop.cart import total\n" }, "lib/shop/__init__.py"],
+    ["a namespace package", { "lib/shop/cart.py": "", "tests/test_a.py": "from shop.cart import total\n" }, "lib/shop/cart.py"],
+    ["a module named by from-import", { "lib/shop/cart.py": "", "tests/test_a.py": "from shop import cart\n" }, "lib/shop/cart.py"],
+    ["a single module", { "lib/cart.py": "", "tests/test_a.py": "import cart\n" }, "lib/cart.py"],
+    ["every possible root", { "lib/cart.py": "", "other/cart.py": "", "tests/test_a.py": "import cart\n" }, "other/cart.py"],
+    ["an indirect import", { "lib/shop/cart.py": "from shop.price import total\n", "lib/shop/price.py": "", "tests/test_a.py": "import shop.cart\n" }, "lib/shop/price.py"],
+  ] as Array<[string, Record<string, string>, string]>) {
+    it("selects the importer of " + layout + " under a root it can't infer: " + changed + " (#553)", async () => {
+      const root = fixture({ "pyproject.toml": poetry, "tests/test_b.py": "import external\n", ...files });
+      try {
+        const graph = await buildDependencyGraph({ repoPath: root });
+        const impact = new ImpactAnalyzer().analyze(delta([{ path: changed, changeType: "modified" }]), graph, graph.profile);
+        assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+        assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_a.py"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const lookalike of ["examples/logging/__init__.py", "tests/logging/__init__.py", "examples/redis/__init__.py", "scripts/redis.py"]) {
+    it("stays selective beside " + lookalike + ", named like an installed module (#553)", async () => {
+      const root = fixture({
+        "pyproject.toml": '[project]\nname = "app"\ndependencies = ["redis>=5"]\n',
+        "app/__init__.py": "",
+        "app/service.py": "import logging\nimport redis\n",
+        "tests/test_service.py": "from app import service\n",
+        "tests/test_other.py": "",
+        [lookalike]: "",
+      });
+      try {
+        const graph = await buildDependencyGraph({ repoPath: root });
+        const impact = new ImpactAnalyzer().analyze(delta([{ path: "app/service.py", changeType: "modified" }]), graph, graph.profile);
+        assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+        assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_service.py"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
 
   it("keeps Prefect-style optional and generated imports from blocking unrelated pytest changes (#391)", async () => {
     const root = fixture({
