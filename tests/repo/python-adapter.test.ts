@@ -273,6 +273,90 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     }
   });
 
+  for (const [config, contents, folder = "engine"] of [
+    ["pyproject.toml", '[tool.setuptools]\npackage-dir = { "" = "py" }\n'],
+    ["pyproject.toml", "[tool.setuptools.package-dir]\n'' = './py/'\n"],
+    ["pyproject.toml", '[tool.setuptools.packages.find]\nwhere = [\n  "other", # more roots\n  "py",\n]\n'],
+    ["setup.cfg", "[options]\npackage_dir =\n    = py\n"],
+    ["setup.cfg", "[options.packages.find]\nwhere = py\n"],
+    ["setup.py", "setuptools.setup(package_dir={'': 'py'})\nraise RuntimeError('must not execute')\n"],
+    ["setup.py", "setup(package_dir={'engine': 'py/renamed'})\n", "renamed"],
+    ["sdk/pyproject.toml", '[tool.setuptools]\npackage-dir = { "" = "py" }\n'],
+  ]) {
+    it("follows a package initializer through " + config + " " + contents.split("\n")[0] + " (#553)", async () => {
+      const dir = (config.startsWith("sdk/") ? "sdk/py/" : "py/") + folder;
+      const compiler = dir + "/dynamo/_compiler.py";
+      const root = fixture({
+        "pytest.ini": "[pytest]\n",
+        [config]: contents,
+        [dir + "/__init__.py"]: "from . import dynamo\n",
+        [dir + "/dynamo/__init__.py"]: "from ._compiler import compile\n",
+        [compiler]: "def compile(): pass\n",
+        "tests/test_models.py": "import engine as trt\n",
+        "tests/test_other.py": "import unrelated\n",
+      });
+      try {
+        const graph = await buildDependencyGraph({ repoPath: root });
+        const impact = new ImpactAnalyzer().analyze(delta([{ path: compiler, changeType: "modified" }]), graph, graph.profile);
+        assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+        assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_models.py"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  for (const [name, subpackage] of [["logging", "app/logging"], ["redis", "app/integrations/redis"]]) {
+    it("keeps import " + name + " external beside the subpackage " + subpackage + " (#553)", async () => {
+      const root = fixture({
+        "pyproject.toml": '[project]\nname = "app"\ndependencies = ["redis>=5"]\n',
+        "app/__init__.py": "",
+        "app/integrations/__init__.py": "",
+        [subpackage + "/__init__.py"]: "",
+        "app/service.py": "import " + name + "\n",
+        "tests/test_service.py": "from app import service\n",
+        "tests/test_other.py": "",
+      });
+      try {
+        const graph = await buildDependencyGraph({ repoPath: root });
+        const impact = new ImpactAnalyzer().analyze(delta([{ path: "app/service.py", changeType: "modified" }]), graph, graph.profile);
+        assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+        assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_service.py"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("falls back for changes in an unlocated package or its importer, and keeps unrelated changes selective (#553)", async () => {
+    const root = fixture({
+      "setup.py": "setup(package_dir={'': choose_root()})\n",
+      "custom/engine/__init__.py": "",
+      "custom/engine/compiler.py": "",
+      "alternate/engine/__init__.py": "",
+      "tests/test_models.py": "import engine\nfrom engine.compiler import compile\nimport external\n",
+      "other/util.py": "",
+      "other/test_util.py": "import util\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const analyze = (path: string) => new ImpactAnalyzer().analyze(delta([{ path, changeType: "modified" }]), graph, graph.profile);
+      for (const path of ["custom/engine/compiler.py", "alternate/engine/__init__.py", "tests/test_models.py"]) {
+        const impact = analyze(path);
+        assert.equal(impact.fallbackRequired, true, path);
+        for (const name of ["engine", "engine.compiler"]) {
+          assert.ok(impact.fallbackReasons.includes("Unresolved first-party Python import in tests/test_models.py: " + name), impact.fallbackReasons.join("; "));
+        }
+      }
+      assert.equal(graph.scopedAdapterBlockers?.length, 2, "a genuinely external import adds no blocker");
+      const other = analyze("other/util.py");
+      assert.equal(other.fallbackRequired, false, other.fallbackReasons.join("; "));
+      assert.deepEqual(other.affectedTests.map((test) => test.path), ["other/test_util.py"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps Prefect-style optional and generated imports from blocking unrelated pytest changes (#391)", async () => {
     const root = fixture({
       ".gitignore": "src/integrations/*/**/_version.py\n",
