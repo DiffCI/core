@@ -19,6 +19,7 @@
         "packages/diffci-cli/tests/client/workflow-guard.test.ts"
       ]
     },
+    { "files": ["src/**"], "tests": ["tests/fallback-reasons-docs.test.ts"], "because": "scripts/fallback-reasons.mjs reads every file under src/ for this test; CLI 0.3.104 and earlier do not follow a listing in a helper" },
     { "files": ["action.yml"], "tests": ["tests/action-metadata.test.ts", "tests/cli-workflow-templates.test.ts", "tests/agent-packaging.test.ts"] },
     { "files": ["examples/github-actions-step-plan.yml"], "tests": ["packages/diffci-cli/tests/client/plan-steps.test.ts", "tests/agent-packaging.test.ts"] },
     {
