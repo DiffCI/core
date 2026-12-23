@@ -1,6 +1,7 @@
 # Design: reusing test results across trees
 
 Status: stopped (2026-11-27). The offline replay below found no saving on real runs. Nothing is implemented.
+Parallel worktrees were replayed on 2026-12-23 with the same outcome (below).
 
 ## Replay result (2026-11-27)
 
@@ -30,6 +31,34 @@ it is. Reconsider only if the logs show agents verifying unrelated areas back to
 
 The replay also showed passing runs whose `test_results` hold a `failed` entry for
 `node_modules/@diffci.com/diffci/dist-client/src/client/cli.js`, which is not a test file.
+
+## Parallel worktrees (2026-12-23, #356)
+
+The first replay covered one agent's back-to-back runs. This one covers several agents verifying one
+repository from separate worktrees: Core's own log for 2026-12-23, 16 passing pre-push runs (5,594s of test
+wall time, 03:34 to 07:01 UTC), five of which queued behind another worktree's run. For each run, every
+earlier pass that had finished before it started was planned as S1 → S2 with the CLI 0.3.104 those runs used
+(117 pairs). No tests were run.
+
+| Window 1 hour, source run from another task | Runs |
+|---|---|
+| No such earlier pass | 4 |
+| The change from the newest one falls back to the full suite | 8 |
+| Replayed | 4 |
+| Test files reusable in the replayed runs | 0 |
+
+Saving: **0%** of test time. A 24-hour window gives the same 0%. Taking the best of all earlier passes
+instead of the newest, and counting reruns of the same task after a rebase, gives **0.4%**. The bar is about
+10%, so this is not built.
+
+- **Why parallel agents do not help.** S1 → S2 undoes agent A's change and applies agent B's, so it normally
+  contains every file B changed. A test B's own change selects is then selected again for S1 → S2, and a test
+  B's change cannot reach was never in B's run. Reuse needs A's tree to contain part of B's change already.
+- **Fallbacks.** A change that forces B's full run (here `diffci.json`, a package manifest or `ci.yml`) is in
+  S1 → S2 too, so full runs gain nothing either.
+- **Limits.** One repository, one day. The log does not record the worktree, so runs were grouped into tasks
+  by commit subject. In five of the eight selective runs the replayed base plan also selected
+  `cli-help.test.ts` and `mcp.test.ts`, which the logged run did not; neither changes the result.
 
 ## Why
 
