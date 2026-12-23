@@ -95,6 +95,8 @@ export interface RepositoryProfile {
   pythonSources?: string[];
   pythonTests?: string[];
   pythonInterpreter?: string[];
+  /** Templates, static files and fixtures under installed Django apps (#87). */
+  pythonAssets?: string[];
   /** Zig files and embedded or imported data files the Zig adapter modelled (adapters/zig.ts), and the
    * commands that run each test root. Only these files are Zig code; any other changed path falls back. */
   zigSources?: string[];
