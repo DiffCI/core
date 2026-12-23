@@ -53,6 +53,8 @@ export interface AdapterContribution {
   goTestTagSets?: RepositoryProfile["goTestTagSets"];
   /** The interpreter the adapter analysed with and its runner should use, such as ["python3"]. */
   interpreter?: string[];
+  /** Django project roots ("" for the repository root) where a pytest command would be incomplete (#87). */
+  djangoProjectDirectories?: string[];
   /** Source files with a computed runtime module load. The shared impact analyzer selects the tests
    * that can run one, rather than treating an unreachable load as a repository-wide blocker. */
   computedImportPaths?: string[];

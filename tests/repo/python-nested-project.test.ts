@@ -75,6 +75,21 @@ describe("a pytest project below the repository root (#460)", () => {
     assert.deepEqual(nestedPytestProjects(files, (path) => path.endsWith("pytest.ini") ? "[pytest]\n" : undefined), []);
   });
 
+  it("keeps both Django and a missing interpreter confined to the same backend (#87)", () => {
+    const files = { "backend/manage.py": "import django.core.management\n", "web/app.js": "" };
+    const root = repo(files);
+    try {
+      const result = analyzePythonRepository({ repoPath: root, files: Object.keys(files), profile: {} as RepositoryProfile }, () => "missing interpreter");
+      assert.deepEqual(result.blockers, []);
+      assert.deepEqual(result.directoryBlockers, [
+        { directory: "backend", reason: "Django project detected in backend/manage.py requires full validation" },
+        { directory: "backend", reason: "missing interpreter" },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("confines a missing interpreter to the nested projects", () => {
     const root = repo(DIFY_LIKE);
     try {

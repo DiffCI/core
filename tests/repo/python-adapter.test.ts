@@ -232,6 +232,132 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     };
   }
 
+  for (const [file, contents] of [
+    ["manage.py", "from django.core.management import execute_from_command_line\nraise RuntimeError('never run manage.py')\n"],
+    ["shop/wsgi.py", 'import os\nos.environ["DJANGO_SETTINGS_MODULE"] = "shop.settings"\n'],
+    ["pytest.ini", "[pytest]\nDJANGO_SETTINGS_MODULE = shop.settings\n"],
+    ["pyproject.toml", '[tool.pytest.ini_options]\nDJANGO_SETTINGS_MODULE = "shop.settings"\n'],
+    ["setup.cfg", "[tool:pytest]\naddopts = --ds=shop.settings\n"],
+    ["pytest.toml", "[pytest]\ndjango_find_project = false\n"],
+  ] as const) {
+    it("recognises Django from " + file + " and refuses an incomplete pytest plan (#87)", async () => {
+      const root = fixture({
+        [file]: contents,
+        "shop/models.py": "class Product: pass\n",
+        "shop/tests.py": "from django.test import TestCase\n",
+        "tests/test_other.py": "",
+      });
+      try {
+        assert.match(classifyRepositoryProject(root).reason, /Django/);
+        const graph = await buildDependencyGraph({ repoPath: root });
+        assert.deepEqual(graph.profile.testUniverse?.adapterRunners, ["Django"]);
+        const impact = new ImpactAnalyzer().analyze(delta([{ path: "shop/models.py", changeType: "modified" }]), graph, graph.profile);
+        assert.equal(impact.fallbackRequired, true);
+        assert.ok(impact.fallbackReasons.some((reason) => reason.includes("Django") && reason.includes(file)), impact.fallbackReasons.join("; "));
+        const plan = planSelectiveTestCommands(graph.profile, ["tests/test_other.py"]);
+        assert.deepEqual(plan.commands, []);
+        assert.match(plan.refusalReason ?? "", /Django/);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
+  it("detects Django with only manage.py and requirements.txt (#87)", async () => {
+    const root = fixture({
+      "manage.py": "from django.core.management import execute_from_command_line\n",
+      "requirements.txt": "Django\n",
+    });
+    try {
+      assert.match(classifyRepositoryProject(root).reason, /Django/);
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "manage.py", changeType: "modified" }]), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, true);
+      assert.ok(impact.fallbackReasons.some((reason) => /Django.*manage\.py/.test(reason)), impact.fallbackReasons.join("; "));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("confines Django to each nested project and keeps a sibling web app selective (#87)", async () => {
+    const root = fixture({
+      "backend/manage.py": "import os\nos.environ.setdefault(\n    'DJANGO_SETTINGS_MODULE', 'shop.settings'\n)\n",
+      "backend/shop/asgi.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\n",
+      "backend/shop/models.py": "class Product: pass\n",
+      "backend/shop/tests.py": "from django.test import TestCase\n",
+      "admin/pyproject.toml": '[tool.pytest.ini_options]\nDJANGO_SETTINGS_MODULE = "admin.settings"\n',
+      "admin/test_users.py": "",
+      "package.json": JSON.stringify({ name: "mixed", devDependencies: { vitest: "^3.0.0" }, scripts: { test: "vitest run" } }),
+      "web/math.js": "export const value = 1;\n",
+      "web/math.test.js": "import { value } from './math.js';\nimport { test } from 'vitest';\ntest('math', () => value);\n",
+      "web/other.test.js": "import { test } from 'vitest';\ntest('other', () => {});\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const analyze = (path: string) => new ImpactAnalyzer().analyze(delta([{ path, changeType: "modified" }]), graph, graph.profile);
+      for (const [path, file] of [["backend/shop/models.py", "backend/manage.py"], ["admin/test_users.py", "admin/pyproject.toml"]] as const) {
+        const impact = analyze(path);
+        assert.equal(impact.fallbackRequired, true);
+        assert.ok(impact.fallbackReasons.some((reason) => reason.includes("Django") && reason.includes(file)), impact.fallbackReasons.join("; "));
+      }
+      assert.deepEqual(planSelectiveTestCommands(graph.profile, ["admin/test_users.py"]).commands, []);
+      const web = analyze("web/math.js");
+      assert.equal(web.fallbackRequired, false, web.fallbackReasons.join("; "));
+      assert.deepEqual(web.affectedTests.map((test) => test.path), ["web/math.test.js"]);
+      assert.equal(planSelectiveTestCommands(graph.profile, ["web/math.test.js"]).commands.length, 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("detects nested pytest-django beside an independently configured root pytest suite (#87)", async () => {
+    const root = fixture({
+      "pytest.ini": "[pytest]\n",
+      "test_math.py": "def test_add(): assert 1 + 1 == 2\n",
+      "backend/pytest.ini": "[pytest]\naddopts = -p pytest_django.plugin\n",
+      "backend/test_orders.py": "",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "backend/test_orders.py", changeType: "modified" }]), graph, graph.profile);
+      assert.ok(impact.fallbackReasons.some((reason) => /Django.*backend\/pytest\.ini/.test(reason)), impact.fallbackReasons.join("; "));
+      assert.deepEqual(graph.profile.pythonTests, ["test_math.py"]);
+      assert.deepEqual(planSelectiveTestCommands(graph.profile, ["test_math.py"]).commands[0]?.args.slice(-3), ["-m", "pytest", "test_math.py"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores an unrelated standalone manage.py (#87)", () => {
+    const root = fixture({ "manage.py": "print('manage files')\n", "requirements.txt": "click\n" });
+    try {
+      assert.equal(classifyRepositoryProject(root).capable, false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves a plain pytest project selective despite inactive Django settings and an unrelated manage.py (#87)", async () => {
+    const root = fixture({
+      "manage.py": "# from django.core.management import execute_from_command_line\nprint('DJANGO_SETTINGS_MODULE')\n",
+      "pytest.ini": "[pytest]\n# DJANGO_SETTINGS_MODULE = ignored\n",
+      "pyproject.toml": '[tool.pytest.ini_options]\nDJANGO_SETTINGS_MODULE = "shadowed.settings"\n',
+      "setup.cfg": "[metadata]\nDJANGO_SETTINGS_MODULE = ignored\n",
+      ".venv/bin/manage.py": "import django.core.management\n",
+      "src/shop.py": "price = 1\n",
+      "tests/test_shop.py": "from shop import price\n",
+      "tests/test_other.py": "",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "src/shop.py", changeType: "modified" }]), graph, graph.profile);
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_shop.py"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("selects the pytest files a change reaches and runs them with the interpreter it found", async () => {
     const root = fixture({
       "pyproject.toml": "[project]\nname = \"shop\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
