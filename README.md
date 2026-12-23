@@ -43,7 +43,7 @@ If DiffCI saves you CI time, a ⭐ helps others find it.
 
 ```yaml
 - uses: actions/checkout@v7
-- uses: DiffCI/core@v0.3.104
+- uses: DiffCI/core@v0.3.105
 ```
 
 Add `with: comment: "true"` (and `pull-requests: write` on the job) and the same answer appears on the pull request itself as the comment shown at the top, updated in place on each push.
