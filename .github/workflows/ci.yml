@@ -27,6 +27,8 @@ jobs:
       affected-tests: ${{ steps.observe.outputs.affected-tests }}
       total-test-count: ${{ steps.observe.outputs.total-test-count }}
       reason: ${{ steps.observe.outputs.reason }}
+      tests-to-run: ${{ steps.observe.outputs.tests-to-run }}
+      receipt-skipped-count: ${{ steps.observe.outputs.receipt-skipped-count }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +48,10 @@ jobs:
           cli-version: ${{ steps.published_cli.outputs.version }}
           upload-artifact: "false"
           update-notice: "false"
+          # Trial (docs/design/push-boundary-reuse.md): the Windows Node 26 entry skips the tests a trusted
+          # signed receipt already passed on this exact tree. Receipts match on the Node major, hence 26 here.
+          node-version: "26"
+          experimental-receipt-skip: "true"
 
   check:
     needs: plan
@@ -66,9 +72,9 @@ jobs:
           - { os: windows-latest, node: 22, shard: 1, shards: 3 }
           - { os: windows-latest, node: 22, shard: 2, shards: 3 }
           - { os: windows-latest, node: 22, shard: 3, shards: 3 }
-          - { os: windows-latest, node: 24, shard: 1, shards: 3 }
-          - { os: windows-latest, node: 24, shard: 2, shards: 3 }
-          - { os: windows-latest, node: 24, shard: 3, shards: 3 }
+          - { os: windows-latest, node: 26, shard: 1, shards: 3 }
+          - { os: windows-latest, node: 26, shard: 2, shards: 3 }
+          - { os: windows-latest, node: 26, shard: 3, shards: 3 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -86,7 +92,8 @@ jobs:
           CI_EVERY_TEST: ${{ matrix.os == 'ubuntu-26.04' && '1' || '' }}
           CI_TEST_SHARD: ${{ matrix.shards > 1 && format('{0}/{1}', matrix.shard, matrix.shards) || '' }}
           DIFFCI_FULL: ${{ needs.plan.outputs.full-suite-required }}
-          DIFFCI_TESTS: ${{ needs.plan.outputs.affected-tests }}
+          # Only the receipt trial's entry uses the shorter list; Linux still runs every test.
+          DIFFCI_TESTS: ${{ matrix.node == 26 && needs.plan.outputs.tests-to-run || needs.plan.outputs.affected-tests }}
           DIFFCI_TOTAL: ${{ needs.plan.outputs.total-test-count }}
           DIFFCI_REASON: ${{ needs.plan.outputs.reason }}
         run: node scripts/ci-selected-tests.mjs

@@ -141,6 +141,20 @@ replay. If DiffCI.com still covers well under 10% of its CI test time, leave the
 Rerun the replay on Core after a month with the flag on to compare the realised saving with this
 estimate.
 
+## Trial on Core (wired 2026-12-23)
+
+One Core CI entry, `check (windows-latest, 26)`, skips the tests a trusted receipt covers. It was the Node 24
+entry; it moved to Node 26 because the maintainer's machine runs 26 and a receipt matches only its own Node
+major. Until the base `diffci.json` has a `receipts` policy, nothing is trusted and nothing is skipped.
+
+- **Safety net.** The Linux entries run every test on every push, so a test skipped wrongly fails the same push.
+  The Windows Node 22 entry runs the affected tests as before.
+- **Kept in step by hand.** CI plans with the latest published CLI. The pre-push hook pins a version, so it must
+  be reinstalled after each release, or receipts are refused for a different DiffCI version.
+- **Readout: about 2027-01-23.** Per push to `main`: whether the receipt was used, why not when it was not, the
+  tests skipped, and the test-step time of the Node 26 entry against the Node 22 entry. Count skipped tests that
+  failed on Linux. #474 stays deferred until this is read.
+
 ## Limits
 
 - The CI test time of untimed uncovered pushes is estimated from a sample: 52 of 52 in Core's
