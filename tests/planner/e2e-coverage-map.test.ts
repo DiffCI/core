@@ -18,6 +18,7 @@ import {
   type E2eChangedFile,
   type StaticE2eSelection,
 } from "../../src/planner/e2e-coverage-map.js";
+import { initGitRepository } from "../git-fixture.js";
 
 const MEASURED = "a".repeat(40);
 const BASE = "b".repeat(40);
@@ -231,7 +232,7 @@ describe("configuration and git", () => {
     const dir = mkdtempSync(join(tmpdir(), "diffci-e2e-map-git-"));
     const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
     try {
-      git("init", "--quiet"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid"); git("config", "commit.gpgsign", "false");
+      initGitRepository(dir);
       const commit = (name: string, date: string) => {
         writeFileSync(join(dir, name), name);
         git("add", ".");

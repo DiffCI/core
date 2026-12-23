@@ -6,20 +6,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout, analyzeWorkingTree } from "../src/analyze.js";
+import { commitAll, initGitRepository } from "./git-fixture.js";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "diffci-core-checkout-"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
-  git("config", "commit.gpgsign", "false");
+  initGitRepository(root);
   mkdirSync(join(root, "src"));
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "synthetic", type: "module", scripts: { test: "node --test src/*.test.js" } }));
   writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { allowJs: true, module: "NodeNext", moduleResolution: "NodeNext" }, include: ["src"] }));
   writeFileSync(join(root, "src/value.js"), "export const value = 1;\n");
   writeFileSync(join(root, "src/value.test.js"), "import { value } from './value.js';\nif (value < 1) throw new Error('bad');\n");
-  git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+  const base = commitAll(root, "base");
   writeFileSync(join(root, "src/value.js"), "export const value = 2;\n");
-  git("add", "."); git("commit", "-m", "change"); const head = git("rev-parse", "HEAD");
+  const head = commitAll(root, "change");
   return { root, git, base, head };
 }
 

@@ -14,6 +14,7 @@ import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import type { ExecutionPlan } from "../../src/planner/types.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 function input(files: Record<string, string>, graph: string[] = Object.keys(files).filter((p) => /\.[cm]?[jt]s$/.test(p))): ReferenceResolutionInput {
   return {
@@ -417,7 +418,7 @@ describe("end to end on a temporary repository", () => {
   function repo(files: Record<string, string>): string {
     const dir = join(tmpdir(), `diffci-ref-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
-    execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     write(dir, files);
     execSync("git add -A && git commit --quiet -m base", { cwd: dir });
     return dir;
@@ -428,8 +429,7 @@ describe("end to end on a temporary repository", () => {
   async function analyze(dir: string, change: Record<string, string>) {
     const base = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const head = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const head = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha: base, headSha: head });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

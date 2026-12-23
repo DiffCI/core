@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 import { strict as assert } from "node:assert";
-import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +9,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 // A pytest test that reads a data file was followed as a script, because .py is not a JavaScript source
 // extension. Nothing names the test, so the change selected nothing and did not fall back.
@@ -21,13 +21,11 @@ async function change(files: Record<string, string>, path: string) {
   const dir = join(tmpdir(), `diffci-py-readers-${randomUUID()}`);
   mkdirSync(dir, { recursive: true });
   try {
-    execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     write(dir, { "pyproject.toml": "[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n", "pkg/__init__.py": "", "tests/test_other.py": "def test_other():\n    pass\n", ...files });
-    execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = commitAll(dir, "base");
     write(dir, { [path]: "changed\n" });
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: [".git"] });

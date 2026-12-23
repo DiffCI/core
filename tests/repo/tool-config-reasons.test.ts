@@ -8,12 +8,12 @@
  * controls.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const TESTS = ["src/math.test.js", "src/text.test.js"];
 
@@ -35,16 +35,14 @@ function jestProject(toolFile: string, toolContent: string): Record<string, stri
 async function planForChanges(files: Record<string, string>, changes: Record<string, string>) {
   const root = mkdtempSync(join(tmpdir(), "diffci-tool-config-"));
   try {
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
-    git("config", "commit.gpgsign", "false");
+    initGitRepository(root);
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), content);
     }
-    git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+    const base = commitAll(root, "base");
     for (const [path, content] of Object.entries(changes)) writeFileSync(join(root, path), content);
-    git("add", "."); git("commit", "-m", "change files"); const head = git("rev-parse", "HEAD");
+    const head = commitAll(root, "change files");
     return (await analyzeCheckout({ repoPath: root, base, head })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });

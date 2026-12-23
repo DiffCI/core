@@ -17,6 +17,7 @@ import { describe, it } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { runnerSetupFiles } from "../../src/repo/runner-setup-files.js";
 import { discoverTestRunnerConfigs, testDiscoveryErrors } from "../../src/repo/test-discovery.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const ROOT_CONFIG = `module.exports = {
   projects: ['<rootDir>/../jest-unit.config.js', '<rootDir>/../jest-integration.config.js'],
@@ -85,12 +86,12 @@ async function planForChange(files: Record<string, string>, changedPath: string,
   const root = mkdtempSync(join(tmpdir(), "diffci-jest-rootdir-"));
   try {
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
+    initGitRepository(root);
     git("config", "commit.gpgsign", "false"); git("config", "core.autocrlf", "false");
     writeAll(root, files);
-    git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+    const base = commitAll(root, "base");
     writeAll(root, { [changedPath]: changedContent });
-    git("add", "."); git("commit", "-m", "change"); const head = git("rev-parse", "HEAD");
+    const head = commitAll(root, "change");
     return (await analyzeCheckout({ repoPath: root, base, head })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });

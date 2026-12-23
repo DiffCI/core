@@ -5,13 +5,13 @@
  * that file and expects every test to run, with a fallback reason that names it.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { runnerSetupFiles } from "../../src/repo/runner-setup-files.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const TESTS = ["src/math.test.ts", "src/text.test.ts"];
 const vitestPackage = JSON.stringify({ name: "setup-fixture", private: true, type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "^3.0.0" } });
@@ -32,17 +32,15 @@ function project(runner: "vitest" | "jest", files: Record<string, string>): Reco
 async function planForChange(files: Record<string, string>, changedPath: string, changedContent: string) {
   const root = mkdtempSync(join(tmpdir(), "diffci-runner-setup-"));
   try {
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
-    git("config", "commit.gpgsign", "false");
+    initGitRepository(root);
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), content);
     }
-    git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+    const base = commitAll(root, "base");
     mkdirSync(dirname(join(root, changedPath)), { recursive: true });
     writeFileSync(join(root, changedPath), changedContent);
-    git("add", "."); git("commit", "-m", "change"); const head = git("rev-parse", "HEAD");
+    const head = commitAll(root, "change");
     return (await analyzeCheckout({ repoPath: root, base, head })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });

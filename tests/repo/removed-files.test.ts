@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 import { strict as assert } from "node:assert";
-import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +10,7 @@ import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import type { ImpactResult } from "../../src/repo/impact-types.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const base = {
   "package.json": JSON.stringify({ name: "f", type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "1" } }),
@@ -34,13 +34,11 @@ async function analyzeChange(head: Record<string, string | null>, start: Record<
   };
   try {
     mkdirSync(dir, { recursive: true });
-    execSync("git init -q && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     write(start);
-    execSync("git add -A && git commit -qm base", { cwd: dir });
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = commitAll(dir, "base");
     write(head);
-    execSync("git add -A && git commit -qm head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 function goInstalled(): boolean {
   try {
@@ -37,16 +38,14 @@ const tree: Record<string, string> = {
 async function planForChange(changedPath: string, changedContent: string) {
   const root = mkdtempSync(join(tmpdir(), "diffci-go-ignored-module-"));
   try {
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
-    git("config", "commit.gpgsign", "false");
+    initGitRepository(root);
     for (const [path, content] of Object.entries(tree)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), content);
     }
-    git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+    const base = commitAll(root, "base");
     writeFileSync(join(root, changedPath), changedContent);
-    git("add", "."); git("commit", "-m", "change"); const head = git("rev-parse", "HEAD");
+    const head = commitAll(root, "change");
     return (await analyzeCheckout({ repoPath: root, base, head })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });

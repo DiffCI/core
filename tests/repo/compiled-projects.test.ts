@@ -11,6 +11,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const files = {
   "tsconfig.json": `{ // root\n "compilerOptions": { "strict": true }, "include": ["src", "tests"] }`,
@@ -50,10 +51,9 @@ describe("end to end", () => {
     const write = (entries: Record<string, string>) => { for (const [p, c] of Object.entries(entries)) { mkdirSync(dirname(join(dir, p)), { recursive: true }); writeFileSync(join(dir, p), c); } };
     try {
       mkdirSync(dir, { recursive: true });
-      execSync("git init -q && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write({ ...files, "package.json": JSON.stringify({ name: "f", type: "module", scripts: { test: "node --test" } }), "tests/unit.test.ts": `import { api } from "../src/server/api.js";\nimport test from "node:test";\ntest("api", () => {});\n` });
-      execSync("git add -A && git commit -qm base", { cwd: dir });
-      const base = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+      const base = commitAll(dir, "base");
       write({ "src/client/run.ts": "export const run = 2;" });
       execSync("git commit -qam head", { cwd: dir });
       const head = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();

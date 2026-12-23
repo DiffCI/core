@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { describe, it, test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "../../src/git/ci-config-paths.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 describe("isConventionalCiConfigPath", () => {
   it("recognises GitHub workflows and GitLab pipeline names", () => {
@@ -90,15 +91,14 @@ function repository(files: Record<string, string>, change: Record<string, string
       writeFileSync(join(root, path), content);
     }
   };
-  git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
-  git("config", "commit.gpgsign", "false");
+  initGitRepository(root);
   write({
     "package.json": JSON.stringify({ name: "synthetic", type: "module", scripts: { test: "node --test src/*.test.js" } }),
     "src/value.js": "export const value = 1;\n",
     "src/value.test.js": "import { value } from './value.js';\nif (value < 1) throw new Error('bad');\n",
     ...files,
   });
-  git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+  const base = commitAll(root, "base");
   write(change);
   git("add", "."); git("commit", "-m", "change");
   return { root, base };

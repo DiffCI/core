@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 import { strict as assert } from "node:assert";
-import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +9,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 // TypeScript resolves `paths` without `baseUrl` against the tsconfig that declares them. A `.vue` import
 // through such an alias was resolved against the importer's own directory, was never found, and every
@@ -22,7 +22,7 @@ async function change(prefix: string, paths: Record<string, string[]>, baseUrl?:
   const dir = join(tmpdir(), `diffci-vue-alias-${randomUUID()}`);
   mkdirSync(dir, { recursive: true });
   try {
-    execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     const component = (text: string) => `<template><div>${text}</div></template>\n<script setup lang="ts">\nconst x = 1;\n</script>\n`;
     write(dir, {
       "package.json": JSON.stringify({ name: "fixture", type: "module", scripts: { test: "vitest run" }, dependencies: { vue: "^3.4.0" }, devDependencies: { vitest: "^2.0.0" } }),
@@ -31,11 +31,9 @@ async function change(prefix: string, paths: Record<string, string[]>, baseUrl?:
       [`${prefix}src/lib/use.ts`]: "import A from '@/components/A.vue';\nexport const comp = A;\n",
       [`${prefix}src/lib/use.test.ts`]: "import { comp } from './use';\nimport { test } from 'vitest';\ntest('x', () => { void comp; });\n",
     });
-    execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = commitAll(dir, "base");
     write(dir, { [`${prefix}src/components/A.vue`]: component("b") });
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

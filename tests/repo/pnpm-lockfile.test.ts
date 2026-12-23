@@ -13,6 +13,7 @@ import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmDroppedWithoutBin, pnpmWorkspaceLockImpact } from "../../src/repo/pnpm-lockfile.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 type Versions = Record<string, string>;
 const integrity = (key: string) => ({ resolution: { integrity: `sha512-${key}` } });
@@ -158,8 +159,7 @@ describe("pnpm dependency bumps end to end", () => {
   async function analyze(dir: string, change: Record<string, string>) {
     const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
@@ -169,7 +169,7 @@ describe("pnpm dependency bumps end to end", () => {
     const dir = join(tmpdir(), `diffci-pnpm-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write(dir, { ...files, ...extra });
       execSync("git add -A && git commit --quiet -m base", { cwd: dir });
       await body(dir);
@@ -357,8 +357,7 @@ describe("pnpm workspace dependency bumps end to end", () => {
   async function analyze(dir: string, change: Record<string, string>) {
     const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
@@ -368,7 +367,7 @@ describe("pnpm workspace dependency bumps end to end", () => {
     const dir = join(tmpdir(), `diffci-pnpm-ws-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write(dir, { ...files, ...extra });
       execSync("git add -A && git commit --quiet -m base", { cwd: dir });
       await body(dir);
@@ -595,13 +594,11 @@ describe("pnpm.overrides edits (#350)", () => {
       const dir = join(tmpdir(), `diffci-pnpm-overrides-${randomUUID()}`);
       mkdirSync(dir, { recursive: true });
       try {
-        execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+        initGitRepository(dir, { autocrlf: "false" });
         write(dir, files);
-        execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-        const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+        const baseSha = commitAll(dir, "base");
         write(dir, change);
-        execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-        const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+        const headSha = commitAll(dir, "head");
         const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
         assert.ok(delta.success);
         const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

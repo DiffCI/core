@@ -14,6 +14,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
+import { initGitRepository } from "../git-fixture.js";
 
 const skip = spawnSync("go", ["version"], { windowsHide: true, timeout: 10_000 }).status === 0 ? false : "go is not installed";
 const modulePath = "github.com/fixture/value";
@@ -70,7 +71,7 @@ async function fixture(run: (f: { root: string; cache: string; proxy: string; ba
     write(root, "c/value_test.go", 'package c\nimport "testing"\nfunc TestValue(t *testing.T) {}\n');
     if (options.embed) write(root, "root_test.go", 'package project\nimport (_ "embed"; "testing")\n//go:embed go.mod\nvar contents string\nfunc TestManifest(t *testing.T) { if contents == "" { t.Fatal("empty") } }\n');
     const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
-    git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.com");
+    initGitRepository(root);
     await run({ root, cache, proxy, baseSum, headSum, git });
   } finally {
     for (const key of keys) { if (original[key] === undefined) delete process.env[key]; else process.env[key] = original[key]; }

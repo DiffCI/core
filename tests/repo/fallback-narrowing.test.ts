@@ -14,6 +14,7 @@ import { contentNamesPath, referencePattern, referenceTokens, repositoryFileRead
 import { workflowFeedsTests } from "../../src/repo/workflow-test-steps.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const pattern = (path: string, ancestors = true) => referencePattern(referenceTokens(path, { ancestors }));
 
@@ -221,8 +222,7 @@ describe("dependency bumps end to end", () => {
   async function analyze(dir: string, change: Record<string, string>) {
     const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
@@ -232,7 +232,7 @@ describe("dependency bumps end to end", () => {
     const dir = join(tmpdir(), `diffci-deps-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write(dir, files);
       execSync("git add -A && git commit --quiet -m base", { cwd: dir });
       const bump = await analyze(dir, { "package.json": manifest("^1.1.0"), "package-lock.json": lock({ left: "1.1.0", right: "1.0.0", tooling: "1.0.0" }) });
@@ -259,7 +259,7 @@ describe("dependency bumps end to end", () => {
         packages: { ...JSON.parse(lock({ left: "1.0.0", right: "1.0.0", tooling: "1.0.0" })).packages, "": { version, dependencies: { left: "^1", right: "^1" }, devDependencies: { tooling: "^1" } } } }, null, 2),
     });
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write(dir, { ...files, ...versioned("1.0.0") });
       execSync("git add -A && git commit --quiet -m base", { cwd: dir });
       const release = await analyze(dir, versioned("1.0.1"));
@@ -286,8 +286,7 @@ describe("workspace package manifests (LobeHub, 2026-11-03)", () => {
   async function analyze(dir: string, change: Record<string, string>) {
     const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
@@ -297,7 +296,7 @@ describe("workspace package manifests (LobeHub, 2026-11-03)", () => {
     const dir = join(tmpdir(), `diffci-ws-manifest-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write(dir, files);
       execSync("git add -A && git commit --quiet -m base", { cwd: dir });
       const version = await analyze(dir, { "packages/a/package.json": member({ version: "1.1.0", description: "released" }) });
@@ -332,7 +331,7 @@ describe("exports remaps (LobeHub model-bank, 2026-11-06)", () => {
     const write = (files: Record<string, string>) => { for (const [path, content] of Object.entries(files)) { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), content); } };
     const bank = (qwen: string) => JSON.stringify({ name: "@fx/bank", version: "1.0.0", type: "module", exports: { "./qwen": qwen, "./xai": "./src/xai.js" } }, null, 2);
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write({
         "package.json": JSON.stringify({ name: "fixture", private: true, type: "module", workspaces: ["packages/*"], scripts: { test: "node --test" } }, null, 2),
         "packages/bank/package.json": bank("./src/qwen.js"),
@@ -342,12 +341,10 @@ describe("exports remaps (LobeHub model-bank, 2026-11-06)", () => {
         "packages/bank/src/qwen/index.test.js": `import { qwen } from "./index.js";\nimport test from "node:test";\ntest("q", () => qwen);\n`,
         "packages/bank/src/xai.test.js": `import { xai } from "./xai.js";\nimport test from "node:test";\ntest("x", () => xai);\n`,
       });
-      execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-      const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+      const baseSha = commitAll(dir, "base");
       write({ "packages/bank/package.json": bank("./src/qwen/index.js") });
       rmSync(join(dir, "packages/bank/src/qwen.js"));
-      execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-      const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+      const headSha = commitAll(dir, "head");
       const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
       assert.ok(delta.success);
       assert.deepEqual(delta.delta.analysis.exportsRemaps, { "packages/bank/package.json": { targets: ["packages/bank/src/qwen.js", "packages/bank/src/qwen/index.js"], dataChanged: false } });
@@ -381,13 +378,11 @@ describe("dependencies nothing imports (2026-11-04)", () => {
     const dir = join(tmpdir(), `diffci-cli-dep-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+      initGitRepository(dir, { autocrlf: "false" });
       write(dir, { ...files, ...extra });
-      execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-      const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+      const baseSha = commitAll(dir, "base");
       write(dir, { "package.json": manifest("^1.1.0"), "package-lock.json": lock("1.1.0"), ...change });
-      execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-      const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+      const headSha = commitAll(dir, "head");
       const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
       assert.ok(delta.success);
       const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

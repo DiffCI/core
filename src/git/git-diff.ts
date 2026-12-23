@@ -22,6 +22,7 @@ import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConf
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
 import { inspectCiConfigChanges } from "./ci-config-findings.js";
+import { CommitFiles, resolveObjects } from "./commit-files.js";
 import { vitestConfigIsSelectionNeutral } from "./vitest-config-change.js";
 
 export const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -590,22 +591,25 @@ export function packageJsonChangeKind(oldContent: string | undefined, newContent
   return kind === "dependencies" ? "behavioral" : kind;
 }
 
-/** Reads a file's content at a specific commit via `git show <sha>:<path>`, without touching the
- * working tree (safe to call regardless of what's currently checked out). Returns undefined - not an
- * error - when the file doesn't exist at that commit (a newly-added or since-deleted file), which is
- * the expected, common case this is called for, not an exceptional one. */
-function readFileAtSha(sha: string, path: string, repoPath: string | undefined): string | undefined {
-  const result = runGit(["show", `${sha}:${path}`], repoPath);
-  if (result.status !== 0) return undefined;
-  return result.stdout;
-}
-
-/** Every file path at a commit, for wildcard GitLab includes. Empty when the listing fails, which only
- * loses matches inside a wildcard include's own includes; the wildcard itself still matches changes. */
-function listFilesAtSha(sha: string, repoPath: string | undefined): string[] {
-  const result = runGit(["ls-tree", "-r", "--full-tree", "--name-only", "-z", sha], repoPath);
-  if (result.status !== 0) return [];
-  return result.stdout.split("\0").filter(Boolean);
+/**
+ * Paths analyzeGitDelta asks for at both commits, read together before it starts (commit-files.ts). A path left
+ * out here only costs its own `git show`; one never asked for only costs its bytes in the batch.
+ */
+function likelyReads(changedPaths: readonly string[]): Set<string> {
+  const paths = new Set(["package.json", ".gitlab-ci.yml"]);
+  for (const path of changedPaths) {
+    const name = posix.basename(path);
+    const manifest = name === "package.json";
+    if (manifest || LOCKFILE.test(name) || /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path) || /^action\.ya?ml$/i.test(name)
+      || /^(?:vitest\.config\.[cm]?[jt]s|Cargo\.(?:toml|lock)|go\.(?:mod|sum))$/.test(path)) paths.add(path);
+    if (!manifest && !LOCKFILE.test(name)) continue;
+    // Which lockfile governs a manifest, and whether a second package manager is present.
+    for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
+      for (const lockfile of LOCKFILE_NAMES) paths.add(dir === "." ? lockfile : `${dir}/${lockfile}`);
+      if (dir === "." || dir === "/") break;
+    }
+  }
+  return paths;
 }
 
 /** Root entries include directories and gitlinks, which recursive file inventories can omit. */
@@ -621,15 +625,16 @@ function readRootPathsAtSha(sha: string, repoPath: string | undefined): Readonly
 
 /** Do not narrow Berry when tracked runtime setup advertises an override or a nested Yarn config.
  * This supplements the actual process environment check; it does not execute CI or shell scripts. */
-function berrySetupSupported(sha: string, repoPath: string | undefined): boolean {
+function berrySetupSupported(sha: string, repoPath: string | undefined, commits: CommitFiles): boolean {
   const listing = runGit(["ls-tree", "-r", "--full-tree", "--name-only", "-z", sha], repoPath);
   if (listing.status !== 0 || !listing.stdout.endsWith("\0")) return false;
   const paths = listing.stdout.slice(0, -1).split("\0");
   if (paths.some((path) => !path || (path !== ".yarnrc.yml" && /(?:^|\/)\.yarnrc(?:\.yml)?$/.test(path)))) return false;
   const setup = paths.filter((path) => /\.(?:ya?ml|sh|bash|zsh)$/.test(path) || /(?:^|\/)(?:Dockerfile|Jenkinsfile|\.env[^/]*)$/.test(path));
   if (setup.length > 500) return false;
+  commits.prefetch([sha], setup);
   return setup.every((path) => {
-    const content = readFileAtSha(sha, path, repoPath);
+    const content = commits.read(sha, path);
     return content !== undefined && content.length <= 65_536 && !/yarn_/i.test(content);
   });
 }
@@ -736,8 +741,9 @@ function validateCommits(
     }
   }
 
-  for (const sha of [baseSha, headSha]) {
-    if (sha === EMPTY_TREE_SHA) continue;
+  const commits = [baseSha, headSha].filter((sha) => sha !== EMPTY_TREE_SHA);
+  if (resolveObjects(repoPath, commits.map((sha) => `${sha}^{commit}`))?.every(({ type }) => type === "commit")) return;
+  for (const sha of commits) {
     runGitOrThrow(["cat-file", "-t", `${sha}^{commit}`], repoPath, "SHA validation");
   }
 }
@@ -815,10 +821,13 @@ export async function analyzeGitDelta(
       f.oldPath ? [f.path, f.oldPath] : [f.path],
     );
 
+    const commits = new CommitFiles(repoPath);
+    commits.prefetch([baseSha, headSha], likelyReads(allPaths));
+
     // A GitLab pipeline can pull in any local file through `include`; follow it at both commits, since
     // dropping an include changes the pipeline as much as adding one (2026-11-05).
     const isCiConfig = ciConfigPredicate([baseSha, headSha].map((sha) =>
-      gitlabLocalIncludes((path) => readFileAtSha(sha, path, repoPath), () => listFilesAtSha(sha, repoPath))));
+      gitlabLocalIncludes((path) => commits.read(sha, path), () => commits.list(sha))));
     const analysis = computeAnalysis(filesWithBinary, isCiConfig);
     // #361 is deliberately additive to the normal workflow fallback below. A full test run on a PR
     // cannot prove a schedule-/push-only job or a PR-excluded job will work after merge, so retain a
@@ -828,15 +837,16 @@ export async function analyzeGitDelta(
       return paths.some((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path) || /(?:^|\/)action\.ya?ml$/i.test(path));
     });
     if (touchesGitHubConfig) {
-      const headWorkflows = new Map(listFilesAtSha(headSha, repoPath)
-        .filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path))
+      const workflowPaths = commits.list(headSha).filter((path) => /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path));
+      commits.prefetch([headSha], workflowPaths);
+      const headWorkflows = new Map(workflowPaths
         .flatMap((path) => {
-          const text = readFileAtSha(headSha, path, repoPath);
+          const text = commits.read(headSha, path);
           return text === undefined ? [] : [[path, text] as const];
         }));
       const ciInspection = inspectCiConfigChanges({
         changes: filesWithBinary,
-        read: (sha, path) => readFileAtSha(sha, path, repoPath),
+        read: (sha, path) => commits.read(sha, path),
         baseSha,
         headSha,
         headWorkflows,
@@ -851,8 +861,8 @@ export async function analyzeGitDelta(
     const narrowed = new Set<ChangedFile>();
     const referenceResolvedPaths: string[] = [];
     const changedPackageJson = filesWithBinary.find((f) => f.path === "package.json" && f.changeType === "modified");
-    const oldPackageJson = readFileAtSha(baseSha, "package.json", repoPath);
-    const newPackageJson = readFileAtSha(headSha, "package.json", repoPath);
+    const oldPackageJson = commits.read(baseSha, "package.json");
+    const newPackageJson = commits.read(headSha, "package.json");
     const packageChange = changedPackageJson ? packageJsonChangeWithPnpmOverrides(oldPackageJson, newPackageJson) : undefined;
     if (analysis.dependencyManifestChanged && changedPackageJson && packageChange) {
       analysis.dependencyManifestChanged = packageChange.kind === "behavioral" || packageChange.kind === "dependencies";
@@ -881,8 +891,8 @@ export async function analyzeGitDelta(
           for (const name of Object.keys(record)) direct.add(name);
         }
       }
-      const baseLock = modelled ? readFileAtSha(baseSha, "package-lock.json", repoPath) : undefined;
-      const headLock = modelled ? readFileAtSha(headSha, "package-lock.json", repoPath) : undefined;
+      const baseLock = modelled ? commits.read(baseSha, "package-lock.json") : undefined;
+      const headLock = modelled ? commits.read(headSha, "package-lock.json") : undefined;
       const affected = modelled ? npmLockAffectedDependencies(baseLock, headLock, [...direct]) : undefined;
       if (affected && (packageChange?.changedDependencies ?? []).every((name) => affected.includes(name))) {
         analysis.dependencyManifestChanged = false;
@@ -910,8 +920,8 @@ export async function analyzeGitDelta(
       || CONFIG_PATTERNS.some((pattern) => pattern.test(path) || pattern.test(posix.basename(path)))
       || isImplicitlyLoadedFile(path)));
     if (dependencyEdit && changedYarnLock && !otherConfiguration && (!analysis.dependencyManifestChanged || changedPackageJson)) {
-      const oldYarnLock = readFileAtSha(baseSha, "yarn.lock", repoPath);
-      const newYarnLock = readFileAtSha(headSha, "yarn.lock", repoPath);
+      const oldYarnLock = commits.read(baseSha, "yarn.lock");
+      const newYarnLock = commits.read(headSha, "yarn.lock");
       const berry = /^__metadata:/m.test(oldYarnLock ?? "") && /^__metadata:/m.test(newYarnLock ?? "");
       const beforeDirect = yarnDirectDependencies(oldPackageJson, berry);
       const afterDirect = yarnDirectDependencies(newPackageJson, berry);
@@ -923,9 +933,9 @@ export async function analyzeGitDelta(
         // Either revision can rule out narrowing, including a layout deleted before HEAD.
         // An unavailable or malformed listing cannot prove that these paths are absent.
         return !roots || alternateLayouts.some((path) => roots.has(path))
-          || (berry && (!roots.has(".yarnrc.yml") || !berryNodeModulesConfig(readFileAtSha(sha, ".yarnrc.yml", repoPath))));
+          || (berry && (!roots.has(".yarnrc.yml") || !berryNodeModulesConfig(commits.read(sha, ".yarnrc.yml"))));
       });
-      const berrySetup = !berry || (berryRuntimeConfig(repoPath) && [baseSha, headSha].every((sha) => berrySetupSupported(sha, repoPath)));
+      const berrySetup = !berry || (berryRuntimeConfig(repoPath) && [baseSha, headSha].every((sha) => berrySetupSupported(sha, repoPath, commits)));
       const affected = beforeDirect && afterDirect && !unsupportedLayout && berrySetup
         ? berry
           ? berryLockAffectedDependencies(oldYarnLock, newYarnLock, beforeDirect, afterDirect, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
@@ -967,9 +977,9 @@ export async function analyzeGitDelta(
         }
       }
       const unsupportedLayout = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb"]
-        .some((path) => [baseSha, headSha].some((sha) => readFileAtSha(sha, path, repoPath) !== undefined));
-      const oldLock = modelled && !unsupportedLayout ? readFileAtSha(baseSha, "pnpm-lock.yaml", repoPath) : undefined;
-      const newLock = modelled && !unsupportedLayout ? readFileAtSha(headSha, "pnpm-lock.yaml", repoPath) : undefined;
+        .some((path) => [baseSha, headSha].some((sha) => commits.read(sha, path) !== undefined));
+      const oldLock = modelled && !unsupportedLayout ? commits.read(baseSha, "pnpm-lock.yaml") : undefined;
+      const newLock = modelled && !unsupportedLayout ? commits.read(headSha, "pnpm-lock.yaml") : undefined;
       const affected = modelled && !unsupportedLayout
         ? pnpmLockAffectedDependencies(oldLock, newLock, [...direct], packageChange?.pnpmOverrides)
         : undefined;
@@ -997,8 +1007,8 @@ export async function analyzeGitDelta(
     // workspace manifest narrows only when its edit is limited to registry requests and data fields,
     // its scripts are unchanged, and no local (`workspace:`, `link:`, `file:`) request changed.
     if (dependencyEdit && changedPnpmLock && !narrowed.has(changedPnpmLock) && (!analysis.dependencyManifestChanged || changedPackageJson)) {
-      const oldLock = readFileAtSha(baseSha, "pnpm-lock.yaml", repoPath);
-      const newLock = readFileAtSha(headSha, "pnpm-lock.yaml", repoPath);
+      const oldLock = commits.read(baseSha, "pnpm-lock.yaml");
+      const newLock = commits.read(headSha, "pnpm-lock.yaml");
       const dirs = pnpmLockImporters(newLock);
       if (dirs && dirs.length > 1 && JSON.stringify(pnpmLockImporters(oldLock)) === JSON.stringify(dirs)) {
         const manifestPath = (dir: string) => dir === "." ? "package.json" : `${dir}/package.json`;
@@ -1009,14 +1019,15 @@ export async function analyzeGitDelta(
           || CONFIG_PATTERNS.some((pattern) => pattern.test(path) || pattern.test(posix.basename(path)))
           || isImplicitlyLoadedFile(path)));
         const unsupportedLayout = ["package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock", "bun.lockb"]
-          .some((path) => [baseSha, headSha].some((sha) => readFileAtSha(sha, path, repoPath) !== undefined));
+          .some((path) => [baseSha, headSha].some((sha) => commits.read(sha, path) !== undefined));
         const direct: Record<string, string[]> = {};
         const changedNames = new Set(packageChange?.changedDependencies ?? []);
         const nested: { file: ChangedFile; kind: PackageJsonChange["kind"]; specifiersOnly: boolean }[] = [];
         let modelled = !otherConfiguration && !unsupportedLayout;
+        if (modelled) commits.prefetch([baseSha, headSha], dirs.map(manifestPath));
         for (const dir of modelled ? dirs : []) {
           const path = manifestPath(dir);
-          const contents = [readFileAtSha(baseSha, path, repoPath), readFileAtSha(headSha, path, repoPath)];
+          const contents = [commits.read(baseSha, path), commits.read(headSha, path)];
           const manifests = contents.map((content) => { try { const json: unknown = JSON.parse(content ?? ""); return json && typeof json === "object" && !Array.isArray(json) ? json as Record<string, unknown> : undefined; } catch { return undefined; } });
           if (manifests.some((manifest) => !manifest)) { modelled = false; break; }
           if (dir === "." && !manifests.every((manifest) => manifest!.workspaces === undefined
@@ -1083,13 +1094,13 @@ export async function analyzeGitDelta(
       const lockfileGoverns = (path: string) => {
         for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
           const prefix = dir === "." ? "" : `${dir}/`;
-          if (LOCKFILE_NAMES.some((name) => [baseSha, headSha].some((sha) => readFileAtSha(sha, prefix + name, repoPath) !== undefined))) return true;
+          if (LOCKFILE_NAMES.some((name) => [baseSha, headSha].some((sha) => commits.read(sha, prefix + name) !== undefined))) return true;
           if (dir === ".") return false;
         }
       };
       const edits = manifests.map((file) => {
-        const before = readFileAtSha(baseSha, file.path, repoPath);
-        const after = readFileAtSha(headSha, file.path, repoPath);
+        const before = commits.read(baseSha, file.path);
+        const after = commits.read(headSha, file.path);
         const change = packageJsonChange(before, after);
         const localChanged = change.changedDependencies.some((name) => [before, after].some((content) => {
           try {
@@ -1123,8 +1134,8 @@ export async function analyzeGitDelta(
     // command can run a workspace script by any name, so the package's own test closure does not bound it.
     for (const file of filesWithBinary) {
       if (file.changeType !== "modified" || !file.path.endsWith("/package.json") || file.path.split("/").includes("node_modules")) continue;
-      const before = readFileAtSha(baseSha, file.path, repoPath);
-      const after = readFileAtSha(headSha, file.path, repoPath);
+      const before = commits.read(baseSha, file.path);
+      const after = commits.read(headSha, file.path);
       const change = packageJsonChange(before, after);
       const remap = change.kind === "behavioral" ? exportsRemapTargets(before, after) : undefined;
       if (remap) {
@@ -1142,13 +1153,13 @@ export async function analyzeGitDelta(
     // statically understood test job is narrower too: only that job's test command has to run. Both
     // revisions are inspected, since removing a test step changes CI just as much as adding one.
     if (analysis.workflowChanged) {
-      const headScripts = scriptRecord(parsePackageScripts(readFileAtSha(headSha, "package.json", repoPath))) ?? {};
-      const baseScripts = scriptRecord(parsePackageScripts(readFileAtSha(baseSha, "package.json", repoPath))) ?? {};
+      const headScripts = scriptRecord(parsePackageScripts(commits.read(headSha, "package.json"))) ?? {};
+      const baseScripts = scriptRecord(parsePackageScripts(commits.read(baseSha, "package.json"))) ?? {};
       for (const file of filesWithBinary) {
         const sides = file.oldPath ? [file.path, file.oldPath] : [file.path];
         if (!sides.every((p) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p))) continue;
-        const before = file.changeType === "added" ? undefined : readFileAtSha(baseSha, file.oldPath ?? file.path, repoPath);
-        const after = file.changeType === "deleted" ? undefined : readFileAtSha(headSha, file.path, repoPath);
+        const before = file.changeType === "added" ? undefined : commits.read(baseSha, file.oldPath ?? file.path);
+        const after = file.changeType === "deleted" ? undefined : commits.read(headSha, file.path);
         const unreadable = (file.changeType !== "added" && before === undefined) || (file.changeType !== "deleted" && after === undefined);
         const change = unreadable
           ? { kind: "unknown" as const, reason: "could not be read" }
@@ -1169,7 +1180,7 @@ export async function analyzeGitDelta(
     // cannot change which tests are collected. Everything else in the file must be token-identical.
     for (const file of filesWithBinary) {
       if (file.changeType !== "modified" || !/^vitest\.config\.[cm]?[jt]s$/.test(file.path)) continue;
-      if (!vitestConfigIsSelectionNeutral(file.path, readFileAtSha(baseSha, file.path, repoPath), readFileAtSha(headSha, file.path, repoPath))) continue;
+      if (!vitestConfigIsSelectionNeutral(file.path, commits.read(baseSha, file.path), commits.read(headSha, file.path))) continue;
       narrowed.add(file);
       referenceResolvedPaths.push(file.path);
       (analysis.selectionNeutralPaths ??= []).push(file.path);
@@ -1181,9 +1192,9 @@ export async function analyzeGitDelta(
     if (changedCargoLock) {
       const rootManifest = filesWithBinary.find((f) => f.path === "Cargo.toml" || f.oldPath === "Cargo.toml");
       const pinsOnly = rootManifest?.changeType === "modified" && rootManifest.path === "Cargo.toml"
-        && cargoManifestPinsOnly(readFileAtSha(baseSha, "Cargo.toml", repoPath), readFileAtSha(headSha, "Cargo.toml", repoPath));
+        && cargoManifestPinsOnly(commits.read(baseSha, "Cargo.toml"), commits.read(headSha, "Cargo.toml"));
       if (!rootManifest || pinsOnly) {
-        const changed = cargoLockChangedPackages(readFileAtSha(baseSha, "Cargo.lock", repoPath), readFileAtSha(headSha, "Cargo.lock", repoPath));
+        const changed = cargoLockChangedPackages(commits.read(baseSha, "Cargo.lock"), commits.read(headSha, "Cargo.lock"));
         if (changed) {
           analysis.cargoLockChangedPackages = changed;
           if (pinsOnly) analysis.cargoManifestPinsOnly = true;
@@ -1192,9 +1203,9 @@ export async function analyzeGitDelta(
     }
     if (filesWithBinary.some(file => file.path === "go.mod" && file.changeType === "modified")
       && filesWithBinary.filter(file => file.path === "go.sum" || file.oldPath === "go.sum").every(file => file.path === "go.sum" && file.changeType === "modified")) {
-      const inventories = [listFilesAtSha(baseSha, repoPath), listFilesAtSha(headSha, repoPath)];
+      const inventories = [commits.list(baseSha), commits.list(headSha)];
       if (inventories.every(files => files.includes("go.mod") && !files.includes("go.work") && !files.some(path => path.endsWith("/go.mod") && !isGoDiscoveryIgnoredPath(path)))) {
-        const change = goModuleChange(repoPath ?? process.cwd(), readFileAtSha(baseSha, "go.mod", repoPath), readFileAtSha(headSha, "go.mod", repoPath), readFileAtSha(baseSha, "go.sum", repoPath), readFileAtSha(headSha, "go.sum", repoPath));
+        const change = goModuleChange(repoPath ?? process.cwd(), commits.read(baseSha, "go.mod"), commits.read(headSha, "go.mod"), commits.read(baseSha, "go.sum"), commits.read(headSha, "go.sum"));
         if (change && "baseMetadataMissing" in change) analysis.goBaseModuleMetadataMissing = true;
         else analysis.goModuleChange = change;
       }

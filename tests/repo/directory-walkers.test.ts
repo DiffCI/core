@@ -11,6 +11,7 @@ import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import type { ImpactResult } from "../../src/repo/impact-types.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 // The CI replay's one miss (DiffCI.com dc-263c534de5d9): a commit added a script with a shell call, and
 // a test that lists every file under scripts/ failed. Nothing imports the new script, so the graph
@@ -78,13 +79,11 @@ async function analyzeChange(head: Record<string, string>, files: Record<string,
   };
   try {
     mkdirSync(dir, { recursive: true });
-    execSync("git init -q && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     write(files);
-    execSync("git add -A && git commit -qm base", { cwd: dir });
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = commitAll(dir, "base");
     write(head);
-    execSync("git add -A && git commit -qm head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 // A program the test script runs itself (`node scripts/check.mjs && node --test`) is part of the suite.
 import { strict as assert } from "node:assert";
-import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +10,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { repositoryFileReader, testScriptPrograms } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 function write(dir: string, files: Record<string, string>): void {
   for (const [path, content] of Object.entries(files)) {
@@ -37,13 +37,11 @@ async function analyze(base: Record<string, string>, change: Record<string, stri
   const dir = join(tmpdir(), `diffci-test-script-programs-${randomUUID()}`);
   mkdirSync(dir, { recursive: true });
   try {
-    execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     write(dir, base);
-    execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = commitAll(dir, "base");
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });

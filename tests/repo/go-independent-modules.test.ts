@@ -10,6 +10,7 @@ import { analyzeCheckout } from "../../src/analyze.js";
 import { goAdapter } from "../../src/repo/adapters/go.js";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { planSelectiveTestCommands } from "../../src/planner/test-command.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const skip = spawnSync("go", ["version"], { timeout: 10_000, windowsHide: true }).status === 0 ? false : "go is not installed";
 const tree: Record<string, string> = {
@@ -49,8 +50,8 @@ async function fixture(extra: Record<string, string>, run: (root: string, files:
 
 async function plan(root: string, changes: Record<string, string>) {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).trim();
-  git("init", "-q"); git("config", "user.name", "Fixture"); git("config", "user.email", "fixture@example.com"); git("config", "commit.gpgsign", "false");
-  git("add", "."); git("commit", "-qm", "base"); const base = git("rev-parse", "HEAD");
+  initGitRepository(root);
+  const base = commitAll(root, "base");
   for (const [path, contents] of Object.entries(changes)) write(root, path, contents);
   git("add", "."); git("commit", "-qm", "change");
   // Git maintenance may create/remove lock files after commit. Only checkout files are analysis inputs.

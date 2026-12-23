@@ -16,6 +16,7 @@ import { parseGoTestOutput } from "../../src/repo/adapters/go-test.js";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
 import { buildDependencyGraph, classifyRepositoryProject } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { initGitRepository } from "../git-fixture.js";
 
 function goInstalled() {
   try { execFileSync("go", ["version"], { stdio: "ignore", timeout: 10_000 }); return true; }
@@ -260,7 +261,7 @@ for (const file of ["go.work", "go.work.sum"]) {
   test(`Go workspace ${file} changes still produce a full plan`, { skip }, async () => {
     await fixture({ "go.work.sum": "" }, async root => {
       const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: "pipe" }).trim();
-      git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
+      initGitRepository(root);
       git("config", "commit.gpgsign", "false"); git("add", "."); git("commit", "-m", "base");
       const base = git("rev-parse", "HEAD");
       writeFileSync(join(root, file), file === "go.work" ? workspace + "// updated\n" : "\n");

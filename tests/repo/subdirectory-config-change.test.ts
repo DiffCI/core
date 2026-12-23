@@ -5,13 +5,13 @@
  * the repository root, so before this a lone change to one of these gave a SELECTIVE plan with no tests.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { computeAnalysis, isNestedTestConfig } from "../../src/git/git-diff.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 const WEB_TESTS = ["packages/web/src/math.test.js", "packages/web/src/text.test.js"];
 
@@ -34,16 +34,14 @@ function workspace(configFile: string, configContent: string): Record<string, st
 async function planForChange(files: Record<string, string>, changedPath: string, changedContent: string) {
   const root = mkdtempSync(join(tmpdir(), "diffci-subdir-config-"));
   try {
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    git("init"); git("config", "user.name", "Core Test"); git("config", "user.email", "test@example.invalid");
-    git("config", "commit.gpgsign", "false");
+    initGitRepository(root);
     for (const [path, content] of Object.entries(files)) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), content);
     }
-    git("add", "."); git("commit", "-m", "base"); const base = git("rev-parse", "HEAD");
+    const base = commitAll(root, "base");
     writeFileSync(join(root, changedPath), changedContent);
-    git("add", "."); git("commit", "-m", "change config"); const head = git("rev-parse", "HEAD");
+    const head = commitAll(root, "change config");
     return (await analyzeCheckout({ repoPath: root, base, head })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });

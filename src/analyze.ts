@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
 import { realpathSync } from "node:fs";
 import { analyzeGitDelta } from "./git/git-diff.js";
+import { resolveObjects } from "./git/commit-files.js";
 import { captureWorkingTreeSnapshot } from "./git/working-tree.js";
 import { buildDependencyGraph } from "./repo/graph.js";
 import { ImpactAnalyzer } from "./repo/impact.js";
@@ -55,9 +56,11 @@ async function planRange(repoPath: string, base: string, head: string, testSelec
 /** Analyze a clean checkout at head. Repository commands and configuration are never executed. */
 export async function analyzeCheckout(options: { repoPath: string; base: string; head: string; testSelection?: CIPlannerInput["testSelection"] }) {
   const { repoPath, git } = openRepository(options.repoPath);
-  const base = git("rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`);
-  const head = git("rev-parse", "--verify", "--end-of-options", `${options.head}^{commit}`);
-  if (git("rev-parse", "HEAD") !== head) throw new Error("Checkout must be at --head before analysis");
+  // One process for all three; git is asked again for each only when one does not resolve, for its own error.
+  const resolved = resolveObjects(repoPath, [`${options.base}^{commit}`, `${options.head}^{commit}`, "HEAD^{commit}"]);
+  const base = resolved?.[0]!.sha ?? git("rev-parse", "--verify", "--end-of-options", `${options.base}^{commit}`);
+  const head = resolved?.[1]!.sha ?? git("rev-parse", "--verify", "--end-of-options", `${options.head}^{commit}`);
+  if ((resolved?.[2]!.sha ?? git("rev-parse", "HEAD")) !== head) throw new Error("Checkout must be at --head before analysis");
   if (git("status", "--porcelain", "--untracked-files=normal")) throw new Error("Checkout must be clean, including untracked files, before analysis");
   return { advisoryOnly: true, base, head, ...await planRange(repoPath, base, head, options.testSelection) };
 }

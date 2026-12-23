@@ -2,7 +2,6 @@
 // `exclusive` declared inputs (2026-12-11): the declared tests are the only readers of a non-code file, so a
 // name as common as "package.json" stops selecting every test whose code happens to name some manifest.
 import { strict as assert } from "node:assert";
-import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,6 +11,7 @@ import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 function write(dir: string, files: Record<string, string>) {
   for (const [path, content] of Object.entries(files)) { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), content); }
@@ -33,13 +33,11 @@ async function bump(declaration: unknown, change: Record<string, string> = { "pa
   const dir = join(tmpdir(), `diffci-exclusive-${randomUUID()}`);
   mkdirSync(dir, { recursive: true });
   try {
-    execSync("git init --quiet && git config user.email t@diffci.local && git config user.name t && git config core.autocrlf false", { cwd: dir });
+    initGitRepository(dir, { autocrlf: "false" });
     write(dir, { ...files, ...(declaration === undefined ? {} : { "diffci.json": JSON.stringify(declaration) }) });
-    execSync("git add -A && git commit --quiet -m base", { cwd: dir });
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = commitAll(dir, "base");
     write(dir, change);
-    execSync("git add -A && git commit --quiet -m head", { cwd: dir });
-    const headSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
