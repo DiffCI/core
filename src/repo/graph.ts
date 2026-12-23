@@ -1013,6 +1013,7 @@ export async function buildDependencyGraph(
     profile.pythonTests = [...new Set(pythonContribution.testFiles)].filter((file) =>
       !pythonContribution.djangoProjectDirectories?.some((dir) => !dir || file.startsWith(dir + "/"))).sort();
     if (pythonContribution.interpreter) profile.pythonInterpreter = pythonContribution.interpreter;
+    if (pythonContribution.djangoSettings) profile.djangoSettings = pythonContribution.djangoSettings;
   }
   const adapterTests = contributions.flatMap((item) => item.testFiles);
   profile.testFilePaths = [...new Set([...profile.testFilePaths, ...adapterTests])].sort();

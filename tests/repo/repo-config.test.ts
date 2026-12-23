@@ -22,6 +22,23 @@ function write(root: string, rel: string, content: string): void {
 }
 
 describe("repository DiffCI configuration", () => {
+  it("uses a standalone django block and refuses malformed project setting claims (#87)", () => {
+    const root = tmpRepo();
+    try {
+      write(root, "package.json", JSON.stringify({ diffci: { alwaysRunTests: ["from-package.json"] } }));
+      const claim = { module: "config/settings.py", names: ["MY_FLAG"], because: "Only local readers" };
+      const django = { projectSettings: [claim] };
+      write(root, "diffci.json", JSON.stringify({ django }));
+      assert.deepEqual(readRepositoryConfig(root), { django });
+      for (const invalid of [null, {}, { projectSettings: [] }, { projectSettings: [null] },
+        ...[{ module: "../settings.py" }, { module: "config.py" }, { names: [] }, { names: ["lower"] },
+          { names: ["MY_FLAG", 1] }, { because: " " }].map((fields) => ({ projectSettings: [claim, { ...claim, ...fields }] }))]) {
+        write(root, "diffci.json", JSON.stringify({ django: invalid }));
+        assert.match(readRepositoryConfig(root).configurationError ?? "", /django\.projectSettings/);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("reads companions, defaulting the mode to warn, and rejects a bad one", () => {
     const root = tmpRepo();
     try {

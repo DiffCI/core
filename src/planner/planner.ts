@@ -211,7 +211,9 @@ export class DefaultCIPlanner implements CIPlanner {
 
   private collectEvidence(impact: ImpactResult): PlanEvidence[] {
     const evidence: PlanEvidence[] = [];
-    for (const e of impact.evidence) evidence.push({ reason: e.reason, source: "impact", file: e.affectedFile });
+    // A declared input carries the repository's reason for trusting it, including Django setting ownership.
+    for (const e of impact.evidence) evidence.push({ reason: e.reason, source: "impact", file: e.affectedFile,
+      ...(e.reason === "DECLARED_INPUT" ? { impactEvidence: e } : {}) });
     if (impact.fallbackRequired) {
       for (const reason of impact.fallbackReasons) evidence.push({ reason: "FALLBACK", source: "fallback", file: reason });
     }

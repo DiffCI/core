@@ -23,6 +23,7 @@ import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
 import { inspectCiConfigChanges } from "./ci-config-findings.js";
 import { CommitFiles, resolveObjects } from "./commit-files.js";
+import { changedPythonSettings } from "../repo/django-settings.js";
 import { vitestConfigIsSelectionNeutral } from "./vitest-config-change.js";
 
 export const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -600,7 +601,7 @@ function likelyReads(changedPaths: readonly string[]): Set<string> {
   for (const path of changedPaths) {
     const name = posix.basename(path);
     const manifest = name === "package.json";
-    if (manifest || LOCKFILE.test(name) || /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path) || /^action\.ya?ml$/i.test(name)
+    if (manifest || name === "settings.py" || LOCKFILE.test(name) || /^\.github\/workflows\/[^/]+\.ya?ml$/i.test(path) || /^action\.ya?ml$/i.test(name)
       || /^(?:vitest\.config\.[cm]?[jt]s|Cargo\.(?:toml|lock)|go\.(?:mod|sum))$/.test(path)) paths.add(path);
     if (!manifest && !LOCKFILE.test(name)) continue;
     // Which lockfile governs a manifest, and whether a second package manager is present.
@@ -829,6 +830,14 @@ export async function analyzeGitDelta(
     const isCiConfig = ciConfigPredicate([baseSha, headSha].map((sha) =>
       gitlabLocalIncludes((path) => commits.read(sha, path), () => commits.list(sha))));
     const analysis = computeAnalysis(filesWithBinary, isCiConfig);
+    const settings: [string, string, string][] = [];
+    for (const file of filesWithBinary) {
+      if (file.changeType !== "modified" || file.isBinary || posix.basename(file.path) !== "settings.py") continue;
+      const before = commits.read(baseSha, file.path);
+      const after = commits.read(headSha, file.path);
+      if (before !== undefined && after !== undefined) settings.push([file.path, before, after]);
+    }
+    if (settings.length) analysis.pythonSettingsChanges = changedPythonSettings(settings);
     // #361 is deliberately additive to the normal workflow fallback below. A full test run on a PR
     // cannot prove a schedule-/push-only job or a PR-excluded job will work after merge, so retain a
     // named finding even when #365 can narrow the workflow's test command.

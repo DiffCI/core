@@ -27,7 +27,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 26: Django projects require full validation even when pytest discovers tests (#87).
 // 27: Django settings and URL includes add Python import edges (#87).
 // 28: installed Django apps own their template, static and fixture files (#87).
-export const GRAPH_CACHE_SCHEMA_VERSION = "28";
+// 29: retain Django settings readers by project (#87).
+export const GRAPH_CACHE_SCHEMA_VERSION = "29";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
