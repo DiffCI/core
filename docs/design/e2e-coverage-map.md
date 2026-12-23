@@ -153,8 +153,10 @@ out of scope here. A trial needs:
 
 - **The repository.** A TypeScript web app with a Playwright suite of at least about 20 specs and an
   E2E job of several minutes, so that selection could matter. A maintainer must be willing to add a
-  nightly job. DentalPresence is the natural dogfood candidate if its E2E suite qualifies. An outside
-  repository needs the maintainer to ask for this; do not open unsolicited PRs.
+  nightly job. DentalPresence does not qualify (checked 2026-12-23): it has no Playwright or Cypress
+  specs, and its `local-e2e` tests are Node tests the import graph already covers. The trial is parked
+  until a repository opts in. An outside repository needs the maintainer to ask for this; do not open
+  unsolicited PRs.
 - **The nightly coverage job.** On the default branch, run the full Playwright suite with the recipe
   above, and upload the map as an artifact (or commit it on a bot branch). `measuredAt` is the nightly
   commit.
