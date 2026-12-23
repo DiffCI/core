@@ -271,13 +271,14 @@ describe("Gradle project dependencies (#68 step 2)", () => {
   for (const [name, buildFiles, reason] of [
     ["a project settings does not include", { "app/build.gradle.kts": "dependencies {\n  implementation(project(\":missing\"))\n}\n" }, /a project settings does not include/],
     ["an unknown accessor", { "app/build.gradle.kts": "dependencies {\n  implementation(projects.missing)\n}\n" }, /a project settings does not include/],
-    ["an interpolated path", { "app/build.gradle.kts": "val name = \"core\"\ndependencies {\n  implementation(project(\":$name\"))\n}\n" }, /outside a plain dependencies declaration/],
     ["dependencies in subprojects {}", { "build.gradle": "subprojects {\n  dependencies {\n    implementation project(':util')\n  }\n}\n" }, /outside a plain dependencies declaration/],
     ["dependencies in allprojects {}", { "build.gradle.kts": "allprojects {\n  dependencies { implementation(project(\":util\")) }\n}\n" }, /outside a plain dependencies declaration/],
     ["configure(...)", { "build.gradle.kts": "configure(listOf(project(\":app\"))) { }\n" }, /outside a plain dependencies declaration/],
     ["two declarations on one line", { "app/build.gradle.kts": "dependencies {\n  implementation(project(\":core\")); implementation(project(\":util\"))\n}\n" }, /outside a plain dependencies declaration/],
     ["a declaration spread over lines", { "app/build.gradle.kts": "dependencies {\n  implementation(\n    project(\":core\")\n  )\n}\n" }, /outside a plain dependencies declaration/],
-    ["a dependency built in a loop", { "app/build.gradle.kts": "dependencies {\n  listOf(\":core\").forEach { implementation(project(it)) }\n}\n" }, /outside a plain dependencies declaration/],
+    ["a loop in subprojects {}", { "build.gradle": "subprojects {\n  dependencies {\n    libs.each { implementation(project(it)) }\n  }\n}\n" }, /outside a plain dependencies declaration/],
+    ["a loop that configures another project", { "app/build.gradle": "dependencies {\n  libs.each { project(it).dependencies.add('api', x) }\n}\n" }, /outside a plain dependencies declaration/],
+    ["a dependency under a condition", { "app/build.gradle": "dependencies {\n  if (full) {\n    implementation project(':core')\n  }\n}\n" }, /outside a plain dependencies declaration/],
     ["evaluationDependsOn", { "app/build.gradle": "evaluationDependsOn(':core')\n" }, /evaluationDependsOn/],
   ] as const) {
     test(`falls back for ${name}`, () => {
@@ -285,6 +286,47 @@ describe("Gradle project dependencies (#68 step 2)", () => {
       assert.ok(result.blockers.some(blocker => reason.test(blocker)), result.blockers.join("; "));
     });
   }
+
+  // A computed path may be any project, so it counts as a dependency on every one (#544).
+  for (const [name, app] of [
+    ["an interpolated path", "val name = \"core\"\ndependencies {\n  implementation(project(\":$name\"))\n}\n"],
+    ["a one-line loop", "dependencies {\n  listOf(\":core\").forEach { implementation(project(it)) }\n}\n"],
+    ["a loop over lines", "dependencies {\n  coreProjects.each { p ->\n    implementation(project(\":${p.name}\"))\n  }\n}\n"],
+    ["a loop with its parameter on the declaration's line", "dependencies {\n  coreProjects.each {\n    p -> implementation(project(\":${p.name}\"))\n  }\n}\n"],
+  ] as const) {
+    test(`${name} depends on every project`, () => {
+      const result = analyze(layered({ "app/build.gradle.kts": app }));
+      assert.deepEqual(result.blockers, []);
+      const appTest = "app/src/test/kotlin/example/AppTest.kt";
+      assert.deepEqual(selected(result, "core/src/main/java/example/Core.java"), [appTest, "core/src/test/java/example/CoreTest.java"]);
+      assert.deepEqual(selected(result, "other/src/main/java/example/Other.java"), [appTest, "other/src/test/java/example/OtherTest.java"]);
+      assert.deepEqual(selected(result, "app/src/main/kotlin/example/App.kt"), [appTest]);
+    });
+  }
+
+  test("a change reaches dependents through a project without files", () => {
+    const files = layered({
+      "app/build.gradle.kts": "dependencies {\n  implementation(project(\":bundle\"))\n}\n",
+      "bundle/build.gradle.kts": "dependencies {\n  api(project(\":nested\"))\n}\n",
+      "nested/build.gradle.kts": "dependencies {\n  api(project(\":core\"))\n  api(project(\":bundle\"))\n}\n",
+    });
+    files["settings.gradle.kts"] += "include(\":bundle\", \":nested\")\n";
+    const result = analyze(files);
+    assert.deepEqual(result.blockers, []);
+    assert.deepEqual(selected(result, "core/src/main/java/example/Core.java"), ["app/src/test/kotlin/example/AppTest.kt", "core/src/test/java/example/CoreTest.java"]);
+    assert.deepEqual(selected(result, "other/src/main/java/example/Other.java"), ["other/src/test/java/example/OtherTest.java"]);
+  });
+
+  test("constraints in a platform link no projects", () => {
+    const files = layered({
+      "app/build.gradle.kts": "dependencies {\n  implementation(platform(project(\":bom\")))\n}\n",
+      "bom/build.gradle": "dependencies {\n  constraints {\n    api project(':core')\n    api project(':other')\n  }\n}\n",
+    });
+    files["settings.gradle.kts"] += "include(\":bom\")\n";
+    const result = analyze(files);
+    assert.deepEqual(result.blockers, []);
+    assert.deepEqual(selected(result, "other/src/main/java/example/Other.java"), ["other/src/test/java/example/OtherTest.java"]);
+  });
 
   test("ignores project references in comments and strings", () => {
     const result = analyze(layered({

@@ -614,7 +614,7 @@ export function planSelectiveTestCommands(
     }
     return { commands: [...jsPlan.commands, ...groups.map(group => group.commandSpec)], groups: [...jsPlan.groups, ...groups], unroutedPaths: [] };
   }
-  const javaPaths = selectedPaths.filter((path) => path.endsWith(".java") || path.endsWith(".kt"));
+  const javaPaths = selectedPaths.filter((path) => path.endsWith(".java") || path.endsWith(".kt") || (path.endsWith(".groovy") && Object.hasOwn(profile.gradleTestProjects ?? {}, path)));
   // Gradle (#68 step 3): one `./gradlew :project:test` task per selected project, through the wrapper the
   // repository commits. Selection is per project: Gradle finds test classes by scanning, not by file name.
   const gradleProjects = profile.gradleTestProjects ?? {};

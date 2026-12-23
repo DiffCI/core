@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
-import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
+import { contribution, namesPathInside, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 /**
  * Gradle multi-project builds, step 1 of #68: map files to the subprojects that `settings.gradle(.kts)`
@@ -23,7 +23,6 @@ interface GradleProject {
 const SETTINGS_FILES = ["settings.gradle.kts", "settings.gradle"];
 const BUILD_FILES = ["build.gradle.kts", "build.gradle"];
 const JVM_SOURCE = /\.(?:java|kt|groovy|scala)$/;
-const TEST_FIXTURES_PLUGIN = /^(?:`java-test-fixtures`|id\s*\(\s*(["'])java-test-fixtures\1\s*\)|id\s+(["'])java-test-fixtures\2)\s*;?$/;
 
 /** Removes `//` and `/* *\/` comments outside string literals, so commented-out includes don't count. */
 export function stripGradleComments(source: string): string {
@@ -124,19 +123,23 @@ export function parseGradleSettings(file: string, source: string): GradleSetting
   return { projects, blockers: [...new Set(blockers)] };
 }
 
-/** Lines of the build file's top-level `dependencies { }` blocks that sit directly in the block. String
+/** Lines of the build file's top-level `dependencies { }` blocks, each with the headers of the blocks inside
+ * `dependencies` it starts in (`["constraints"]`, `["coreProjects.each"]`; none for a direct line). String
  * contents are skipped when counting braces. */
-function dependencyLines(text: string): string[] {
-  const lines: string[] = [];
+function dependencyLines(text: string): Array<{ line: string; within: string[] }> {
+  const lines: Array<{ line: string; within: string[] }> = [];
+  const headers: string[] = [];
+  let within: string[] = [];
   let depth = 0;
   let inDependencies = false;
   let blockDepth = 0;
   let line = "";
   let lineDepth = 0;
   const flush = () => {
-    if (inDependencies && lineDepth === blockDepth + 1 && line.trim()) lines.push(line);
+    if (inDependencies && lineDepth > blockDepth && line.trim()) lines.push({ line, within });
     line = "";
     lineDepth = depth;
+    within = [...headers];
   };
   for (let i = 0; i < text.length; i++) {
     const char = text[i]!;
@@ -154,13 +157,17 @@ function dependencyLines(text: string): string[] {
         blockDepth = 0;
         line = "";
         lineDepth = 1;
+        headers.length = 0;
+        within = [];
         depth++;
         continue;
       }
+      if (inDependencies) headers.push(line.trim());
       depth++;
     } else if (char === "}") {
       depth--;
       if (inDependencies && depth === blockDepth) { flush(); inDependencies = false; continue; }
+      if (inDependencies) headers.pop();
     }
     line += char;
   }
@@ -173,6 +180,21 @@ function dependencyLines(text: string): string[] {
  * `project(path: ':core', configuration: 'x')` form. A trailing `{ exclude(...) }` may follow. */
 const PROJECT_DEPENDENCY = /^\s*[A-Za-z_]\w*\s*\(?\s*(?:(?:testFixtures|platform|enforcedPlatform)\s*\(\s*)?(?:project\s*\(\s*(?:path\s*[:=]\s*)?(["'])([A-Za-z0-9_.:-]+)\1\s*(?:,\s*(?:configuration\s*[:=]\s*)?(["'])[^"'$]*\3\s*)?\)|projects((?:\s*\.\s*[A-Za-z_]\w*)+))\s*\)*\s*(?:\{.*)?$/;
 const PROJECT_REFERENCE = /\bproject\s*\(|\bprojects\s*\./g;
+/** One declaration on a project whose path is computed: `jacocoAggregation(project(":${it.name}"))`. */
+const COMPUTED_DEPENDENCY = /^\s*[A-Za-z_]\w*\s*\(?\s*(?:(?:testFixtures|platform|enforcedPlatform)\s*\(\s*)?project\s*\((?:[^{}$]|\$\{[^{}]*\}|\$(?!\{))*\)\s*$/;
+/** A loop over a collection, `coreProjects.each` or `listOf(":a").forEach`: its body declares this project's dependencies. */
+const LOOP_HEADER = /^[A-Za-z_][\w.]*(?:\([^(){}]*\))?\s*\.\s*(?:each|forEach)$/;
+const LOOP_LINE = /^\s*([^{}]*\.\s*(?:each|forEach))\s*\{\s*(?:[A-Za-z_]\w*\s*->)?([^\n]*)\}\s*$/;
+
+/** A computed declaration, alone in the block or in one loop. It may name any project, but only as a dependency
+ * of the project that declares it. */
+function computedDependency(line: string, within: string[]): boolean {
+  if (!within.length) {
+    const loop = LOOP_LINE.exec(line);
+    return loop ? LOOP_HEADER.test(loop[1]!.trim()) && COMPUTED_DEPENDENCY.test(loop[2]!) : COMPUTED_DEPENDENCY.test(line);
+  }
+  return within.length === 1 && LOOP_HEADER.test(within[0]!) && COMPUTED_DEPENDENCY.test(line.replace(/^\s*[A-Za-z_]\w*\s*->/, ""));
+}
 
 /** Gradle's type-safe project accessor for a project path: `:services:my-api` → `services.myApi`. */
 function accessor(path: string): string {
@@ -185,26 +207,34 @@ function resolveProjectPath(from: GradleProject, path: string): string {
   return from.path === ":" ? `:${path}` : `${from.path}:${path}`;
 }
 
-/** Project paths a build file's own `dependencies` depend on. Any project reference elsewhere (a
- * `subprojects {}` block, a computed path, an unknown project) is a blocker, never a guess. */
-export function gradleProjectDependencies(file: string, source: string, from: GradleProject, projects: GradleProject[]): { targets: string[]; blockers: string[] } {
+/** Project paths a build file's own `dependencies` depend on. A computed path may be any project, so it counts as
+ * a dependency on every one (#544). `constraints` align versions and add no dependency by themselves. Any project
+ * reference elsewhere (a `subprojects {}` block, an unknown project) is a blocker, never a guess. */
+export function gradleProjectDependencies(file: string, source: string, from: GradleProject, projects: GradleProject[]): { targets: string[]; constraints: string[]; blockers: string[] } {
   const text = stripGradleComments(source);
   const known = new Set(projects.map(project => project.path));
   const byAccessor = new Map(projects.filter(project => project.path !== ":").map(project => [accessor(project.path), project.path]));
   const targets: string[] = [];
+  const constraints: string[] = [];
   const blockers: string[] = [];
   let followed = 0;
-  for (const line of dependencyLines(text)) {
-    if (!(line.match(PROJECT_REFERENCE)?.length)) continue;
-    const match = PROJECT_DEPENDENCY.exec(line);
-    if (!match || line.match(PROJECT_REFERENCE)!.length !== 1) continue;
+  for (const { line, within } of dependencyLines(text)) {
+    if (line.match(PROJECT_REFERENCE)?.length !== 1) continue;
+    const constraint = within.length === 1 && within[0] === "constraints";
+    const match = within.length && !constraint ? null : PROJECT_DEPENDENCY.exec(line);
+    if (!match) {
+      if (!computedDependency(line, within)) continue;
+      followed++;
+      targets.push(...known);
+      continue;
+    }
     const target = match[4] !== undefined ? byAccessor.get(match[4].replace(/\s/g, "").slice(1)) : resolveProjectPath(from, match[2]!);
     if (target === undefined || !known.has(target)) {
       blockers.push(`Gradle ${file}: dependency on a project settings does not include requires full validation`);
       continue;
     }
     followed++;
-    targets.push(target);
+    (constraint ? constraints : targets).push(target);
   }
   // Every reference must have been a followed declaration: one in `subprojects {}`, `allprojects {}`,
   // `configure(...)`, a computed path, or a dependency spread over several lines is not.
@@ -213,7 +243,8 @@ export function gradleProjectDependencies(file: string, source: string, from: Gr
     blockers.push(`Gradle ${file}: a project reference outside a plain dependencies declaration requires full validation`);
   }
   if (/\bevaluationDependsOn\b/.test(text)) blockers.push(`Gradle ${file}: evaluationDependsOn requires full validation`);
-  return { targets: [...new Set(targets)].filter(target => target !== from.path).sort(), blockers: [...new Set(blockers)] };
+  const others = (paths: string[]) => [...new Set(paths)].filter(path => path !== from.path).sort();
+  return { targets: others(targets), constraints: others(constraints), blockers: [...new Set(blockers)] };
 }
 
 function owningProject(projects: GradleProject[], file: string): GradleProject {
@@ -226,12 +257,77 @@ function inProject(project: GradleProject, pattern: string): RegExp {
   return new RegExp(`^${prefix}${pattern}`);
 }
 
-/** Trust an unconditional declaration in a simple leading plugins block of the owning build file. */
-function appliesTestFixtures(text: string): boolean {
+/** Trust an unconditional declaration in the owning build file: in a simple leading plugins block, or as
+ * its own top-level `apply plugin: "..."` statement. */
+function appliesPlugin(text: string, plugin: string): boolean {
+  const applied = new RegExp(`^apply\\s*(?:\\(\\s*)?plugin\\s*[:=]\\s*(["'])${plugin}\\1\\s*\\)?\\s*;?$`);
+  if (!/"""|'''/.test(text) && topLevelLines(text).some(line => applied.test(line.trim()))) return true;
+  const declared = new RegExp(`^(?:\`${plugin}\`|${plugin}|id\\s*\\(\\s*(["'])${plugin}\\1\\s*\\)|id\\s+(["'])${plugin}\\2)\\s*;?$`);
   const block = /^\s*plugins\s*\{([^{}]*)\}/.exec(text)?.[1];
   if (!block || /"""|'''|\//.test(block)) return false;
   const lines = block.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  return lines.some((line, index) => TEST_FIXTURES_PLUGIN.test(line) && !/^(?:\.|apply\b|version\b)/.test(lines[index + 1] ?? ""));
+  return lines.some((line, index) => declared.test(line) && !/^(?:\.|apply\b|version\b)/.test(lines[index + 1] ?? ""));
+}
+
+/** Lines that start and end outside every block and argument list. String contents are skipped. */
+function topLevelLines(text: string): string[] {
+  const code = text.replace(/(["'])(?:\\.|(?!\1)[^\\\n])*\1/g, quoted => quoted[0] + " ".repeat(quoted.length - 2) + quoted[0]);
+  const lines: string[] = [];
+  let depth = 0;
+  let start = 0;
+  let nested = false;
+  for (let i = 0; i <= code.length; i++) {
+    const char = code[i];
+    if (char === undefined || char === "\n") {
+      if (!nested && depth === 0) lines.push(text.slice(start, i));
+      start = i + 1;
+      nested = depth !== 0;
+    } else if (char === "{" || char === "(" || char === "[") depth++;
+    else if (char === "}" || char === ")" || char === "]") depth--;
+  }
+  return lines;
+}
+
+/** Reads of the project's own source sets, `from sourceSets.main.allSource`: they change no source set. */
+const SOURCE_SET_READ = /(?<![.\w])sourceSets\s*(?:\.\s*(?:main|test)\b(?:\s*\.\s*get\s*\(\s*\))?|\[\s*(["'])(?:main|test)\1\s*\])\s*\.\s*(?:allSource|allJava|output|runtimeClasspath|compileClasspath)\b(?!\s*[.+\-=({[<])/g;
+function customSourceSets(text: string): boolean {
+  return /\bsourceSets\b/.test(text.replace(SOURCE_SET_READ, ""));
+}
+
+/** Whether custom source sets name only directories inside the project, as plain string literals. */
+function sourceSetsStayInside(text: string): boolean {
+  return !/\.\.|\$|\brootDir\b|\brootProject\b|\bparent\b|\bfile(?:s|Tree)?\s*\(|\bsource\s*[(+]|["'](?:[/\\]|[A-Za-z]:|file:)/.test(text)
+    && [...text.matchAll(/\b(?:srcDirs?|setSrcDirs)\b\s*([^\n]*)/g)].every(match => /^(?:\+?=\s*)?\(?\s*(?:listOf\s*\(\s*|setOf\s*\(\s*|\[\s*)?(["'])[^"'\n]*\1(?:\s*,\s*(["'])[^"'\n]*\2)*[\s)\]};]*$/.test(match[1]!));
+}
+
+const APPLY_FROM = /\bapply\s*\(?\s*from\b/g;
+const LITERAL_SCRIPT = /^\s*apply\s*(?:\(\s*)?from\s*[:=]\s*(?:rootProject\s*\.\s*file\s*\(\s*(["'])([^"'$\\\n]+)\1\s*\)|(["'])(\$(?:rootDir|\{\s*rootDir\s*\}|\{\s*rootProject\.projectDir\s*\})\/)?([^"'$\\\n]+)\3)\s*\)?\s*;?\s*$/;
+
+/** Files of the script plugins a build file applies, or undefined when one can't be read statically. A path from
+ * the root directory means the same file in any block; a relative one depends on the project it applies to, so it
+ * is followed only at the top level. */
+function scriptPlugins(text: string, project: GradleProject, files: ReadonlySet<string>): string[] | undefined {
+  const count = text.match(APPLY_FROM)?.length ?? 0;
+  if (!count) return [];
+  const top = new Set(topLevelLines(text));
+  const scripts: string[] = [];
+  for (const line of text.split("\n")) {
+    const match = LITERAL_SCRIPT.exec(line);
+    if (!match) continue;
+    const fromRoot = match[2] !== undefined || match[4] !== undefined;
+    if (!fromRoot && !top.has(line)) return undefined;
+    const written = match[2] ?? match[5]!;
+    if (/^[/\\]|^[A-Za-z][\w+.-]*:/.test(written)) return undefined;
+    const path = posix.normalize(posix.join(fromRoot ? "" : project.dir, written));
+    if (!files.has(path)) return undefined;
+    scripts.push(path);
+  }
+  return scripts.length === count ? scripts : undefined;
+}
+
+/** A script plugin that can change what a project compiles or depends on, or reach another project. */
+function scriptChangesLayout(text: string): boolean {
+  return customSourceSets(text) || /\b(?:srcDirs?|setSrcDirs|allprojects|subprojects|childProjects|rootProject|gradle|configure|evaluationDependsOn|findProject|suites|JvmTestSuite|buildscript)\b|\bprojects?\s*[(]|\bprojects\s*\.|\bapply\s*\(?\s*(?:from|to)\b|\bapply\s*[{<]|\bapply\s*\(?\s*plugin\s*[:=](?!\s*["'])|\bsource\s*[(+]/.test(text);
 }
 
 export function analyzeGradle(context: AdapterContext): AdapterContribution {
@@ -253,40 +349,61 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   // Project dependencies (#68 step 2): `implementation`, `api`, `testImplementation` and any other
   // configuration, in the Groovy or Kotlin DSL. Each becomes an edge between the projects' anchors, so a
   // change reaches the tests of every project that depends on its project, transitively.
+  const tracked = new Set(context.files);
   const dependsOn = new Map<GradleProject, string[]>();
+  const constrains = new Map<GradleProject, string[]>();
   const fixtureProjects = new Set<GradleProject>();
+  const groovyProjects = new Set<GradleProject>();
+  const buildTexts: Array<{ project: GradleProject; text: string }> = [];
+  // Blockers whose hidden inputs belong to one project (#544); confined to it below when its edges allow.
+  const projectBlockers: Array<{ project: GradleProject; reason: string }> = [];
   for (const project of projects) {
     const buildFiles = BUILD_FILES.map(name => project.dir ? `${project.dir}/${name}` : name).filter(path => context.files.includes(path));
     for (const path of buildFiles) {
       const source = read(path);
       const text = stripGradleComments(source);
-      if (buildFiles.length === 1 && appliesTestFixtures(text)) fixtureProjects.add(project);
-      if (/\bsourceSets\b/.test(text)) result.blockers.push(`Gradle ${path}: custom sourceSets require full validation`);
-      if (/\bapply\s*\(?\s*from\b/.test(text)) result.blockers.push(`Gradle ${path}: script plugins require full validation`);
+      buildTexts.push({ project, text });
+      if (buildFiles.length === 1 && appliesPlugin(text, "java-test-fixtures")) fixtureProjects.add(project);
+      if (buildFiles.length === 1 && appliesPlugin(text, "groovy")) groovyProjects.add(project);
+      if (customSourceSets(text)) {
+        const reason = `Gradle ${path}: custom sourceSets require full validation`;
+        if (sourceSetsStayInside(text)) projectBlockers.push({ project, reason });
+        else result.blockers.push(reason);
+      }
+      // A committed script that only configures publishing, signing or the like changes no edge or source set.
+      // A change to the script itself requires full validation, like any build file.
+      const scripts = scriptPlugins(text, project, tracked)?.map(script => stripGradleComments(read(script)));
+      if (!scripts || scripts.some(scriptChangesLayout)) result.blockers.push(`Gradle ${path}: script plugins require full validation`);
+      for (const script of scripts ?? []) buildTexts.push({ project, text: script });
       const dependencies = gradleProjectDependencies(path, source, project, projects);
       result.blockers.push(...dependencies.blockers);
       dependsOn.set(project, [...(dependsOn.get(project) ?? []), ...dependencies.targets]);
+      constrains.set(project, [...(constrains.get(project) ?? []), ...dependencies.constraints]);
     }
   }
 
   const members = new Map<GradleProject, string[]>();
   const resources = new Map<GradleProject, string[]>();
-  const outside = new Set<string>();
+  const outside = new Set<GradleProject>();
   for (const file of context.files) {
     const project = owningProject(projects, file);
     if (JVM_SOURCE.test(file)) {
       if (/^(?:buildSrc|build-logic)\//.test(file)) continue;
-      const sourceSets = fixtureProjects.has(project) ? "main|test|testFixtures" : "main|test";
-      if (!/\.(?:java|kt)$/.test(file) || !inProject(project, `src/(?:${sourceSets})/(?:java|kotlin)/`).test(file)) {
+      // Benchmark and stress sources (`src/jmh`, `src/jcstress`) are compiled by their own tasks, never by `test`.
+      // They count as inputs of their project, so a change to one still runs that project's tests.
+      const sourceSets = `main|test|jmh|jcstress${fixtureProjects.has(project) ? "|testFixtures" : ""}`;
+      const modeled = /\.(?:java|kt)$/.test(file) && inProject(project, `src/(?:${sourceSets})/(?:java|kotlin)/`).test(file)
+        || groovyProjects.has(project) && /\.(?:java|groovy)$/.test(file) && inProject(project, "src/(?:main|test)/groovy/").test(file);
+      if (!modeled) {
         // Groovy, Scala, or Java/Kotlin outside the default source sets may still be compiled and run.
-        if (!inProject(project, "src/(?:main|test)/resources/").test(file)) outside.add(project.path);
+        if (!inProject(project, "src/(?:main|test)/resources/").test(file)) outside.add(project);
         continue;
       }
       members.set(project, [...(members.get(project) ?? []), file]);
       result.sourcePaths.push(file);
       // Gradle detects test classes by scanning compiled classes, not by name, so every file in the
       // test source set may hold tests.
-      if (inProject(project, "src/test/(?:java|kotlin)/").test(file)) {
+      if (inProject(project, "src/test/(?:java|kotlin|groovy)/").test(file)) {
         result.testFiles.push(file);
         result.testPackages[file] = project.path;
       }
@@ -295,9 +412,9 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       result.assetPaths.push(file);
     }
   }
-  for (const path of [...outside].sort()) {
-    const label = path === ":" ? "root project" : `project ${path}`;
-    result.blockers.push(`Gradle ${label}: JVM sources outside src/{main,test}/{java,kotlin} require full validation`);
+  for (const project of [...outside].sort((a, b) => a.path < b.path ? -1 : 1)) {
+    const label = project.path === ":" ? "root project" : `project ${project.path}`;
+    projectBlockers.push({ project, reason: `Gradle ${label}: JVM sources outside src/{main,test}/{java,kotlin} require full validation` });
   }
 
   // Selection is per subproject: every file of a project reaches every other, as the compiler sees them.
@@ -315,11 +432,31 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "asset" });
     }
   }
+  // A project without files (it only bundles dependencies) still passes its own dependencies on, so an edge to it
+  // leads to the nearest projects with files behind it.
+  const byPath = new Map(projects.map(project => [project.path, project]));
+  const behind = (path: string, seen: Set<string>): string[] => {
+    if (seen.has(path)) return [];
+    seen.add(path);
+    const anchor = anchors.get(path);
+    return anchor ? [anchor] : (dependsOn.get(byPath.get(path)!) ?? []).flatMap(target => behind(target, seen));
+  };
   for (const project of projects) {
     const anchor = anchors.get(project.path);
-    for (const target of new Set(dependsOn.get(project) ?? [])) {
-      const targetAnchor = anchors.get(target);
-      if (anchor && targetAnchor && targetAnchor !== anchor) result.edges.push({ from: anchor, to: targetAnchor, kind: "import" });
+    if (!anchor) continue;
+    const seen = new Set<string>();
+    const targets = [...(dependsOn.get(project) ?? []).flatMap(target => behind(target, seen)),
+      ...(constrains.get(project) ?? []).flatMap(target => anchors.get(target) ?? [])];
+    for (const target of new Set(targets)) if (target !== anchor) result.edges.push({ from: anchor, to: target, kind: "import" });
+  }
+
+  // A change inside the project, or one that reaches it or that it reaches, still falls back. The blocker stays
+  // repository-wide for the root project, for a project no edge leads to, and when another build file names a path
+  // inside the project's directory and so may compile its files.
+  for (const { project, reason } of projectBlockers) {
+    result.blockers.push(reason);
+    if (project.dir && anchors.has(project.path) && !buildTexts.some(other => other.project !== project && namesPathInside(other.text, project.dir))) {
+      (result.directoryBlockers ??= []).push({ directory: project.dir, reason });
     }
   }
 
@@ -331,7 +468,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Registered in REPOSITORY_ADAPTERS (#68 step 4). */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "5", kind: "language",
+  id: "gradle", version: "6", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };
