@@ -37,8 +37,81 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
 
 const PARSE_SCRIPT = String.raw`
 import ast, json, sys
+
+def leaf_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+
+# Read literal Django configuration only. Dynamic values remain covered by the project blocker (#87).
+def django_references(tree, root):
+    modules, apps, user_labels, configs = [], [], [], []
+    includes = set()
+    def dotted(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and all(part.isidentifier() for part in node.value.split(".")):
+            return node.value
+    def items(node):
+        if isinstance(node, (ast.List, ast.Tuple)):
+            yield from node.elts
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            yield from items(node.left)
+            yield from items(node.right)
+    for node in tree.body:
+        # Resolve imported names, including aliases, so an unrelated helper called include is ignored.
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module in ("django.urls", "django.conf.urls"):
+            includes.update(a.asname or a.name for a in node.names if a.name == "include")
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module in ("django", "django.conf"):
+            includes.update((a.asname or a.name) + ".include" for a in node.names if a.name == "urls")
+        elif isinstance(node, ast.Import):
+            includes.update((a.asname or a.name) + ".include" for a in node.names if a.name in ("django.urls", "django.conf.urls"))
+        elif isinstance(node, ast.ClassDef) and any(leaf_name(base) == "AppConfig" for base in node.bases):
+            attrs = {t.id: dotted(stmt.value) for stmt in node.body if isinstance(stmt, ast.Assign)
+                     for t in stmt.targets if isinstance(t, ast.Name) and t.id in ("name", "label")}
+            if attrs.get("name") and ("label" not in attrs or attrs["label"]):
+                configs.append([node.name, attrs["name"], attrs.get("label")])
+        if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            continue
+        if isinstance(node, ast.AugAssign) and not isinstance(node.op, ast.Add):
+            continue
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        for target in targets:
+            if not isinstance(target, ast.Name):
+                continue
+            value = dotted(node.value)
+            if target.id == "ROOT_URLCONF" and value:
+                modules.append(value)
+            elif target.id == "AUTH_USER_MODEL" and value and value.count(".") == 1:
+                user_labels.append(value.split(".")[0])
+            elif target.id in ("INSTALLED_APPS", "MIDDLEWARE"):
+                for item in items(node.value):
+                    value = dotted(item)
+                    if value and target.id == "INSTALLED_APPS":
+                        apps.append(value)
+                    elif value and "." in value:
+                        modules.append(value.rsplit(".", 1)[0])
+    if includes:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not node.args:
+                continue
+            func, parts = node.func, []
+            while isinstance(func, ast.Attribute):
+                parts.append(func.attr)
+                func = func.value
+            if not isinstance(func, ast.Name) or ".".join([func.id] + parts[::-1]) not in includes:
+                continue
+            target = node.args[0]
+            # include((urlconf, app_name), namespace=...) loads only the first item.
+            if isinstance(target, ast.Tuple) and len(target.elts) == 2:
+                target = target.elts[0]
+            if dotted(target):
+                modules.append(target.value)
+    if modules or apps or configs or user_labels:
+        return {"root": root, "modules": modules, "apps": apps, "userLabels": user_labels, "configs": configs}
+
 out = {}
-for path in json.load(sys.stdin):
+files, django_roots = json.load(sys.stdin)
+for path in files:
     try:
         with open(path, "rb") as handle:
             tree = ast.parse(handle.read(), filename=path)
@@ -51,16 +124,10 @@ for path in json.load(sys.stdin):
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
             parents[id(child)] = parent
-    def exception_name(node):
-        if isinstance(node, ast.Name):
-            return node.id
-        if isinstance(node, ast.Attribute):
-            return node.attr
-        return None
     def is_import_error(node):
         if isinstance(node, ast.Tuple):
             return bool(node.elts) and all(is_import_error(item) for item in node.elts)
-        return exception_name(node) in ("ImportError", "ModuleNotFoundError")
+        return leaf_name(node) in ("ImportError", "ModuleNotFoundError")
     def catches_import_error(node):
         return is_import_error(node)
     def pytest_raises_import_error(expr):
@@ -86,7 +153,7 @@ for path in json.load(sys.stdin):
             imports.extend(imports_in(statement))
         return imports
     def is_type_checking(test):
-        return exception_name(test) == "TYPE_CHECKING"
+        return leaf_name(test) == "TYPE_CHECKING"
     def is_runtime_check(test):
         # An environment probe such as is_fbcode(), IS_OSS, config.internal or not is_oss(). A comparison
         # (sys.version_info >= ...) is left out: its branches are ordinary code paths of the repository.
@@ -179,7 +246,7 @@ for path in json.load(sys.stdin):
             add_import(node.module or "", node.level, [alias.name for alias in node.names], node)
         elif isinstance(node, ast.Call):
             func = node.func
-            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+            name = leaf_name(func)
             if name == "setup" and (path == "setup.py" or path.endswith("/setup.py")):
                 for arg in node.keywords:
                     if arg.arg != "package_dir" or not isinstance(arg.value, ast.Dict):
@@ -201,6 +268,12 @@ for path in json.load(sys.stdin):
                 else:
                     dynamic = True
     out[path] = {"imports": imports, "dynamic": dynamic}
+    for root in django_roots:
+        if not root or path.startswith(root + "/"):
+            references = django_references(tree, root)
+            if references:
+                out[path]["django"] = references
+            break
     if package_dirs:
         out[path]["packageDirs"] = package_dirs
 json.dump(out, sys.stdout)
@@ -228,6 +301,14 @@ export interface PythonImportOptions {
 export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
 export interface PythonFileImports {
   imports?: PythonImport[];
+  /** Literal references and AppConfig declarations within a detected Django project (#87). */
+  django?: {
+    root: string;
+    modules: string[];
+    apps: string[];
+    userLabels: string[];
+    configs: [className: string, name: string, label: string | null][];
+  };
   dynamic?: boolean;
   error?: string;
   /** Literal entries of setup(package_dir=...), collected without running setup.py. */
@@ -931,6 +1012,37 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       const parts = module.split(".");
       return Boolean(resolveAbsolute(fileRoots, parts)) && (!names.length || names.every((name) => Boolean(resolveAbsolute(fileRoots, [...parts, name]))));
     };
+    if (entry.django) {
+      // Try the directory containing manage.py and its own search roots, then shared modules at the
+      // repository root. A sibling project's pyproject.toml must not supply a missing URL module.
+      const { root, modules, apps, userLabels } = entry.django;
+      const bases = root ? [root, ...roots.filter((base) => base.startsWith(root + "/")), ""] : roots;
+      const lookup = (name: string) => resolveModule(bases, name.split("."));
+      for (const module of modules) add(lookup(module));
+      const labelCounts = new Map<string, number>();
+      for (const app of new Set(apps)) {
+        const explicit = /^(.+)\.apps\.([^.]+)$/.exec(app);
+        const pkg = explicit?.[1] ?? app;
+        const configuration = lookup(pkg + ".apps");
+        add(configuration);
+        const configs = configuration?.[0] ? parsed[configuration[0]]?.django?.configs ?? [] : [];
+        const config = explicit ? configs.find(([name]) => name === explicit[2]) : configs.length === 1 ? configs[0] : undefined;
+        const name = config?.[1] ?? pkg;
+        add(lookup(name));
+        // Django imports the models module of every installed app during startup, if present.
+        add(lookup(name + ".models"));
+        const label = config?.[2] ?? name.split(".").pop()!;
+        labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
+      }
+      // AUTH_USER_MODEL names an installed app's models module by label. Never resolve label.User
+      // as a Python import. A unique match already has its models edge from app loading above.
+      for (const label of userLabels) {
+        if ((labelCounts.get(label) ?? 0) > 1) {
+          const message = `Ambiguous Django app label ${label} for AUTH_USER_MODEL in ${file} requires full validation`;
+          unresolved.push({ importer: file, reason: message });
+        }
+      }
+    }
     for (const [module, level, names, options] of entry.imports ?? []) {
       const fallbackIsUnreachable = options?.fallbackWhen?.length
         ? options.fallbackWhen.every(([tryModule, tryLevel, tryNames]) => importResolves(tryModule, tryLevel, tryNames))
@@ -1178,7 +1290,7 @@ export function pythonProjectKind(repoPath: string, files: readonly string[]): "
   return projects.length || PROJECT_FILES.some((file) => files.includes(file)) ? "pytest" : undefined;
 }
 
-export function analyzePythonRepository(context: AdapterContext, parse: (files: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
+export function analyzePythonRepository(context: AdapterContext, parse: (files: string[], djangoRoots: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
   const result = contribution(pythonAdapter);
   const { read, settings, projects, django } = pythonProjectSettings(context.repoPath, context.files);
   if (django.size) result.djangoProjectDirectories = [...django.keys()];
@@ -1192,7 +1304,8 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
     if (project.settings.unreadable) { result.blockers.push(`pytest configuration DiffCI cannot read: ${project.dir}/${project.settings.unreadable}`); return result; }
   }
   const files = context.files.filter(isPythonSource);
-  const parsed = parse(files);
+  // The first matching directory owns the source, so consider the most deeply nested projects first.
+  const parsed = parse(files, [...django.keys()].sort((a, b) => b.length - a.length));
   if (typeof parsed === "string") {
     // Only the nested projects need the interpreter; a repository whose root is not a Python project keeps
     // its other changes narrow when none is installed.
@@ -1269,10 +1382,10 @@ export const pythonAdapter: RepositoryAdapter = {
   },
   analyze(context) {
     const interpreter = pythonInterpreter(context.repoPath);
-    const result = analyzePythonRepository(context, (files) => {
+    const result = analyzePythonRepository(context, (files, djangoRoots) => {
       if (!interpreter) return "Python analysis needs a Python 3 interpreter (python3, python or py -3) on PATH";
       const run = spawnSync(interpreter[0]!, [...interpreter.slice(1), "-c", PARSE_SCRIPT], {
-        cwd: context.repoPath, input: JSON.stringify(files), encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
+        cwd: context.repoPath, input: JSON.stringify([files, djangoRoots]), encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
       });
       if (run.status !== 0) return `Python import analysis failed: ${(run.stderr || run.error?.message || "").trim().split(/\r?\n/).pop() ?? "unknown error"}`;
       try { return JSON.parse(run.stdout) as Record<string, PythonFileImports>; }

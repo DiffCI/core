@@ -25,7 +25,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 24: Zig adapter: build.zig modules and test steps; zigSources, zigAssets, zigTestTargets (#456).
 // 25: Maven external parent resolution is machine-local and cannot reuse an older graph.
 // 26: Django projects require full validation even when pytest discovers tests (#87).
-export const GRAPH_CACHE_SCHEMA_VERSION = "26";
+// 27: Django settings and URL includes add Python import edges (#87).
+export const GRAPH_CACHE_SCHEMA_VERSION = "27";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

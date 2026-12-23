@@ -328,6 +328,211 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     }
   });
 
+  it("follows literal Django settings and included URL modules through the Python graph (#87)", async () => {
+    const root = fixture({
+      "manage.py": "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'shop.settings')\n",
+      "shop/__init__.py": "",
+      "shop/settings.py": [
+        "INSTALLED_APPS = ['catalog', 'shop.accounts.apps.AccountsConfig', 'django.contrib.admin']",
+        "MIDDLEWARE = ('shop.middleware.LogRequest',)",
+        "ROOT_URLCONF = 'shop.urls'",
+        "AUTH_USER_MODEL = 'accounts.User'",
+        "raise RuntimeError('settings must never run')",
+      ].join("\n"),
+      "shop/accounts/__init__.py": "",
+      "shop/accounts/apps.py": "from django.apps import AppConfig\nclass AccountsConfig(AppConfig):\n    name = 'shop.accounts'\n",
+      "shop/accounts/models.py": "class User: pass\n",
+      "shop/middleware.py": "class LogRequest: pass\n",
+      "shop/urls.py": "from django.urls import include, path\nurlpatterns = [path('', include('catalog.urls'))]\n",
+      "catalog/__init__.py": "",
+      "catalog/urls.py": "from . import views\n",
+      "catalog/views.py": "def index(): pass\n",
+      "tests/test_settings.py": "from shop import settings\n",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const direct = graph.graph.dependenciesOf("shop/settings.py");
+      for (const file of ["catalog/__init__.py", "shop/accounts/apps.py", "shop/accounts/models.py", "shop/middleware.py", "shop/urls.py"]) {
+        assert.ok(direct.includes(file), file + " missing from " + JSON.stringify(direct));
+      }
+      assert.ok(graph.graph.dependenciesOf("shop/urls.py").includes("catalog/urls.py"));
+      assert.ok(graph.graph.transitiveDependenciesOf("tests/test_settings.py").includes("catalog/views.py"));
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "catalog/views.py", changeType: "modified" }]), graph, graph.profile);
+      assert.ok(impact.affectedTests.some((test) => test.path === "tests/test_settings.py"));
+      assert.ok(impact.fallbackRequired && impact.fallbackReasons.some((reason) => reason.includes("Django")));
+      assert.deepEqual(planSelectiveTestCommands(graph.profile, ["tests/test_settings.py"]).commands, []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("uses an explicit AppConfig label for AUTH_USER_MODEL without treating it as a module (#87)", async () => {
+    const root = fixture({
+      "pytest.ini": "[pytest]\nDJANGO_SETTINGS_MODULE = config.settings\n",
+      "config/settings.py": "INSTALLED_APPS = ['store.people.apps.PeopleConfig']\nAUTH_USER_MODEL = 'members.Person'\n",
+      "store/people/apps.py": "from django.apps import AppConfig\nclass PeopleConfig(AppConfig):\n    name = 'store.people'\n    label = 'members'\n",
+      "store/people/models/__init__.py": "from .person import Person\n",
+      "store/people/models/person.py": "class Person: pass\n",
+      "members/models.py": "",
+      "members/Person.py": "",
+    });
+    try {
+      const { graph } = await buildDependencyGraph({ repoPath: root });
+      const direct = graph.dependenciesOf("config/settings.py");
+      assert.ok(direct.includes("store/people/models/__init__.py"), JSON.stringify(direct));
+      assert.ok(graph.transitiveDependenciesOf("config/settings.py").includes("store/people/models/person.py"));
+      assert.ok(!direct.some((file) => file.startsWith("members/")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves Django settings and aliased includes in the owning backend only (#87)", async () => {
+    const root = fixture({
+      "one/manage.py": "import django.core.management\n",
+      "one/config/settings.py": "ROOT_URLCONF: str = 'config.urls'\n",
+      "one/config/urls.py": "from django.urls import include as mount\nmount('store.urls')\n",
+      "one/store/urls.py": "",
+      "two/manage.py": "import django.core.management\n",
+      "two/config/settings.py": "ROOT_URLCONF = 'config.urls'\n",
+      "two/config/urls.py": "import django.urls as routes\nroutes.include('store.urls')\n",
+      "two/store/urls.py": "",
+      "config/urls.py": "",
+      "store/urls.py": "",
+      "tools/settings.py": "ROOT_URLCONF = 'config.urls'\n",
+      "tools/routes.py": "from django.urls import include\ninclude('store.urls')\n",
+    });
+    try {
+      const { graph } = await buildDependencyGraph({ repoPath: root });
+      for (const dir of ["one", "two"]) {
+        assert.deepEqual(graph.dependenciesOf(dir + "/config/settings.py"), [dir + "/config/urls.py"]);
+        assert.deepEqual(graph.dependenciesOf(dir + "/config/urls.py"), [dir + "/store/urls.py"]);
+      }
+      assert.deepEqual(graph.dependenciesOf("tools/settings.py"), []);
+      assert.deepEqual(graph.dependenciesOf("tools/routes.py"), []);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("loads the app, configuration and models for literal lists, concatenation and += (#87)", async () => {
+    const root = fixture({
+      "manage.py": "import django.core.management\n",
+      "settings.py": "INSTALLED_APPS = ['shop'] + ['orders']\nINSTALLED_APPS += ['shipping']\n",
+      "shop/__init__.py": "",
+      "shop/apps.py": "",
+      "shop/models.py": "",
+      "orders/__init__.py": "",
+      "orders/models/__init__.py": "",
+      "shipping/__init__.py": "",
+      "shipping/models.py": "",
+    });
+    try {
+      const { graph } = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.dependenciesOf("settings.py").sort(), [
+        "orders/__init__.py", "orders/models/__init__.py", "shipping/__init__.py", "shipping/models.py",
+        "shop/__init__.py", "shop/apps.py", "shop/models.py",
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps namespace package includes local even when another Django project provides a missing module (#87)", async () => {
+    const root = fixture({
+      "backend/manage.py": "import django.core.management\n",
+      "backend/apps/shop/__init__.py": "",
+      "backend/apps/shop/urls.py": "from django.urls import include\ninclude('apps.shop.public')\ninclude('apps.shop.private')\n",
+      "backend/apps/shop/public.py": "",
+      "other/manage.py": "import django.core.management\n",
+      "other/pyproject.toml": "[project]\nname = 'other'\n",
+      "other/apps/shop/__init__.py": "",
+      "other/apps/shop/urls.py": "from django.urls import include\ninclude('apps.shop.public')\n",
+      "other/apps/shop/public.py": "",
+      "other/apps/shop/private.py": "",
+    });
+    try {
+      const { graph } = await buildDependencyGraph({ repoPath: root });
+      for (const dir of ["backend", "other"]) {
+        const files = graph.dependenciesOf(dir + "/apps/shop/urls.py");
+        assert.ok(files.includes(dir + "/apps/shop/public.py"), JSON.stringify(files));
+        assert.ok(files.every((file) => file.startsWith(dir + "/")), JSON.stringify(files));
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("follows the URL module in a namespaced Django include tuple (#87)", async () => {
+    const root = fixture({
+      "manage.py": "import django.core.management\n",
+      "config/urls.py": "from django.urls import include\nurlpatterns = [include(('shop.urls', 'store'), namespace='store')]\n",
+      "shop/urls.py": "",
+      "store.py": "",
+    });
+    try {
+      const { graph } = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.dependenciesOf("config/urls.py"), ["shop/urls.py"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("requires full validation when a nested Django project uses an app at the repository root (#87)", async () => {
+    const root = fixture({
+      "backend/manage.py": "import django.core.management\n",
+      "backend/config/settings.py": "INSTALLED_APPS = ['shared']\n",
+      "shared/models.py": "class Product: pass\n",
+      "tests/test_other.py": "",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.ok(graph.graph.dependenciesOf("backend/config/settings.py").includes("shared/models.py"));
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "shared/models.py", changeType: "modified" }]), graph, graph.profile);
+      assert.ok(impact.fallbackRequired && impact.fallbackReasons.some((reason) => /Django.*backend\/manage\.py/.test(reason)), impact.fallbackReasons.join("; "));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves an ambiguous user model label unresolved instead of importing a same-named package (#87)", async () => {
+    const root = fixture({
+      "manage.py": "import django.core.management\n",
+      "settings.py": "INSTALLED_APPS = ['a.accounts', 'b.accounts']\nAUTH_USER_MODEL = 'accounts.User'\n",
+      "a/accounts/models.py": "",
+      "b/accounts/models.py": "",
+      "accounts/models.py": "",
+      "accounts/User.py": "",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const files = graph.graph.dependenciesOf("settings.py");
+      assert.ok(!files.some((file) => file.startsWith("accounts/")), JSON.stringify(files));
+      assert.ok(graph.adapterBlockers?.some((reason) => /ambiguous.*accounts/i.test(reason)), JSON.stringify(graph.adapterBlockers));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves computed Django targets under full validation and ignores unrelated include functions (#87)", async () => {
+    const root = fixture({
+      "pytest.ini": "[pytest]\nDJANGO_SETTINGS_MODULE = shop.settings\n",
+      "shop/settings.py": "ROOT_URLCONF = get_urls()\nMIDDLEWARE = [build_middleware()]\n",
+      "shop/urls.py": "from django.urls import include\ninclude(choose_urlconf())\n",
+      "shop/other.py": "def include(name): pass\ninclude('shop.unrelated')\nother.include('shop.unrelated')\n",
+      "shop/unrelated.py": "",
+      "tests/test_other.py": "",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.graph.dependenciesOf("shop/other.py"), []);
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "shop/unrelated.py", changeType: "modified" }]), graph, graph.profile);
+      assert.ok(impact.fallbackRequired && impact.fallbackReasons.some((reason) => reason.includes("Django")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("ignores an unrelated standalone manage.py (#87)", () => {
     const root = fixture({ "manage.py": "print('manage files')\n", "requirements.txt": "click\n" });
     try {
