@@ -723,6 +723,23 @@ function expandAliasCandidates(
   return [];
 }
 
+// Whether anything exists where a `paths` pattern sends `specifier`, or sends the package it names: a file, a
+// directory, or a module written without its extension. Substitutes `*` as TypeScript does, wherever it is in
+// the target (`"@vue/*": ["./packages/*/src"]`).
+function aliasTargetExists(specifier: string, packageName: string, aliases: { pattern: string; substitutions: string[] }[], root: string): boolean {
+  for (const name of new Set([specifier, packageName])) for (const { pattern, substitutions } of aliases) {
+    const star = pattern.indexOf("*");
+    const prefix = star < 0 ? pattern : pattern.slice(0, star), suffix = star < 0 ? "" : pattern.slice(star + 1);
+    if (star < 0 ? name !== pattern : name.length < prefix.length + suffix.length || !name.startsWith(prefix) || !name.endsWith(suffix)) continue;
+    const matched = name.slice(prefix.length, name.length - suffix.length);
+    for (const substitution of substitutions) {
+      const target = resolve(root, substitution.replace("*", () => matched));
+      if (["", ...SOURCE_EXTENSIONS, ".vue"].some((extension) => existsSync(target + extension))) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Bundler import-query suffixes (2026-08-23, deepseek-harness Phase 5): Vite/webpack allow
  * `import css from "../styles/base.css?inline"` / `?raw` / `?url` / `?worker` (no `#` handling). The
@@ -851,6 +868,18 @@ export async function buildDependencyGraph(
   // ownership remains stronger evidence when it exists; root-level and CI files stay global.
   const vueScope = (path: string) => packageScope(path)
     || (path.includes("/") && !path.startsWith(".github/") ? path.slice(0, path.indexOf("/")) : "");
+  const declaredPackages = new Map<string, Set<string>>();
+  /** Whether the importer's own package.json, or the root one, declares `name` as a dependency. */
+  const declaresPackage = (importerRel: string, name: string) => [packageScope(importerRel), ""].some((directory) => {
+    let names = declaredPackages.get(directory);
+    if (!names) {
+      let manifest: { dependencies?: object; devDependencies?: object; peerDependencies?: object; optionalDependencies?: object } | null = null;
+      try { manifest = JSON.parse(readFileSync(join(repoPath, directory, "package.json"), "utf8")); } catch { /* No readable manifest declares nothing. */ }
+      names = new Set([manifest?.dependencies, manifest?.devDependencies, manifest?.peerDependencies, manifest?.optionalDependencies].flatMap((group) => Object.keys(group ?? {})));
+      declaredPackages.set(directory, names);
+    }
+    return names.has(name);
+  });
   const workspaceRoots = new Set(declaredWorkspaceRoots(repoPath));
   const workspaceSources = new WorkspaceSources(repoPath, workspaceRoots);
   // The package manager links workspace packages only into workspace members (and the root project).
@@ -1551,6 +1580,20 @@ export async function buildDependencyGraph(
         }
       }
 
+      // A `paths` pattern can cover a package's own npm scope and so match installed packages too: vuejs/core maps
+      // `@vue/*` to `packages/*/src`, and its playground imports `@vue/repl` from npm. TypeScript and bundlers fall
+      // through to node_modules when the mapped target does not exist. It was read as a missing repository module,
+      // and 16 of 20 replayed commits fell back (2026-12-23). Without an install, the manifest must declare it.
+      if (pathAlias && specifierCategory === "package") {
+        const file = resolution.resolvedModule?.resolvedFileName;
+        const name = resolvableSpecifier.split("/").slice(0, resolvableSpecifier.startsWith("@") ? 2 : 1).join("/");
+        if ((file ? toRelativeInternal(repoPath, file) === undefined && toPosix(file).includes("/node_modules/") : declaresPackage(importerRel, name))
+          && !workspaceSources.packageFor(resolvableSpecifier) && !aliasTargetExists(resolvableSpecifier, name, aliases, aliasRoot)) {
+          recordReference("external-package", importerRel, ref);
+          continue;
+        }
+      }
+
       if (!resolution.resolvedModule || !resolution.resolvedModule.resolvedFileName) {
         const category = pathAlias ? "alias" : specifierCategory;
         if (category === "relative" || category === "absolute" || category === "alias") {
@@ -1746,9 +1789,19 @@ export async function buildDependencyGraph(
   }
   const unresolvedVue = unresolved.filter((ref) => ref.importer.endsWith(".vue") || stripImportQuery(ref.specifier).endsWith(".vue"));
   if (unresolvedVue.length) {
-    const reason = "Unresolved Vue dependencies require full validation";
-    adapterBlockers.push(reason);
-    for (const ref of unresolvedVue) addScope(reason, vueScope(ref.importer));
+    // One reason per package directory, naming what to fix.
+    const byDirectory = new Map<string, Set<string>>();
+    for (const ref of unresolvedVue) {
+      const directory = vueScope(ref.importer);
+      byDirectory.set(directory, (byDirectory.get(directory) ?? new Set()).add(`${ref.specifier} from ${ref.importer}`));
+    }
+    for (const [directory, imports] of byDirectory) {
+      const named = [...imports].sort();
+      const list = `${named.slice(0, 3).join(", ")}${named.length > 3 ? ` and ${named.length - 3} more` : ""}`;
+      const reason = `Unresolved Vue dependencies require full validation: ${list}`;
+      adapterBlockers.push(reason);
+      addScope(reason, directory);
+    }
   }
   filesParsed = sourceFiles.length;
   if (scope && unresolved.length) adapterBlockers.push("Unresolved dependencies in the declared Vue suite require full validation");

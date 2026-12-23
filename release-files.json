@@ -360,6 +360,7 @@
     "tests/codeql-hardening.test.ts",
     "tests/workflow-credentials.test.ts",
     "tests/fuzz/repository-text.fuzz.test.ts",
+    "tests/repo/alias-installed-package.test.ts",
     "tests/repo/babel-config-change.test.ts",
     "tests/repo/build-closure.test.ts",
     "tests/repo/cargo-lockfile.test.ts",

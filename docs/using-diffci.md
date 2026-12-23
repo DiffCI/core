@@ -1073,7 +1073,7 @@ These appear only for Vue and Nuxt repositories, most of them only after `vue` i
 | `Vue dependency crosses the declared package boundary: … -> …` | `web/` imports `../shared/x.ts` | No |
 | `Vue asset or macro dependency crosses the declared package boundary` | A component loads an asset from outside `web/` | No |
 | `Resolved implementation cannot be included in the scoped source inventory: …` | An alias resolves to a file DiffCI cannot read | No |
-| `Unresolved Vue dependencies require full validation` | `import X from "@/missing.vue"`. When every importer sits inside nested package directories, only changes that reach those packages fall back | No |
+| `Unresolved Vue dependencies require full validation: …` | `import X from "@/missing.vue"`. When every importer sits inside nested package directories, only changes that reach those packages fall back | No |
 | `Unresolved dependencies in the declared Vue suite require full validation` | The same, with `vue` set | No |
 | `Triple-slash file references in the scoped suite require full validation: …` | `/// <reference path="./globals.d.ts" />` in the suite | No |
 | `Vue …: component parse failed` | A `.vue` file with invalid markup | No |
