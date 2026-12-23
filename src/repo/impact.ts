@@ -419,6 +419,7 @@ export class ImpactAnalyzer {
   private sortedRepositoryFiles: string[] = [];
   private compiledProjectCache: CompiledProject[] | undefined;
   private goEmbedPaths = new Set<string>();
+  private pythonAssets = new Set<string>();
   /** Cargo-only repositories (#463): changed files outside every Cargo package that no Rust source
    * names. Cargo never compiles or runs them, so they select no Rust tests. */
   private rustUnnamedFiles = new Set<string>();
@@ -939,7 +940,14 @@ export class ImpactAnalyzer {
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
     this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
-    const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({ file, category: classifyChangedFile(file, this.isTestFile, this.layout, options.repositoryFiles, referenceResolved, new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? []), ...(profile.zigSources ?? [])])), reasons: changedFileReasons(file) }));
+    this.pythonAssets = new Set(profile.pythonAssets);
+    const adapterSources = new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? []), ...(profile.zigSources ?? [])]);
+    const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({
+      file,
+      category: this.pythonAssets.has(file.path) && nodeByPath(graph, file.path)?.isAsset
+        ? "asset" : classifyChangedFile(file, this.isTestFile, this.layout, options.repositoryFiles, referenceResolved, adapterSources),
+      reasons: changedFileReasons(file),
+    }));
     const evidence: ImpactEvidence[] = [];
     const riskSignals: ImpactRiskSignal[] = [];
     const changedPaths = delta.files.flatMap((file) => allChangePaths(file));
@@ -1742,6 +1750,12 @@ export class ImpactAnalyzer {
       evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is outside every Cargo package and no Rust source names it: Cargo never builds or runs it, so it selects no Rust tests`));
       return;
     }
+    // Django asset ownership is independent of the suffix (e.g. .html, .xml and .json.gz).
+    if (this.pythonAssets.has(changedPath)) {
+      this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
+      // Static JavaScript can also be source. Keep its normal code analysis as well.
+      if (!nodeByPath(graph, changedPath)?.isSource) return;
+    }
     if (profile.rustAssets?.includes(changedPath)) {
       this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
       return;
@@ -2270,13 +2284,14 @@ export class ImpactAnalyzer {
     const dependents = graph.transitiveDependentsOf(assetPath);
     const testDependents = this.testDependents(graph, assetPath, dependents);
     for (const dependent of dependents) {
-      if (nodeByPath(graph, dependent)?.isEntryPoint) {
+      const node = nodeByPath(graph, dependent);
+      if (node?.isEntryPoint) {
         this.addAffectedEntryPoint(dependent, profile, affectedEntryPoints, "ASSET_DEPENDENCY", assetPath, evidence);
       }
       if (this.isTestFile(dependent) && testDependents.has(dependent)) {
         this.addAffectedTest(assetPath, dependent, graph, affectedTests, "ASSET_DEPENDENCY", evidence);
       }
-      if (isSourceFilePath(dependent) && !this.isTestFile(dependent)) {
+      if ((isSourceFilePath(dependent) || (node?.isSource && dependent.endsWith(".py"))) && !this.isTestFile(dependent)) {
         if (!affectedSources.has(dependent)) affectedSources.set(dependent, []);
         affectedSources.get(dependent)!.push(makeEvidence("ASSET_DEPENDENCY", assetPath, `Asset ${assetPath} affects source ${dependent}`, dependent));
       }

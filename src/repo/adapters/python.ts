@@ -851,6 +851,13 @@ export function pythonNativeExtensions(allFiles: readonly string[], read: (path:
   return builds;
 }
 
+/** The directory of an installed app, its owning Python file, and the project that installed it. */
+interface DjangoApp {
+  directory: string;
+  owner: string;
+  project: string;
+}
+
 /**
  * Turns the `ast` imports into repository edges. Pure, so it is tested without an interpreter.
  */
@@ -860,11 +867,13 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   /** Static missing edges, scoped to the importer and any matching packages outside the search roots. */
   unresolved: Array<{ importer: string; reason: string; packageDirs?: string[] }>;
   computedImportPaths: string[];
+  djangoApps: DjangoApp[];
   /** Nodes of `layout.nativeModules` that some import reached (#455). */
   nativeNodes: string[];
 } {
   const known = new Set(files);
   const nativeNodes = new Set<string>();
+  const djangoApps: DjangoApp[] = [];
   const edges: Array<{ from: string; to: string }> = [];
   const seen = new Set<string>();
   const edge = (from: string, to: string) => {
@@ -1049,9 +1058,22 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         const configs = configuration?.[0] ? parsed[configuration[0]]?.django?.configs ?? [] : [];
         const config = explicit ? configs.find(([name]) => name === explicit[2]) : configs.length === 1 ? configs[0] : undefined;
         const name = config?.[1] ?? pkg;
-        add(lookup(name));
-        // Django imports the models module of every installed app during startup, if present.
-        add(lookup(name + ".models"));
+        const appFiles = lookup(name);
+        const models = lookup(name + ".models");
+        add(appFiles);
+        add(models);
+        // Only a regular package's own initializer establishes its directory. A module file
+        // shadows namespace directories, and a namespace app can contain just templates.
+        const dirs = bases.map((base) => posix.join(base, ...name.split(".")));
+        const regular = dirs.find((dir) => appFiles?.[0] === dir + "/__init__.py");
+        const singleFile = dirs.some((dir) => appFiles?.[0] === dir + ".py");
+        const candidates = singleFile ? [] : regular ? [regular] : dirs;
+        // A namespace import can return a parent's initializer. Use a startup module inside the
+        // app when possible, otherwise connect its assets to the file that installed it.
+        for (const dir of candidates) {
+          const owner = [appFiles?.[0], configuration?.[0], models?.[0]].find((path) => path?.startsWith(dir + "/")) ?? file;
+          djangoApps.push({ directory: dir, owner, project: root });
+        }
         const label = config?.[2] ?? name.split(".").pop()!;
         labelCounts.set(label, (labelCounts.get(label) ?? 0) + 1);
       }
@@ -1158,7 +1180,7 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       }
     }
   }
-  return { edges, blockers, unresolved, computedImportPaths, nativeNodes: [...nativeNodes].sort() };
+  return { edges, blockers, unresolved, computedImportPaths, djangoApps, nativeNodes: [...nativeNodes].sort() };
 }
 
 const PYTEST_FILES = ["pytest.toml", ".pytest.toml", "pytest.ini", ".pytest.ini"];
@@ -1313,6 +1335,36 @@ export function pythonProjectKind(repoPath: string, files: readonly string[]): "
   return projects.length || PROJECT_FILES.some((file) => files.includes(file)) ? "pytest" : undefined;
 }
 
+/** An installed app owns the conventional directories immediately below it, even when the template
+ * name refers to a different app (an override). A nested tests/fixtures/ directory is unrelated. */
+function addDjangoAssets(files: readonly string[], apps: readonly DjangoApp[], result: AdapterContribution): void {
+  if (!apps.length) return;
+  const owners = new Map<string, Set<string>>();
+  const blockers = new Map(result.directoryBlockers?.map(({ directory, reason }) => [directory, reason]));
+  for (const { directory, owner, project } of apps) {
+    if (directory.split("/").some((part) => EXCLUDED_DIRS.has(part) || part.endsWith(".egg-info"))) continue;
+    const reason = blockers.get(project);
+    for (const name of ["templates", "static", "fixtures"]) {
+      const path = directory + "/" + name;
+      let sources = owners.get(path);
+      if (!sources) owners.set(path, sources = new Set());
+      sources.add(owner);
+      // A deleted asset has no node at HEAD. Cover its old path even when a nested project installs
+      // a shared app at the repository root, without blocking unrelated files in the shared package.
+      if (reason && !directory.startsWith(project + "/")) result.directoryBlockers?.push({ directory: path, reason });
+    }
+  }
+  for (const file of files) {
+    for (let end = file.lastIndexOf("/"); end > 0; end = file.lastIndexOf("/", end - 1)) {
+      const sources = owners.get(file.slice(0, end));
+      if (!sources) continue;
+      result.assetPaths.push(file);
+      for (const from of sources) result.edges.push({ from, to: file, kind: "asset" });
+      break;
+    }
+  }
+}
+
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[], djangoRoots: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
   const result = contribution(pythonAdapter);
   const { read, settings, projects, django } = pythonProjectSettings(context.repoPath, context.files);
@@ -1367,6 +1419,7 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
     mappedPackages: setuptools.mappedPackages, dependencies: declaredPythonDependencies(context.files, read), nativeModules,
   });
   result.sourcePaths.push(...files);
+  addDjangoAssets(context.files, graph.djangoApps, result);
   // The build inputs of an imported extension are graph nodes that its node depends on, so a change to
   // one selects the extension's importers (#455). They are modelled only once something imports the
   // extension: otherwise they stay unknown files, as before.

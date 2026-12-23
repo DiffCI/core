@@ -594,6 +594,7 @@
     "tests/repo/repository-listing.test.ts",
     "tests/repo/python-adapter.test.ts",
     "tests/repo/python-declared-inputs.test.ts",
+    "tests/repo/python-django-assets.test.ts",
     "tests/repo/python-native-extensions.test.ts",
     "tests/repo/computed-import-workspace.test.ts",
     "tests/repo/computed-json-and-env-defaults.test.ts",

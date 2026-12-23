@@ -1008,6 +1008,7 @@ export async function buildDependencyGraph(
   const pythonContribution = contributions.find((item) => item.id === "python");
   if (pythonContribution) {
     profile.pythonSources = [...new Set(pythonContribution.sourcePaths)].sort();
+    if (pythonContribution.assetPaths.length) profile.pythonAssets = pythonContribution.assetPaths;
     // Keep discovered tests in the graph, but never offer a partial pytest command for a Django suite.
     profile.pythonTests = [...new Set(pythonContribution.testFiles)].filter((file) =>
       !pythonContribution.djangoProjectDirectories?.some((dir) => !dir || file.startsWith(dir + "/"))).sort();
@@ -1918,6 +1919,9 @@ export async function buildDependencyGraph(
     }
   }
 
+  // Django can serve JavaScript that the TypeScript program also analyses. Keep one source node
+  // and retain the app's asset edge to it.
+  for (const file of profile.pythonAssets ?? []) if (internalSourcePaths.has(file)) assetPaths.delete(file);
   const graph = new DependencyGraphImpl(internalSourcePaths, assetPaths, edges, repoPath, testFileMatcherForProfile(profile));
 
   for (const node of graph.nodes) {
