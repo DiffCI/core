@@ -403,6 +403,7 @@
     "tests/repo/python-addopts-plugins.test.ts",
     "tests/repo/python-nested-project.test.ts",
     "tests/repo/python-pytest-toml.test.ts",
+    "tests/repo/python-unittest-modules.test.ts",
     "tests/repo/mocharc-config-fallback.test.ts",
     "tests/repo/python-testpaths-globs.test.ts",
     "tests/repo/orphan-tool-config.test.ts",

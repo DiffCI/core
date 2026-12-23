@@ -16,7 +16,8 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * conftest.py). DiffCI resolves each import against the repository root, `src/`, pytest's `pythonpath`,
  * every nested project directory (its own `pyproject.toml` or `setup.py`, and its `src/`; #453) and each file's basedir: its own directory when that has no `__init__.py`, otherwise the first
  * directory above its package (pytest's default `prepend` import mode puts the basedir on sys.path). Importing `a.b.c` also reaches `a/__init__.py` and `a/b/__init__.py`,
- * which run on import. Tests follow pytest's `python_files` and `testpaths`; each test also depends on
+ * which run on import. Tests follow pytest's `python_files` and `testpaths`, plus the modules a CI script runs by name
+ * with `python -m unittest` (#554); each test also depends on
  * every `conftest.py` from its directory up to the root, which pytest loads before it, and on every
  * plugin module that `addopts` loads with `-p`. A directory of modules without `__init__.py` is a PEP 420
  * namespace package (#451); one that only namespace directories provide yields to a declared dependency of
@@ -942,6 +943,71 @@ export function nestedPytestProjects(allFiles: readonly string[], read: (path: s
   return [...dirs].sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b));
 }
 
+/** Files that hold a repository's test commands: CI configuration, shell scripts and task runners. */
+function isCommandFile(path: string): boolean {
+  const base = posix.basename(path);
+  if (/\.(?:sh|bash|mk)$/.test(base) || /^(?:GNUm|[Mm])akefile$|^\.?[Jj]ustfile$|^tox\.ini$/.test(base)) return true;
+  return /\.ya?ml$/.test(base) && (!path.includes("/") || path.split("/").slice(0, -1).some((part) => part.startsWith(".")));
+}
+
+/** Options of `python -m unittest` whose value is a separate word. */
+const UNITTEST_VALUE_OPTIONS = new Set(["-k", "--durations"]);
+
+/** The module or file names that `python -m unittest <name>...` commands in `text` run, without `discover`. */
+export function unittestCommandNames(text: string): string[] {
+  const names: string[] = [];
+  const lines = text.replace(/\\\r?\n/g, " ").split(/\r?\n/).filter((line) => !/^\s*(?:-\s+)?#/.test(line));
+  for (const line of lines) {
+    for (const match of line.matchAll(/-m["',\s]+unittest(?=["',\s])([^;&|#>]*)/g)) {
+      // `"${TEST_MODULE:-test.test_gpu.main}"`: the default is what runs unless the caller overrides it.
+      const words = match[1]!.replace(/\$\{\w+:?-([^{}]*)\}/g, "$1").split(/[\s"',[\]]+/).filter(Boolean);
+      if (words.includes("discover")) continue;
+      for (let index = 0; index < words.length; index++) {
+        const word = words[index]!;
+        if (UNITTEST_VALUE_OPTIONS.has(word)) index++;
+        else if (/^[A-Za-z_][\w./-]*$/.test(word)) names.push(word);
+      }
+    }
+  }
+  return names;
+}
+
+/**
+ * Test modules a CI script runs by name with `python -m unittest`, whatever the file is called.
+ *
+ * TritonBench's GPU suite is `test/test_gpu/main.py`, run as `python -m unittest test.test_gpu.main`.
+ * pytest's `python_files` doesn't match it, so it was in no plan and nothing said so (#554). pytest collects
+ * `unittest.TestCase` classes from any file it is given by name, so the planned command runs it. A name
+ * resolves from the root, from the script's directory and from each project root; the trailing class and
+ * method of `pkg.module.Class.test_name` are dropped.
+ */
+export function unittestModules(allFiles: readonly string[], read: (path: string) => string | undefined): string[] {
+  const sources = new Set(allFiles.filter(isPythonSource));
+  const found = new Set<string>();
+  let projectRoots: string[] | undefined;
+  for (const file of allFiles) {
+    if (!isCommandFile(file)) continue;
+    const names = unittestCommandNames(read(file) ?? "");
+    if (!names.length) continue;
+    const scriptDir = posix.dirname(file) === "." ? "" : posix.dirname(file);
+    for (const root of new Set(["", "src", scriptDir, ...(projectRoots ??= pythonProjectRoots(allFiles))])) {
+      for (const name of names) {
+        if (name.endsWith(".py")) {
+          const path = posix.join(root, name);
+          if (sources.has(path)) found.add(path);
+          continue;
+        }
+        const parts = name.split(".");
+        for (let length = parts.length; length > 0 && length >= parts.length - 2; length--) {
+          const path = posix.join(root, `${parts.slice(0, length).join("/")}.py`);
+          if (sources.has(path)) { found.add(path); break; }
+        }
+      }
+    }
+  }
+  return [...found].sort();
+}
+
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
   const result = contribution(pythonAdapter);
   const read = (path: string) => { const full = join(context.repoPath, path); return existsSync(full) ? readFileSync(full, "utf8") : undefined; };
@@ -970,6 +1036,12 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
     const project = projectOf(file);
     return project ? isPytestFile(file.slice(project.dir.length + 1), project.settings) : isPytestFile(file, settings);
   }));
+  for (const module of unittestModules(context.files, read)) {
+    if (tests.has(module)) continue;
+    // pytest ignores unittest's load_tests hook, so it would not run the suite such a module builds.
+    if (/^def load_tests\b/m.test(read(module) ?? "")) result.blockers.push(`Python unittest module ${module} builds its suite with load_tests, which pytest does not run; full validation required`);
+    else tests.add(module);
+  }
   const combined: PytestSettings = projects.length ? {
     ...settings,
     pythonpath: [...settings.pythonpath, ...projects.flatMap(({ dir, settings: own }) => own.pythonpath.map((path) => posix.join(dir, path)))],
