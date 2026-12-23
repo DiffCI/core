@@ -463,6 +463,38 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     }
   });
 
+  it("follows the URL module in a namespaced Django include tuple (#87)", async () => {
+    const root = fixture({
+      "manage.py": "import django.core.management\n",
+      "config/urls.py": "from django.urls import include\nurlpatterns = [include(('shop.urls', 'store'), namespace='store')]\n",
+      "shop/urls.py": "",
+      "store.py": "",
+    });
+    try {
+      const { graph } = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(graph.dependenciesOf("config/urls.py"), ["shop/urls.py"]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("requires full validation when a nested Django project uses an app at the repository root (#87)", async () => {
+    const root = fixture({
+      "backend/manage.py": "import django.core.management\n",
+      "backend/config/settings.py": "INSTALLED_APPS = ['shared']\n",
+      "shared/models.py": "class Product: pass\n",
+      "tests/test_other.py": "",
+    });
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      assert.ok(graph.graph.dependenciesOf("backend/config/settings.py").includes("shared/models.py"));
+      const impact = new ImpactAnalyzer().analyze(delta([{ path: "shared/models.py", changeType: "modified" }]), graph, graph.profile);
+      assert.ok(impact.fallbackRequired && impact.fallbackReasons.some((reason) => /Django.*backend\/manage\.py/.test(reason)), impact.fallbackReasons.join("; "));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("leaves an ambiguous user model label unresolved instead of importing a same-named package (#87)", async () => {
     const root = fixture({
       "manage.py": "import django.core.management\n",

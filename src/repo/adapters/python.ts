@@ -98,8 +98,14 @@ def django_references(tree, root):
             while isinstance(func, ast.Attribute):
                 parts.append(func.attr)
                 func = func.value
-            if isinstance(func, ast.Name) and ".".join([func.id] + parts[::-1]) in includes and dotted(node.args[0]):
-                modules.append(node.args[0].value)
+            if not isinstance(func, ast.Name) or ".".join([func.id] + parts[::-1]) not in includes:
+                continue
+            target = node.args[0]
+            # include((urlconf, app_name), namespace=...) loads only the first item.
+            if isinstance(target, ast.Tuple) and len(target.elts) == 2:
+                target = target.elts[0]
+            if dotted(target):
+                modules.append(target.value)
     if modules or apps or configs or user_labels:
         return {"root": root, "modules": modules, "apps": apps, "userLabels": user_labels, "configs": configs}
 
@@ -1007,10 +1013,10 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       return Boolean(resolveAbsolute(fileRoots, parts)) && (!names.length || names.every((name) => Boolean(resolveAbsolute(fileRoots, [...parts, name]))));
     };
     if (entry.django) {
-      // manage.py sets the import root even for a namespace package below it. Never pick a missing
-      // URL module from another project's pyproject.toml just because both projects have a shop app.
+      // Try the directory containing manage.py and its own search roots, then shared modules at the
+      // repository root. A sibling project's pyproject.toml must not supply a missing URL module.
       const { root, modules, apps, userLabels } = entry.django;
-      const bases = root ? [root, ...roots.filter((base) => base.startsWith(root + "/"))] : roots;
+      const bases = root ? [root, ...roots.filter((base) => base.startsWith(root + "/")), ""] : roots;
       const lookup = (name: string) => resolveModule(bases, name.split("."));
       for (const module of modules) add(lookup(module));
       const labelCounts = new Map<string, number>();
