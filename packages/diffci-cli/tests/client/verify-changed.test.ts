@@ -193,7 +193,8 @@ describe("verify --changed", () => {
   it("reuses a full pass whose outside-suite tests differ from this run's (2026-12-23)", () => {
     const dir = fixture();
     try {
-      write(dir, "package.json", JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test test/" } }));
+      // A glob, not `test/`: this test runs the full suite, and Node 24 reads a directory as a module.
+      write(dir, "package.json", JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test test/*.test.js" } }));
       write(dir, "tsconfig.json", JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", allowJs: true }, include: ["src", "test", "tools"] }));
       const outside = (name: string) => write(dir, `tools/${name}.test.js`, `import test from 'node:test'; import assert from 'node:assert/strict'; import {alpha} from '../src/alpha.js'; test('${name}', () => assert.equal(typeof alpha(), 'number'));\n`);
       outside("x");
