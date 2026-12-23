@@ -9,7 +9,7 @@ import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineC
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
+import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, helperDirectoryChanges, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
 import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
@@ -525,14 +525,14 @@ export class ImpactAnalyzer {
    * Whether an `exclusive` declaration (repo-config.ts) names `path` and its tests exist, so the declared
    * tests, already selected, stand in for reader resolution (2026-12-11). Records why in the plan.
    */
-  private exclusivelyDeclared(path: string, profile: RepositoryProfile, graph: DependencyGraph, evidence: ImpactEvidence[]): boolean {
+  private exclusivelyDeclared(path: string, profile: RepositoryProfile, graph: DependencyGraph, evidence?: ImpactEvidence[]): boolean {
     const entries = (profile.diffciConfig?.inputs ?? []).filter((input) => input.exclusive && input.files.some((glob) => matchesTestGlob(path, glob)));
     if (entries.length === 0) return false;
     const known = this.knownTestPaths(profile, graph);
     // Every exclusive entry naming the path must still match a test: a stale one is not evidence.
     if (!entries.every((input) => known.some((test) => input.tests.some((glob) => matchesTestGlob(test, glob))))) return false;
     for (const input of entries) {
-      evidence.push(makeEvidence("DECLARED_INPUT", path, `${path} is read only by its declared tests: ${input.because} (diffci.json inputs, exclusive)`));
+      evidence?.push(makeEvidence("DECLARED_INPUT", path, `${path} is read only by its declared tests: ${input.because} (diffci.json inputs, exclusive)`));
     }
     return true;
   }
@@ -1172,6 +1172,7 @@ export class ImpactAnalyzer {
       }
     }
 
+    this.collectHelperDirectoryTests(changedPaths, graph, profile, affectedTests, evidence);
     this.collectTestScriptAdditions(delta, graph, affectedTests, evidence, riskSignals, fallbackReasons);
     this.collectDependencyChangeTests(delta, graphResult, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, riskSignals, fallbackReasons);
     this.handleStructuralNextLayout(changedImpacts, profile, affectedEntryPoints, affectedSources, evidence);
@@ -2481,6 +2482,39 @@ export class ImpactAnalyzer {
       else if (this.isTestFile(file.path)) result.push({ path: file.path, kind: "test" });
     }
     return result;
+  }
+
+  /** Tests can observe a directory through a script they import or run without importing its entries. */
+  private collectHelperDirectoryTests(changes: readonly string[], graph: DependencyGraph, profile: RepositoryProfile, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[]): void {
+    const read = this.readRepositoryFile;
+    if (!read || !changes.length) return;
+    const eligible = changes.filter(path => !this.selectionNeutral.has(path) && !this.exclusivelyDeclared(path, profile, graph)
+      && (!declaredNoTests(path, profile) || this.declaredTests(path, profile, graph) !== undefined));
+    if (!eligible.length) return;
+    const tests = new Set(this.knownTestPaths(profile, graph));
+    const pending = [...tests];
+    const seen = new Set(pending);
+    const forward = this.forwardEdges(graph);
+    while (pending.length) {
+      const path = pending.pop()!;
+      for (const dependency of forward.get(path) ?? []) {
+        if (seen.has(dependency)) continue;
+        seen.add(dependency);
+        pending.push(dependency);
+      }
+      if (tests.has(path) || !JS_TS_CODE.test(path)) continue;
+      const matched = helperDirectoryChanges(path, read(path), eligible);
+      if (!matched.length) continue;
+      const dependents = graph.transitiveRuntimeDependentsOf?.(path, { reads: false }) ?? graph.transitiveDependentsOf(path, { reads: false });
+      for (const test of dependents) {
+        if (!tests.has(test)) continue;
+        for (const change of matched) {
+          if (test === change) continue;
+          evidence.push(makeEvidence("FILE_REFERENCE", change, `${test} runs ${path}, which lists a directory containing ${change}`, path));
+          this.addAffectedTest(change, test, graph, affectedTests, "FILE_REFERENCE", evidence);
+        }
+      }
+    }
   }
 
   /**

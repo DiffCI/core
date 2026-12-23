@@ -664,6 +664,16 @@ export function knownPathBases(content: string, readerPath: string): Map<string,
   return pathBaseEvaluator(source, readerPath).known;
 }
 
+const pathLiteral = (node: ts.Expression) => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : undefined;
+const isImportMetaUrl = (node: ts.Expression) => ts.isPropertyAccessExpression(node) && node.name.text === "url" && ts.isMetaProperty(node.expression);
+
+function relativeImportUrl(node: ts.Expression): string | undefined {
+  if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression) || node.expression.text !== "URL"
+    || node.arguments?.length !== 2 || !isImportMetaUrl(node.arguments[1]!)) return undefined;
+  const path = pathLiteral(node.arguments[0]!);
+  return path === undefined || path.startsWith("/") || /^[a-z]+:/i.test(path) ? undefined : path;
+}
+
 /** knownPathBases over a parsed file, with the evaluator it uses, so a caller can evaluate one path
  * expression of that file (`join(ROOT, "src", "cli.ts")` in a spawn's arguments) by the same rules. */
 export function pathBaseEvaluator(source: ts.SourceFile, readerPath: string): { known: Map<string, string>; evaluate: (node: ts.Expression) => string | undefined } {
@@ -688,9 +698,7 @@ export function pathBaseEvaluator(source: ts.SourceFile, readerPath: string): { 
   // CommonJS's own __dirname, unless the file declares one (the ESM idiom), which is then judged like any const.
   if (!bindings.has("__dirname")) known.set("__dirname", readerDir);
 
-  const literal =(node: ts.Expression) => ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ? node.text : undefined;
   const callee = (node: ts.CallExpression) => ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined;
-  const importMetaUrl = (node: ts.Expression) => ts.isPropertyAccessExpression(node) && node.name.text === "url" && ts.isMetaProperty(node.expression);
   const inside = (path: string) => {
     const normal = posix.normalize(path || ".");
     if (normal.startsWith("..") || posix.isAbsolute(normal)) return undefined;
@@ -706,20 +714,19 @@ export function pathBaseEvaluator(source: ts.SourceFile, readerPath: string): { 
     const [first, ...rest] = node.arguments;
     if (!first) return undefined;
     // fileURLToPath(new URL("..", import.meta.url)): resolved against this file's URL.
-    if (name === "fileURLToPath" && node.arguments.length === 1 && ts.isNewExpression(first) && ts.isIdentifier(first.expression) && first.expression.text === "URL"
-      && first.arguments?.length === 2 && importMetaUrl(first.arguments[1]!)) {
-      const relative = literal(first.arguments[0]!);
-      return relative === undefined || relative.startsWith("/") || /^[a-z]+:/i.test(relative) ? undefined : inside(posix.join(readerDir || ".", relative));
+    if (name === "fileURLToPath" && node.arguments.length === 1) {
+      const relative = relativeImportUrl(first);
+      return relative === undefined ? undefined : inside(posix.join(readerDir || ".", relative));
     }
     if (name === "dirname" && node.arguments.length === 1) {
       // dirname(fileURLToPath(import.meta.url)) is this file's directory.
-      if (ts.isCallExpression(first) && callee(first) === "fileURLToPath" && first.arguments.length === 1 && importMetaUrl(first.arguments[0]!)) return readerDir;
+      if (ts.isCallExpression(first) && callee(first) === "fileURLToPath" && first.arguments.length === 1 && isImportMetaUrl(first.arguments[0]!)) return readerDir;
       const dir = evaluate(first);
       return dir === undefined || dir === "" ? undefined : inside(posix.dirname(dir));
     }
     if (name === "join" || name === "resolve") {
       const base = evaluate(first);
-      const parts = rest.map(literal);
+      const parts = rest.map(pathLiteral);
       if (base === undefined || parts.some((part) => part === undefined || part.startsWith("/"))) return undefined;
       return inside(posix.join(base || ".", ...(parts as string[])));
     }
@@ -814,6 +821,8 @@ export function contentNamesPath(
 /** Calls that list a directory's contents, in the languages Core analyses and the scripts tests run. */
 const DIRECTORY_WALK = /\b(?:readdir(?:Sync)?|opendir(?:Sync)?|globSync|glob|fastGlob|fg|globby|walk(?:Sync)?|scandir|listdir|iterdir|rglob|WalkDir|Walk|ReadDir|Files\.(?:walk|list|find)|listFiles)\s*\(/;
 const DIRECTORY_WALK_CALL = new RegExp(DIRECTORY_WALK.source, "g");
+const NODE_DIRECTORY_LIST_NAMES = new Set(["readdir", "readdirSync", "opendir", "opendirSync"]);
+const NODE_DIRECTORY_GLOB_NAMES = new Set(["glob", "globSync", "fastGlob", "fg", "globby"]);
 
 interface DirectoryWalkerCall { arguments: string; filters: string[] }
 
@@ -832,21 +841,23 @@ function directoryWalkerCalls(content: string): DirectoryWalkerCall[] {
     if (!parsed || parsed.args.length === 0) continue;
     const first = parsed.args[0]!;
     const last = parsed.args[parsed.args.length - 1]!;
-    const filters: string[] = [];
-    let cursor = parsed.end + 1;
-    // Preserve a directly chained `.filter(...)`; a later `.map(...).filter(...)` may transform names,
-    // so it deliberately remains un-narrowed.
-    for (;;) {
-      const chain = /^\s*(?:\?\.|\.)\s*filter\s*\(/.exec(content.slice(cursor));
-      if (!chain) break;
-      const predicate = callArguments(content, cursor + chain[0].length);
-      if (!predicate) break;
-      filters.push(content.slice(cursor + chain[0].length, predicate.end));
-      cursor = predicate.end + 1;
-    }
-    calls.push({ arguments: content.slice(first.start, last.end), filters });
+    calls.push({ arguments: content.slice(first.start, last.end), filters: directoryWalkerFilters(content, parsed.end + 1) });
   }
   return calls;
+}
+
+/** A directly chained filter still sees the names returned by the walk. */
+function directoryWalkerFilters(content: string, cursor: number): string[] {
+  const filters: string[] = [];
+  for (;;) {
+    const chain = /^\s*(?:\?\.|\.)\s*filter\s*\(/.exec(content.slice(cursor));
+    if (!chain) break;
+    const predicate = callArguments(content, cursor + chain[0].length);
+    if (!predicate) break;
+    filters.push(content.slice(cursor + chain[0].length, predicate.end));
+    cursor = predicate.end + 1;
+  }
+  return filters;
 }
 
 const ENDS_WITH_FILTER = /(?:!\s*)?[\w$.]+\s*\.\s*endsWith\s*\(\s*(["'`])([^"'`\\\n$]*)\1\s*\)/g;
@@ -910,6 +921,65 @@ export function directoryWalkers(filePath: string, tests: readonly string[], rea
   });
 }
 
+/** Changes under statically named directories listed by a JavaScript or TypeScript helper (#547). */
+export function helperDirectoryChanges(path: string, content: string | undefined, changes: readonly string[]): string[] {
+  if (!SCRIPT_FILE.test(path) || content === undefined || !listsDirectories(content)) return [];
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true);
+  const { evaluate } = pathBaseEvaluator(source, path);
+  const callName = (node: ts.CallExpression) => ts.isIdentifier(node.expression) ? node.expression.text
+    : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : "";
+  const listsParameter = (fn: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression): boolean => {
+    const parameter = fn.parameters[0]?.name;
+    if (!fn.body || !parameter || !ts.isIdentifier(parameter)) return false;
+    const visit = (node: ts.Node): true | undefined => {
+      if (ts.isFunctionLike(node)) return undefined;
+      if (ts.isCallExpression(node) && NODE_DIRECTORY_LIST_NAMES.has(callName(node))) {
+        const first = node.arguments[0];
+        if (first && ts.isIdentifier(first) && first.text === parameter.text) return true;
+      }
+      return ts.forEachChild(node, visit);
+    };
+    return visit(fn.body) === true;
+  };
+  const walkers = new Set<string>();
+  for (const statement of source.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name && listsParameter(statement)) walkers.add(statement.name.text);
+    if (!ts.isVariableStatement(statement) || !(statement.declarationList.flags & ts.NodeFlags.Const)) continue;
+    for (const { name, initializer } of statement.declarationList.declarations) {
+      if (ts.isIdentifier(name) && initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))
+        && listsParameter(initializer)) walkers.add(name.text);
+    }
+  }
+
+  const matched = new Set<string>();
+  const matchCall = (node: ts.CallExpression): void => {
+    const name = callName(node);
+    const glob = NODE_DIRECTORY_GLOB_NAMES.has(name);
+    const wrapper = ts.isIdentifier(node.expression) && walkers.has(name);
+    const first = node.arguments[0];
+    if (!first || (!glob && !wrapper && !NODE_DIRECTORY_LIST_NAMES.has(name))) return;
+
+    // Caller-dependent expressions cannot establish a repository path for a helper.
+    const relativeUrl = relativeImportUrl(first);
+    const value = relativeUrl === undefined ? evaluate(first) ?? pathLiteral(first) : posix.join(posix.dirname(path), relativeUrl);
+    if (!value || posix.isAbsolute(value) || /^[A-Za-z]:/.test(value) || value.includes("\\")) return;
+    const directory = posix.normalize(value).replace(TRAILING_SLASHES, "");
+    if (directory === "." || directory === ".." || directory.startsWith("../")) return;
+    if (glob && (directory.startsWith("!") || /[*?{\[]/.test(directory.split("/")[0]!))) return;
+    const filters = directoryWalkerFilters(content, node.end);
+    for (const change of changes) {
+      const matches = glob ? matchesGlob(change, directory) : change.startsWith(`${directory}/`);
+      if (matches && directoryFiltersAllow(change, filters)) matched.add(change);
+    }
+  };
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node)) matchCall(node);
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return [...matched];
+}
+
 /** Calls that read a file's bytes, in the languages Core analyses. A helper that wraps one
  * (`const source = (p) => readFile(p, "utf8")`) still puts the call in the test's content. */
 const FILE_READ = /\b(?:readFile(?:Sync)?|createReadStream|read_text|read_bytes|ReadFile|readString|readAllLines|readAllBytes)\s*\(/;
@@ -937,7 +1007,7 @@ export function sourceTextReaders(filePath: string, tests: readonly string[], re
 }
 
 /** Directory-listing calls whose first argument is the directory (globs take a pattern instead). */
-const DIRECTORY_LIST_NAMES = new Set(["readdir", "readdirSync", "opendir", "opendirSync", "walk", "walkSync", "listFiles", "scandir"]);
+const DIRECTORY_LIST_NAMES = new Set([...NODE_DIRECTORY_LIST_NAMES, "walk", "walkSync", "listFiles", "scandir"]);
 // Quotes as \x22 \x27 \x60: a raw quote in a regex literal reads as an open string to source scanners.
 const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s\x22\x27\x60,[\]]+grep\b|\b(?:readdir|opendir|walk|listFiles|scandir)\w*\s*\(/;
 
