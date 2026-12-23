@@ -1,0 +1,68 @@
+name: Bitbucket pipe
+# Builds the pipe's image and runs it the way Bitbucket Pipelines does: the clone mounted at its own path and
+# owned by another user, the BITBUCKET_* variables, and an unprivileged container. It publishes nothing.
+on:
+  push:
+    paths: ["integrations/bitbucket/**", ".github/workflows/bitbucket-pipe.yml"]
+  pull_request:
+    paths: ["integrations/bitbucket/**", ".github/workflows/bitbucket-pipe.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Build and run the pipe
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build the image with the published CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A version bump lands before its CLI is on npm, so this builds with the latest published one.
+          version=$(npm view @diffci.com/diffci@latest version)
+          docker build --build-arg "DIFFCI_CLI_VERSION=$version" --tag diffci-pipe:test integrations/bitbucket
+          size=$(docker image inspect diffci-pipe:test --format '{{.Size}}')
+          echo "Image size: $((size / 1000000)) MB"
+          test "$size" -lt 1073741824 # Bitbucket's limit for a listed pipe
+
+      - name: Run it as pull request, branch and broken pipelines
+        shell: bash
+        run: |
+          set -euo pipefail
+          clone=/tmp/pipelines/build
+          mkdir -p /tmp/pipelines
+          git config --global user.name test
+          git config --global user.email test@example.com
+          git init --quiet --bare /tmp/pipelines/origin.git
+          git push --quiet /tmp/pipelines/origin.git "HEAD~1:refs/heads/main" "HEAD:refs/heads/feature"
+          # Pipelines clones one branch, 50 commits deep, with umask 000.
+          (umask 000 && git clone --quiet --depth 50 --branch feature file:///tmp/pipelines/origin.git "$clone")
+          destination=$(git rev-parse HEAD~1)
+          pipe() {
+            docker run --rm --user 1234 --memory 1g --env DO_NOT_TRACK=1 --env "BITBUCKET_CLONE_DIR=$clone" \
+              --volume "$clone:$clone" --volume /tmp/pipelines/origin.git:/tmp/pipelines/origin.git --workdir "$clone" "$@" diffci-pipe:test
+          }
+          expect() { test "$(cat "$clone/$1/diffci-status.txt")" = OBSERVED; test -s "$clone/$1/diffci-summary.md"; test -s "$clone/$1/diffci-observation.json"; }
+
+          echo "== pull request"
+          pipe --env BITBUCKET_PR_ID=1 --env BITBUCKET_BRANCH=feature --env BITBUCKET_PR_DESTINATION_BRANCH=main \
+            --env "BITBUCKET_PR_DESTINATION_COMMIT=${destination:0:12}" --env OUTPUT_DIR=pr --env FAIL_ON_ERROR=true | tee /tmp/pr.log
+          expect pr
+          grep -F "comparing ${destination:0:12}.." /tmp/pr.log
+
+          echo "== branch, whose default branch has to be fetched"
+          pipe --env BITBUCKET_BRANCH=feature --env OUTPUT_DIR=branch --env FAIL_ON_ERROR=true | tee /tmp/branch.log
+          expect branch
+          grep -F "comparing ${destination:0:12}.." /tmp/branch.log
+
+          echo "== a default branch that does not exist"
+          pipe --env BITBUCKET_BRANCH=feature --env DEFAULT_BRANCH=nope | tee /tmp/broken.log
+          grep -F "DiffCI observation: ERROR" /tmp/broken.log
+          if pipe --env BITBUCKET_BRANCH=feature --env DEFAULT_BRANCH=nope --env FAIL_ON_ERROR=true; then exit 1; fi

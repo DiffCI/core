@@ -2,7 +2,7 @@
 /** "mcp": the local MCP server was initialized by an agent client (outcome "started"). */
 export type UsageCommand = "check" | "observe" | "verify" | "plan" | "mcp" | "gate";
 export type UsageOutcome = "observed" | "refused" | "error" | "passed" | "failed" | "blocked" | "selective" | "full" | "started";
-export type UsageSurface = "cli" | "local-mcp" | "github-action" | "gitlab-component" | "azure-devops-task" | "circleci-orb";
+export type UsageSurface = "cli" | "local-mcp" | "github-action" | "gitlab-component" | "azure-devops-task" | "circleci-orb" | "bitbucket-pipe";
 /**
  * How much of the suite a run chose: counts only, never test names. `baselineTestsSelected` is what a simple
  * path-rule CI would have run (the comparator savings are measured against), when the report carries it.

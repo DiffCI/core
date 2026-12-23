@@ -3,7 +3,7 @@ version: 2.1
 description: >
   DiffCI change impact for CircleCI: says which tests and checks a change affects, and why, or that the
   full suite is needed and why. Observation only. It runs no tests, skips or cancels nothing, changes
-  nothing in the checkout, sends nothing, and never fails the workflow unless fail-on-error is set.
+  nothing in the checkout, uploads no code or report, and never fails the workflow unless fail-on-error is set.
 
 display:
   home_url: https://diffci.com

@@ -3,7 +3,8 @@
 The GitLab CI/CD component version of the [DiffCI change impact Action](https://github.com/DiffCI/core/blob/main/docs/github-action-observer.md).
 It analyses each merge request and default-branch push and writes a summary saying which tests the
 change affects and why (or that the full suite is needed and why), plus the full JSON report. It is observation only: it runs no tests, skips or cancels no jobs,
-does not comment on merge requests, does not change the checkout, and sends nothing anywhere.
+does not comment on merge requests, does not change the checkout, and uploads no code or report.
+It does [count the run](https://github.com/DiffCI/core/blob/main/docs/telemetry.md) with the project's name; set the CI/CD variable `DO_NOT_TRACK=1` to stop that.
 
 ```yaml
 include:
@@ -71,7 +72,7 @@ first. To act on the selection (run only the affected tests locally or in your o
 ## Not yet
 
 - Sending reports to DiffCI Cloud. Cloud accepts GitHub repositories only today, so this component
-  sends nothing.
+  uploads no report.
 - Reading `.gitlab-ci.yml` to plan which jobs a change affects. Changes to GitLab pipeline files,
   and to files they `include`, already make the observer report a full run.
 

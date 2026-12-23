@@ -3,8 +3,9 @@
 The CircleCI orb version of the [DiffCI change impact Action](https://github.com/DiffCI/core/blob/main/docs/github-action-observer.md)
 and the [GitLab component](../gitlab/README.md). On each pipeline it writes a summary saying which tests
 the change affects and why (or that the full suite is needed and why), plus the full JSON report. It is
-observation only: it runs no tests, skips or cancels no jobs, does not change the checkout, and sends
-nothing anywhere.
+observation only: it runs no tests, skips or cancels no jobs, does not change the checkout, and
+uploads no code or report. It does [count the run](https://github.com/DiffCI/core/blob/main/docs/telemetry.md)
+with the repository's name; set `DO_NOT_TRACK=1` in the job's environment to stop that.
 
 The orb is [`diffci/diffci`](https://circleci.com/developer/orbs/orb/diffci/diffci) in the CircleCI registry.
 
