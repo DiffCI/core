@@ -190,6 +190,52 @@ describe("verify --changed", () => {
     }
   });
 
+  it("reuses a full pass whose outside-suite tests differ from this run's (2026-12-23)", () => {
+    const dir = fixture();
+    try {
+      write(dir, "package.json", JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test test/" } }));
+      write(dir, "tsconfig.json", JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", allowJs: true }, include: ["src", "test", "tools"] }));
+      const outside = (name: string) => write(dir, `tools/${name}.test.js`, `import test from 'node:test'; import assert from 'node:assert/strict'; import {alpha} from '../src/alpha.js'; test('${name}', () => assert.equal(typeof alpha(), 'number'));\n`);
+      outside("x");
+      outside("y");
+      git(dir, "add", "-A");
+      git(dir, "commit", "--quiet", "-m", "outside-suite tests");
+      write(dir, "src/alpha.js", "export const alpha = () => 1; // touched\n");
+      write(dir, "unknown.cfg", "forces the full suite\n");
+
+      const first = JSON.parse(runVerify(dir).stdout);
+      assert.equal(first.verification, "passed", first.reason);
+      assert.equal(first.selection, "full");
+      assert.deepEqual([...first.outside_suite_tests].sort(), ["tools/x.test.js", "tools/y.test.js"]);
+      const log = join(dir, ".git", "diffci", "outcomes.jsonl");
+      const record = JSON.parse(readFileSync(log, "utf8").trim());
+
+      // As Core's hook found it: the earlier pass of this tree ran one outside-suite test more than this run
+      // selects, so its command, which lists those files, is not this run's command.
+      const ran = [...record.outside_suite_tests, "tools/z.test.js"];
+      writeFileSync(log, `${JSON.stringify({ ...record, outside_suite_tests: ran, command: `${record.command} tools/z.test.js` })}\n`);
+      const reused = JSON.parse(runVerify(dir).stdout);
+      assert.equal(reused.reused_from?.produced_at, first.produced_at, reused.reason);
+      assert.equal(reused.execution, undefined, "nothing ran");
+
+      // One test fewer: the suite is covered, and only the test that pass did not run is run.
+      writeFileSync(log, `${JSON.stringify({ ...record, outside_suite_tests: ["tools/x.test.js"], command: record.command.replace(/ ["']?tools\/y\.test\.js["']?/, "") })}\n`);
+      const partial = JSON.parse(runVerify(dir).stdout);
+      assert.equal(partial.verification, "passed", partial.reason);
+      assert.equal(partial.tree_covered_by?.produced_at, first.produced_at, partial.reason);
+      assert.deepEqual(partial.outside_suite_tests, ["tools/y.test.js"]);
+
+      // A pass of another suite command still covers nothing.
+      writeFileSync(log, `${JSON.stringify({ ...record, command: "npm run other" })}\n`);
+      const other = JSON.parse(runVerify(dir).stdout);
+      assert.equal(other.reused_from, undefined);
+      assert.equal(other.tree_covered_by, undefined);
+      assert.equal(other.selection, "full");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("runs only the outside-suite tests no pass of the tree ran (2026-12-12)", () => {
     const dir = fixture();
     try {

@@ -1490,14 +1490,18 @@ function rankedOrdering(options: VerifyOptions, result: NonNullable<ObservationR
 function findTreeCover(options: VerifyOptions, treeSha: string, selection: "selected" | "full", selectedTests: readonly string[], command: string, planned: readonly PlannedCheck[], outsideTests: readonly string[]): TreeCover | undefined {
   const path = outcomeLogPath(options.repoPath);
   if (!path) return undefined;
+  // A full run's own command ends with its outside-suite tests, whose list can differ on one tree (a build
+  // output the first run leaves behind changes it), so the suite is compared by its own command and those
+  // tests by outside_tests. Comparing the whole command reran Core's full suite on an unchanged tree (2026-12-23).
+  const fullCommand = fullSelection(options.repoPath, "").command;
   return treeCover(readOutcomes(path), {
     tree_sha: treeSha,
     diffci_version: options.version,
     node_version: process.versions.node,
     selection,
     selected_tests: selectedTests,
-    command,
-    full_command: selection === "full" ? command : fullSelection(options.repoPath, "").command,
+    command: selection === "full" ? fullCommand ?? command : command,
+    full_command: fullCommand,
     checks: planned.filter((check) => check.decision !== "SKIP").map(({ id, command: checkCommand }) => ({ id, command: checkCommand })),
     outside_tests: outsideTests,
   });
