@@ -84,6 +84,18 @@ test("the release publishes only after one approval and green Core CI, then move
   assert.match(registry.jobs.publish.environment, /workflow_dispatch' && 'mcp-registry-publish' \|\| 'mcp-registry-release'/);
 });
 
+test("the CircleCI token reaches only the orb's publish step, and no release job waits for the orb", () => {
+  const workflow = parse(readFileSync(new URL("release-cli.yml", directory), "utf8"));
+  const job = workflow.jobs["publish-circleci-orb"];
+  assert.equal(job.environment, "cli-release");
+  assert.equal(job.needs, "release");
+  const holders = Object.entries<Job>(workflow.jobs).flatMap(([id, { steps = [] }]) =>
+    steps.filter((step) => JSON.stringify(step).includes("DIFFCI_CIRCLECI_TOKEN }}")).map((step) => `${id}: ${/orb publish/.test(step.run ?? "")}`));
+  assert.deepEqual(holders, ["publish-circleci-orb: true"]);
+  const waiting = Object.entries<{ needs?: string | string[] }>(workflow.jobs).filter(([, { needs = [] }]) => [needs].flat().includes("publish-circleci-orb"));
+  assert.deepEqual(waiting, []);
+});
+
 test("the Muse digest workflow reads its commit input only through the environment", () => {
   const workflow = parse(readFileSync(new URL("muse-digest.yml", directory), "utf8"));
   for (const step of workflow.jobs.digest.steps as Step[]) assert.ok(!(step.run ?? "").includes("${{"), "no expression in a run script");

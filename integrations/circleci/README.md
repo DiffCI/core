@@ -6,8 +6,12 @@ the change affects and why (or that the full suite is needed and why), plus the 
 observation only: it runs no tests, skips or cancels no jobs, does not change the checkout, and sends
 nothing anywhere.
 
-> **Not published yet.** The orb needs the `diffci` namespace in the CircleCI registry first. Until then,
-> copy the `run` step from [`orb.yml`](orb.yml) into a job of your own.
+The orb is [`diffci/diffci`](https://circleci.com/developer/orbs/orb/diffci/diffci) in the CircleCI registry.
+
+> **Your organization must allow uncertified orbs.** CircleCI calls every orb it does not support itself
+> "uncertified", and an organization admin has to turn on **Organization Settings → Security → Allow
+> uncertified public orbs** before a pipeline can use one. If yours keeps that off, copy the `run` step from
+> [`orb.yml`](orb.yml) into a job of your own instead.
 
 ```yaml
 version: 2.1
@@ -76,8 +80,11 @@ setup only).
   it. Every version pin in it equals the CLI version, and `npm run agent:check` and
   `tests/circleci-orb.test.ts` fail when they drift.
 - The CLI runs with `DIFFCI_SURFACE=circleci-orb` so usage counting can tell the orb apart.
-- Publishing (`circleci orb publish integrations/circleci/orb.yml diffci/diffci@<version>`) is not wired
-  into the release yet: it waits for the namespace.
+- The `publish-circleci-orb` job in `.github/workflows/release-cli.yml` publishes each CLI version as the
+  same orb version. It needs `DIFFCI_CIRCLECI_TOKEN`, a CircleCI personal API token, as a secret of the
+  `cli-release` environment; without it the job warns and publishes nothing. By hand:
+  `circleci orb publish integrations/circleci/orb.yml diffci/diffci@<version>`. A published version can
+  never be changed or deleted.
 
 Issues and questions: [github.com/DiffCI/core/issues](https://github.com/DiffCI/core/issues).
 Source: [DiffCI/core](https://github.com/DiffCI/core/tree/main/integrations/circleci), MIT.

@@ -568,6 +568,62 @@ jobs:
           # The tag pipeline in the catalog project creates the GitLab release that publishes the version.
           echo "Pushed catalog tag $version; release: https://gitlab.com/diffci/diffci/-/releases/$version"
 
+  # Nothing waits for this job: the orb is one more way to run the published CLI, so a CircleCI outage or a missing
+  # token must not fail a release. The token acts as its CircleCI user, so it is a secret of the cli-release
+  # environment, which only release tags can read, and only the publishing step gets it.
+  publish-circleci-orb:
+    name: Publish the CircleCI orb
+    needs: release
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: cli-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned CircleCI CLI
+        shell: bash
+        env:
+          CIRCLECI_CLI_VERSION: "1.23.0"
+          CIRCLECI_CLI_SHA256: 263a30dec51382018aec019ea0a67a0cb5b6bc263a4a9589a4422461ccdd6e99
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/circleci-cli.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/CircleCI-Public/circleci-cli/releases/download/v${CIRCLECI_CLI_VERSION}/circleci-cli_${CIRCLECI_CLI_VERSION}_linux_amd64.tar.gz"
+          echo "$CIRCLECI_CLI_SHA256  $archive" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/circleci-cli"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/circleci-cli"
+          binary=$(find "$RUNNER_TEMP/circleci-cli" -type f -name circleci -print -quit)
+          test -n "$binary"
+          dirname "$binary" >> "$GITHUB_PATH"
+
+      - name: Publish integrations/circleci/orb.yml as the CLI version
+        shell: bash
+        env:
+          CIRCLE_TOKEN: ${{ secrets.DIFFCI_CIRCLECI_TOKEN }}
+          CIRCLE_NO_UPDATE_CHECK: "1"
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./packages/diffci-cli/package.json').version")
+          orb="diffci/diffci@$version"
+          file=integrations/circleci/orb.yml
+          grep -Fq "default: \"$version\"" "$file"
+          if [ -z "$CIRCLE_TOKEN" ]; then
+            echo "::warning title=CircleCI orb not published::DIFFCI_CIRCLECI_TOKEN is not set in the cli-release environment. Publish by hand: circleci orb publish $file $orb"
+            exit 0
+          fi
+          published="$RUNNER_TEMP/published-orb.yml"
+          # Versions are immutable; a rerun of the same version only checks what is there.
+          if circleci orb source "$orb" > "$published" 2>/dev/null; then
+            echo "$orb already exists"
+          else
+            circleci orb publish "$file" "$orb"
+            circleci orb source "$orb" > "$published"
+          fi
+          diff --strip-trailing-cr "$file" "$published"
+          echo "Published https://circleci.com/developer/orbs/orb/diffci/diffci?version=$version"
+
   publish-mcp-registry:
     name: Publish matching MCP Registry listing
     needs: release
