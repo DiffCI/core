@@ -1037,7 +1037,27 @@ Inside a detected Django project, DiffCI follows literal `ROOT_URLCONF` and Djan
 
 `AUTH_USER_MODEL = "accounts.User"` refers to the models of an installed app whose label is `accounts`. DiffCI uses the last part of the app name or a literal `AppConfig.label`. It leaves ambiguous labels unresolved. Lists built from names, unpacking, `append()`, `extend()`, conditional settings, dynamic URL targets and configuration classes outside `apps.py` can still hide dependencies.
 
-For each installed app it can locate, DiffCI connects files in the app's `templates/`, `static/` and `fixtures/` directories to that app. For example, changing `shop/templates/shop/item.html` reaches tests that import `shop.views` through `shop/__init__.py`. Changes to a shared app's assets at the repository root reach the nested Django projects that install the app, even when the last file in an asset directory is deleted. The containing app directory determines ownership even when two apps use the same template name.
+To narrow the advisory list for a change to `settings.py`, declare settings that only your project reads. Give each entry the repository-relative module, the setting names and a reason in `diffci.json`. For example, a shop can declare its own feature flag.
+
+```json
+{
+  "django": {
+    "projectSettings": [
+      {
+        "module": "config/settings.py",
+        "names": ["MY_FLAG"],
+        "because": "Only our shop views and tests read this flag"
+      }
+    ]
+  }
+}
+```
+
+When `MY_FLAG = False` changes to `MY_FLAG = True`, DiffCI follows `settings.MY_FLAG` and `getattr(settings, "MY_FLAG", False)` through imports of `django.conf.settings`, including aliases. It keeps tests that import the module directly. The evidence includes the declared reason. DiffCI compares syntax at both revisions without running the module or reporting the values.
+
+The declaration covers ownership only. A Django setting such as `LOGIN_URL` can affect the whole project even when declared. An undeclared name may be read by an installed package. DiffCI keeps all discovered Python tests in the project for these changes, stale declarations, missing readers, dynamic access such as `getattr(settings, name)`, computed or dependent assignments, wildcard imports, split settings packages and ambiguous modules. Django still requires full validation for execution.
+
+For each installed app it can locate, DiffCI connects files in the app's `templates/`, `static/` and `fixtures/` directories to that app. For example, changing `shop/templates/shop/item.html` reaches tests that import `shop.views` through `shop/__init__.py`. Changes to a shared app's assets at the repository root reach the nested Django projects that install the app, even when the last file in an asset directory is deleted. The containing app directory determines ownership even when two apps use the same template name. Tests that open a fixture by its path can also be affected without importing the app.
 
 These edges describe app ownership. DiffCI does not determine which template wins a lookup, evaluate custom loaders or resolve additional directories configured outside an app. Some pytest-django projects that previously received selective plans now require full validation. DiffCI cannot yet plan `manage.py test`. When `backend/manage.py` or a pytest-django configuration identifies a nested project, changes that reach `backend/` require full validation. An unrelated change in a sibling app can still narrow. A root project or a standalone settings declaration with no clear project boundary requires full validation across the repository.
 
@@ -1048,6 +1068,8 @@ When a change to `uv.toml`, `poetry.toml`, `pdm.toml` or `hatch.toml` already re
 | Reason | Example change | Narrow |
 | --- | --- | --- |
 | `Django project detected in … requires full validation` | A change to `backend/shop/models.py` in a project with `backend/manage.py` | No |
+| `Django settings change in … requires full validation (…)` | A change to `LOGIN_URL` or a setting read by a computed name | No |
+| `Invalid django.projectSettings: each entry needs a repository-relative settings.py module, uppercase names and a because reason` | A declaration without `because` | Supply the module, names and reason |
 | `Ambiguous Django app label … for AUTH_USER_MODEL in … requires full validation` | Two installed apps use the label `accounts` | No |
 | `Python file could not be parsed (…): …` | A `.py` file with a syntax error | Fix: make the file parse |
 | `Python computed import in …; full validation required` | `importlib.import_module(name)` with a name built at run time | No |

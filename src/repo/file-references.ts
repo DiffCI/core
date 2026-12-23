@@ -1073,8 +1073,8 @@ export function helperDirectoryChanges(path: string, content: string | undefined
 const FILE_READ = /\b(?:readFile(?:Sync)?|createReadStream|read_text|read_bytes|ReadFile|readString|readAllLines|readAllBytes)\s*\(/;
 
 /** Whether `content` calls a file-reading API; callers pre-filter tests with it once per analysis. */
-export function readsFiles(content: string | undefined): boolean {
-  return content !== undefined && FILE_READ.test(content);
+export function readsFiles(content: string | undefined, path?: string): boolean {
+  return content !== undefined && (FILE_READ.test(content) || (path?.endsWith(".py") === true && /\bopen\s*\(/.test(content)));
 }
 
 /**
@@ -1090,7 +1090,7 @@ export function sourceTextReaders(filePath: string, tests: readonly string[], re
   const pattern = referencePattern(referenceTokens(filePath, { ancestors: false }));
   return tests.filter((test) => {
     const content = read(test);
-    return readsFiles(content) && contentNamesPath(content!, test, filePath, pattern, false);
+    return readsFiles(content, test) && contentNamesPath(content!, test, filePath, pattern, false);
   });
 }
 

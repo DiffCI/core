@@ -102,6 +102,21 @@ describe("Django app assets (#87)", { skip: pythonInterpreter(process.cwd()) ? f
     assert.ok(impact.fallbackRequired && impact.fallbackReasons.some((reason) => /Django.*backend\/manage\.py/.test(reason)));
   });
 
+  it("finds a fixture read by path without an import of the app", async (t) => {
+    const path = "shared/fixtures/s.json";
+    const { change } = await fixture(t, {
+      "backend/manage.py": manage,
+      "backend/settings.py": "INSTALLED_APPS = ['shared']\n",
+      "shared/__init__.py": "",
+      [path]: "[]",
+      "tests/test_reader.py": "with open('shared/fixtures/s.json') as f: print(f.read())\n",
+      "tests/test_other.py": "with open('other.json') as f: print(f.read())\n",
+    });
+    const impact = change(path);
+    assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_reader.py"]);
+    assert.ok(impact.fallbackRequired);
+  });
+
   it("covers a namespace app containing only templates without claiming a shadowed directory", async (t) => {
     const path = "theme/templates/layout.html";
     const { graph, change } = await fixture(t, {

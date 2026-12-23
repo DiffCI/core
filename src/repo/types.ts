@@ -42,6 +42,13 @@ export interface EntryPoint {
  * or `cargo nextest run` with `cargo test --doc` for the doctests nextest does not run (DiffCI/core#436). */
 export type RustTestInvocation = "cargo test" | "cargo nextest" | "cargo nextest and doctests";
 
+/** Django settings modules and their local readers, without setting values (#87). */
+export interface DjangoSettingsProject {
+  root: string;
+  files: string[];
+  readers: Array<{ file: string; names: string[]; dynamic: boolean }>;
+}
+
 export interface RepositoryProfile {
   /** Declared package ownership; child profiles retain package-local runner configuration. */
   workspaceTestPackages?: { packageRoot: string; profile: RepositoryProfile }[];
@@ -97,6 +104,7 @@ export interface RepositoryProfile {
   pythonInterpreter?: string[];
   /** Templates, static files and fixtures under installed Django apps (#87). */
   pythonAssets?: string[];
+  djangoSettings?: DjangoSettingsProject[];
   /** Zig files and embedded or imported data files the Zig adapter modelled (adapters/zig.ts), and the
    * commands that run each test root. Only these files are Zig code; any other changed path falls back. */
   zigSources?: string[];

@@ -72,6 +72,8 @@ export interface DiffCiRepositoryConfig {
    * `tags` (#82): the build tag sets the repository's CI tests under, such as `[[], ["integration"]]`. Go is
    * analysed once per set, and a selected package runs once under each set that compiles its tests. */
   go?: { scope?: "root-module"; crossLanguage?: { because: string }; tags?: string[][] };
+  /** Only the repository can tell us which settings are read exclusively by project code (#87). */
+  django?: { projectSettings: Array<{ module: string; names: string[]; because: string }> };
   /** One package's default Vitest suite; paths are relative to the repository/package respectively. */
   vue?: { packageRoot: string; testConfig: string };
   /** Match the Maven lifecycle and profiles used by this repository's CI job. */
@@ -120,6 +122,13 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
   const vue = record.vue as Record<string, unknown> | undefined;
   const maven = record.maven as Record<string, unknown> | undefined;
   const safePath = (value: unknown): value is string => typeof value === "string" && /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*)(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]*)*$/.test(value) && !value.split("/").some(part => part === "." || part === "..");
+  const django = record.django as Record<string, unknown> | undefined;
+  const settings = django?.projectSettings;
+  const validSettings = Array.isArray(settings) && settings.length > 0 && settings.every((entry) =>
+    entry && safePath(entry.module) && /(?:^|\/)settings\.py$/.test(entry.module)
+    && Array.isArray(entry.names) && entry.names.length > 0
+    && entry.names.every((name: unknown) => typeof name === "string" && /^[A-Z][A-Z0-9_]*$/.test(name))
+    && typeof entry.because === "string" && entry.because.trim().length > 0);
   const validVue = vue && (vue.packageRoot === "." || safePath(vue.packageRoot)) && safePath(vue.testConfig) && /^vitest\.config\.[cm]?[jt]s$/.test(vue.testConfig);
   const validMaven = maven && (maven.goal === "test" || maven.goal === "verify") && (maven.profiles === undefined || Array.isArray(maven.profiles) && maven.profiles.every((profile: unknown) => typeof profile === "string" && /^[A-Za-z0-9_.-]+$/.test(profile)));
   // Unlike a malformed file, a malformed `inputs` block is an error: dropping one entry would turn a
@@ -181,6 +190,8 @@ function parseConfig(raw: unknown): DiffCiRepositoryConfig {
     } } : {}),
     ...(go?.crossLanguage !== undefined && !validGoCrossLanguage ? { configurationError: 'Invalid go.crossLanguage: expected { "because": "<how Go and JavaScript reach each other, declared in inputs>" }' } : {}),
     ...(goTags !== undefined && !validGoTags ? { configurationError: 'Invalid go.tags: expected a list of distinct build tag sets, such as [[], ["integration"]]' } : {}),
+    ...(validSettings ? { django: { projectSettings: settings.map(({ module, names, because }) => ({ module, names: [...names], because: because.trim() })) } }
+      : record.django !== undefined ? { configurationError: "Invalid django.projectSettings: each entry needs a repository-relative settings.py module, uppercase names and a because reason" } : {}),
     ...(validVue ? { vue: { packageRoot: vue.packageRoot as string, testConfig: vue.testConfig as string } } : record.vue !== undefined ? { configurationError: "Invalid Vue package/suite scope" } : {}),
     ...(record.computedImports === "follow-path-literals" ? { computedImports: "follow-path-literals" as const }
       : record.computedImports !== undefined ? { configurationError: "Invalid computedImports: the only supported value is follow-path-literals" } : {}),
@@ -196,7 +207,7 @@ export function readRepositoryConfig(repoPath: string, packageJson?: Record<stri
   const dedicated = readJsonFile(join(repoPath, "diffci.json"));
   if (dedicated) {
     const parsed = parseConfig(dedicated);
-    if (parsed.alwaysRunTests || parsed.inputs || parsed.go || parsed.vue || parsed.maven || parsed.computedImports || parsed.dispatchRegistries || parsed.selectsNoTests || parsed.testSelection || parsed.companions || parsed.configurationError) return parsed;
+    if (parsed.alwaysRunTests || parsed.inputs || parsed.go || parsed.django || parsed.vue || parsed.maven || parsed.computedImports || parsed.dispatchRegistries || parsed.selectsNoTests || parsed.testSelection || parsed.companions || parsed.configurationError) return parsed;
   }
   const pkg = packageJson ?? readJsonFile(join(repoPath, "package.json"));
   return parseConfig(pkg?.diffci);

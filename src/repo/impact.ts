@@ -1,5 +1,6 @@
 import { extname, posix } from "node:path";
 import { isGoDiscoveryIgnoredPath } from "./adapters/go.js";
+import { djangoSettingsImpact } from "./django-settings.js";
 import { outsideRustPackages } from "./adapters/rust.js";
 import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
@@ -1185,6 +1186,22 @@ export class ImpactAnalyzer {
       }
     }
 
+    // Settings readers need not import the settings module. Keep explicit importers from the
+    // ordinary walk above and retain the Django full-validation blocker for execution.
+    if (profile.djangoSettings) for (const path of changedPaths) {
+      const settings = djangoSettingsImpact(path, delta.analysis, profile);
+      if (!settings) continue;
+      for (const reason of settings.reasons) {
+        fallbackReasons.push(`Django settings change in ${path} requires full validation (${reason})`);
+      }
+      for (const test of settings.tests) this.addAffectedTest(path, test, graph, affectedTests, "SETUP_FILE_SCOPE", evidence);
+      for (const { file, name, because } of settings.readers) {
+        evidence.push(makeEvidence("DECLARED_INPUT", path, `${file} reads Django setting ${name} from ${path} (${because})`, file));
+        this.processSourceChange(file, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, undefined, path);
+        if (this.isTestFile(file)) this.addAffectedTest(path, file, graph, affectedTests, "DEPENDENCY", evidence);
+      }
+    }
+
     this.collectHelperDirectoryTests(changedPaths, graph, profile, affectedTests, evidence);
     this.collectTestScriptAdditions(delta, graph, affectedTests, evidence, riskSignals, fallbackReasons);
     this.collectDependencyChangeTests(delta, graphResult, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, riskSignals, fallbackReasons);
@@ -1750,12 +1767,6 @@ export class ImpactAnalyzer {
       evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is outside every Cargo package and no Rust source names it: Cargo never builds or runs it, so it selects no Rust tests`));
       return;
     }
-    // Django asset ownership is independent of the suffix (e.g. .html, .xml and .json.gz).
-    if (this.pythonAssets.has(changedPath)) {
-      this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
-      // Static JavaScript can also be source. Keep its normal code analysis as well.
-      if (!nodeByPath(graph, changedPath)?.isSource) return;
-    }
     if (profile.rustAssets?.includes(changedPath)) {
       this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
       return;
@@ -1806,9 +1817,9 @@ export class ImpactAnalyzer {
       }
       return;
     }
-    // Non-code files are resolved by reference below, directories included; code is not, so a test that
-    // lists the directory a code file is in is added here (file-references.ts, directoryWalkers).
-    if (isSourceFilePath(changedPath) && this.readRepositoryFile) {
+    // Code and Django assets take the graph route below. Include tests that read them directly
+    // or list their parent directory even when the test never imports the app.
+    if ((isSourceFilePath(changedPath) || this.pythonAssets.has(changedPath)) && this.readRepositoryFile) {
       const read = this.readRepositoryFile;
       this.walkerTests ??= this.sortedRepositoryFiles.filter((path) => this.isTestFile(path) && listsDirectories(read(path)));
       for (const test of directoryWalkers(changedPath, this.walkerTests, this.readRepositoryFile)) {
@@ -1817,12 +1828,18 @@ export class ImpactAnalyzer {
         this.addAffectedTest(changedPath, test, graph, affectedTests, "FILE_REFERENCE", evidence);
       }
       // A test can also read a code file's source as text without importing it (file-references.ts, sourceTextReaders).
-      this.textReaderTests ??= this.sortedRepositoryFiles.filter((path) => this.isTestFile(path) && readsFiles(read(path)));
+      this.textReaderTests ??= this.sortedRepositoryFiles.filter((path) => this.isTestFile(path) && readsFiles(read(path), path));
       for (const test of sourceTextReaders(changedPath, this.textReaderTests, this.readRepositoryFile)) {
         if (test === changedPath) continue;
         evidence.push(makeEvidence("FILE_REFERENCE", changedPath, `${test} reads ${changedPath} as text`, test));
         this.addAffectedTest(changedPath, test, graph, affectedTests, "FILE_REFERENCE", evidence);
       }
+    }
+    // Django asset ownership is independent of the suffix (e.g. .html, .xml and .json.gz).
+    if (this.pythonAssets.has(changedPath)) {
+      this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
+      // Static JavaScript can also be source. Keep its normal code analysis as well.
+      if (!nodeByPath(graph, changedPath)?.isSource) return;
     }
     const category = changedImpact.category;
     // Compose parses these names as project configuration wherever they live. They may have a YAML

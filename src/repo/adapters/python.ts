@@ -2,6 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join, posix } from "node:path";
+import type { DjangoSettingsProject } from "../types.js";
 import { rootGitIgnoreMatcher } from "../gitignore.js";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
@@ -46,6 +47,43 @@ def leaf_name(node):
         return node.attr
 
 # Read literal Django configuration only. Dynamic values remain covered by the project blocker (#87).
+def django_settings_reads(tree, parents):
+    aliases = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level:
+            if node.module == "django.conf":
+                aliases.update(a.asname or a.name for a in node.names if a.name == "settings")
+            elif node.module == "django":
+                aliases.update((a.asname or a.name) + ".settings" for a in node.names if a.name == "conf")
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name in ("django", "django.conf"):
+                    aliases.add((a.asname or a.name) + (".conf.settings" if a.name == "django" else ".settings"))
+    if not aliases:
+        return
+    names, dynamic = set(), False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+            continue
+        name, target = node.id, node
+        parent = parents.get(id(node))
+        while name not in aliases and isinstance(parent, ast.Attribute):
+            name += "." + parent.attr
+            target, parent = parent, parents.get(id(parent))
+        if name not in aliases:
+            continue
+        if isinstance(parent, ast.Attribute) and parent.attr.isupper() and isinstance(parent.ctx, ast.Load):
+            names.add(parent.attr)
+        elif (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "getattr"
+              and len(parent.args) in (2, 3) and parent.args[0] is target and isinstance(parent.args[1], ast.Constant)
+              and isinstance(parent.args[1].value, str) and parent.args[1].value.isidentifier() and parent.args[1].value.isupper()):
+            names.add(parent.args[1].value)
+        else:
+            # getattr(settings, key), passing the object to a helper, or rebinding it.
+            dynamic = True
+    if names or dynamic:
+        return {"names": sorted(names), "dynamic": dynamic}
+
 def django_references(tree, root):
     modules, apps, user_labels, configs = [], [], [], []
     includes = set()
@@ -269,6 +307,11 @@ for path in files:
                 else:
                     dynamic = True
     out[path] = {"imports": imports, "dynamic": dynamic}
+    if django_roots:
+        # A shared app outside the project directory can read its settings too.
+        reads = django_settings_reads(tree, parents)
+        if reads:
+            out[path]["settingsReads"] = reads
     for root in django_roots:
         if not root or path.startswith(root + "/"):
             references = django_references(tree, root)
@@ -302,6 +345,8 @@ export interface PythonImportOptions {
 export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
 export interface PythonFileImports {
   imports?: PythonImport[];
+  /** Reads through django.conf.settings. An escaped settings object can read any setting. */
+  settingsReads?: { names: string[]; dynamic: boolean };
   /** Literal references and AppConfig declarations within a detected Django project (#87). */
   django?: {
     root: string;
@@ -1380,7 +1425,8 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   }
   const files = context.files.filter(isPythonSource);
   // The first matching directory owns the source, so consider the most deeply nested projects first.
-  const parsed = parse(files, [...django.keys()].sort((a, b) => b.length - a.length));
+  const djangoRoots = [...django.keys()].sort((a, b) => b.length - a.length);
+  const parsed = parse(files, djangoRoots);
   if (typeof parsed === "string") {
     // Only the nested projects need the interpreter; a repository whose root is not a Python project keeps
     // its other changes narrow when none is installed.
@@ -1420,6 +1466,21 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   });
   result.sourcePaths.push(...files);
   addDjangoAssets(context.files, graph.djangoApps, result);
+  if (django.size) {
+    const projectsByRoot = new Map<string, DjangoSettingsProject>(djangoRoots.map((root) => [root, { root, files: [], readers: [] }]));
+    for (const file of files) {
+      const reads = parsed[file]?.settingsReads;
+      if (!reads && posix.basename(file) !== "settings.py") continue;
+      const root = djangoRoots.find((dir) => !dir || file.startsWith(dir + "/"));
+      if (root !== undefined && posix.basename(file) === "settings.py") projectsByRoot.get(root)!.files.push(file);
+      if (!reads) continue;
+      // Include a shared reader in every project that installs its app.
+      const owners = new Set(root === undefined ? [] : [root]);
+      for (const app of graph.djangoApps) if (file.startsWith(app.directory + "/")) owners.add(app.project);
+      for (const owner of owners) projectsByRoot.get(owner)!.readers.push({ file, ...reads });
+    }
+    result.djangoSettings = [...projectsByRoot.values()];
+  }
   // The build inputs of an imported extension are graph nodes that its node depends on, so a change to
   // one selects the extension's importers (#455). They are modelled only once something imports the
   // extension: otherwise they stay unknown files, as before.

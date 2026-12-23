@@ -88,6 +88,8 @@ export interface GitDeltaAnalysis {
    * or a raised `testTimeout`, #350). They are also in referenceResolvedPaths; a file that tests read
    * as data still selects those tests, but having no reader is not a gap. */
   selectionNeutralPaths?: string[];
+  /** Changed literal names or a reason they cannot be isolated. Only used in Django projects (#87). */
+  pythonSettingsChanges?: Record<string, { assigned: string[]; changed?: string[]; reason?: string }>;
   /** Test files a package.json test-list edit added to the test script (2026-10-28). They are part of
    * the suite from this change on, so ImpactAnalyzer selects them. */
   testScriptAddedPaths?: string[];
