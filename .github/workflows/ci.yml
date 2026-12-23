@@ -2,8 +2,8 @@ name: Core CI
 on:
   push:
   pull_request:
-  # The safety net for selective runs: the full suite every night and on demand. A failure here on a
-  # commit whose push run passed with a narrowed selection is a DiffCI miss; record it as one.
+  # The full suite on every platform, every night and on demand. Pushes and pull requests already run it on
+  # Linux; a failure only here is a Windows one DiffCI did not select, or a flake. Record a miss as one.
   schedule:
     - cron: "23 2 * * *"
   workflow_dispatch:
@@ -15,8 +15,9 @@ env:
 
 jobs:
   # Core runs on its own selection: the published CLI decides which root test files a push or pull
-  # request affects, and `check` runs only those. It runs everything whenever DiffCI is unsure, when
-  # this job fails, and on the nightly schedule.
+  # request affects. `check` runs only those on Windows, where the tests are slowest. On Linux it runs them
+  # and then every other test, so a test DiffCI wrongly skipped fails the same push (#547). Windows runs
+  # everything too whenever DiffCI is unsure, when this job fails, and on the nightly schedule.
   plan:
     name: Plan affected tests
     if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
@@ -80,8 +81,9 @@ jobs:
       - run: npm ci --ignore-scripts
       - if: matrix.shard == 1
         run: npm run typecheck
-      - name: Test the affected files (everything when DiffCI is unsure)
+      - name: Test the affected files (everything on Linux, or when DiffCI is unsure)
         env:
+          CI_EVERY_TEST: ${{ matrix.os == 'ubuntu-26.04' && '1' || '' }}
           CI_TEST_SHARD: ${{ matrix.shards > 1 && format('{0}/{1}', matrix.shard, matrix.shards) || '' }}
           DIFFCI_FULL: ${{ needs.plan.outputs.full-suite-required }}
           DIFFCI_TESTS: ${{ needs.plan.outputs.affected-tests }}

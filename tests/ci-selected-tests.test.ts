@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 // @ts-expect-error plain ESM script without type declarations
-import { decide, shardArgs } from "../scripts/ci-selected-tests.mjs";
+import { decide, notSelected, shardArgs } from "../scripts/ci-selected-tests.mjs";
 
 const always = () => true;
 const tests = (files: unknown) => JSON.stringify(files);
@@ -38,6 +38,12 @@ describe("Core CI selected tests", () => {
     assert.deepEqual(decide({ DIFFCI_FULL: "false", DIFFCI_TESTS: "[]" }, always), { mode: "selected", files: [], skipped: [] });
   });
 
+  it("splits every test into the selected ones and the rest", () => {
+    const listing = ["a.test.ts", "repo", "repo\\b.test.ts", "repo/c.test.ts", "repo/helper.ts"];
+    assert.deepEqual(notSelected(["tests/a.test.ts"], listing), ["tests/repo/b.test.ts", "tests/repo/c.test.ts"]);
+    assert.deepEqual(notSelected([], listing).length, 3);
+  });
+
   it("keeps the full suite glob in step with npm test", () => {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
     const script = readFileSync(new URL("../scripts/ci-selected-tests.mjs", import.meta.url), "utf8");
@@ -49,6 +55,7 @@ describe("Core CI selected tests", () => {
     // Windows checkouts may use CRLF.
     const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").replace(/\r\n/g, "\n");
     assert.match(ci, /run: node scripts\/ci-selected-tests\.mjs/);
+    assert.match(ci, /CI_EVERY_TEST: \$\{\{ matrix\.os == 'ubuntu-26\.04' && '1' \|\| '' \}\}/, "Linux runs every test");
     assert.match(ci, /schedule:\n\s+- cron:/);
     assert.doesNotMatch(ci, /^\s+- run: npm test$/m);
   });

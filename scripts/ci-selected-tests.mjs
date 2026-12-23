@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Core CI's test step: run the root test files DiffCI selected for this change, or the full suite.
+// With CI_EVERY_TEST=1 (the Linux jobs) it runs the selected files and then all the others, so a test
+// DiffCI wrongly skipped fails the same push, and the failure says it was not selected.
 // It narrows only on a clean plan (DIFFCI_FULL exactly "false" and a parseable list of root test
 // files); a missing plan, an empty or unexpected list, or any path it does not recognise runs
 // everything, the same as `npm test`. Tests of packages/diffci-cli are left to the CLI package job,
 // which always runs that package's full suite.
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync } from 'node:fs';
+import { appendFileSync, existsSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,6 +42,12 @@ export function decide(env, exists) {
   return { mode: 'selected', files, skipped };
 }
 
+/** Every root test file the full suite runs that is not in `files`, from a listing of tests/. */
+export function notSelected(files, listing) {
+  const selected = new Set(files);
+  return listing.map((file) => `tests/${file.replaceAll('\\', '/')}`).filter((file) => file.endsWith('.test.ts') && !selected.has(file)).sort();
+}
+
 /**
  * Node's --test-shard argument for CI_TEST_SHARD ("2/3"): the Windows jobs split the run across
  * runners. Unset runs every file here; a malformed value is an error, never a silently skipped shard.
@@ -64,24 +72,37 @@ function main() {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
   const decision = decide(process.env, (file) => existsSync(join(root, file)));
   const total = process.env.DIFFCI_TOTAL || '?';
+  const everyTest = process.env.CI_EVERY_TEST === '1';
   let args;
+  let others = [];
   if (decision.mode === 'full') {
     summarize(['### Core tests: full suite', '', `Why: ${decision.reason}.`]);
     args = ['tests/**/*.test.ts'];
   } else {
     const lines = [`### Core tests: ${decision.files.length}/${total} files selected by DiffCI`];
     if (decision.skipped.length) lines.push('', `${decision.skipped.length} CLI package test file(s) are left to the CLI package job.`);
-    lines.push('', 'The nightly scheduled run covers the full suite.');
+    if (everyTest) others = notSelected(decision.files, readdirSync(join(root, 'tests'), { recursive: true }));
+    lines.push('', everyTest ? `The other ${others.length} files run after them, to check the selection.` : 'The Linux jobs run every test.');
     summarize(lines);
-    if (decision.files.length === 0) return 0;
     args = decision.files;
   }
   const tsx = join(root, 'node_modules', 'tsx', 'dist', 'cli.mjs');
   const shard = shardArgs(process.env);
   if (shard.length) summarize([`Shard ${process.env.CI_TEST_SHARD} of these files.`]);
-  const run = spawnSync(process.execPath, [tsx, '--test', ...shard, ...args], { cwd: root, stdio: 'inherit' });
-  if (run.error) throw run.error;
-  return run.status ?? 1;
+  const test = (files) => {
+    if (files.length === 0) return 0;
+    const run = spawnSync(process.execPath, [tsx, '--test', ...shard, ...files], { cwd: root, stdio: 'inherit' });
+    if (run.error) throw run.error;
+    return run.status ?? 1;
+  };
+  const status = test(args);
+  const otherStatus = test(others);
+  if (otherStatus !== 0) {
+    const miss = 'A test DiffCI did not select failed. If this change broke it, that is a DiffCI miss: record it as one.';
+    summarize(['', miss]);
+    console.log(`::error title=Possible DiffCI miss::${miss}`);
+  }
+  return status || otherStatus;
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
