@@ -134,6 +134,7 @@ export function djangoSettingsImpact(path: string, analysis: GitDeltaAnalysis, p
       if (!edit.assigned.includes(name)) reasons.push(`declared setting ${name} is not assigned at both base and head`);
     }
     if (!edit?.changed?.length) reasons.push("cannot isolate independent literal setting edits");
+    if (project.derivedModule) reasons.push(`${project.derivedModule} may derive settings from ${path}`);
     if (project.readers.some((reader) => reader.dynamic)) reasons.push("dynamic settings access");
     for (const name of edit?.changed ?? []) {
       const claim = claims.find((entry) => entry.names.includes(name));
@@ -144,6 +145,10 @@ export function djangoSettingsImpact(path: string, analysis: GitDeltaAnalysis, p
       else for (const { file } of matches) readers.push({ file, name, because: claim.because });
     }
   }
-  const tests = reasons.length ? profile.testFilePaths.filter((test) => test.endsWith(".py") && owner(test) === project) : [];
+  const tests = reasons.length ? profile.testFilePaths.filter((test) => {
+    if (!test.endsWith(".py")) return false;
+    const testProject = owner(test);
+    return !testProject || testProject === project;
+  }) : [];
   return { reasons, tests, readers: reasons.length ? [] : readers };
 }

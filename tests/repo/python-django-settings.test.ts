@@ -166,6 +166,70 @@ describe("Django settings changes (#87)", { skip: pythonInterpreter(process.cwd(
     assert.deepEqual(impact.affectedTests.map((test) => test.path), ["test_flag.py", "test_unrelated.py"]);
   });
 
+  it("follows the pytest-django settings fixture without a django.conf import", async (t) => {
+    const { impact } = await change(t, {
+      "manage.py": manage,
+      "pytest.ini": "[pytest]\nDJANGO_SETTINGS_MODULE = config.settings\n",
+      "config/settings.py": "MY_FLAG = False\n",
+      "diffci.json": declare(["config/settings.py", ["MY_FLAG"]]),
+      "test_direct.py": reader + "assert settings.MY_FLAG\n",
+      "test_fixture.py": "def test_a(settings): assert settings.MY_FLAG\n",
+      "test_other.py": "",
+    }, { "config/settings.py": "MY_FLAG = True\n" });
+    assert.deepEqual(impact.affectedTests.map((test) => test.path), ["test_direct.py", "test_fixture.py"]);
+  });
+
+  it("follows re-exported settings through an alias and a downstream import", async (t) => {
+    const { impact } = await change(t, {
+      "manage.py": manage,
+      "config/settings.py": "MY_FLAG = False\n",
+      "diffci.json": declare(["config/settings.py", ["MY_FLAG"]]),
+      "test_direct.py": reader + "assert settings.MY_FLAG\n",
+      "shop/__init__.py": "",
+      "shop/conf.py": reader,
+      "shop/views.py": "from shop.conf import settings as cfg\nflag = cfg.MY_FLAG\n",
+      "test_view.py": "import shop.views\n",
+      "test_other.py": "",
+    }, { "config/settings.py": "MY_FLAG = True\n" });
+    assert.deepEqual(impact.affectedTests.map((test) => test.path), ["test_direct.py", "test_view.py"]);
+  });
+
+  for (const [module, source] of [
+    ["config/test_settings.py", "from .settings import *\nDERIVED = not MY_FLAG\n"],
+    ["config/production.py", "from . import settings\nDERIVED = not settings.MY_FLAG\n"],
+  ] as const) {
+    it("keeps the project when a second module derives a setting in " + module, async (t) => {
+      const { impact } = await change(t, {
+        "manage.py": manage,
+        "config/__init__.py": "",
+        "config/settings.py": "MY_FLAG = False\n",
+        [module]: source,
+        "diffci.json": declare(["config/settings.py", ["MY_FLAG"]]),
+        "test_direct.py": reader + "assert settings.MY_FLAG\n",
+        "test_derived.py": reader + "assert settings.DERIVED\n",
+        "test_other.py": "",
+      }, { "config/settings.py": "MY_FLAG = True\n" });
+      assert.match(impact.fallbackReasons.join("\n"), /may derive settings/);
+      assert.ok(impact.affectedTests.some((test) => test.path === "test_derived.py"));
+      assert.ok(impact.affectedTests.some((test) => test.path === "test_other.py"));
+    });
+  }
+
+  it("includes unowned tests and shared readers outside a nested project", async (t) => {
+    const { impact } = await change(t, {
+      "backend/manage.py": manage,
+      "backend/config/settings.py": "MY_FLAG = False\n",
+      "diffci.json": declare(["backend/config/settings.py", ["MY_FLAG"]]),
+      "backend/test_direct.py": reader + "assert settings.MY_FLAG\n",
+      "tests/test_root.py": reader + "assert settings.MY_FLAG\n",
+      "common/__init__.py": "",
+      "common/util.py": reader + "flag = settings.MY_FLAG\n",
+      "tests/test_common.py": "import common.util\n",
+      "tests/test_other.py": "",
+    }, { "backend/config/settings.py": "MY_FLAG = True\n" });
+    assert.deepEqual(impact.affectedTests.map((test) => test.path), ["backend/test_direct.py", "tests/test_common.py", "tests/test_root.py"]);
+  });
+
   it("leaves an ordinary pytest settings module alone", async (t) => {
     const { impact } = await change(t, {
       "pytest.ini": "[pytest]\n",

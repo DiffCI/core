@@ -50,10 +50,12 @@ def leaf_name(node):
 def django_settings_reads(tree, parents):
     aliases = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and not node.level:
-            if node.module == "django.conf":
-                aliases.update(a.asname or a.name for a in node.names if a.name == "settings")
-            elif node.module == "django":
+        # pytest-django injects settings as an argument. A local module can re-export it, too.
+        if isinstance(node, ast.arg) and node.arg == "settings":
+            aliases.add(node.arg)
+        elif isinstance(node, ast.ImportFrom):
+            aliases.update(a.asname or a.name for a in node.names if a.name == "settings")
+            if not node.level and node.module == "django":
                 aliases.update((a.asname or a.name) + ".settings" for a in node.names if a.name == "conf")
         elif isinstance(node, ast.Import):
             for a in node.names:
@@ -309,6 +311,8 @@ for path in files:
     out[path] = {"imports": imports, "dynamic": dynamic}
     if django_roots:
         # A shared app outside the project directory can read its settings too.
+        if any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id.isupper() for n in ast.walk(tree)):
+            out[path]["definesSettings"] = True
         reads = django_settings_reads(tree, parents)
         if reads:
             out[path]["settingsReads"] = reads
@@ -345,7 +349,9 @@ export interface PythonImportOptions {
 export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
 export interface PythonFileImports {
   imports?: PythonImport[];
-  /** Reads through django.conf.settings. An escaped settings object can read any setting. */
+  /** A module importing settings.py and assigning uppercase names may derive new settings. */
+  definesSettings?: boolean;
+  /** Reads through django.conf.settings, including possible fixtures and re-exports. */
   settingsReads?: { names: string[]; dynamic: boolean };
   /** Literal references and AppConfig declarations within a detected Django project (#87). */
   django?: {
@@ -1468,16 +1474,26 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   addDjangoAssets(context.files, graph.djangoApps, result);
   if (django.size) {
     const projectsByRoot = new Map<string, DjangoSettingsProject>(djangoRoots.map((root) => [root, { root, files: [], readers: [] }]));
+    const settingsModules = new Map<string, DjangoSettingsProject>();
     for (const file of files) {
       const reads = parsed[file]?.settingsReads;
       if (!reads && posix.basename(file) !== "settings.py") continue;
       const root = djangoRoots.find((dir) => !dir || file.startsWith(dir + "/"));
-      if (root !== undefined && posix.basename(file) === "settings.py") projectsByRoot.get(root)!.files.push(file);
+      if (root !== undefined && posix.basename(file) === "settings.py") {
+        const project = projectsByRoot.get(root)!;
+        project.files.push(file);
+        settingsModules.set(file, project);
+      }
       if (!reads) continue;
       // Include a shared reader in every project that installs its app.
       const owners = new Set(root === undefined ? [] : [root]);
       for (const app of graph.djangoApps) if (file.startsWith(app.directory + "/")) owners.add(app.project);
-      for (const owner of owners) projectsByRoot.get(owner)!.readers.push({ file, ...reads });
+      // Root-level tests and shared utility modules may serve any nested backend.
+      for (const owner of owners.size ? owners : djangoRoots) projectsByRoot.get(owner)!.readers.push({ file, ...reads });
+    }
+    for (const { from, to } of graph.edges) {
+      const project = settingsModules.get(to);
+      if (project && parsed[from]?.definesSettings) project.derivedModule ??= from;
     }
     result.djangoSettings = [...projectsByRoot.values()];
   }

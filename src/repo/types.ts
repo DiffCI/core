@@ -47,6 +47,7 @@ export interface DjangoSettingsProject {
   root: string;
   files: string[];
   readers: Array<{ file: string; names: string[]; dynamic: boolean }>;
+  derivedModule?: string;
 }
 
 export interface RepositoryProfile {
