@@ -77,6 +77,13 @@ export interface RepositoryAdapter {
   analyze(context: AdapterContext): AdapterContribution;
 }
 
+/** Whether build text names a path inside `directory`, by its last segment (`../gwt/src-super`). A build file of
+ * another module that does may compile files from there, so a blocker on them can't be confined to that module. */
+export function namesPathInside(text: string, directory: string): boolean {
+  const name = directory.slice(directory.lastIndexOf("/") + 1).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\w.-])${name}[/\\\\]`).test(text);
+}
+
 export function contribution(adapter: Pick<RepositoryAdapter, "id" | "version">): AdapterContribution {
   return { id: adapter.id, version: adapter.version, sourcePaths: [], assetPaths: [], edges: [], virtualSources: [], testFiles: [], testPackages: {}, blockers: [] };
 }

@@ -288,7 +288,8 @@ for (const [label, extra] of [
     const root = fixture(files);
     try {
       const graph = await buildDependencyGraph({ repoPath: root });
-      assert.deepEqual(graph.adapterBlockers, ["Maven application/pom.xml: Java sources outside the standard roots require full validation"]);
+      assert.deepEqual(graph.adapterBlockers, []);
+      assert.deepEqual(graph.scopedAdapterBlockers, [{ reason: "Maven application/pom.xml: Java sources outside the standard roots require full validation", directories: ["application"] }]);
       for (const changed of ["library/src/main/java/example/Library.java", extra]) {
         const impact = new ImpactAnalyzer().analyze(delta(changed), graph, graph.profile);
         assert.equal(impact.fallbackRequired, true, changed);
@@ -350,3 +351,53 @@ test("Maven ignores build-helper goals that add no directory (#89)", async () =>
     assert.deepEqual(graph.adapterBlockers, []);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+// #552: guava's `guava-gwt` keeps GWT replacement classes in `src-super/`, beside its real roots.
+const module = (name: string, dependencies: string[] = [], extra = "") =>
+  `<project><parent><groupId>example</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>${name}</artifactId><dependencies>${dependencies.map((id) => `<dependency><groupId>example</groupId><artifactId>${id}</artifactId><version>1</version></dependency>`).join("")}</dependencies>${extra}</project>`;
+const gwtReactor: Record<string, string> = {
+  "pom.xml": "<project><groupId>example</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><modules><module>lib</module><module>gwt</module><module>app</module><module>other</module></modules><build><sourceDirectory>src</sourceDirectory><testSourceDirectory>test</testSourceDirectory></build></project>",
+  "lib/pom.xml": module("lib"), "gwt/pom.xml": module("gwt", ["lib"]), "app/pom.xml": module("app", ["gwt"]), "other/pom.xml": module("other"),
+  ...Object.fromEntries(["lib", "gwt", "app", "other"].flatMap((name) => [
+    [`${name}/src/example/${name}/Main.java`, `package example.${name}; public class Main {}`],
+    [`${name}/test/example/${name}/MainTest.java`, `package example.${name}; public class MainTest {}`],
+  ])),
+  "gwt/src-super/example/Super.java": "package example; public class Super {}",
+};
+
+async function gwtImpact(files: Record<string, string>, changed: string) {
+  const root = fixture(files);
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    return new ImpactAnalyzer().analyze(delta(changed), graph, graph.profile);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+test("Maven stray sources leave an unrelated module's change selective (#552)", async () => {
+  const impact = await gwtImpact(gwtReactor, "other/src/example/other/Main.java");
+  assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+  assert.deepEqual(impact.affectedTests.map((item) => item.path), ["other/test/example/other/MainTest.java"]);
+});
+
+for (const changed of ["gwt/src-super/example/Super.java", "gwt/src/example/gwt/Main.java", "lib/src/example/lib/Main.java", "app/src/example/app/Main.java"]) {
+  test(`Maven stray sources: a change to ${changed} requires full validation (#552)`, async () => {
+    const impact = await gwtImpact(gwtReactor, changed);
+    assert.equal(impact.fallbackRequired, true);
+    assert.ok(impact.fallbackReasons.some((reason) => outsideRoots.test(reason)), impact.fallbackReasons.join("; "));
+  });
+}
+
+const helperPlugin = (goal: string, source: string) => `<build>${helper(goal, `<source>${source}</source>`)}</build>`;
+for (const [label, files] of [
+  ["the root module", { "tools/Tool.java": "class Tool {}" }],
+  ["a module without recognised files", { "gwt/src/example/gwt/Main.java": undefined, "gwt/test/example/gwt/MainTest.java": undefined }],
+  ["another module's unreadable build-helper root", { "app/pom.xml": module("app", [], helperPlugin("add-test-source", "${shared.dir}")) }],
+  ["a path another module's POM names", { "app/pom.xml": module("app", [], "<build><plugins><plugin><artifactId>kotlin-maven-plugin</artifactId><configuration><sourceDirs><sourceDir>${project.basedir}/../gwt/src-super</sourceDir></sourceDirs></configuration></plugin></plugins></build>") }],
+] as Array<[string, Record<string, string | undefined>]>) {
+  test(`Maven stray sources stay repository-wide for ${label} (#552)`, async () => {
+    const merged = Object.fromEntries(Object.entries({ ...gwtReactor, ...files }).filter((entry): entry is [string, string] => entry[1] !== undefined));
+    const impact = await gwtImpact(merged, "other/src/example/other/Main.java");
+    assert.equal(impact.fallbackRequired, true);
+    assert.ok(impact.fallbackReasons.some((reason) => outsideRoots.test(reason)), impact.fallbackReasons.join("; "));
+  });
+}
