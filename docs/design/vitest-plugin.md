@@ -158,8 +158,16 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
   - watch mode, where the plugin is inactive.
 
   Each test asserts which files Vitest actually ran, using a JSON reporter, not only the plan.
-- **A real public repository:** a pnpm monorepo with Vitest projects and no Turborepo or Nx, so delegation
-  doesn't hide the result. The choice is made with the first slice and named here.
+- **A real public repository:** [vuejs/core](https://github.com/vuejs/core), a pnpm monorepo with Vitest
+  projects and no Turborepo or Nx, so delegation doesn't hide the result. On 2026-12-23 the plugin (Core
+  b3a9cc9) ran on 20 recent commits, each applied as an uncommitted change, and then every unit test ran:
+  - It narrowed 17 of the 20. The other three change the lockfile, `rollup.config.js` or a CI workflow, and
+    ran everything.
+  - The 16 narrowed source changes ran 49 to 108 of 185 test files (49% on average) in 48 s instead of 64 s,
+    25% less time. The 17th changes only an end-to-end test and needed no unit test.
+  - When it ran everything, the plugin took about 5 s longer than plain Vitest.
+  - **This does not show that narrowed runs catch failures.** Every full run passed, so there was no failure
+    to miss. That still needs commits with failing tests, or injected faults.
 
 ## First slice
 
@@ -169,7 +177,10 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
    - narrows the run on a selective plan;
    - prints the reasons, or the fallback reason;
    - changes nothing when the plugin is disabled.
-3. **Done**, except the real public repository: add the tests above. They run in CI on Linux and Windows.
+3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core run was
+   made once, by hand.
+
+Next, before publishing: check that narrowed runs catch real failures.
 
 Later: watch mode, using `onFilterWatchedSpecification`; coverage limited to the selected files; and a
 `--base` range for CI.
