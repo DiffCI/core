@@ -596,6 +596,7 @@
     "tests/repo/python-adapter.test.ts",
     "tests/repo/python-declared-inputs.test.ts",
     "tests/repo/python-django-assets.test.ts",
+    "tests/repo/python-django-runner.test.ts",
     "tests/repo/python-django-settings.test.ts",
     "tests/repo/python-native-extensions.test.ts",
     "tests/repo/computed-import-workspace.test.ts",

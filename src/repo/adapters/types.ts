@@ -56,6 +56,7 @@ export interface AdapterContribution {
   /** Django project roots ("" for the repository root) where a pytest command would be incomplete (#87). */
   djangoProjectDirectories?: string[];
   djangoSettings?: RepositoryProfile["djangoSettings"];
+  djangoTestLabels?: RepositoryProfile["djangoTestLabels"];
   /** Source files with a computed runtime module load. The shared impact analyzer selects the tests
    * that can run one, rather than treating an unreachable load as a repository-wide blocker. */
   computedImportPaths?: string[];

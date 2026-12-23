@@ -86,6 +86,26 @@ def django_settings_reads(tree, parents):
     if names or dynamic:
         return {"names": sorted(names), "dynamic": dynamic}
 
+# Report only static runner signals. Never import manage.py or the settings module.
+def django_runner(tree):
+    info, bindings = {}, set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings.add(node.id)
+        elif isinstance(node, ast.ImportFrom):
+            bindings.update(a.asname or a.name for a in node.names)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            bindings.add(node.name)
+        if isinstance(node, ast.Call) and leaf_name(node.func) == "execute_from_command_line":
+            info["management"] = True
+    if "TEST_RUNNER" in bindings:
+        info["customRunner"] = True
+    if "load_tests" in bindings:
+        info["loadTests"] = True
+    if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test") for n in tree.body):
+        info["functionTests"] = True
+    return info
+
 def django_references(tree, root):
     modules, apps, user_labels, configs = [], [], [], []
     includes = set()
@@ -319,6 +339,9 @@ for path in files:
     for root in django_roots:
         if not root or path.startswith(root + "/"):
             references = django_references(tree, root)
+            runner = django_runner(tree)
+            if runner:
+                out[path]["runner"] = runner
             if references:
                 out[path]["django"] = references
             break
@@ -351,6 +374,7 @@ export interface PythonFileImports {
   imports?: PythonImport[];
   /** A module importing settings.py and assigning uppercase names may derive new settings. */
   definesSettings?: boolean;
+  runner?: { customRunner?: boolean; management?: boolean; loadTests?: boolean; functionTests?: boolean };
   /** Reads through django.conf.settings, including possible fixtures and re-exports. */
   settingsReads?: { names: string[]; dynamic: boolean };
   /** Literal references and AppConfig declarations within a detected Django project (#87). */
@@ -708,12 +732,11 @@ function setuptoolsPackages(allFiles: readonly string[], read: (path: string) =>
 
 /**
  * Distribution names a repository declares. Deliberately loose (any quoted requirement string in the
- * packaging files, every requirement line): it only decides whether a namespace-only directory yields to
- * an installed package of the same name, which Python itself always lets win (#452).
+ * packaging files, every requirement line). This identifies namespace packages that yield to installed
+ * distributions (#452) and pytest dependencies that make a Django runner recommendation uncertain.
  */
-export function declaredPythonDependencies(allFiles: readonly string[], read: (path: string) => string | undefined): Set<string> {
+export function declaredPythonDependencies(allFiles: readonly string[], read: (path: string) => string | undefined, pytestDirs?: string[]): Set<string> {
   const names = new Set<string>();
-  const add = (name: string | undefined) => { if (name) names.add(normalizeDistribution(name)); };
   for (const file of allFiles) {
     if (file.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
     const base = posix.basename(file);
@@ -721,6 +744,15 @@ export function declaredPythonDependencies(allFiles: readonly string[], read: (p
     if (!requirements && !["pyproject.toml", "setup.py", "setup.cfg"].includes(base)) continue;
     const text = read(file);
     if (text === undefined) continue;
+    const add = (name: string | undefined) => {
+      if (!name) return;
+      const normalized = normalizeDistribution(name);
+      names.add(normalized);
+      if (pytestDirs && (normalized === "pytest" || normalized === "pytest_django")) {
+        const dir = posix.dirname(file);
+        pytestDirs.push(dir === "." ? "" : dir);
+      }
+    };
     if (requirements || base === "setup.cfg") for (const match of text.matchAll(/^[ \t]*([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*(?:\[[^\]]*\])?[ \t]*(?:[<>=!~;@#]|$)/gm)) add(match[1]);
     if (base !== "setup.cfg") for (const match of text.matchAll(/["']([A-Za-z0-9][A-Za-z0-9._-]*)[ \t]*(?:\[[^\]]*\])?[ \t]*(?:[<>=!~;@][^"'\n]*)?["']/g)) add(match[1]);
   }
@@ -1358,7 +1390,8 @@ function pythonProjectSettings(repoPath: string, files: readonly string[]) {
   const nested = nestedPytestConfigs(fileSet, read).map((dir) => ({
     dir, settings: readPytestSettings((path) => read(posix.join(dir, path))),
   }));
-  const projects = hasPytestConfig("", fileSet, read) ? [] : nested;
+  const rootPytest = hasPytestConfig("", fileSet, read);
+  const projects = rootPytest ? [] : nested;
 
   // manage.py and active pytest-django configuration identify project roots. A startup file like
   // shop/wsgi.py alone doesn't bound the project: apps can be siblings of shop/ (#87).
@@ -1376,7 +1409,7 @@ function pythonProjectSettings(repoPath: string, files: readonly string[]) {
     const unbounded = entries.find((file) => !roots.some((dir) => file.startsWith(dir + "/")));
     if (unbounded) django.set("", unbounded);
   }
-  return { read, settings, projects, django };
+  return { read, settings, projects, django, pytestDirs: rootPytest ? [""] : nested.map(({ dir }) => dir) };
 }
 
 export function pythonProjectKind(repoPath: string, files: readonly string[]): "Django" | "pytest" | undefined {
@@ -1384,6 +1417,64 @@ export function pythonProjectKind(repoPath: string, files: readonly string[]): "
   const { projects, django } = pythonProjectSettings(repoPath, files);
   if (django.size) return "Django";
   return projects.length || PROJECT_FILES.some((file) => files.includes(file)) ? "pytest" : undefined;
+}
+
+/** A dotted label must name the selected module, relative to this manage.py. */
+function djangoLabel(root: string, path: string, sources: Set<string>): string | undefined {
+  const parts = path.slice(root ? root.length + 1 : 0, -3).split("/");
+  if (parts.some((part) => !/^[a-zA-Z_]\w*$/.test(part)) || !parts.at(-1)!.startsWith("test")) return;
+  let dir = root;
+  for (const part of parts.slice(0, -1)) {
+    dir = posix.join(dir, part);
+    if (!sources.has(dir + "/__init__.py")) return;
+  }
+  // A package with the same dotted name shadows the selected .py file.
+  if (sources.has(path.slice(0, -3) + "/__init__.py")) return;
+  return parts.join(".");
+}
+
+/** Keep Django candidates in the graph even if a runner or label cannot be established. */
+function djangoTestLabels(
+  roots: string[], projects: Map<string, string>, files: string[], parsed: Record<string, PythonFileImports>,
+  tests: Set<string>, pytestDirs: string[],
+): NonNullable<AdapterContribution["djangoTestLabels"]> {
+  const sources = new Set(files);
+  const reasons = new Map<string, string>();
+  const candidates = new Map<string, string>();
+  const owner = (path: string) => roots.find((dir) => !dir || path.startsWith(dir + "/"));
+  for (const [root, entry] of projects) {
+    const startup = parsed[entry];
+    if (pytestDirs.some((dir) => !dir || root.startsWith(dir + "/") || owner(dir + "/") === root)) {
+      reasons.set(root, "pytest configuration or dependency in this Django project");
+    } else if (posix.basename(entry) !== "manage.py" || !startup?.runner?.management
+      || !startup.imports?.some(([module]) => module === "django.core.management")) {
+      reasons.set(root, "no conventional manage.py entry point");
+    }
+  }
+  for (const path of files) {
+    const root = owner(path);
+    if (root === undefined) continue;
+    const entry = parsed[path];
+    const base = posix.basename(path);
+    if (base.startsWith("test") && posix.basename(projects.get(root)!) === "manage.py") tests.add(path);
+    if (tests.has(path)) candidates.set(path, root);
+    if (reasons.has(root)) continue;
+    if (entry?.runner?.customRunner) reasons.set(root, `TEST_RUNNER in ${path}`);
+    else if (entry?.runner?.loadTests) reasons.set(root, `load_tests hook in ${path}`);
+    else if (base === "conftest.py" || entry?.imports?.some(([name]) => name.split(".")[0] === "pytest")) {
+      reasons.set(root, `pytest usage in ${path}`);
+    } else if (entry?.error) reasons.set(root, `cannot parse ${path}`);
+  }
+  const routes: NonNullable<AdapterContribution["djangoTestLabels"]> = {};
+  for (const [path, root] of candidates) {
+    const reason = reasons.get(root);
+    const label = djangoLabel(root, path, sources);
+    if (reason) routes[path] = { reason };
+    else if (!label) routes[path] = { reason: "no unambiguous importable Django test label" };
+    else if (parsed[path]?.runner?.functionTests) routes[path] = { reason: "Django's default runner does not collect standalone test functions" };
+    else routes[path] = { cwd: root || ".", label };
+  }
+  return routes;
 }
 
 /** An installed app owns the conventional directories immediately below it, even when the template
@@ -1418,7 +1509,7 @@ function addDjangoAssets(files: readonly string[], apps: readonly DjangoApp[], r
 
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[], djangoRoots: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
   const result = contribution(pythonAdapter);
-  const { read, settings, projects, django } = pythonProjectSettings(context.repoPath, context.files);
+  const { read, settings, projects, django, pytestDirs } = pythonProjectSettings(context.repoPath, context.files);
   if (django.size) result.djangoProjectDirectories = [...django.keys()];
   for (const [directory, file] of django) {
     const message = `Django project detected in ${file} requires full validation`;
@@ -1453,6 +1544,8 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
     if (/^def load_tests\b/m.test(read(module) ?? "")) result.blockers.push(`Python unittest module ${module} builds its suite with load_tests, which pytest does not run; full validation required`);
     else tests.add(module);
   }
+  const dependencies = declaredPythonDependencies(context.files, read, django.size ? pytestDirs : undefined);
+  if (django.size) result.djangoTestLabels = djangoTestLabels(djangoRoots, django, files, parsed, tests, pytestDirs);
   const combined: PytestSettings = projects.length ? {
     ...settings,
     pythonpath: [...settings.pythonpath, ...projects.flatMap(({ dir, settings: own }) => own.pythonpath.map((path) => posix.join(dir, path)))],
@@ -1468,7 +1561,7 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   const setuptools = setuptoolsPackages(context.files, read, parsed);
   const graph = resolvePythonGraph(files, parsed, combined, tests, isIgnored, {
     projectRoots: [...pythonProjectRoots(context.files), ...setuptools.roots],
-    mappedPackages: setuptools.mappedPackages, dependencies: declaredPythonDependencies(context.files, read), nativeModules,
+    mappedPackages: setuptools.mappedPackages, dependencies, nativeModules,
   });
   result.sourcePaths.push(...files);
   addDjangoAssets(context.files, graph.djangoApps, result);

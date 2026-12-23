@@ -68,6 +68,11 @@ export interface ExecutionPlan {
   evidence: PlanEvidence[];
   safety: PlanSafety;
   commandSpecs: CommandSpec[];
+  /** For inspection only. Full validation remains required and no group goes into commandSpecs. */
+  djangoAdvisory?: {
+    groups: Array<{ cwd: string; paths: string[]; executable: string; args: string[] }>;
+    refusalReason?: string;
+  };
   /** Whether DiffCI could construct commands that would actually run `selectedTests` in THIS
    * repository (Phase 01, 2026-08-26). An empty `commandSpecs` with status `UNAVAILABLE` means
    * DiffCI cannot run the subset here - it never means there is nothing to run. */
