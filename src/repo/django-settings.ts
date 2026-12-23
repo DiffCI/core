@@ -108,7 +108,10 @@ X_FRAME_OPTIONS YEAR_MONTH_FORMAT
 /** A project declaration establishes ownership only. Any uncertain edit keeps all the project's
  * discovered Python tests in the advisory list. Execution always retains the Django blocker. */
 export function djangoSettingsImpact(path: string, analysis: GitDeltaAnalysis, profile: RepositoryProfile) {
-  if (!/(?:^|\/)settings(?:\.py|\/.*\.py)$/.test(path)) return;
+  if (!path.endsWith(".py")) return;
+  const parts = path.split("/");
+  const splitPackage = parts.includes("settings");
+  if (!splitPackage && parts.at(-1) !== "settings.py") return;
   const owner = (file: string) => profile.djangoSettings?.find(({ root }) => !root || file.startsWith(root + "/"));
   const project = owner(path);
   if (!project) return;
@@ -117,7 +120,7 @@ export function djangoSettingsImpact(path: string, analysis: GitDeltaAnalysis, p
   const edit = analysis.pythonSettingsChanges?.[path];
   const declarations = profile.diffciConfig?.django?.projectSettings ?? [];
   const claims = declarations.filter((entry) => entry.module === path);
-  if (!project.files.includes(path) && /(?:^|\/)settings\//.test(path)) {
+  if (splitPackage) {
     reasons.push("split settings package");
   } else if (project.files.length !== 1 || project.files[0] !== path) {
     reasons.push("cannot identify a unique settings module");
