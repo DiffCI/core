@@ -1029,7 +1029,11 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 
 ### Python
 
-These appear only in Python projects: a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`, or, when the root has no pytest configuration, a subdirectory that has one (such as `api/pytest.ini` beside a TypeScript app). A test under such a directory follows that directory's pytest settings, as pytest does when it is given the test's path. Parsing uses the `python3` on PATH, so an interpreter older than the project's `requires-python` can fail on newer syntax (`Python file could not be parsed`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
+DiffCI recognises a Python project by a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`, or, when the root has no pytest configuration, a subdirectory that has one (such as `api/pytest.ini` beside a TypeScript app). A test under such a directory follows that directory's pytest settings, as pytest does when it is given the test's path. Parsing uses the `python3` on PATH, so an interpreter older than the project's `requires-python` can fail on newer syntax (`Python file could not be parsed`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
+
+DiffCI also recognises Django from a `manage.py` that imports `django.core.management`, even when the only other file is `requirements.txt`. Other signals include setting `DJANGO_SETTINGS_MODULE` through `environ` in `manage.py`, `wsgi.py`, `asgi.py`, `celery.py`, `conftest.py` or `runtests.py` and active pytest-django settings such as `DJANGO_SETTINGS_MODULE` or `addopts = --ds=shop.settings` in `pytest.ini`.
+
+Some pytest-django projects that previously received selective plans now require full validation. Python imports can miss apps and URL routes named by strings, and DiffCI cannot yet plan `manage.py test`. When `backend/manage.py` or a pytest-django configuration identifies a nested project, changes that reach `backend/` require full validation. An unrelated change in a sibling app can still narrow. A root project or a standalone settings declaration with no clear project boundary requires full validation across the repository.
 
 For a package under a custom source directory, DiffCI reads literal setuptools `package-dir` and package discovery `where` settings in `pyproject.toml` and `setup.cfg`, plus literal `setup(package_dir=...)` mappings in `setup.py`. Paths are relative to the packaging file. For example, `package-dir = { "" = "py" }` under `[tool.setuptools]` lets `import shop` reach `py/shop/__init__.py`. If DiffCI cannot locate an imported package but finds a matching package directory with `__init__.py` whose parent lacks `__init__.py`, changes reaching that directory or the importer's directory require full validation. You can declare the root in pytest's `pythonpath` when the build computes it dynamically.
 
@@ -1037,6 +1041,7 @@ When a change to `uv.toml`, `poetry.toml`, `pdm.toml` or `hatch.toml` already re
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
+| `Django project detected in … requires full validation` | A change to `backend/shop/models.py` in a project with `backend/manage.py` | No |
 | `Python file could not be parsed (…): …` | A `.py` file with a syntax error | Fix: make the file parse |
 | `Python computed import in …; full validation required` | `importlib.import_module(name)` with a name built at run time | No |
 | `Unresolved relative import in …: ……` | `from .gone import x` after deleting `gone.py` | No |

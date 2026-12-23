@@ -7,7 +7,7 @@ import { adapterFiles, REPOSITORY_ADAPTERS } from "./adapters/index.js";
 import { rustAdapter } from "./adapters/rust.js";
 import type { AdapterContribution } from "./adapters/types.js";
 import { rustTestInvocation } from "./adapters/rust-invocation.js";
-import { pythonAdapter } from "./adapters/python.js";
+import { pythonProjectKind } from "./adapters/python.js";
 import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
@@ -976,7 +976,9 @@ export async function buildDependencyGraph(
   const pythonContribution = contributions.find((item) => item.id === "python");
   if (pythonContribution) {
     profile.pythonSources = [...new Set(pythonContribution.sourcePaths)].sort();
-    profile.pythonTests = [...new Set(pythonContribution.testFiles)].sort();
+    // Keep discovered tests in the graph, but never offer a partial pytest command for a Django suite.
+    profile.pythonTests = [...new Set(pythonContribution.testFiles)].filter((file) =>
+      !pythonContribution.djangoProjectDirectories?.some((dir) => !dir || file.startsWith(dir + "/"))).sort();
     if (pythonContribution.interpreter) profile.pythonInterpreter = pythonContribution.interpreter;
   }
   const adapterTests = contributions.flatMap((item) => item.testFiles);
@@ -984,7 +986,10 @@ export async function buildDependencyGraph(
   if (profile.testUniverse) {
     profile.testUniverse.discoveredTestFiles = profile.testFilePaths.length;
     const runners: Record<string, string> = { go: "go test", maven: "Maven", gradle: "Gradle", python: "pytest", rust: "cargo test", zig: "zig build" };
-    const adapterRunners = contributions.flatMap((item) => runners[item.id] ? [runners[item.id]!] : []);
+    const adapterRunners = contributions.flatMap((item) => {
+      if (item.djangoProjectDirectories) return profile.pythonTests?.length ? ["Django", "pytest"] : ["Django"];
+      return runners[item.id] ? [runners[item.id]!] : [];
+    });
     if (adapterRunners.length) profile.testUniverse.adapterRunners = adapterRunners;
     profile.testUniverse.blindSpot = (profile.testUniverse.declaredFrameworks.length > 0 || adapterRunners.length > 0) && profile.testFilePaths.length === 0;
   }
@@ -1911,7 +1916,9 @@ export function classifyRepositoryProject(repoPath: string): { capable: boolean;
   if (files.includes("pom.xml") && files.some((file) => file.endsWith(".java") || file.endsWith(".kt"))) return { capable: true, reason: "Maven reactor (module-level Java analysis)" };
   if (gradleAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Gradle multi-project build (project-level Java and Kotlin analysis)" };
   if (rustAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Cargo workspace (crate-level Rust analysis)" };
-  if (pythonAdapter.detect({ repoPath, files, profile: {} as RepositoryProfile })) return { capable: true, reason: "Python project tested with pytest (file-level import analysis)" };
+  const python = pythonProjectKind(repoPath, files);
+  if (python === "Django") return { capable: true, reason: "Django project (full validation required)" };
+  if (python === "pytest") return { capable: true, reason: "Python project tested with pytest (file-level import analysis)" };
   if (files.includes("build.zig")) return { capable: true, reason: "Zig package (module-level analysis of build.zig)" };
   return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Gradle build, Python project, Cargo workspace or root Zig package found" };
 }

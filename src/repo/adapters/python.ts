@@ -264,6 +264,8 @@ export interface PytestSettings {
   pythonpath: string[];
   /** Plugin modules `addopts` loads with `-p`; every test depends on them. */
   plugins?: string[];
+  /** Active pytest configuration that selects pytest-django. */
+  djangoConfig?: string;
   /** A key that is present but could not be read; its file makes the analysis fall back. */
   unreadable?: string;
 }
@@ -331,13 +333,15 @@ function section(file: string, text: string, header: string): string | undefined
 export function readPytestSettings(read: (path: string) => string | undefined): PytestSettings {
   const settings: PytestSettings = { pythonFiles: ["test_*.py", "*_test.py"], testpaths: [], pythonpath: [] };
   const keys = ["python_files", "testpaths", "pythonpath", "addopts"] as const;
-  const apply = (key: (typeof keys)[number], values: string[]) => {
+  const djangoOption = /^[ \t]*(?:DJANGO_SETTINGS_MODULE|DJANGO_CONFIGURATION|django_find_project|django_debug_mode)[ \t]*=/m;
+  const apply = (file: string, key: (typeof keys)[number], values: string[]) => {
     if (key === "python_files") settings.pythonFiles = values;
     else if (key === "addopts") {
       // `-p name` and `-pname` import a plugin module before collection; `-p no:name` disables one.
       const plugins = values.flatMap((value, index) => value === "-p" ? [values[index + 1] ?? ""] : value.startsWith("-p") && !value.startsWith("--") ? [value.slice(2)] : [])
         .filter((name) => !name.startsWith("no:"));
       if (plugins.length) settings.plugins = plugins;
+      if (plugins.includes("pytest_django.plugin") || values.some((arg) => /^--ds(?:=|$)/.test(arg))) settings.djangoConfig = file;
     } else settings[key] = values;
   };
   // A table header may be indented and followed by a comment (`[pytest] # selection`). TOML also allows
@@ -355,12 +359,13 @@ export function readPytestSettings(read: (path: string) => string | undefined): 
   // pytest 9's native TOML mode (`pytest.toml`, `[tool.pytest]`): every key selection reads is a list of
   // strings, and each `addopts` item is one argument. Any other type is an error in pytest, so it can't be read.
   const readNative = (file: string, body: string) => {
+    if (djangoOption.test(body)) settings.djangoConfig = file;
     if (unclassified(body)) { settings.unreadable = `${file} key DiffCI can't classify`; return settings; }
     for (const key of keys) {
       const array = new RegExp(`${keyAt(key)}[ \\t]*(?=\\[)`, "m").exec(body);
       if (array) {
         const values = readTomlStringArray(body, array.index + array[0].length);
-        if (values) apply(key, values);
+        if (values) apply(file, key, values);
         else settings.unreadable = `${file} ${key}`;
       } else if (new RegExp(keyAt(key), "m").test(body)) settings.unreadable = `${file} ${key}`;
     }
@@ -417,6 +422,7 @@ export function readPytestSettings(read: (path: string) => string | undefined): 
       if (file === "pytest.ini" || file === ".pytest.ini") return settings;
       continue;
     }
+    if (djangoOption.test(body)) settings.djangoConfig = file;
     if (file === "pyproject.toml" && unclassified(body)) { settings.unreadable = `${file} key DiffCI can't classify`; return settings; }
     for (const key of keys) {
       if (file === "pyproject.toml") {
@@ -425,18 +431,18 @@ export function readPytestSettings(read: (path: string) => string | undefined): 
         // A multi-line string would otherwise match as an empty one. Its contents are read as one string;
         // a basic string's line-ending backslash only joins lines. An unterminated one cannot be read.
         const multiline = new RegExp(`${keyAt(key)}[ \\t]*("""|'{3})([\\s\\S]*?)\\1`, "m").exec(body);
-        if (multiline) apply(key, splitList(multiline[1] === '"""' ? multiline[2]!.replace(/\\\r?\n/g, " ") : multiline[2]!));
+        if (multiline) apply(file, key, splitList(multiline[1] === '"""' ? multiline[2]!.replace(/\\\r?\n/g, " ") : multiline[2]!));
         else if (new RegExp(`${keyAt(key)}[ \\t]*(?:"""|'{3})`, "m").test(body)) settings.unreadable = `${file} ${key}`;
         else if (array) {
           const values = readTomlStringArray(body, array.index + array[0].length);
-          if (values) apply(key, key === "addopts" ? values.flatMap(splitList) : values);
+          if (values) apply(file, key, key === "addopts" ? values.flatMap(splitList) : values);
           else settings.unreadable = `${file} ${key}`;
-        } else if (match) apply(key, splitList(match[1]!));
+        } else if (match) apply(file, key, splitList(match[1]!));
         else if (new RegExp(keyAt(key), "m").test(body)) settings.unreadable = `${file} ${key}`;
       } else {
         // INI values continue on indented lines, so a key starts at the beginning of a line.
         const match = new RegExp(`^${key}\\s*=\\s*(.*(?:\\r?\\n[ \\t]+.*)*)`, "m").exec(body);
-        if (match) apply(key, splitList(match[1]!));
+        if (match) apply(file, key, splitList(match[1]!));
       }
     }
     return settings;
@@ -1038,9 +1044,12 @@ function hasPytestConfig(dir: string, fileSet: ReadonlySet<string>, read: (path:
  */
 export function nestedPytestProjects(allFiles: readonly string[], read: (path: string) => string | undefined): string[] {
   const fileSet = new Set(allFiles);
-  if (hasPytestConfig("", fileSet, read)) return [];
+  return hasPytestConfig("", fileSet, read) ? [] : nestedPytestConfigs(fileSet, read);
+}
+
+function nestedPytestConfigs(fileSet: ReadonlySet<string>, read: (path: string) => string | undefined): string[] {
   const dirs = new Set<string>();
-  for (const file of allFiles) {
+  for (const file of fileSet) {
     const dir = posix.dirname(file);
     if (dir === "." || dirs.has(dir) || dir.split("/").some((part) => EXCLUDED_DIRS.has(part) || part === "node_modules")) continue;
     if (![...PYTEST_FILES, "pyproject.toml", "tox.ini", "setup.cfg"].includes(posix.basename(file))) continue;
@@ -1114,17 +1123,71 @@ export function unittestModules(allFiles: readonly string[], read: (path: string
   return [...found].sort();
 }
 
+/** Look for Django startup code without importing or executing the project (#87). */
+function djangoEntryPoints(files: readonly string[], read: (path: string) => string | undefined): string[] {
+  return files.filter((file) => {
+    if (!isPythonSource(file) || !/^(?:manage|asgi|wsgi|conftest|celery|runtests)\.py$/.test(posix.basename(file))) return false;
+    const text = read(file) ?? "";
+    if (posix.basename(file) === "manage.py" && /^[ \t]*(?:from[ \t]+django\.core\.management[ \t]+import\b|import[ \t]+django\.core\.management\b)/m.test(text)) return true;
+    return /^[ \t]*(?:os\.)?environ\.setdefault\(\s*["']DJANGO_SETTINGS_MODULE["']\s*,/m.test(text)
+      || /^[ \t]*(?:os\.)?environ\[\s*["']DJANGO_SETTINGS_MODULE["']\s*\]\s*=(?!=)/m.test(text);
+  });
+}
+
+function pythonReader(repoPath: string) {
+  return (path: string) => {
+    const full = join(repoPath, path);
+    return existsSync(full) ? readFileSync(full, "utf8") : undefined;
+  };
+}
+
+function pythonProjectSettings(repoPath: string, files: readonly string[]) {
+  const read = pythonReader(repoPath);
+  const settings = readPytestSettings(read);
+  const fileSet = new Set(files);
+  // Even with root pytest settings, a nested project can run pytest-django independently. Check its
+  // config for Django without changing how the root suite discovers tests or resolves imports (#460).
+  const nested = nestedPytestConfigs(fileSet, read).map((dir) => ({
+    dir, settings: readPytestSettings((path) => read(posix.join(dir, path))),
+  }));
+  const projects = hasPytestConfig("", fileSet, read) ? [] : nested;
+
+  // manage.py and active pytest-django configuration identify project roots. A startup file like
+  // shop/wsgi.py alone doesn't bound the project: apps can be siblings of shop/ (#87).
+  const django = new Map<string, string>();
+  if (settings.djangoConfig) django.set("", settings.djangoConfig);
+  for (const { dir, settings: own } of nested) {
+    if (own.djangoConfig) django.set(dir, posix.join(dir, own.djangoConfig));
+  }
+  const entries = djangoEntryPoints(files, read);
+  for (const file of entries) {
+    if (posix.basename(file) === "manage.py") django.set(file === "manage.py" ? "" : posix.dirname(file), file);
+  }
+  if (!django.has("")) {
+    const roots = [...django.keys()];
+    const unbounded = entries.find((file) => !roots.some((dir) => file.startsWith(dir + "/")));
+    if (unbounded) django.set("", unbounded);
+  }
+  return { read, settings, projects, django };
+}
+
+export function pythonProjectKind(repoPath: string, files: readonly string[]): "Django" | "pytest" | undefined {
+  if (!files.some(isPythonSource)) return undefined;
+  const { projects, django } = pythonProjectSettings(repoPath, files);
+  if (django.size) return "Django";
+  return projects.length || PROJECT_FILES.some((file) => files.includes(file)) ? "pytest" : undefined;
+}
+
 export function analyzePythonRepository(context: AdapterContext, parse: (files: string[]) => Record<string, PythonFileImports> | string): AdapterContribution {
   const result = contribution(pythonAdapter);
-  const read = (path: string) => { const full = join(context.repoPath, path); return existsSync(full) ? readFileSync(full, "utf8") : undefined; };
-  const settings = readPytestSettings(read);
+  const { read, settings, projects, django } = pythonProjectSettings(context.repoPath, context.files);
+  if (django.size) result.djangoProjectDirectories = [...django.keys()];
+  for (const [directory, file] of django) {
+    const message = `Django project detected in ${file} requires full validation`;
+    if (directory) (result.directoryBlockers ??= []).push({ directory, reason: message });
+    else result.blockers.push(message);
+  }
   if (settings.unreadable) { result.blockers.push(`pytest configuration DiffCI cannot read: ${settings.unreadable}`); return result; }
-  // pytest takes its settings from the nearest configured directory above the test paths it is given, so a
-  // test under a nested project follows that project's file, and its `pythonpath` is relative to it (#460).
-  const projects = nestedPytestProjects(context.files, read).map((dir) => {
-    const own = readPytestSettings((path) => read(`${dir}/${path}`));
-    return { dir, settings: own };
-  });
   for (const project of projects) {
     if (project.settings.unreadable) { result.blockers.push(`pytest configuration DiffCI cannot read: ${project.dir}/${project.settings.unreadable}`); return result; }
   }
@@ -1133,8 +1196,10 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   if (typeof parsed === "string") {
     // Only the nested projects need the interpreter; a repository whose root is not a Python project keeps
     // its other changes narrow when none is installed.
-    if (projects.length && !PROJECT_FILES.some((file) => context.files.includes(file))) result.directoryBlockers = projects.map(({ dir }) => ({ directory: dir, reason: parsed }));
-    else result.blockers.push(parsed);
+    const dirs = new Set([...projects.map(({ dir }) => dir), ...django.keys()]);
+    if (dirs.size && !dirs.has("") && !PROJECT_FILES.some((file) => context.files.includes(file))) {
+      for (const directory of dirs) (result.directoryBlockers ??= []).push({ directory, reason: parsed });
+    } else result.blockers.push(parsed);
     return result;
   }
   const projectOf = (file: string) => projects.filter(({ dir }) => file.startsWith(`${dir}/`)).pop();
@@ -1184,18 +1249,24 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   result.blockers.push(...graph.blockers);
   // Without an edge, a change inside a candidate package cannot reach its importer. Scope the
   // blocker to both ends so unrelated changes can still narrow (#391, #553).
-  if (graph.unresolved.length) result.directoryBlockers = graph.unresolved.flatMap(({ importer, reason, packageDirs }) => {
+  for (const { importer, reason, packageDirs } of graph.unresolved) {
     const dir = posix.dirname(importer);
-    return [dir === "." ? "" : dir, ...packageDirs ?? []].map((directory) => ({ directory, reason }));
-  });
+    for (const directory of [dir === "." ? "" : dir, ...packageDirs ?? []]) {
+      (result.directoryBlockers ??= []).push({ directory, reason });
+    }
+  }
   if (!files.length) result.blockers.push("Python analysis found no Python files");
   return result;
 }
 
 export const pythonAdapter: RepositoryAdapter = {
   id: "python", version: "2", kind: "language",
-  detect: ({ files, repoPath }) => files.some(isPythonSource) && (PROJECT_FILES.some((file) => files.includes(file))
-    || nestedPytestProjects(files, (path) => { const full = join(repoPath, path); return existsSync(full) ? readFileSync(full, "utf8") : undefined; }).length > 0),
+  detect({ files, repoPath }) {
+    if (!files.some(isPythonSource)) return false;
+    if (PROJECT_FILES.some((file) => files.includes(file))) return true;
+    const read = pythonReader(repoPath);
+    return nestedPytestProjects(files, read).length > 0 || djangoEntryPoints(files, read).length > 0;
+  },
   analyze(context) {
     const interpreter = pythonInterpreter(context.repoPath);
     const result = analyzePythonRepository(context, (files) => {
