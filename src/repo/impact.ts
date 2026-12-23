@@ -30,8 +30,39 @@ function isLockfile(filePath: string): boolean { return LOCKFILE.test(posix.base
 function isSourceFilePath(filePath: string): boolean { return SOURCE_EXTENSIONS.has(extname(filePath).toLowerCase()); }
 /** JavaScript and TypeScript code, which a tool can load by name (failToolLoadedOrphan). */
 const JS_TS_CODE = /\.[cm]?[jt]sx?$/;
+/**
+ * The directory of the built Sphinx site that holds `path` (#561): the outermost one with both files every
+ * Sphinx HTML build writes. A site at the repository root is not recognised, since it would hold everything.
+ */
+function sphinxSiteOf(path: string, repositoryFiles: ReadonlySet<string> | undefined): string | undefined {
+  if (!repositoryFiles) return undefined;
+  const parts = path.split("/");
+  for (let depth = 1; depth < parts.length; depth++) {
+    const dir = parts.slice(0, depth).join("/");
+    if (repositoryFiles.has(`${dir}/objects.inv`) && repositoryFiles.has(`${dir}/searchindex.js`)) return dir;
+  }
+  return undefined;
+}
+
+/**
+ * Whether Python source names one of the site's changed pages: its path, or its basename beside a string that
+ * ends in the site's directory (`os.path.join(ROOT, "docs", "index.html")`). A basename alone is not enough:
+ * every site has an `index.html`, and so do most web servers and URLs.
+ */
+function sitePageNamer(pages: ReadonlyArray<{ path: string; site: string }>): (content: string) => boolean {
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const paths = referencePattern(pages.map(({ path }) => ({ value: path, bare: false })));
+  const names = referencePattern(pages.map(({ path }) => ({ value: posix.basename(path), bare: false })));
+  const sites = [...new Set(pages.map(({ site }) => escape(posix.basename(site))))].join("|");
+  const directory = new RegExp(`["'](?:[^"'\\s:]*/)?(?:${sites})/?["']`);
+  return (content) => paths.test(content) || (directory.test(content) && names.test(content));
+}
+
 /** Python source a Python computed import can load (#461). */
 const PYTHON_SOURCE = /\.py[iw]?$/i;
+/** Files Python can import straight from a directory: source, bytecode and compiled extensions. */
+const PYTHON_IMPORTABLE = /\.(?:py[iwcd]?|so|dll|dylib)$/i;
+const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
 /** `karma.conf.js`, `ava.config.mjs`, `.c8rc.js`, `.mocharc.cjs`: names a tool looks for, not a module. */
 const TOOL_LOADED_NAME = /(?:\.(?:config|conf)\.[cm]?[jt]sx?|^\.[^/]*rc\.[cm]?[jt]s)$/;
 function isAssetFilePath(filePath: string): boolean { return ASSET_EXTENSIONS.has(extname(filePath).toLowerCase()); }
@@ -2620,7 +2651,7 @@ export class ImpactAnalyzer {
     }
     if (computedByImporter.size === 0) return;
     const changedPaths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
-    const pythonUnreachable = this.changeOnlyInUnnamedScriptSource(graph, changedImpacts);
+    const pythonUnreachable = this.changeOnlyInUnnamedNonPythonFiles(graph, changedImpacts);
     for (const [importer, allRefs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
       let refs = allRefs;
       if (!hasNode(graph, importer)) {
@@ -2641,11 +2672,11 @@ export class ImpactAnalyzer {
       }
       refs = liveRefs;
       // A Python computed import loads Python modules and the files Python code names (#461). A change
-      // that is only JavaScript/TypeScript source no Python file names, and that no graph edge leads from
-      // to the importer, cannot be what it loads.
+      // that is only JavaScript/TypeScript source, built Sphinx pages or workflow files (#561) no Python
+      // file names, and that no graph edge leads from to the importer, cannot be what it loads.
       if (refs.every((ref) => ref.reason === PYTHON_COMPUTED_IMPORT_REASON) && pythonUnreachable()
         && !changedPaths.some((path) => path === importer || graph.transitiveDependentsOf(path).includes(importer))) {
-        evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed Python module; the change is only JavaScript/TypeScript source that no Python file names, so it cannot be the target`));
+        evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed Python module; the change is only JavaScript/TypeScript source, built Sphinx pages or workflow files that no Python file names, so it cannot be the target`));
         continue;
       }
       const generated = refs.every((ref) => ref.generated);
@@ -2686,26 +2717,39 @@ export class ImpactAnalyzer {
   }
 
   /**
-   * #461: true when every changed path (documentation included) is JavaScript/TypeScript source and no
-   * Python file at HEAD names any of them (its path or basename as a string). Without the repository's
-   * file list or contents nothing can be shown, so the Python computed-import rule is kept. Lazy and
-   * memoised: Python sources are read only when a Python computed import meets a script-only change.
+   * #461: true when every changed path (documentation included) is JavaScript/TypeScript source, part of a
+   * built Sphinx site or a GitHub workflow (#561), and no Python file at HEAD names any of them (its path or
+   * basename as a string). Without the repository's file list or contents nothing can be shown, so the Python
+   * computed-import rule is kept. Lazy and memoised: Python sources are read only when a Python computed
+   * import meets such a change.
+   *
+   * Other data stays broad on purpose. A template can be included by another template, and a `.txt` or `.json`
+   * read through a computed name, so "no Python file names it" does not show that a loaded module ignores it.
    */
-  private changeOnlyInUnnamedScriptSource(graph: DependencyGraph, changedImpacts: ChangedImpact[]): () => boolean {
+  private changeOnlyInUnnamedNonPythonFiles(graph: DependencyGraph, changedImpacts: ChangedImpact[]): () => boolean {
     let answer: boolean | undefined;
     return () => {
       if (answer !== undefined) return answer;
       const paths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
       const read = this.readRepositoryFile;
       answer = false;
-      if (!read || paths.length === 0 || !paths.every((path) => JS_TS_CODE.test(path.toLowerCase()))) return answer;
+      if (!read || paths.length === 0) return answer;
+      const sitePages: Array<{ path: string; site: string }> = [];
+      const others: string[] = [];
+      for (const path of paths) {
+        const site = PYTHON_IMPORTABLE.test(path) ? undefined : sphinxSiteOf(path, this.repositoryFiles);
+        if (site) sitePages.push({ path, site });
+        else if (JS_TS_CODE.test(path.toLowerCase()) || WORKFLOW_FILE.test(path)) others.push(path);
+        else return answer;
+      }
       const candidates = this.repositoryFiles ?? new Set(graph.nodes.map((node) => node.path));
-      const pattern = referencePattern(paths.flatMap((path) => referenceTokens(path, { ancestors: false })));
+      const pattern = others.length ? referencePattern(others.flatMap((path) => referenceTokens(path, { ancestors: false }))) : undefined;
+      const namesSitePage = sitePages.length ? sitePageNamer(sitePages) : undefined;
       for (const path of candidates) {
         if (!PYTHON_SOURCE.test(path)) continue;
         const content = read(path);
         // An unreadable Python file may name the change.
-        if (content === undefined || pattern.test(content)) return answer;
+        if (content === undefined || pattern?.test(content) || namesSitePage?.(content)) return answer;
       }
       answer = true;
       return answer;

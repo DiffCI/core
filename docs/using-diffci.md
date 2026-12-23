@@ -500,6 +500,11 @@ in `diffci.json`. Those loads then select nothing beyond the path-string depende
 your code, the same one `vitest --changed` makes for every computed import: a load whose path is built at run
 time from something else (a directory listing, an environment variable, the working directory) would be missed.
 
+In Python, tests that run a computed `importlib.import_module(name)` are not selected when every changed file is
+one Python cannot import and no Python file names: JavaScript or TypeScript source, a GitHub workflow, or a page
+of a built Sphinx site (a directory holding both `objects.inv` and `searchindex.js`). Templates, `.txt`, `.json`,
+`.yaml` and other data files still select them, because a loaded module can read those through a computed name.
+
 ## Declare a dispatch registry
 
 A registry module that spreads many handler objects into one object keyed by operation name makes every test that
