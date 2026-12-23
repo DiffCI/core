@@ -797,18 +797,19 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       pythonDirs.add(dir);
     }
   }
-  const firstParty = new Set<string>();
+  const isPackageDir = (dir: string) => known.has(posix.join(dir, "__init__.py"));
+  // A package may be installed from a root we could not infer (#553). Index only outermost
+  // packages so app/logging does not make the standard library's logging a local import.
   const packageDirs = new Map<string, string[]>();
+  for (const dir of pythonDirs) {
+    if (!isPackageDir(dir) || isPackageDir(posix.dirname(dir))) continue;
+    const name = posix.basename(dir);
+    const dirs = packageDirs.get(name) ?? [];
+    dirs.push(dir);
+    packageDirs.set(name, dirs);
+  }
+  const firstParty = new Set<string>();
   for (const file of files) {
-    // A package may be installed from a root we could not infer (#553). Its name is evidence
-    // of a missing edge, but adding every such parent to sys.path would shadow real dependencies.
-    if (file.endsWith("/__init__.py")) {
-      const dir = posix.dirname(file);
-      const name = posix.basename(dir);
-      const dirs = packageDirs.get(name) ?? [];
-      dirs.push(dir);
-      packageDirs.set(name, dirs);
-    }
     for (const root of roots) {
       const prefix = root ? `${root}/` : "";
       if (!file.startsWith(prefix)) continue;
@@ -866,7 +867,6 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
     parts.some((_, index) => !moduleFiles(base, parts.slice(0, index + 1)) && !isNamespaceDir(base, parts.slice(0, index + 1))));
   /** A top-level name that only namespace directories provide; an installed regular package of that name wins (#452). */
   const namespaceOnly = (name: string) => roots.every((root) => !moduleFiles(root, [name])) && roots.some((root) => isNamespaceDir(root, [name]));
-  const isPackageDir = (dir: string) => known.has(dir ? `${dir}/__init__.py` : "__init__.py");
   // pytest's default `prepend` import mode puts the basedir on sys.path: the file's own directory when
   // it is not in a package, otherwise the first directory above its package (the nearest ancestor
   // without `__init__.py`). Undefined when the package reaches the repository root.

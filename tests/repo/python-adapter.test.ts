@@ -306,6 +306,28 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     });
   }
 
+  for (const [name, subpackage] of [["logging", "app/logging"], ["redis", "app/integrations/redis"]]) {
+    it("keeps import " + name + " external beside the subpackage " + subpackage + " (#553)", async () => {
+      const root = fixture({
+        "pyproject.toml": '[project]\nname = "app"\ndependencies = ["redis>=5"]\n',
+        "app/__init__.py": "",
+        "app/integrations/__init__.py": "",
+        [subpackage + "/__init__.py"]: "",
+        "app/service.py": "import " + name + "\n",
+        "tests/test_service.py": "from app import service\n",
+        "tests/test_other.py": "",
+      });
+      try {
+        const graph = await buildDependencyGraph({ repoPath: root });
+        const impact = new ImpactAnalyzer().analyze(delta([{ path: "app/service.py", changeType: "modified" }]), graph, graph.profile);
+        assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+        assert.deepEqual(impact.affectedTests.map((test) => test.path), ["tests/test_service.py"]);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
+  }
+
   it("falls back for changes in an unlocated package or its importer, and keeps unrelated changes selective (#553)", async () => {
     const root = fixture({
       "setup.py": "setup(package_dir={'': choose_root()})\n",
