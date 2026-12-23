@@ -70,12 +70,13 @@ const GLOBAL_RISK_PATTERNS: readonly RegExp[] = [
   /(?:^|\/)diffci(?:\.config)?\.json$/,
 ];
 
+const DOC_EXTENSIONS: ReadonlySet<string> = new Set([".md", ".mdx", ".adoc", ".asciidoc"]);
 const DOC_DIRECTORIES: readonly string[] = ["docs", "doc", "documentation"];
 
 /** Same rule as RepositoryLayout.isDocumentationPath, without needing a repository profile. */
 export function isDocumentationPath(path: string): boolean {
   const ext = extname(path).toLowerCase();
-  if (ext === ".md" || ext === ".mdx") return true;
+  if (DOC_EXTENSIONS.has(ext)) return true;
   const first = path.split("/")[0];
   return first !== undefined && DOC_DIRECTORIES.includes(first.toLowerCase());
 }

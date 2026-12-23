@@ -85,6 +85,8 @@ const ASSET_EXTENSIONS = new Set([
   ".eot",
   ".wasm",
   ".md",
+  ".adoc",
+  ".asciidoc",
   ".txt",
 ]);
 

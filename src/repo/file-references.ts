@@ -61,7 +61,7 @@ const MAX_READ_BYTES = 1_048_576;
 
 /** Reads repo-relative text files from a checkout at HEAD, the same tree the dependency graph reads.
  * Binary content (a NUL byte in the first 8 KiB) and files over 1 MiB are unreadable. */
-const TEXT_EXTENSIONS = /\.(?:[cm]?[jt]sx?|vue|go|java|kt|py|rb|sh|json|jsonc|ya?ml|toml|md|mdx|html?|css|sql|txt)$/i;
+const TEXT_EXTENSIONS = /\.(?:[cm]?[jt]sx?|vue|go|java|kt|py|rb|sh|json|jsonc|ya?ml|toml|md|mdx|adoc|asciidoc|html?|css|sql|txt)$/i;
 
 export function repositoryFileReader(repoPath: string): (path: string) => string | undefined {
   return (path) => {
@@ -135,7 +135,7 @@ export function isImplicitlyLoadedFile(filePath: string): boolean {
 
 const INFRASTRUCTURE_DIRS = new Set(["ops", "terraform", "cloudformation", "pulumi", "cdktf", "deploy", "deployments", "kubernetes", "k8s", "helm", "docker"]);
 const CODE_EXTENSIONS = /\.(?:[cm]?[jt]sx?|vue|go|java|kt)$/i;
-const DOCUMENT_EXTENSIONS = /\.(?:md|mdx)$/i;
+const DOCUMENT_EXTENSIONS = /\.(?:md|mdx|adoc|asciidoc)$/i;
 
 /**
  * What a file under an infrastructure directory is (2026-10-21). Everything under `ops/` used to force

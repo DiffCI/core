@@ -548,6 +548,13 @@ test("documentation Rust code may read selects only the crates that read it, and
       graph = await buildDependencyGraph({ repoPath: root });
       assert.deepEqual(affectedBy("docs/guide.md"), ["app/src/lib.rs"], body);
     }
+    // An AsciiDoc file is found the same way: by name, or by its bare extension.
+    writeFileSync(join(root, "GUIDE.adoc"), "= Guide");
+    for (const body of ['let _ = std::fs::read_to_string("../GUIDE.adoc");', 'let p = std::path::Path::new("x"); let _ = p.extension().map_or(false, |x| x == "adoc");']) {
+      writeFileSync(join(root, "app/src/lib.rs"), `#[test] fn docs() { ${body} }`);
+      graph = await buildDependencyGraph({ repoPath: root });
+      assert.deepEqual(affectedBy("GUIDE.adoc"), ["app/src/lib.rs"], body);
+    }
     // Ordinary strings that merely contain "doc" or "md" are not documentation paths, and neither are
     // virtual file paths under an absolute /docs directory (Storytold: 62 sources named docs this way).
     writeFileSync(join(root, "app/src/lib.rs"), '#[test] fn names() { assert_eq!("cmd", "cmd"); let _ = "doctor/visit"; let _ = "doc"; let _ = "/docs/first.vectorcraft"; let _ = "/run/user/1000/doc/a1b2"; }');

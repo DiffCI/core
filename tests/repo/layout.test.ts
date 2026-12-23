@@ -60,9 +60,12 @@ describe("repositoryLayout", () => {
     assert.equal(layout.isScriptPath("ops/deploy.ts"), true);
   });
 
-  it("treats Markdown as documentation anywhere, and conventional doc directories by name", () => {
+  it("treats Markdown and AsciiDoc as documentation anywhere, and conventional doc directories by name", () => {
     const layout = repositoryLayout(profileWith({}));
     assert.equal(layout.isDocumentationPath("anywhere/deep/NOTES.md"), true);
+    assert.equal(layout.isDocumentationPath("spring/README.adoc"), true);
+    assert.equal(layout.isDocumentationPath("GUIDE.asciidoc"), true);
+    assert.equal(layout.isDocumentationPath("release.asc"), false);
     assert.equal(layout.isDocumentationPath("docs/guide.html"), true);
     assert.equal(layout.isDocumentationPath("documentation/api.html"), true);
     assert.equal(layout.isDocumentationPath("src/index.ts"), false);
@@ -89,5 +92,6 @@ describe("repositoryLayout", () => {
     assert.equal(UNKNOWN_REPOSITORY_LAYOUT.isNextApp, false);
     assert.equal(UNKNOWN_REPOSITORY_LAYOUT.isScriptPath("scripts/x.ts"), false);
     assert.equal(UNKNOWN_REPOSITORY_LAYOUT.isDocumentationPath("README.md"), true);
+    assert.equal(UNKNOWN_REPOSITORY_LAYOUT.isDocumentationPath("README.adoc"), true);
   });
 });

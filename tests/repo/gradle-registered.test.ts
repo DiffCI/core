@@ -281,6 +281,21 @@ describe("Gradle adapter, registered (#68 step 4)", () => {
     assert.equal(impact.fallbackRequired, true);
   });
 
+  // resilience4j: a README.adoc edit was "Unknown changed file" and ran everything.
+  for (const extension of ["md", "adoc"]) {
+    test(`a README.${extension} edit selects nothing; the same file as a test resource selects its project`, async () => {
+      for (const path of [`README.${extension}`, `core/README.${extension}`]) {
+        const { impact, tests } = await plan({ ...build, [path]: "Guide\n" }, path);
+        assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+        assert.deepEqual(tests, []);
+      }
+      const resource = `core/src/test/resources/guide.${extension}`;
+      const { impact, tests } = await plan({ ...build, [resource]: "Guide\n" }, resource);
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.ok(tests.includes("core/src/test/java/example/CoreTest.java"), tests.join(", "));
+    });
+  }
+
   test("an unsupported build falls back rather than under-selecting", async () => {
     const { impact } = await plan({ ...build, "app/build.gradle": "subprojects {\n  dependencies { implementation project(':core') }\n}\n" }, "util/src/main/java/example/Util.java");
     assert.equal(impact.fallbackRequired, true);

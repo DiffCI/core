@@ -27,6 +27,10 @@
 import { extname } from "node:path";
 import type { RepositoryProfile } from "./types.js";
 
+/** Markdown and AsciiDoc. Not `.asc`, which is usually a PGP signature. The asset lists in graph.ts and impact.ts
+ * hold these too, so a document a module imports or a JVM resource folder holds still selects its tests. */
+const DOCUMENT_EXTENSIONS: ReadonlySet<string> = new Set([".md", ".mdx", ".adoc", ".asciidoc"]);
+
 /** Trailing slashes. The lookbehind starts a match only at the first slash of a run; `/\/+$/` alone retries from every
  * slash of a run that is not at the end, which is quadratic on long runs (CodeQL alerts 16, 17). */
 const TRAILING_SLASHES = /(?<!\/)\/+$/;
@@ -84,7 +88,7 @@ export function repositoryLayout(profile: RepositoryProfile): RepositoryLayout {
     isDocumentationPath(path: string): boolean {
       const normalized = normalizeRoot(path);
       const ext = extname(normalized).toLowerCase();
-      if (ext === ".md" || ext === ".mdx") return true;
+      if (DOCUMENT_EXTENSIONS.has(ext)) return true;
       const first = normalized.split("/")[0];
       return first !== undefined && CONVENTIONAL_DOC_DIRECTORIES.includes(first.toLowerCase());
     },
@@ -99,6 +103,6 @@ export const UNKNOWN_REPOSITORY_LAYOUT: RepositoryLayout = {
   isScriptPath: () => false,
   isDocumentationPath(path: string): boolean {
     const ext = extname(path).toLowerCase();
-    return ext === ".md" || ext === ".mdx";
+    return DOCUMENT_EXTENSIONS.has(ext);
   },
 };

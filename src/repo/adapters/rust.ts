@@ -173,7 +173,7 @@ function repositoryPath(root: string, path: string, known: ReadonlySet<string>):
  * `manifestDirectories` are the directories of every tracked Cargo.toml but the root one. */
 export function outsideRustPackages(path: string, manifestDirectories: readonly string[], options: { documentation?: boolean } = {}): boolean {
   if (!path.includes("/") || path.startsWith(".") || /\.rs$/i.test(path) || /(?:^|\/)Cargo\.(?:toml|lock)$/.test(path)) return false;
-  if (!options.documentation && (/\.mdx?$/i.test(path) || /^(?:docs|documentation)\//i.test(path))) return false;
+  if (!options.documentation && (/\.(?:mdx?|adoc|asciidoc)$/i.test(path) || /^(?:docs|documentation)\//i.test(path))) return false;
   return !manifestDirectories.some(directory => path.startsWith(`${directory}/`));
 }
 
@@ -456,16 +456,16 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
     const declared = /^cargo::?rerun-if-changed=(.+)$/.exec(token.literal)?.[1];
     if (declared && !/[{}]/.test(declared)) paths.push(DOT_SEGMENTS.test(declared) ? `${declared.replace(/[\\/]$/, "")}/` : declared);
     // A test that checks README or docs content at run time (version-sync, link checks and the like):
-    // a Markdown name or bare extension (`"md"` in an extension check), or a documentation directory
+    // a Markdown or AsciiDoc name or bare extension (`"md"` in an extension check), or a documentation directory
     // anywhere in the path (`../docs`, `concat!(env!("CARGO_MANIFEST_DIR"), "/../docs")`).
     // Only a path counts: the bare word `doc`, and an absolute file path under a virtual `/docs/` directory
     // (`/docs/first.vectorcraft` in a test), name no repository file. What it names is kept for the caller
     // to scope: a file name, or every documentation file (a bare extension or a directory).
     const text = token.literal.replace(/\\/g, "/");
     const docsAt = /(?:^|\/)(?:docs|documentation)(?:\/|$)/i.exec(text);
-    const virtualFile = text.startsWith("/") && !/(?:^|\/)\.\.(?:\/|$)/.test(text) && /\.[A-Za-z0-9]+$/.test(text.slice(text.lastIndexOf("/") + 1)) && !/\.mdx?$/i.test(text);
-    if (/^(?:mdx?|\.mdx?)$/i.test(text) && (text.startsWith(".") || text === text.toLowerCase())) docWalk = true;
-    else if (/\.mdx?$/i.test(text)) docNames.push(text.replace(/^(?:\.{0,2}\/+)+/, "").replace(/^\/+/, ""));
+    const virtualFile = text.startsWith("/") && !/(?:^|\/)\.\.(?:\/|$)/.test(text) && /\.[A-Za-z0-9]+$/.test(text.slice(text.lastIndexOf("/") + 1)) && !/\.(?:mdx?|adoc|asciidoc)$/i.test(text);
+    if (/^\.?(?:mdx?|adoc|asciidoc)$/i.test(text) && (text.startsWith(".") || text === text.toLowerCase())) docWalk = true;
+    else if (/\.(?:mdx?|adoc|asciidoc)$/i.test(text)) docNames.push(text.replace(/^(?:\.{0,2}\/+)+/, "").replace(/^\/+/, ""));
     else if (docsAt && !virtualFile) {
       const tail = text.slice(docsAt.index + (text[docsAt.index] === "/" ? 1 : 0));
       if (/^[^/]+\/?$/.test(tail)) docWalk = true;
@@ -1457,7 +1457,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     // `doc`). A file name matches tracked files by path suffix; a directory, a bare `md` extension or a
     // climb out of the crate may reach any documentation file. A test-only source reaches its test targets.
     if (docReads.length) {
-      const documentationFiles = [...known].filter(path => /\.mdx?$/i.test(path) || /^(?:docs|documentation)\//i.test(path));
+      const documentationFiles = [...known].filter(path => /\.(?:mdx?|adoc|asciidoc)$/i.test(path) || /^(?:docs|documentation)\//i.test(path));
       const docAssets = new Set<string>();
       for (const { source, names, walk } of docReads) {
         const files = new Set(walk ? documentationFiles : []);

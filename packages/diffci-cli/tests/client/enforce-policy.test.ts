@@ -90,7 +90,7 @@ describe("evaluateEnforcement", () => {
   }
 
   it("allows an empty selection when only documentation changed", () => {
-    const decision = evaluateEnforcement(context(), observation({ selectedTests: [], changedFiles: ["README.md", "docs/guide.txt"] }));
+    const decision = evaluateEnforcement(context(), observation({ selectedTests: [], changedFiles: ["README.md", "README.adoc", "docs/guide.txt"] }));
     assert.equal(decision.fired_fallback, null);
   });
 
