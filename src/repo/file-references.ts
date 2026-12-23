@@ -921,11 +921,87 @@ export function directoryWalkers(filePath: string, tests: readonly string[], rea
   });
 }
 
+const ARRAY_ITERATORS = new Set(["every", "filter", "find", "flatMap", "forEach", "map", "some"]);
+
+/**
+ * The paths an expression in a script can name: a path pathBaseEvaluator knows, a literal, a `const` in any
+ * scope, `join`/`resolve` of those, and the variable of a loop over an array of them (`for (const dir of DIRS)`,
+ * `DIRS.flatMap((dir) => ...)`). Names resolve lexically, so a parameter or `let` that shadows a constant
+ * stays unknown. Unknown parts give no path, so `join(callerRoot, "src")` names nothing.
+ */
+function staticPaths(source: ts.SourceFile, path: string): { paths: (node: ts.Expression) => string[]; elements: (node: ts.Expression) => string[] } {
+  const { evaluate } = pathBaseEvaluator(source, path);
+  const resolving = new Set<ts.Node>();
+  const unwrap = (node: ts.Expression): ts.Expression =>
+    ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) ? unwrap(node.expression) : node;
+  const names = (binding: ts.BindingName | undefined, name: string): boolean => binding !== undefined && (ts.isIdentifier(binding)
+    ? binding.text === name : binding.elements.some((element) => !ts.isOmittedExpression(element) && names(element.name, name)));
+  const declared = (list: ts.VariableDeclarationList, name: string) => list.declarations.find((declaration) => names(declaration.name, name));
+  /** The nearest declaration of a name; "other" when it is one whose value is not followed. */
+  const declarationOf = (id: ts.Identifier): ts.VariableDeclaration | ts.ParameterDeclaration | "other" | undefined => {
+    for (let scope: ts.Node | undefined = id.parent; scope; scope = scope.parent) {
+      let found: ts.VariableDeclaration | ts.ParameterDeclaration | undefined;
+      if (ts.isFunctionLike(scope)) found = scope.parameters.find((parameter) => names(parameter.name, id.text));
+      else if (ts.isForOfStatement(scope) || ts.isForInStatement(scope) || ts.isForStatement(scope)) {
+        if (scope.initializer && ts.isVariableDeclarationList(scope.initializer)) found = declared(scope.initializer, id.text);
+      } else if (ts.isCatchClause(scope)) {
+        if (names(scope.variableDeclaration?.name, id.text)) return "other";
+      } else if (ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isCaseOrDefaultClause(scope)) {
+        for (const statement of scope.statements) {
+          if (ts.isVariableStatement(statement)) found ??= declared(statement.declarationList, id.text);
+          else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === id.text) return "other";
+        }
+      }
+      if (found) return ts.isIdentifier(found.name) ? found : "other";
+    }
+    return undefined;
+  };
+  const follow = (id: ts.Identifier, loopVariable: boolean): string[] => {
+    const declaration = declarationOf(id);
+    if (!declaration || declaration === "other" || resolving.has(declaration)) return [];
+    resolving.add(declaration);
+    try {
+      if (ts.isParameter(declaration)) {
+        const callback = declaration.parent;
+        const call = callback.parent;
+        return loopVariable && callback.parameters[0] === declaration && ts.isCallExpression(call) && call.arguments[0] === callback
+          && ts.isPropertyAccessExpression(call.expression) && ARRAY_ITERATORS.has(call.expression.name.text) ? elements(call.expression.expression) : [];
+      }
+      const list = declaration.parent;
+      if (!ts.isVariableDeclarationList(list) || !(list.flags & ts.NodeFlags.Const)) return [];
+      if (ts.isForOfStatement(list.parent)) return loopVariable ? elements(list.parent.expression) : [];
+      return !declaration.initializer ? [] : loopVariable ? paths(declaration.initializer) : elements(declaration.initializer);
+    } finally { resolving.delete(declaration); }
+  };
+  const paths = (wrapped: ts.Expression): string[] => {
+    const node = unwrap(wrapped);
+    const relativeUrl = relativeImportUrl(node);
+    if (relativeUrl !== undefined) return [posix.join(posix.dirname(path), relativeUrl)];
+    const value = pathLiteral(node) ?? evaluate(node);
+    if (value !== undefined) return [value];
+    if (ts.isIdentifier(node)) return follow(node, true);
+    if (!ts.isCallExpression(node) || !node.arguments.length) return [];
+    const name = ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : "";
+    if (name !== "join" && name !== "resolve") return [];
+    const [first, ...rest] = node.arguments;
+    return rest.reduce((bases, part) => {
+      const parts = paths(part).filter((candidate) => !candidate.startsWith("/"));
+      return bases.flatMap((base) => parts.map((candidate) => posix.join(base || ".", candidate)));
+    }, paths(first!));
+  };
+  const elements = (wrapped: ts.Expression): string[] => {
+    const node = unwrap(wrapped);
+    if (ts.isIdentifier(node)) return follow(node, false);
+    return ts.isArrayLiteralExpression(node) ? node.elements.flatMap((element) => ts.isSpreadElement(element) ? elements(element.expression) : paths(element)) : [];
+  };
+  return { paths, elements };
+}
+
 /** Changes under statically named directories listed by a JavaScript or TypeScript helper (#547). */
 export function helperDirectoryChanges(path: string, content: string | undefined, changes: readonly string[]): string[] {
   if (!SCRIPT_FILE.test(path) || content === undefined || !listsDirectories(content)) return [];
   const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true);
-  const { evaluate } = pathBaseEvaluator(source, path);
+  const { paths, elements } = staticPaths(source, path);
   const callName = (node: ts.CallExpression) => ts.isIdentifier(node.expression) ? node.expression.text
     : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : "";
   const listsParameter = (fn: ts.FunctionDeclaration | ts.ArrowFunction | ts.FunctionExpression): boolean => {
@@ -957,20 +1033,32 @@ export function helperDirectoryChanges(path: string, content: string | undefined
     const glob = NODE_DIRECTORY_GLOB_NAMES.has(name);
     const wrapper = ts.isIdentifier(node.expression) && walkers.has(name);
     const first = node.arguments[0];
-    if (!first || (!glob && !wrapper && !NODE_DIRECTORY_LIST_NAMES.has(name))) return;
-
+    if (!first) return;
     // Caller-dependent expressions cannot establish a repository path for a helper.
-    const relativeUrl = relativeImportUrl(first);
-    const value = relativeUrl === undefined ? evaluate(first) ?? pathLiteral(first) : posix.join(posix.dirname(path), relativeUrl);
-    if (!value || posix.isAbsolute(value) || /^[A-Za-z]:/.test(value) || value.includes("\\")) return;
-    const directory = posix.normalize(value).replace(TRAILING_SLASHES, "");
-    if (directory === "." || directory === ".." || directory.startsWith("../")) return;
-    if (glob && (directory.startsWith("!") || /[*?{\[]/.test(directory.split("/")[0]!))) return;
+    let values: string[];
+    if (glob) values = globPatterns(first, node.arguments[1]);
+    else if (wrapper || NODE_DIRECTORY_LIST_NAMES.has(name)) values = paths(first);
+    // `DIRS.flatMap(collect)` calls the walker with each element.
+    else if (ARRAY_ITERATORS.has(name) && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(first) && walkers.has(first.text)) values = elements(node.expression.expression);
+    else return;
     const filters = directoryWalkerFilters(content, node.end);
-    for (const change of changes) {
-      const matches = glob ? matchesGlob(change, directory) : change.startsWith(`${directory}/`);
-      if (matches && directoryFiltersAllow(change, filters)) matched.add(change);
+    for (const value of new Set(values)) {
+      if (!value || posix.isAbsolute(value) || /^[A-Za-z]:/.test(value) || value.includes("\\")) continue;
+      const directory = posix.normalize(value).replace(TRAILING_SLASHES, "");
+      if (directory === "." || directory === ".." || directory.startsWith("../")) continue;
+      if (glob && /[*?{\[]/.test(directory.split("/")[0]!)) continue;
+      for (const change of changes) {
+        const matches = glob ? matchesGlob(change, directory) : change.startsWith(`${directory}/`);
+        if (matches && directoryFiltersAllow(change, filters)) matched.add(change);
+      }
     }
+  };
+  /** A glob's patterns, below its `cwd` option when that names a directory. */
+  const globPatterns = (first: ts.Expression, options: ts.Expression | undefined): string[] => {
+    const patterns = [...paths(first), ...elements(first)].filter((pattern) => pattern && !pattern.startsWith("!"));
+    const cwd = options && ts.isObjectLiteralExpression(options) ? options.properties.find((property) => property.name?.getText(source) === "cwd") : undefined;
+    const bases = cwd && ts.isPropertyAssignment(cwd) ? paths(cwd.initializer) : cwd && ts.isShorthandPropertyAssignment(cwd) ? paths(cwd.name) : [];
+    return bases.length ? bases.flatMap((base) => patterns.map((pattern) => posix.isAbsolute(pattern) ? pattern : posix.join(base || ".", pattern))) : patterns;
   };
   const visit = (node: ts.Node): void => {
     if (ts.isCallExpression(node)) matchCall(node);

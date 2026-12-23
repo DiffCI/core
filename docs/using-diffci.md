@@ -481,8 +481,9 @@ output such as `dist/cli.js`), the test is selected for every code change, like 
 
 A test also depends on the files in a named directory listed by a JavaScript or TypeScript helper it imports
 or runs. DiffCI follows a literal repository-relative path and paths anchored at the helper's own location,
-such as `new URL('../src/', import.meta.url)`. This rule covers named directories inside the repository and
-requires the helper to specify the path independently of its caller.
+such as `new URL('../src/', import.meta.url)`. The path can come from a `const`, a loop over an array of
+directories or names (`for (const name of ['src', 'lib'])`), or a glob's `cwd` option. This rule covers named
+directories inside the repository and requires the helper to specify the path independently of its caller.
 
 A test that lists every tracked file (`git ls-files`, or a directory walk from the repository root) and reads
 their contents is selected for every change, documentation included. One that only lists their names is

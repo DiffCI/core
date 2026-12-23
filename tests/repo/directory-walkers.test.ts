@@ -203,3 +203,50 @@ describe("directory listings in test helpers (#547)", () => {
     assert.deepEqual(selected(impact), ["tests/declared.test.ts", "tests/direct.test.ts"]);
   });
 });
+
+describe("directories a test helper names through variables, loops and glob options (#547)", () => {
+  const anchored = [
+    "import { globSync, readdirSync } from 'node:fs';",
+    "import { dirname, join } from 'node:path';",
+    "import { fileURLToPath } from 'node:url';",
+    "const root = join(dirname(fileURLToPath(import.meta.url)), '..');",
+    "const collect = (dir) => readdirSync(dir);",
+  ].join("\n");
+  const listsSource: Record<string, string> = {
+    "stored-array": "const DIRS = [join(root, 'lib'), join(root, 'src')];\nexport const run = () => DIRS.flatMap(dir => readdirSync(dir));",
+    "inline-array": "export function run() { for (const dir of [join(root, 'src')]) readdirSync(dir); }",
+    "literal-names": "export function run() { for (const name of ['lib', 'src']) readdirSync(join(root, name)); }",
+    "frozen-names": "const NAMES = ['lib', 'src'] as const;\nexport function run() { NAMES.forEach((name) => { const dir = join(root, name); readdirSync(dir); }); }",
+    "walker-callback": "export const run = () => [join(root, 'src')].flatMap(collect);",
+    "local-const": "export function run() { const dir = join(root, 'src'); return collect(dir); }",
+    "glob-cwd": "export const run = () => globSync('**/*.ts', { cwd: join(root, 'src') });",
+    "glob-cwd-shorthand": "export function run() { const cwd = join(root, 'src'); return globSync(['*.ts', '!*.d.ts'], { cwd }); }",
+  };
+  const listsNothingKnown: Record<string, string> = {
+    "other-directories": "export function run() { for (const name of ['lib', 'docs']) readdirSync(join(root, name)); }",
+    "unused-directory": "export const SOURCE = [join(root, 'src')];\nexport function run() { for (const name of ['lib']) readdirSync(join(root, name)); }",
+    "caller-root": "export function run(base) { for (const name of ['src']) readdirSync(join(base, name)); }",
+    "shadowed": "const dir = join(root, 'src');\nexport const run = (dir) => readdirSync(dir);\nexport const kept = dir;",
+    "reassigned": "export function run(next) { let dir = join(root, 'src'); dir = next; return readdirSync(dir); }",
+    "self-reference": "export function run() { const dir = join(dir, 'src'); return readdirSync(dir); }",
+    "glob-other-cwd": "export const run = () => globSync('src/**/*.ts', { cwd: join(root, 'lib') });",
+    "glob-root-cwd": "export const run = () => globSync('**/*.ts', { cwd: root });",
+    "glob-excluded": "export const run = () => globSync(['lib/**', '!src/**'], { cwd: root });",
+  };
+  const files: Record<string, string> = {
+    "package.json": base["package.json"],
+    "tsconfig.json": base["tsconfig.json"],
+    "src/entry.ts": "export const entry = 1;\n",
+    "lib/other.ts": "export const other = 1;\n",
+  };
+  for (const [name, body] of Object.entries({ ...listsSource, ...listsNothingKnown })) {
+    files[`scripts/${name}.ts`] = `${anchored}\n${body}\n`;
+    files[`tests/${name}.test.ts`] = `import { run } from '../scripts/${name}';\nrun();\n`;
+  }
+
+  it("selects each test whose helper lists the changed directory, and no other", async () => {
+    const impact = await analyzeChange({ "src/entry.ts": "export const entry = 2;\n" }, files);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(selected(impact), Object.keys(listsSource).map((name) => `tests/${name}.test.ts`).sort());
+  });
+});
