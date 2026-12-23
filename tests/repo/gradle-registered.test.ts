@@ -63,6 +63,45 @@ async function plan(files: Record<string, string>, changed: string) {
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
+describe("Gradle test fixtures (#544)", () => {
+  const appBuild = "plugins { id 'application' }\ndependencies {\n    testImplementation testFixtures(project(':core'))\n}\n";
+  for (const [extension, plugin, source] of [
+    ["gradle.kts", "`java-test-fixtures`", "java/example/HelperTest.java"],
+    ["gradle.kts", 'id("java-test-fixtures")\n    kotlin("jvm")', "kotlin/example/HelperTest.kt"],
+    ["gradle", "id 'java-test-fixtures'", "java/example/HelperTest.java"],
+  ]) {
+    test(`selects the fixture's project and consumer for ${plugin.split("\n")[0]}`, async () => {
+      const path = `core/src/testFixtures/${source}`;
+      const corePlugin = extension === "gradle" ? "id 'java-library'" : "`java-library`";
+      const files: Record<string, string> = { ...build, "app/build.gradle": appBuild, [path]: source.endsWith(".kt") ? "package example\nclass HelperTest" : java("HelperTest") };
+      delete files["core/build.gradle.kts"];
+      files[`core/build.${extension}`] = `plugins {\n    ${corePlugin}\n    ${plugin}\n}\n`;
+      const { graph, impact, tests, command } = await plan(files, path);
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.equal(graph.profile.gradleTestProjects?.[path], undefined);
+      assert.deepEqual(tests, ["app/src/test/kotlin/example/AppTest.kt", "core/src/test/java/example/CoreTest.java"]);
+      assert.deepEqual(command.commands, [{ executable: "./gradlew", args: [":app:test", ":core:test", "--continue"] }]);
+    });
+  }
+
+  for (const [label, core, blocker] of [
+    ["a missing plugin", "plugins { `java-library` }", /JVM sources outside/],
+    ["a commented plugin", "plugins {\n// `java-test-fixtures`\n`java-library`\n}", /JVM sources outside/],
+    ["apply false", 'plugins { id("java-test-fixtures") apply false }', /JVM sources outside/],
+    ["a continued apply(false)", 'plugins {\nid("java-test-fixtures")\n.apply(false)\n}', /JVM sources outside/],
+    ["a plugin applied to subprojects", 'subprojects { apply(plugin = "java-test-fixtures") }', /JVM sources outside/],
+    ["a source set override", "plugins { `java-test-fixtures` }\nsourceSets { named(\"testFixtures\") {} }", /custom sourceSets/],
+    ["a script plugin", "plugins { `java-test-fixtures` }\napply(from = \"fixtures.gradle\")", /script plugins/],
+  ] as const) {
+    test(`retains full validation with ${label}`, async () => {
+      const path = "core/src/testFixtures/java/example/Helper.java";
+      const { impact } = await plan({ ...build, "core/build.gradle.kts": core, [path]: java("Helper") }, path);
+      assert.equal(impact.fallbackRequired, true);
+      assert.ok(impact.fallbackReasons.some(reason => blocker.test(reason)), impact.fallbackReasons.join("; "));
+    });
+  }
+});
+
 describe("Gradle adapter, registered (#68 step 4)", () => {
   test("a build is analysed by the Gradle adapter, without blockers", async () => {
     const { graph } = await plan(build, "util/src/main/java/example/Util.java");
