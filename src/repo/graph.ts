@@ -16,6 +16,7 @@ import { extractFromSourceFile, type ExtractedImports, type ImportRef, type Pars
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
+import { runnerSetupFiles } from "./runner-setup-files.js";
 import { maySpawnNode, spawnedEntries } from "./spawned-entries.js";
 import { WorkspaceSources } from "./workspace-sources.js";
 import { gitIgnoreMatcher } from "./gitignore.js";
@@ -1800,6 +1801,23 @@ export async function buildDependencyGraph(
     }
   }
 
+  /** Every file a test, or a setup file a runner configuration names, loads. Undefined when that is not known:
+   * no tests, a setup key that could not be read, or a test or setup file whose imports were not parsed. */
+  const filesTestsLoad = (): Set<string> | undefined => {
+    if (!profile.testFilePaths.length) return undefined;
+    const setup = runnerSetupFiles(files, (path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
+    if (setup.unreadable.length) return undefined;
+    const roots = [...new Set([...profile.testFilePaths, ...setup.named.keys()])].filter(isSourceFileName);
+    const parsed = new Set(sourceFiles.map((file) => toRelativeInternal(repoPath, file.fileName)));
+    if (!roots.length || !roots.every((path) => parsed.has(path))) return undefined;
+    const outgoing = new Map<string, string[]>();
+    for (const edge of edges) (outgoing.get(edge.from) ?? outgoing.set(edge.from, []).get(edge.from)!).push(edge.to);
+    const loaded = new Set(roots);
+    const queue = [...roots];
+    while (queue.length) for (const target of outgoing.get(queue.pop()!) ?? []) if (!loaded.has(target)) { loaded.add(target); queue.push(target); }
+    return loaded;
+  };
+
   // Only a verified scoped suite can establish that a component is not executed.
   // Every test and setup/config root must actually have been parsed, not merely
   // added as a leaf test node. Unknown reachable components still block the suite.
@@ -1835,7 +1853,15 @@ export async function buildDependencyGraph(
       if (vue?.performance) Object.assign(vue.performance.counts, { verifiedSuiteRoots: roots.length, reachablePaths: reachable.size, outOfSuiteBlockers, runtimeAlwaysRunTests: profile.vueRuntimeAlwaysRunPaths?.length ?? 0 });
     }
   }
-  const unresolvedVue = unresolved.filter((ref) => ref.importer.endsWith(".vue") || stripImportQuery(ref.specifier).endsWith(".vue"));
+  let unresolvedVue = unresolved.filter((ref) => ref.importer.endsWith(".vue") || stripImportQuery(ref.specifier).endsWith(".vue"));
+  if (unresolvedVue.length && !scope) {
+    // Whatever a missing import points at, it can change only the tests that load its importer. vuejs/core's
+    // playground holds a project template whose `main.js` imports an `./App.vue` written at download time; no
+    // test loads it, yet it ran the whole suite on 16 of 20 replayed commits (2026-12-23). A change that reaches
+    // the importer itself is still held back by relevantUnresolvedImportsForDelta.
+    const loaded = filesTestsLoad();
+    if (loaded) unresolvedVue = unresolvedVue.filter((ref) => loaded.has(ref.importer));
+  }
   if (unresolvedVue.length) {
     // One reason per package directory, naming what to fix.
     const byDirectory = new Map<string, Set<string>>();

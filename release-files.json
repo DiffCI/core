@@ -448,6 +448,7 @@
     "tests/repo/inert-config-and-styles.test.ts",
     "tests/repo/vue-scope.test.ts",
     "tests/repo/vue-style-imports.test.ts",
+    "tests/repo/vue-unresolved-unloaded.test.ts",
     "tests/repo/workspace-declaration-entry.test.ts",
     "tests/repo/workspaces.test.ts",
     "tests/research/baseline/matcher.test.ts",

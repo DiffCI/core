@@ -22,6 +22,8 @@ const base = (dependencies: Record<string, string> = { "@vue/repl": "^4.7.2" }):
   [SOURCE]: "export const h = 1;\n",
   "packages/runtime-core/__tests__/h.spec.ts": "import { h } from '../src/index';\ntest('h', () => { expect(h).toBe(1); });\n",
   "packages-private/playground/package.json": JSON.stringify({ name: "@vue/playground", private: true, dependencies: { vue: "workspace:*", ...dependencies } }),
+  // The playground has a test, so what its component imports can matter to one.
+  "packages-private/playground/__tests__/app.spec.ts": "import App from '../src/App.vue';\ntest('app', () => { expect(App).toBeTruthy(); });\n",
   [APP]: component('import { Repl } from "@vue/repl";\nimport Monaco from "@vue/repl/monaco-editor";\nvoid Repl; void Monaco;'),
 });
 
