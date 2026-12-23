@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createTestFileMatcher, DEFAULT_TEST_FILE_MATCHER, testFileMatcherForProfile, type TestFileMatcher } from "./test-discovery.js";
 import { isBuiltin } from "node:module";
@@ -1193,6 +1194,41 @@ export async function buildDependencyGraph(
     return undefined;
   }
 
+  // Build output left on disk (2026-12-23, DiffCI/core's own dist-client). A gitignored file that a local build
+  // wrote resolves like source, but its contents come from sources no edge names: once `packages/a/dist` or
+  // `dist-client` existed, a test that imported or spawned it was no longer selected for a change it runs, while
+  // a clean checkout, where the file is missing, selected it. So such a file is treated as if it were missing. A
+  // file Git tracks despite an ignore rule is source. Its own imports still count: the edge to it is kept.
+  let trackedFiles: Set<string> | undefined;
+  function isBuiltOutput(path: string): boolean {
+    const parts = path.split("/");
+    if (parts.includes("node_modules") || !parts.some((_, index) => isGitIgnored(parts.slice(0, index + 1).join("/")))) return false;
+    if (!trackedFiles) {
+      try {
+        trackedFiles = new Set(execFileSync("git", ["ls-files", "-z"], { cwd: repoPath, encoding: "utf8", maxBuffer: 256 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], windowsHide: true }).split("\0"));
+      } catch { trackedFiles = new Set(); }
+    }
+    return !trackedFiles.has(path);
+  }
+
+  /** Records an import that resolved to build output on disk as the same import is recorded without the build.
+   * True when an edge to the source it is compiled from is the whole picture. */
+  function recordBuiltImport(importerRel: string, ref: ImportRef, specifier: string, target: string): boolean {
+    const pkg = workspaceSources.packageContaining(target);
+    const source = pkg ? workspaceSources.sourceForFile(pkg, target) : undefined;
+    if (source && source !== target && !isBuiltOutput(source) && followImplementation(join(repoPath, source), source)) {
+      addEdge(importerRel, source, ref.kind, ref);
+      recordReference("internal-source", importerRel, ref);
+      return true;
+    }
+    const owner = specifier.startsWith(".") || specifier.startsWith("#") ? generatedTargetPackage(importerRel, specifier)
+      : pkg?.root ?? (singlePackageRoot && packageScope(target) === "" ? "" : undefined);
+    if (owner !== undefined && !ref.dynamic) bindingsOf(importerRel).computedAtLoad = true;
+    recordUnresolved(importerRel, ref, owner === undefined ? "resolved to gitignored build output of another package"
+      : owner ? `gitignored generated module inside workspace package ${owner}` : "gitignored generated module inside the repository's single package", owner);
+    return false;
+  }
+
   // A `#name` import resolves through the package's own `imports` map. Returns the repository-relative
   // targets it names (a string, or every string in a conditions object), `*` filled in from the specifier.
   function packageImportsTargets(packageRoot: string, specifier: string): string[] {
@@ -1609,6 +1645,7 @@ export async function buildDependencyGraph(
           if (assetAbs) {
             const assetRel = toRelativeInternal(repoPath, assetAbs);
             if (assetRel) {
+              if (!scope && !ref.jsonAsset && isBuiltOutput(assetRel) && recordBuiltImport(importerRel, ref, resolvableSpecifier, assetRel)) continue;
               recordAssetEdge(importerRel, assetRel);
               recordReference("internal-asset", importerRel, ref);
               continue;
@@ -1667,6 +1704,14 @@ export async function buildDependencyGraph(
       if (scope && resolution.resolvedModule.isExternalLibraryImport && (!targetRel || targetRel.split("/").includes("node_modules"))) {
         recordReference("external-package", importerRel, ref);
         continue;
+      }
+
+      if (targetRel && !scope && !ref.jsonAsset && isBuiltOutput(targetRel)) {
+        if (recordBuiltImport(importerRel, ref, resolvableSpecifier, targetRel)) continue;
+        if (isExcludedPath(targetRel, options.excludeDirs ?? [])) {
+          recordReference("unresolved", importerRel, ref);
+          continue;
+        }
       }
 
       if (targetRel && isSourceFileName(resolved)) {
@@ -1747,7 +1792,8 @@ export async function buildDependencyGraph(
           }
         }
         for (const file of found) if (file !== rel) addEdge(rel, file, "spawn");
-        if (found.size === 0 && target.required) record(`<spawned entry point> ${target.text} (not a repository source file)`);
+        // A build output's edge says nothing about the source it is compiled from (isBuiltOutput).
+        if (![...found].some((file) => !isBuiltOutput(file)) && (target.required || found.size > 0)) record(`<spawned entry point> ${target.text} (not a repository source file)`);
       }
     }
   }

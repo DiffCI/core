@@ -363,6 +363,7 @@
     "tests/repo/alias-installed-package.test.ts",
     "tests/repo/babel-config-change.test.ts",
     "tests/repo/build-closure.test.ts",
+    "tests/repo/built-output.test.ts",
     "tests/repo/cargo-lockfile.test.ts",
     "tests/repo/analyzer-lockfiles.test.ts",
     "tests/repo/analyzer.test.ts",
