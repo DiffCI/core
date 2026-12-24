@@ -38,15 +38,19 @@ const INFRA_STEP = /set up|setup|checkout|install|cache|download|upload|restore|
 const CI_ONLY_STRONG = /\b(e2e|end[- ]to[- ]end|playwright|cypress|puppeteer|selenium|browserstack|deploy(ment)?|preview|docker|lighthouse|chromatic|percy|visual)\b/i;
 /** CI-side jobs that lose to a check word: "Typecheck + Release Registry" is still a typecheck. */
 const CI_ONLY_JOB = /\b(release|publish|image|container|bench(mark)?s?|perf(ormance)?|size[- ]?(limit|check)?|bundle[- ]?size|codeql|security|snyk|dependency[- ]review|licen[cs]e|label(er)?|stale|triage|storybook|cla|dco|semantic|pr[- ]title|changeset|lockfile|danger|codecov|coverage[- ]upload|vercel|netlify|sonar)\b/i;
-const CHECK_JOB = /\b(lint(ing)?|eslint|biome|prettier|format(ting)?|fmt|style|typecheck|type[- ]?check(ing)?|types|tsc|mypy|pyright|clippy|vet|build|compile|unit|tests?|suites?|vitest|jest|mocha|pytest|spec|integration|check)\b/i;
+const CHECK_JOB = /\b(lint(s|ing)?|eslint|biome|prettier|format(ting)?|fmt|style|typecheck|type[- ]?check(ing)?|types|tsc|mypy|pyright|clippy|vet|build|compile|unit|tests?|suites?|vitest|jest|mocha|pytest|spec|integration|checks?)\b/i;
 /** Aggregate gate jobs ("all required jobs passed"): they fail because another job did, so they are ignored
  * whenever another job in the same run failed too. */
 const AGGREGATE_JOB = /^(verify|gate|ci|required|all[- ]?(required|checks|jobs|green)?([- ]?(passed|pass|green|ok))?|ci[- ]?(ok|success|passed|status|result)|status|summary|results?|conclusion|done|complete|finish(ed)?|success|alls-green|check[- ]results?)$/i;
 /** Gate jobs named after what they check: "Unit Tests - Status Check", "require-all-checks-to-pass". */
 const AGGREGATE_SUFFIX = /(^|\s-\s|\s)(status[- ]checks?|requires?d?[- ]all[- ]checks?([- ]to)?[- ](pass(ed)?|succeed(ed)?))$/i;
+/** Result-only jobs written as a sentence or a completion marker: "All required checks pass" (NousResearch/hermes-agent),
+ * "ci-complete" and "langwatch-app-complete" (langwatch/langwatch, 2026-12-24), "PR Checks Passed" (novuhq/novu), "Required PR Quality
+ * Checks" (n8n-io/n8n). */
+const AGGREGATE_PHRASE = /\b(checks|jobs|tests)[- ](have[- ])?(pass(ed)?|succeed(ed)?|green|ok)$|^required\b.*\b(checks|jobs)$|(?<!\bauto)[- ]completed?$/i;
 /** Workflows whose every job is a local check, so a job named only by its matrix ("JavaScript (Node.js 24)
  * 1/4") inherits the workflow's kind. Kept narrow: a workflow called "CI" or "Build and Test" says nothing. */
-const LOCAL_CHECK_WORKFLOW = /\b(unit[- ]?tests?|lint(ing)?|typecheck|type[- ]?checks?|static[- ]analysis)\b/i;
+const LOCAL_CHECK_WORKFLOW = /\b(unit[- ]?tests?|lint(s|ing)?|typecheck|type[- ]?checks?|static[- ]analysis)\b/i;
 const CI_ONLY_STEP = /lockfile|lock file|migration ordering/i;
 const GENERIC_ANNOTATION = /process completed with exit code|^command failed|elifecycle|exited with code/i;
 const TIMEOUT = /timed out|timeout/i;
@@ -111,8 +115,14 @@ export function bucketJob(job: JobSummary, patterns: Patterns = DEFAULT_PATTERNS
   // A --ci-only-jobs override wins outright; by default only the strong CI-only words beat a check word.
   const ciOnlyFirst = patterns.ciOnlyJob === CI_ONLY_JOB ? CI_ONLY_STRONG : patterns.ciOnlyJob;
   if (ciOnlyFirst.test(name)) return "ci-only";
+  // A gate that failed alone ("All required checks pass") names checks but runs none. An explicit --check-jobs wins.
+  if (patterns.checkJob === CHECK_JOB && patterns.checkJob.test(name) && isAggregateJob(job)) return "ci-only";
   if (patterns.checkJob.test(name)) return "check";
-  if (LOCAL_CHECK_WORKFLOW.test(workflowName) && !CI_ONLY_STRONG.test(workflowName) && !patterns.ciOnlyJob.test(name)) return "check";
+  // A reusable workflow's job carries its caller's name ("Lint / Go"), which counts like the workflow's own.
+  const callers = job.name.split(" / ").slice(0, -1);
+  const localCheck = [workflowName, ...callers].some((caller) => LOCAL_CHECK_WORKFLOW.test(caller));
+  const ciSide = [workflowName, ...callers].some((caller) => CI_ONLY_STRONG.test(caller));
+  if (localCheck && !ciSide && !isAggregateJob(job) && !patterns.ciOnlyJob.test(name)) return "check";
   return "ci-only"; // a CI-side job by name, or one matching neither list: never inflates the preventable count
 }
 
@@ -124,7 +134,7 @@ function jobName(job: JobSummary): string {
 export function isAggregateJob(job: JobSummary): boolean {
   // A matrix suffix ("gate (ubuntu-24.04)", storytold/vectorcraft 2026-11-30) is not part of the job's role.
   const name = jobName(job).replace(/\s*\([^()]*\)$/, "").replace(/[()]/g, "").trim();
-  return AGGREGATE_JOB.test(name) || AGGREGATE_SUFFIX.test(name) || GATE_JOB.test(name);
+  return AGGREGATE_JOB.test(name) || AGGREGATE_SUFFIX.test(name) || AGGREGATE_PHRASE.test(name) || GATE_JOB.test(name);
 }
 
 /** Gate jobs named "PR Gate", "CI Gate" (microsoft/vscode, microsoft/typespec, 2026-11-16): they only report
