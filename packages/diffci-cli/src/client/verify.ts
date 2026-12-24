@@ -1340,7 +1340,7 @@ export function formatVerificationSummary(report: VerificationReport): string {
   }
   const written = report.snapshot.written_during_verification;
   if (written?.length) lines.push(`  written by the run (not in .gitignore): ${written.slice(0, 5).join(", ")}${written.length > 5 ? ", ..." : ""}`);
-  if (report.checks) lines.push(`  checks: ${report.checks.map((check) => `${check.id} ${check.status}${check.baseline?.status === "preexisting" ? " (also fails at base)" : ""}${check.turbo_tasks ? ` (Turborepo cache: ${check.turbo_tasks.cached}/${check.turbo_tasks.total} tasks)` : ""}`).join(", ")}`);
+  if (report.checks) lines.push(`  checks: ${report.checks.map((check) => `${check.id} ${check.status}${check.baseline?.status === "preexisting" ? " (also fails at base)" : ""}${check.cached_tasks ? ` (${check.cached_tasks.tool === "nx" ? "Nx" : "Turborepo"} cache: ${check.cached_tasks.cached}/${check.cached_tasks.total} tasks)` : ""}`).join(", ")}`);
   if (report.timeout) lines.push(`  timeout: ${report.timeout.stage}${report.timeout.command ? ` (${report.timeout.command})` : ""}`);
   for (const finding of report.analysis.ci_config_findings ?? []) {
     lines.push(`  ${finding.message}`);

@@ -12,7 +12,7 @@ import { parse } from "yaml";
  * changed file is outside every workspace package (a root config every package may load), or when a turbo.json
  * has a root task (`//#lint`) or reads files outside its package, which the filter would not follow.
  */
-export interface TurboRepository {
+export interface WorkspaceRepository {
   /** Every tracked path. */
   files: readonly string[];
   read: (path: string) => string | undefined;
@@ -36,7 +36,7 @@ export function plainTurboRun(body: string): string[] | undefined {
   return rest.every((word) => TURBO_WORD.test(word) && !TURBO_SCOPING.test(word)) ? rest : undefined;
 }
 
-function workspacePatterns(repository: TurboRepository): string[] {
+function workspacePatterns(repository: WorkspaceRepository): string[] {
   const pnpm = repository.read("pnpm-workspace.yaml");
   let declared: unknown = repository.workspaces;
   if (pnpm !== undefined) {
@@ -45,8 +45,23 @@ function workspacePatterns(repository: TurboRepository): string[] {
   return Array.isArray(declared) ? declared.filter((entry): entry is string => typeof entry === "string").map((entry) => entry.replace(/^(!?)\.\//, "$1").replace(/\/+$/, "")) : [];
 }
 
+/** Finds the workspace package that holds a path, or a directory with `marker` when one is named. */
+export function workspaceOwner(repository: WorkspaceRepository, marker?: string): (path: string) => string | undefined {
+  const patterns = workspacePatterns(repository);
+  const included = patterns.filter((pattern) => !pattern.startsWith("!"));
+  const excluded = patterns.filter((pattern) => pattern.startsWith("!")).map((pattern) => pattern.slice(1));
+  const tracked = new Set(repository.files);
+  const member = (directory: string) => (marker !== undefined && tracked.has(`${directory}/${marker}`)) || (tracked.has(`${directory}/package.json`)
+    && included.some((pattern) => matchesGlob(directory, pattern)) && !excluded.some((pattern) => matchesGlob(directory, pattern)));
+  return (path) => {
+    let directory = posix.dirname(path);
+    while (directory !== "." && !member(directory)) directory = posix.dirname(directory);
+    return directory === "." ? undefined : directory;
+  };
+}
+
 /** Why Turborepo's filter could miss something this change reaches, or undefined when it cannot. */
-export function turboFilterBlocker(changedPaths: readonly string[], repository: TurboRepository): string | undefined {
+export function turboFilterBlocker(changedPaths: readonly string[], repository: WorkspaceRepository): string | undefined {
   const configs = repository.files.filter((path) => posix.basename(path) === "turbo.json" || posix.basename(path) === "turbo.jsonc");
   if (!configs.some((path) => path === "turbo.json" || path === "turbo.jsonc")) return "there is no root turbo.json";
   for (const path of configs) {
@@ -55,18 +70,9 @@ export function turboFilterBlocker(changedPaths: readonly string[], repository: 
     if (/["']\/\/#/.test(text)) return `${path} has a root task, which the package filter leaves out`;
     if (/\$TURBO_ROOT\$|["']!?\.\.\//.test(text)) return `${path} has a task that reads files outside its package`;
   }
-  const patterns = workspacePatterns(repository);
-  const included = patterns.filter((pattern) => !pattern.startsWith("!"));
-  const excluded = patterns.filter((pattern) => pattern.startsWith("!")).map((pattern) => pattern.slice(1));
-  const tracked = new Set(repository.files);
-  const member = (directory: string) => tracked.has(`${directory}/package.json`)
-    && included.some((pattern) => matchesGlob(directory, pattern)) && !excluded.some((pattern) => matchesGlob(directory, pattern));
-  for (const path of changedPaths) {
-    let directory = posix.dirname(path);
-    while (directory !== "." && !member(directory)) directory = posix.dirname(directory);
-    if (directory === ".") return `${path} is outside every workspace package`;
-  }
-  return undefined;
+  const owner = workspaceOwner(repository);
+  const outside = changedPaths.find((path) => owner(path) === undefined);
+  return outside === undefined ? undefined : `${outside} is outside every workspace package`;
 }
 
 /** Turborepo's own count from its run summary (`Cached:    2 cached, 3 total`), the last one printed. */

@@ -7,6 +7,7 @@ import { discoverPythonChecks, narrowPythonChecks, type WorkflowFile } from "@di
 import { CHECK_OUTPUT_COMPARE_BYTES, type CheckOutput } from "./check-output.js";
 import type { CheckBaseline } from "./failure-baseline.js";
 import { checkWorkingDirectory, isPreCommitCheck, isPythonSession, plainDirectory, pythonSetupInputReader, readPythonSessionFile, withSessionEnvironment } from "./python-session-files.js";
+import { nxAffectedBlocker, nxCacheHits, plainNxRunMany } from "./nx-checks.js";
 import { plainTurboRun, turboCacheHits, turboFilterBlocker } from "./turbo-checks.js";
 import { measureCommand, tail } from "./verify-savings.js";
 import { discoverCiConfigChecks, validateChangedUses, type ChangedUsesReference } from "./ci-config-checks.js";
@@ -31,8 +32,8 @@ export interface CheckResult extends PlannedCheck {
   status: "passed" | "failed" | "timed_out" | "not_run" | "skipped";
   exit_code?: number | null;
   wall_ms?: number;
-  /** Turborepo's own count of the tasks its cache answered, for a check that ran through it (#115). */
-  turbo_tasks?: { cached: number; total: number };
+  /** Turborepo's (#115) or Nx's (#111) own count of the tasks its cache answered, for a check that ran through it. */
+  cached_tasks?: { tool: "turbo" | "nx"; cached: number; total: number };
   /** Present when a failed check was rerun at the base commit (`--baseline-on-failure`). */
   baseline?: CheckBaseline;
 }
@@ -303,7 +304,7 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
     checks = checks.map((check) => ({ ...check, decision: "RUN", reason }));
   }
   checks = checks.map((check) => ({ ...check, kind: executionKind(check) }));
-  if (change && changes && !globalRiskSignals.length) checks = turboFilteredChecks(checks, { repoPath, change, changes, scripts, lifecycleHooks, workspaces: pkg.workspaces });
+  if (change && changes && !globalRiskSignals.length) checks = affectedPackageChecks(checks, { repoPath, change, changes, scripts, lifecycleHooks, workspaces: pkg.workspaces });
   const rootChecks: PlannedCheck[] = checks.map((check) => ({
     id: check.id,
     kind: check.kind,
@@ -320,33 +321,58 @@ function packageChecks(repoPath: string, change: CheckChange | undefined, option
   return ciLikeCheckOrder([...rootChecks, ...workspaceChecks]);
 }
 
-/** Limits a check that only runs `turbo run <tasks>` to the packages the change reaches (turbo-checks.ts). */
-function turboFilteredChecks<T extends { script: string; runsScript: boolean; command: string; decision: PlannedCheck["decision"]; reason: string }>(
+/** A tool that runs a check per package, and its own way to run it for the affected ones only. */
+const ORCHESTRATED_CHECKS = [
+  {
+    name: "Turborepo", program: "turbo", words: plainTurboRun, blocker: turboFilterBlocker,
+    command: (words: readonly string[], baseSha: string) => `turbo run ${words.join(" ")} "--filter=...[${baseSha}]"`,
+  },
+  {
+    name: "Nx", program: "nx", words: plainNxRunMany, blocker: nxAffectedBlocker,
+    command: (words: readonly string[], baseSha: string) => `nx affected ${words.join(" ")} --base=${baseSha}`,
+  },
+];
+
+/** Limits a check that only runs `turbo run` or `nx run-many` to the packages the change reaches. */
+function affectedPackageChecks<T extends { script: string; runsScript: boolean; command: string; decision: PlannedCheck["decision"]; reason: string }>(
   checks: T[],
   input: { repoPath: string; change: CheckChange; changes: readonly ChangedPath[]; scripts: Readonly<Record<string, string>>; lifecycleHooks: boolean; workspaces: unknown },
 ): T[] {
   const { repoPath, change, changes, scripts, lifecycleHooks, workspaces } = input;
-  let blocker: string | undefined | null = null;
+  const blockers = new Map<string, string | undefined>();
+  const blockerOf = (tool: (typeof ORCHESTRATED_CHECKS)[number]): string | undefined => {
+    if (blockers.has(tool.name)) return blockers.get(tool.name);
+    let blocker: string | undefined;
+    try {
+      // Only the repository's own copy runs the limited command; without one, the script runs as written.
+      blocker = ["", ".cmd", ".exe"].some((suffix) => existsSync(join(repoPath, "node_modules", ".bin", tool.program + suffix)))
+        ? tool.blocker(changes.map(({ path }) => path), { files: git(repoPath, ["ls-files", "-z"]).split("\0").filter(Boolean), read: (file) => readRepositoryFile(repoPath, file), workspaces })
+        : `${tool.name} is not installed here`;
+    } catch { blocker = "the repository's files could not be listed"; }
+    blockers.set(tool.name, blocker);
+    return blocker;
+  };
   return checks.map((check) => {
     if (check.decision !== "RUN") return check;
     if (check.runsScript && lifecycleHooks && (scripts[`pre${check.script}`] !== undefined || scripts[`post${check.script}`] !== undefined)) return check;
-    const words = plainTurboRun(check.runsScript ? scripts[check.script] ?? "" : check.command);
-    if (!words) return check;
-    if (blocker === null) {
-      try {
-        // Only the repository's own Turborepo runs the filtered command; without one, the script runs as written.
-        blocker = ["turbo", "turbo.cmd", "turbo.exe"].some((name) => existsSync(join(repoPath, "node_modules", ".bin", name)))
-          ? turboFilterBlocker(changes.map(({ path }) => path), { files: git(repoPath, ["ls-files", "-z"]).split("\0").filter(Boolean), read: (file) => readRepositoryFile(repoPath, file), workspaces })
-          : "Turborepo is not installed here";
-      } catch { blocker = "the repository's files could not be listed"; }
-    }
+    const body = check.runsScript ? scripts[check.script] ?? "" : check.command;
+    const tool = ORCHESTRATED_CHECKS.find((candidate) => candidate.words(body) !== undefined);
+    if (!tool) return check;
+    const blocker = blockerOf(tool);
     if (blocker !== undefined) return { ...check, reason: `${check.reason}; not limited to the affected packages: ${blocker}` };
     return {
-      ...check, runsScript: false, decision: "NARROWED",
-      command: `turbo run ${words.join(" ")} "--filter=...[${change.baseSha}]"`,
-      reason: "Turborepo runs it for the packages the change reaches and their dependents",
+      ...check, runsScript: false, decision: "NARROWED", command: tool.command(tool.words(body)!, change.baseSha),
+      reason: `${tool.name} runs it for the packages the change reaches and their dependents`,
     };
   });
+}
+
+/** The cache count in a run summary of either tool. */
+function cachedTasks(output: string): CheckResult["cached_tasks"] {
+  const turbo = turboCacheHits(output);
+  if (turbo) return { tool: "turbo", ...turbo };
+  const nx = nxCacheHits(output);
+  return nx ? { tool: "nx", ...nx } : undefined;
 }
 
 /**
@@ -467,8 +493,8 @@ export function runChecks(
       : { ...measured, stdoutTail: tail(measured.stdoutTail, options.tailBytes), stderrTail: tail(measured.stderrTail, options.tailBytes) };
     const status = measurement.timedOut ? "timed_out" : measurement.exitCode === 0 && measurement.signal === null ? "passed" : "failed";
     const result: CheckResult = { ...check, status, exit_code: measurement.exitCode, wall_ms: measurement.wallMs };
-    const turbo = turboCacheHits(measured.stdoutTail) ?? turboCacheHits(measured.stderrTail);
-    if (turbo) result.turbo_tasks = turbo;
+    const cached = cachedTasks(measured.stdoutTail) ?? cachedTasks(measured.stderrTail);
+    if (cached) result.cached_tasks = cached;
     results.push(result);
     if (status === "passed") continue;
     // Only a check run as written is comparable at the base: a NARROWED one names files the base may not have.

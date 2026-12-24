@@ -71,6 +71,11 @@ It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
   decide whether config or manifest changes affect a task. Nx treats a lockfile
   change as affecting every task by default; `projectsAffectedByDependencyUpdates: "auto"`
   can narrow that behavior.
+- **Checks:** when `diffci verify` plans a gate check that only calls `nx run-many -t <targets>`, it runs
+  `nx affected -t <targets> --base=<base commit>` instead, so Nx picks the affected projects. The whole check
+  still runs when a changed file is outside every project, when the repository root is itself a project, when
+  the script names projects, when a lockfile or global configuration changed, or when Nx is not installed. The
+  receipt records Nx's own cache count in `checks[].cached_tasks`.
 - **Use it:** prefer Nx when accurate task inputs, project orchestration, and
   caching are the main goal. Pair it with DiffCI inside a selected test task.
 
@@ -87,7 +92,7 @@ It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
   `--filter=...[<base commit>]`, so Turborepo runs the tasks of the changed packages and their dependents. The
   whole check still runs when a changed file is outside every workspace package, when a `turbo.json` has a root
   task (`//#lint`) or reads files outside its package, when a lockfile or global configuration changed, or when
-  Turborepo is not installed. The receipt records Turborepo's own cache count in `checks[].turbo_tasks`.
+  Turborepo is not installed. The receipt records Turborepo's own cache count in `checks[].cached_tasks`.
 - **Use it:** prefer Turbo for package-task orchestration and caching; pair it
   with DiffCI inside a selected test task when test-file selection is useful.
 

@@ -75,6 +75,6 @@ test("a check that ran through Turborepo reports its cache hits", () => {
   try {
     writeFileSync(join(dir, "t.js"), script);
     const check = { id: "lint", kind: "lint" as const, decision: "RUN" as const, command: "node t.js", reason: "r" };
-    assert.deepEqual(runChecks([check], { cwd: dir, timeoutMs: 60_000, tailBytes: 4_000 }).results[0]!.turbo_tasks, { cached: 1, total: 2 });
+    assert.deepEqual(runChecks([check], { cwd: dir, timeoutMs: 60_000, tailBytes: 4_000 }).results[0]!.cached_tasks, { tool: "turbo", cached: 1, total: 2 });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
