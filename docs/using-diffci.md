@@ -822,6 +822,9 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | --- | --- | --- |
 | `… (…) cannot be traced without repository contents; full validation required` | Bump a dependency when DiffCI is run without access to the checkout's files | No |
 | `Yarn lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `yarn.lock` while `src/a.js` imports a package not listed in `package.json` | No |
+| `… changed and repository imports undeclared dependencies (…); full validation required` | A workspace imports a changed package that only its sibling declares | No |
+| `… changed and … has an unresolved import; full validation required` | DiffCI cannot trace a linked package import to its source during a dependency bump | No |
+| `… changed and … imports undeclared dependency …; full validation required` | A script outside the graph loads a transitive dependency whose version changed | No |
 | `npm lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `package-lock.json` while `src/a.js` imports a hoisted package not listed in `package.json` | No |
 | `pnpm lockfile changed and repository imports undeclared dependencies (…); full validation required` | Bump `pnpm-lock.yaml` while `src/a.js` imports a hoisted package not listed in `package.json`, or, in a workspace, while `packages/web/src/a.js` imports a package only `packages/lib` declares | No |
 | `… and no repository source imports it; full validation required` | Bump a devDependency such as `eslint` that only tools load | No |

@@ -70,7 +70,7 @@ export function detectNativeTestSelection(input: NativeSelectionInput): NativeTe
     // `.moon/workspace.yml` alone narrows nothing, and `moon` outside a moon workspace is some other tool.
     if (tool === "moon" && !input.moonWorkspace) continue;
     for (const [script, body] of Object.entries(input.scripts)) {
-      if (TEST_GATING_SCRIPT.test(script) && command.test(body)) return { tool, evidence: `script ${script}: ${body.trim().slice(0, 120)}` };
+      if (typeof body === "string" && TEST_GATING_SCRIPT.test(script) && command.test(body)) return { tool, evidence: `script ${script}: ${body.trim().slice(0, 120)}` };
     }
     if (tool !== "moon") continue;
     for (const { workflow, command: run } of input.workflowCommands ?? []) {
@@ -80,7 +80,8 @@ export function detectNativeTestSelection(input: NativeSelectionInput): NativeTe
     }
   }
   for (const [script, body] of Object.entries(input.scripts)) {
-    if (!GATING_SCRIPT.test(script)) continue;
+    // A malformed workspace script must not throw before a lockfile change can fall back.
+    if (typeof body !== "string" || !GATING_SCRIPT.test(script)) continue;
     for (const segment of body.split(/&&|\|\||;|\|/)) {
       for (const { tool, pattern } of RUNNER_SELECTORS) {
         if (pattern.test(segment)) return { tool, evidence: `script ${script}: ${segment.trim().slice(0, 120)}` };

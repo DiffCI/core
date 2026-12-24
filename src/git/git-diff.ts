@@ -12,6 +12,7 @@ import {
 } from "./types.js";
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
+import { bunLockImpact } from "../repo/bun-lockfile.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
 import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
@@ -613,6 +614,19 @@ function likelyReads(changedPaths: readonly string[]): Set<string> {
   return paths;
 }
 
+/** Lockfile attribution needs a complete manifest inventory at both revisions. A link or
+ * submodule can conceal an additional workspace, so don't infer membership from its path. */
+function workspaceFilesAtSha(sha: string, repoPath: string | undefined): string[] {
+  const listing = runGit(["ls-tree", "-r", "--full-tree", "-z", sha], repoPath);
+  if (listing.status !== 0 || !listing.stdout.endsWith("\0")) return [];
+  const paths: string[] = [];
+  for (const row of listing.stdout.slice(0, -1).split("\0")) {
+    if (!/^100(?:644|755) blob [a-f0-9]+\t./.test(row) || row.includes("\ufffd")) return [];
+    paths.push(row.slice(row.indexOf("\t") + 1));
+  }
+  return paths;
+}
+
 /** Root entries include directories and gitlinks, which recursive file inventories can omit. */
 function readRootPathsAtSha(sha: string, repoPath: string | undefined): ReadonlySet<string> | undefined {
   const result = runGit(["ls-tree", "--full-tree", "--name-only", "-z", sha], repoPath);
@@ -878,6 +892,38 @@ export async function analyzeGitDelta(
       if (packageChange.kind === "metadata" || packageChange.kind === "data") narrowed.add(changedPackageJson);
       if (packageChange.kind === "data") referenceResolvedPaths.push("package.json");
       if (packageChange.kind === "data" && packageChange.testScriptAddedPaths.length > 0) analysis.testScriptAddedPaths = packageChange.testScriptAddedPaths;
+    }
+    // #505: only a modified root text lockfile, with no root manifest edit. The Bun reader checks
+    // both tracked layouts and all manifests before accepting changes to workspace requests.
+    const bunLock = filesWithBinary.find((file) => file.path === "bun.lock" && file.changeType === "modified");
+    const otherBunConfiguration = bunLock && allPaths.some((path) => path !== "bun.lock" && !path.endsWith("/package.json") && (
+      path === "package.json" || LOCKFILE.test(posix.basename(path))
+      || CONFIG_PATTERNS.some((pattern) => pattern.test(path) || pattern.test(posix.basename(path)))
+      || isImplicitlyLoadedFile(path)));
+    if (bunLock && !otherBunConfiguration) {
+      const revision = (sha: string) => ({
+        files: workspaceFilesAtSha(sha, repoPath),
+        read: (path: string) => commits.read(sha, path),
+        prefetch: (paths: string[]) => commits.prefetch([sha], paths),
+      });
+      const manifests = filesWithBinary.filter((file) => file.path.endsWith("/package.json") || file.oldPath?.endsWith("/package.json"));
+      const impact = manifests.every((file) => file.changeType === "modified")
+        ? bunLockImpact(revision(baseSha), revision(headSha)) : undefined;
+      if (impact) {
+        analysis.lockfileChanged = false;
+        analysis.dependencyLockfile = "bun.lock";
+        analysis.changedDependencies = impact.dependencies;
+        analysis.dependencyImporters = impact.declared;
+        analysis.workspaceTrees = { moved: impact.trees, inspect: impact.trees };
+        narrowed.add(bunLock);
+        if (manifests.length) {
+          analysis.specifiersOnlyManifests = manifests.map((file) => file.path).sort();
+          for (const file of manifests) {
+            narrowed.add(file);
+            referenceResolvedPaths.push(file.path);
+          }
+        }
+      }
     }
     // 2026-10-28: a dependency change is narrowed to the direct dependencies whose installed tree the
     // npm lockfile shows changed (src/repo/npm-lockfile.ts); ImpactAnalyzer selects the tests that
