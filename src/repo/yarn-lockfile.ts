@@ -288,6 +288,20 @@ function fingerprints(entries: Map<string, LockEntry>): Map<string, string> {
   return bySelector;
 }
 
+/** Index grouped selectors once, retaining the exact Classic dependency and optional edges. */
+export function classicWorkspaceLock(content: string) {
+  const entries = parse(content);
+  if (!entries) return undefined;
+  const hashes = fingerprints(entries);
+  const edges = new Map<LockEntry, string[]>();
+  const index = new Map<string, { version: string; edges: string[]; fingerprint: string }>();
+  for (const [selector, entry] of entries) {
+    if (!edges.has(entry)) edges.set(entry, [...entry.dependencies, ...entry.optionalDependencies].map(([name, request]) => `${name}@${request}`));
+    index.set(selector, { version: entry.version, edges: edges.get(entry)!, fingerprint: hashes.get(selector)! });
+  }
+  return { entries: index, metadata: "v1" };
+}
+
 /**
  * Possible affected direct dependencies, or undefined when full validation must be retained.
  * Exact requests from EACH manifest are required: a root name alone cannot identify its selector.

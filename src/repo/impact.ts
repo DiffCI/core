@@ -1460,16 +1460,16 @@ export class ImpactAnalyzer {
       const parts = specifier.split("/");
       return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
     };
-    if (yarnCandidates) {
+    const workspaceTrees = delta.analysis.workspaceTrees;
+    if (yarnCandidates && !workspaceTrees) {
       // Yarn's node-modules linkers can hoist packages that repository code imports without declaring them.
       // All-root widening covers peers, but cannot attribute these additional importers to a root.
       const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref))
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !packages.includes(name)))].sort();
       if (undeclared.length) fail(`Yarn lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
-    if (delta.analysis.dependencyLockfile === "pnpm-lock.yaml") {
-      // pnpm is strict by default, but `public-hoist-pattern` and a hoisted node-linker expose
-      // transitive packages at the root. An undeclared import of one is not attributed to a root.
+    if (delta.analysis.dependencyLockfile === "pnpm-lock.yaml" || workspaceTrees) {
+      // Hoisting can expose transitive packages outside their declaring workspace.
       // In a workspace (2026-11-27) a file resolves the packages its own workspace package or an enclosing
       // one declares, the root included, so each import is checked against those importers.
       const rootDeclared = new Set([...profile.packageJson.dependencies, ...profile.packageJson.devDependencies]);
@@ -1479,10 +1479,12 @@ export class ImpactAnalyzer {
         : rootDeclared;
       // Only an undeclared package whose installed tree this change may have moved can behave differently
       // (pnpmChangedTrees, #439); one the lockfile left alone, or never installed, loads the same files.
-      const moved = delta.analysis.pnpmChangedTrees ? new Set(delta.analysis.pnpmChangedTrees) : undefined;
+      const trees = workspaceTrees?.moved ?? delta.analysis.pnpmChangedTrees;
+      const moved = trees ? new Set(trees) : undefined;
       const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref) && !declaredFor(ref.importer).has(packageRoot(ref.specifier)))
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !moved || moved.has(name)))].sort();
-      if (undeclared.length) fail(`pnpm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
+      const subject = workspaceTrees ? changedFile : "pnpm lockfile";
+      if (undeclared.length) fail(`${subject} changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
     if (!delta.analysis.dependencyLockfile && delta.files.some((file) => file.path === "package-lock.json")) {
       // npm hoists transitive packages to the root node_modules, where repository code can import them
@@ -1538,8 +1540,22 @@ export class ImpactAnalyzer {
     }
     const reachable = taskRunnerUnmodelled || turboUnreadable ? undefined
       : testReachableWorkspaceScripts(manifests, [...closureBodies, ...(delta.analysis.workflowTestCommands ?? []).map((entry) => entry.command)], turbo);
-    const workspaceScripts = reachable ?? allScripts;
-    for (const name of packages) {
+    if (workspaceTrees) {
+      // A linked package with an implicit entry point can leave a gap between its dependency
+      // importer and its consumers. Require the graph to have resolved local package imports.
+      const local = new Set(manifests.filter((pkg) => pkg.dir !== ".").map((pkg) => pkg.name));
+      const gap = graphResult.references.find((ref) => ref.resolution === "unresolved"
+        || (ref.resolution === "external-package" && local.has(packageRoot(ref.specifier))));
+      if (gap) {
+        fail(`${changedFile} changed and ${gap.importer} has an unresolved import; full validation required`);
+        return;
+      }
+    }
+    const workspaceScripts = workspaceTrees ? allScripts : reachable ?? allScripts;
+    // A transitive package can also reach scripts, tooling or code outside the graph. It need
+    // not have a direct importer of its own.
+    const inspected = workspaceTrees ? new Set([...packages, ...workspaceTrees.inspect]) : packages;
+    for (const name of inspected) {
       const importers = [...new Set(graphResult.references
         .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name)
         .map((ref) => ref.importer))].sort();
@@ -1556,7 +1572,9 @@ export class ImpactAnalyzer {
       const outsideImporters = importers.length === 0
         ? this.sortedRepositoryFiles.filter((path) => isSourceFilePath(path) && !hasNode(graph, path) && importsIt.test(this.readRepositoryFile!(path) ?? ""))
         : [];
-      if (importers.length === 0 && (outsideImporters.length === 0 || outsideImporters.some((path) => this.isTestFile(path)))) {
+      if (workspaceTrees && !packages.includes(name)) {
+        if (outsideImporters.length) fail(`${changedFile} changed and ${outsideImporters[0]} imports undeclared dependency ${name}; full validation required`);
+      } else if (importers.length === 0 && (outsideImporters.length === 0 || outsideImporters.some((path) => this.isTestFile(path)))) {
         const blocker = this.resolveUnimportedPackage(name, changedFile, closureBodies, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
         if (blocker) {
           evidence.push(makeEvidence("DEPENDENCY", changedFile, `${name}: ${blocker}`));
