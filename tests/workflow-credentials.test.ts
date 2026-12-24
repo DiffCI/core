@@ -92,6 +92,10 @@ test("the CircleCI token reaches only the orb's publish step, and no release job
   const holders = Object.entries<Job>(workflow.jobs).flatMap(([id, { steps = [] }]) =>
     steps.filter((step) => JSON.stringify(step).includes("DIFFCI_CIRCLECI_TOKEN }}")).map((step) => `${id}: ${/orb publish/.test(step.run ?? "")}`));
   assert.deepEqual(holders, ["publish-circleci-orb: true"]);
+  // The archive also holds a bash completion file named circleci: run the program by path, never search by name.
+  const install = job.steps.find((step: { name?: string }) => step.name === "Install the pinned CircleCI CLI").run;
+  assert.match(install, /"\$RUNNER_TEMP\/circleci-cli\/circleci" version/);
+  assert.doesNotMatch(install, /\bfind\b/);
   const waiting = Object.entries<{ needs?: string | string[] }>(workflow.jobs).filter(([, { needs = [] }]) => [needs].flat().includes("publish-circleci-orb"));
   assert.deepEqual(waiting, []);
 });
