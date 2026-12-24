@@ -1308,6 +1308,31 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         return !modules.unclear && !modules.modules.length;
       } catch { return false; }
     };
+    // A module file below an unmodelled Cargo boundary (a cargo-fuzz package with its own `[workspace]`)
+    // that a crate compiles in with `#[path]`. No package owns it, so changing it keeps the full suite
+    // (impact.ts), and the borrowing crate is modelled without it. That holds only when the file adds
+    // nothing to what the crate reads, runs or includes, and declares no file modules of its own
+    // (VectorCraft: crates/freehand's tests compile crates/freehand/fuzz/fuzz_targets/read.rs).
+    const inertBoundaryModule = (path: string, borrower: CargoPackage) => {
+      if (!path.endsWith(".rs") || owner(path) || !unmodeledBoundary(path)
+        || [...localInside.values()].some(manifest => under(path, dirname(manifest)))) return false;
+      try {
+        const text = readFileSync(resolve(root, path), "utf8");
+        const tokens = rustTokens(text);
+        const scan = rustSourceInputs(text);
+        if (!tokens || !scan) return false;
+        const modules = rustFileModules(tokens);
+        if (modules.unclear || modules.modules.length) return false;
+        if (scan.compiles || scan.navigates || scan.documentation || scan.climbCalls.length || scan.paths.length || scan.inputs.length) return false;
+        // A bare word can still name a tracked file or directory.
+        const names = new Set([...known].flatMap(file => file.split("/")));
+        if (scan.words.some(word => names.has(word))) return false;
+        // Its functions could hand the crate a path to climb from, or its macro calls name generated code.
+        const anchorFunctions = crateAnchorFunctions.get(borrower.id)!;
+        if (scan.anchorFunctions.length || Object.values(scan.functionCalls).some(calls => calls.some(call => anchorFunctions.has(call)))) return false;
+        return !buildScriptCrates.has(borrower.id) || Object.values(scan.macroCalls).every(Boolean);
+      } catch { return false; }
+    };
     const borrowedFiles = new Set<string>();
     // Crates each source reads, applied once test-only sources are known.
     const sourceReads: Array<{ source: string; manifests: Set<string> }> = [];
@@ -1352,6 +1377,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
           result.edges.push({ from: source, to: path, kind: "import" });
           continue;
         }
+        if (path && input.module && !input.doctest && inertBoundaryModule(path, sourceOwner.pkg)) continue;
         // Data (`include_str!`, `include_bytes!`) of a tracked file anywhere in the repository is an
         // asset of the including source: Cargo rebuilds the crate when it changes, and so does
         // selection. Storytold embeds shared `assets/icons` and `assets/fonts` this way (#412).

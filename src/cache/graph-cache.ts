@@ -28,7 +28,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 27: Django settings and URL includes add Python import edges (#87).
 // 28: installed Django apps own their template, static and fixture files (#87).
 // 29: retain Django settings readers by project (#87).
-export const GRAPH_CACHE_SCHEMA_VERSION = "29";
+// 30: `#[path]` modules in a nested Cargo workspace no longer block the repository when they read nothing.
+export const GRAPH_CACHE_SCHEMA_VERSION = "30";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
