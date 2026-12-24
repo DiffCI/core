@@ -83,6 +83,11 @@ It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
   always account for `package.json`, `turbo.json`, and lockfiles; root metadata
   is global, and `globalDependencies` covers shared config. That is cache
   invalidation, so keep it distinct from `--affected` package selection.
+- **Checks:** when `diffci verify` plans a gate check that only calls `turbo run <tasks>`, it adds
+  `--filter=...[<base commit>]`, so Turborepo runs the tasks of the changed packages and their dependents. The
+  whole check still runs when a changed file is outside every workspace package, when a `turbo.json` has a root
+  task (`//#lint`) or reads files outside its package, when a lockfile or global configuration changed, or when
+  Turborepo is not installed. The receipt records Turborepo's own cache count in `checks[].turbo_tasks`.
 - **Use it:** prefer Turbo for package-task orchestration and caching; pair it
   with DiffCI inside a selected test task when test-file selection is useful.
 
