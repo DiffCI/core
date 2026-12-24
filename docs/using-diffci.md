@@ -767,9 +767,9 @@ npx @diffci.com/diffci@latest telemetry                     # show the current c
 npx @diffci.com/diffci@latest telemetry --mode count-only   # count runs without the repository name
 ```
 
-Usage counting is **on by default**. After each `plan`, `check`, `observe` and `verify` run, DiffCI sends a small count. It includes the command, the outcome, the version, where it ran and the repository name (host/owner/repo), plus a random installation ID once one has been saved by `diffci telemetry --mode repo`. It never sends code, paths, commits, test names or reports. [Usage counting](telemetry.md) has the full field list.
+Usage counting is **on by default**. After each `plan`, `check`, `observe`, `verify` and `gate` run, and when an agent starts the local MCP server, DiffCI sends a small count. It includes the command, the outcome, the version, where it ran, the repository name (host/owner/repo), how many tests were chosen and, outside CI, a random installation ID. It never sends code, paths, commits, test names or reports. [Usage counting](telemetry.md) has the full field list.
 
-- `--mode repo` (default): the count includes the repository name. Running `diffci telemetry --mode repo` also saves a random installation ID, which is sent from then on; the default, never configured, sends none.
+- `--mode repo` (default): the count includes the repository name and the installation ID. The ID is random and names no person or machine. The first counted run outside CI creates it (CLI 0.3.81 and later). CI runs do not create one, but they send one already saved by `diffci telemetry --mode repo`.
 - `--mode count-only`: drops the name and deletes the saved installation ID.
 - `--internal-usage`: labels your runs as internal (tests, development).
 
