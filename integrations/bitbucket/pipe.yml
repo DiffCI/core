@@ -1,5 +1,5 @@
 name: DiffCI change impact
-image: ghcr.io/diffci/bitbucket-pipe:0.3.105
+image: ghcr.io/diffci/bitbucket-pipe:0.3.106
 category: Testing
 description: Say which tests a pull request affects and why, or that the full suite is needed and why. Runs no tests, skips nothing and never fails the step by default.
 repository: https://bitbucket.org/diffci/diffci

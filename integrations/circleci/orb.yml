@@ -33,7 +33,7 @@ commands:
       cli-version:
         description: Exact published @diffci.com/diffci version to run.
         type: string
-        default: "0.3.105"
+        default: "0.3.106"
       default-branch:
         description: >
           The repository's default branch. A pipeline on any other branch is compared from its merge base
@@ -170,7 +170,7 @@ jobs:
       cli-version:
         description: Exact published @diffci.com/diffci version to run.
         type: string
-        default: "0.3.105"
+        default: "0.3.106"
       default-branch:
         description: The repository's default branch.
         type: string
@@ -203,7 +203,7 @@ examples:
     usage:
       version: 2.1
       orbs:
-        diffci: diffci/diffci@0.3.105
+        diffci: diffci/diffci@0.3.106
       workflows:
         build:
           jobs:
@@ -215,7 +215,7 @@ examples:
     usage:
       version: 2.1
       orbs:
-        diffci: diffci/diffci@0.3.105
+        diffci: diffci/diffci@0.3.106
       jobs:
         impact:
           docker:

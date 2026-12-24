@@ -1,7 +1,7 @@
 # The DiffCI pipe for Bitbucket Pipelines: the published CLI of the same version, git and pipe.sh.
 FROM node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
 
-ARG DIFFCI_CLI_VERSION=0.3.105
+ARG DIFFCI_CLI_VERSION=0.3.106
 
 LABEL org.opencontainers.image.title="DiffCI pipe" \
       org.opencontainers.image.description="Bitbucket Pipelines pipe that says which tests a change affects, and why." \
