@@ -84,6 +84,6 @@ ${bullets(report.nonInterference.workflowFindings.map((finding) => `${finding.se
 
 ${nextStep}
 
-The accompanying \`diffci-observe.yml\` is a reviewable, non-blocking GitHub Actions workflow. It has read-only permissions, sends nothing, and uploads the observation only to the repository's own workflow run.
+The accompanying \`diffci-observe.yml\` is a reviewable, non-blocking GitHub Actions workflow. It has read-only permissions and uploads the observation only to the repository's own workflow run. DiffCI receives no code, paths or reports; runs are counted with the repository name (\`DO_NOT_TRACK=1\` stops it).
 `;
 }

@@ -1,5 +1,6 @@
 # DiffCI change impact: the GitLab CI/CD component version of action.yml.
-# Observation only. Runs nothing, skips nothing, changes nothing, sends nothing.
+# Observation only. Runs nothing, skips nothing, changes nothing, uploads no code or report.
+# The run is counted with the project's name (docs/telemetry.md); DO_NOT_TRACK=1 stops it.
 spec:
   inputs:
     stage:

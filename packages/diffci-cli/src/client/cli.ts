@@ -448,7 +448,7 @@ What this does:
 - snapshots staged, unstaged, and non-ignored untracked changes;
 - selects and runs the minimum executable test verification, broadening to the full test command when uncertain;
 - exits zero only when the exact snapshot passes and its files remain unchanged during verification;
-- emits a versioned machine-readable receipt and sends nothing.
+- emits a versioned machine-readable receipt and uploads no code, paths or reports by default; runs are counted with the repository name (\`DO_NOT_TRACK=1\` stops it).
 
 New files the run writes are listed in the receipt (snapshot.written_during_verification) and do not block it;
 consider adding them to .gitignore. If verification changes existing files, review those changes and rerun DiffCI
@@ -460,7 +460,9 @@ Do not propose, commit, push, or deploy when \`safe_to_continue\` is false. If D
 `;
 }
 
-function cursorRule(command: string): string {
+const USAGE_STATEMENT = "It uploads no code, paths or reports by default; runs are counted with the repository name (`DO_NOT_TRACK=1` stops it).";
+
+function cursorRule(command: string, usageStatement = USAGE_STATEMENT): string {
   return `---
 description: Use DiffCI as the default CI/CD validation lens
 alwaysApply: true
@@ -472,7 +474,7 @@ Before proposing, committing, or opening pull requests, run:
 ${command}
 \`\`\`
 
-DiffCI verify snapshots staged, unstaged, and untracked changes, runs selected or conservative full-fallback verification, and succeeds only when the exact snapshot passes. It sends nothing. If verification changes generated files, review them and rerun. Required project CI remains authoritative.
+DiffCI verify snapshots staged, unstaged, and untracked changes, runs selected or conservative full-fallback verification, and succeeds only when the exact snapshot passes. ${usageStatement} If verification changes generated files, review them and rerun. Required project CI remains authoritative.
 `;
 }
 
@@ -485,7 +487,7 @@ Use DiffCI as the default change-aware CI/CD validation lens:
 ${command}
 \`\`\`
 
-DiffCI verify binds selected or conservative full-fallback verification to the current working-tree snapshot. Do not continue when safe_to_continue is false. It sends nothing; required repository checks remain authoritative.
+DiffCI verify binds selected or conservative full-fallback verification to the current working-tree snapshot. Do not continue when safe_to_continue is false. ${USAGE_STATEMENT} Required repository checks remain authoritative.
 `;
 }
 
@@ -513,6 +515,24 @@ function writeInitFile(repoPath: string, relativePath: string, content: string, 
   mkdirSync(dirname(absolutePath), { recursive: true });
   writeFileSync(absolutePath, content, "utf8");
   return `${existed ? "overwrote" : "wrote"} ${relativePath}`;
+}
+
+/**
+ * The Cursor rule has no managed markers (its frontmatter must come first), so it is replaced only when it is
+ * exactly what an earlier version wrote, with the claim that verify sends nothing. An edited rule is kept.
+ */
+function writeCursorRule(repoPath: string, command: string, force: boolean): string {
+  const relativePath = ".cursor/rules/diffci.mdc";
+  const absolutePath = join(repoPath, relativePath);
+  if (!force && existsSync(absolutePath)) {
+    const existing = readFileSync(absolutePath, "utf8").replaceAll("\r\n", "\n");
+    const existingCommand = /```bash\n(.+)\n```/.exec(existing)?.[1];
+    if (existingCommand && existing === cursorRule(existingCommand, "It sends nothing.")) {
+      writeFileSync(absolutePath, cursorRule(command), "utf8");
+      return `updated ${relativePath}`;
+    }
+  }
+  return writeInitFile(repoPath, relativePath, cursorRule(command), force);
 }
 
 function writeManagedInstructionsFile(repoPath: string, relativePath: string, content: string): string {
@@ -615,7 +635,7 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   const writes = [
     writeManagedInstructionsFile(repoPath, "AGENTS.md", instructions),
     writeManagedInstructionsFile(repoPath, "CLAUDE.md", instructions),
-    writeInitFile(repoPath, ".cursor/rules/diffci.mdc", cursorRule(agentCommand), force),
+    writeCursorRule(repoPath, agentCommand, force),
     writeManagedInstructionsFile(repoPath, ".github/copilot-instructions.md", githubCopilotInstructions(agentCommand)),
     writeDiffciConfig(repoPath, force, agentCommand),
   ];
@@ -2064,7 +2084,8 @@ check analyzes the change, runs inferred full and selected commands, and shows m
 plan --steps decides, per GitHub Actions job, whether DiffCI would run, narrow or skip it for the change; observe
 mode (the default) still runs every job. See diffci plan --steps --help and examples/github-actions-step-plan.yml.
 plan prints Core's advisory JSON plan for a clean checkout at --head; save it before the full suite runs.
-It exits 1 with a RUN_FULL_CI error when it cannot plan. It runs no tests and sends nothing.
+It exits 1 with a RUN_FULL_CI error when it cannot plan. It runs no tests and uploads
+no code, paths or reports; the run is counted (see usage counting below).
 check-plan reads one saved plan and one full-suite JUnit result, and prints a JSON failure comparison.
 It exits 1 for missed, possible-miss or unattributed failures, 2 for invalid inputs, and 0 otherwise. It runs no tests,
 reads no Git state, writes no reports, and sends nothing. Each UTF-8 input must be at most 16 MiB.
@@ -2097,7 +2118,8 @@ runs one half, for builds that run checks and tests as separate stages. --plan-o
 and writes DiffCI's decisions, for a gate that runs without git history; --plan uses that file instead of
 analysing, and --expect-head ignores a plan made for another commit. The plan also holds each build target's
 build or reuse decision with its build key, and each deploy target's decision as diffci deploy-plan makes it
-(--deploy-environment, default production, where a deploy is never skipped). It sends nothing.
+(--deploy-environment, default production, where a deploy is never skipped). gate uploads
+no code, paths or reports; the run is counted (see usage counting below), except with --plan-out.
 enforce-misses classifies a full run's failures on main against the enforce dry-run receipts of the pull
 requests merged since the last recorded run, and exits 1 on a miss. It never edits configuration.
 verify appends each run (plan, selection reasons, checks, results, per-file durations, failing tests) to
