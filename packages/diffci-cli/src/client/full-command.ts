@@ -290,8 +290,27 @@ export function inferSelectedCommand(repoPath: string, proposed: string, selecte
   };
 }
 
+/**
+ * The full command where Bazel runs the tests (#116): `go test` or `mvn test` beside a `MODULE.bazel` is not
+ * what CI runs. Undefined when Bazel does not, or a real `test` script runs it. `fullCommand` is newer than some
+ * bundled Cores, which never report Bazel either.
+ */
+export function bazelFullCommand(native: { tool: string; evidence: string; fullCommand?: string } | undefined, testScript: unknown): FullCommandDecision | undefined {
+  if (native?.tool !== "bazel" || (typeof testScript === "string" && testScript.trim() && !/no test specified/.test(testScript))) return undefined;
+  return native.fullCommand ? { command: native.fullCommand, reason: `Bazel test command from CI (${native.evidence})` }
+    : { reason: `Bazel runs the tests (${native.evidence}), and no single CI command for them is known to work outside CI; add a package.json test script that runs it` };
+}
+
+function bazelCommand(repoPath: string): FullCommandDecision | undefined {
+  if (!["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"].some((name) => existsSync(join(repoPath, name)))) return undefined;
+  const profile = analyzeRepository({ repoPath });
+  return bazelFullCommand((profile as { nativeTestSelection?: { tool: string; evidence: string; fullCommand?: string } }).nativeTestSelection, profile.packageJson.scripts.test);
+}
+
 /** Choose the repository's conventional full test command without executing anything. */
 export function inferFullCommand(repoPath: string): FullCommandDecision {
+  const bazel = bazelCommand(repoPath);
+  if (bazel) return bazel;
   if (existsSync(join(repoPath, "pom.xml"))) {
     const config = readRepositoryConfig(repoPath);
     if (config.configurationError) return { reason: `DiffCI configuration error: ${config.configurationError}` };

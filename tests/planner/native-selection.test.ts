@@ -115,6 +115,76 @@ describe("moon detection in a repository (#449)", () => {
   });
 });
 
+describe("Bazel (#116)", () => {
+  const detect = (over: object) => detectNativeTestSelection({ scripts: {}, dependencies: [], devDependencies: [], bazelWorkspace: true, ...over });
+  const workflow = (...commands: (string | { command: string; directory: string })[]) => ({ workflowCommands: commands.map((step) => ({ workflow: "ci.yml", ...(typeof step === "string" ? { command: step } : step) })) });
+
+  it("delegates when CI or a gating script runs bazel test", () => {
+    assert.deepEqual(detect(workflow("bazel test //...")), { tool: "bazel", evidence: "workflow ci.yml: bazel test //...", fullCommand: "bazel test //..." });
+    for (const command of ["bazelisk test //...", "./bazelw --output_base=/tmp/x test //...", "tools/bazel coverage //...", "echo start\nbazel test \\\n  --config=ci \\\n  //...", "npm run ci:bazel"]) {
+      assert.equal(detect({ ...workflow(command), scripts: { "ci:bazel": "bazel test //..." } })?.tool, "bazel", command);
+    }
+    assert.equal(detect({ scripts: { test: "bazel test //..." } })?.evidence, "script test: bazel test //...");
+    assert.equal(detect({ scripts: { test: "npm run test:all", "test:all": "bazel test //..." } })?.tool, "bazel");
+    assert.equal(detect({ scripts: { test: "echo \"Error: no test specified\" && exit 1" }, ...workflow("bazel test //...") })?.tool, "bazel");
+  });
+
+  it("does not count Bazel that runs no tests, or outside a workspace", () => {
+    assert.equal(detect(workflow("bazel build //...", "bazel run //:gazelle", "bazel query 'tests(//...)'", "# bazel test //...")), undefined);
+    assert.equal(detect({}), undefined);
+    assert.equal(detect({ bazelWorkspace: false, ...workflow("bazel test //...") }), undefined);
+  });
+
+  it("keeps DiffCI's selection when another runner also runs tests, since Bazel does not narrow those", () => {
+    for (const other of ["go test ./...", "npx vitest run", "npm test", "make test"]) {
+      assert.equal(detect({ ...workflow("bazel test //...", other), scripts: { "test:unit": "jest" , ...(other === "npm test" ? { test: "jest" } : {}) } }), undefined, other);
+    }
+    assert.equal(detect({ ...workflow("bazel test //..."), scripts: { test: "node scripts/test.js" } }), undefined, "an unread test script");
+    assert.equal(detect(workflow("bazel test //...", "pip install pytest", "make lint", "npm ci"))?.tool, "bazel", "these run no tests");
+  });
+
+  it("ignores a nested workspace such as an example", () => {
+    assert.equal(detect(workflow("cd examples && bazel test //...")), undefined);
+    assert.equal(detect(workflow({ command: "bazel test //...", directory: "examples" })), undefined);
+    assert.equal(detect(workflow({ command: "bazel test //...", directory: "." }))?.tool, "bazel");
+  });
+
+  it("counts test_targets in Bazel's own CI configuration", () => {
+    const config = (text: string, over: object = {}) => detect({ bazelCiConfig: text, ...over });
+    assert.deepEqual(config("tasks:\n  linux:\n    platform: ubuntu2204\n    test_targets:\n    - //...\n"), { tool: "bazel", evidence: ".bazelci/presubmit.yml: test_targets of linux" });
+    assert.equal(config("platforms:\n  macos:\n    test_targets: ['//...']\n")?.tool, "bazel");
+    for (const text of ["tasks:\n  linux:\n    build_targets: ['//...']\n", "tasks:\n  e2e:\n    working_directory: examples\n    test_targets: ['//...']\n", "tasks: [", "", "- x\n"]) assert.equal(config(text), undefined, text);
+    assert.equal(config("tasks:\n  linux:\n    test_targets: ['//...']\n", workflow("go test ./...")), undefined, "another runner");
+  });
+
+  it("offers CI's command only when there is one and it means the same anywhere", () => {
+    const full = (...commands: string[]) => detect(workflow(...commands))?.fullCommand;
+    assert.equal(full("bazel test --test_output=errors -- //... -//e2e/..."), "bazel test --test_output=errors -- //... -//e2e/...");
+    assert.equal(full("bazel test //...", "bazel test //..."), "bazel test //...");
+    for (const command of ["bazel test --config=ci //...", "bazel test --remote_cache=$CACHE //...", "bazel test $(cat targets)", "bazel test", "bazel coverage //...", "npx bazel test //..."]) assert.equal(full(command), undefined, command);
+    assert.equal(full("bazel test //a/...", "bazel test //b/..."), undefined);
+  });
+
+  it("reads the workspace marker, workflows and working directories from the repository", () => {
+    const analyze = (marker: string, workflowText: string) => {
+      const root = mkdtempSync(join(tmpdir(), "diffci-bazel-"));
+      try {
+        mkdirSync(join(root, ".github/workflows"), { recursive: true });
+        writeFileSync(join(root, marker), "");
+        writeFileSync(join(root, "go.mod"), "module example.com/x\n\ngo 1.22\n");
+        writeFileSync(join(root, "a_test.go"), "package x\n");
+        writeFileSync(join(root, ".github/workflows/ci.yml"), workflowText);
+        return analyzeRepository({ repoPath: root }).nativeTestSelection;
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    };
+    const ci = (extra = "", step = "") => `on: pull_request\n${extra}jobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - run: bazel test //...\n${step}`;
+    for (const marker of ["MODULE.bazel", "WORKSPACE", "WORKSPACE.bazel"]) assert.equal(analyze(marker, ci())?.tool, "bazel", marker);
+    assert.equal(analyze("BUILD.bazel", ci()), undefined);
+    assert.equal(analyze("MODULE.bazel", ci("defaults:\n  run:\n    working-directory: examples\n")), undefined);
+    assert.equal(analyze("MODULE.bazel", ci("", "        working-directory: examples\n")), undefined);
+  });
+});
+
 describe("planner with delegated test selection", () => {
   const tasks: CITaskDefinition[] = [
     { id: "lint", command: "npm run lint", category: "lint", inputPatterns: ["src/**/*.ts"] },
