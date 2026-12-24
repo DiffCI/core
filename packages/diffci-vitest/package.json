@@ -19,7 +19,9 @@
     "url": "https://github.com/DiffCI/core/issues"
   },
   "homepage": "https://diffci.com/",
-  "private": true,
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=22.5.0"
@@ -40,6 +42,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "prepack": "npm run build",
+    "package:check": "node scripts/check-package.mjs",
     "pretest": "npm run build",
     "test": "tsx --test \"tests/**/*.test.ts\""
   },
@@ -47,7 +50,7 @@
     "vitest": "^4.1.12 || ^5.0.3"
   },
   "dependencies": {
-    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#5c9d7fb1acf8a3c43bace6f85eb564f60d130b63"
+    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#fe1d591309a4df6ab016f7afeab0bdde0b410d11"
   },
   "devDependencies": {
     "@types/node": "^22.15.12",

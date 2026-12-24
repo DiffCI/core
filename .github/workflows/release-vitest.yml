@@ -1,0 +1,231 @@
+name: Publish Vitest plugin
+
+# A vitest-v<version> tag publishes packages/diffci-vitest to npm. A manual run only builds, checks and uploads the
+# tarball. The first version has to be published by hand from that tarball: npm accepts a trusted publisher only for a
+# package that already exists. After that, add this workflow as the package's trusted publisher, allowing npm publish.
+on:
+  push:
+    tags:
+      - "vitest-v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  require-green-ci:
+    if: ${{ github.event_name == 'push' }}
+    name: Require green Core CI for the release commit
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for Core CI on this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 100); do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=20" --jq '[.workflow_runs[] | {status, conclusion, url: .html_url}]')
+            if [ "$(jq 'map(select(.conclusion == "success")) | length' <<<"$runs")" -gt 0 ]; then
+              echo "Core CI passed on $GITHUB_SHA: $(jq -r 'map(select(.conclusion == "success"))[0].url' <<<"$runs")"
+              exit 0
+            fi
+            total=$(jq length <<<"$runs")
+            pending=$(jq 'map(select(.status != "completed")) | length' <<<"$runs")
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+              echo "::error::Core CI did not pass on $GITHUB_SHA ($(jq -r '.[0].url' <<<"$runs")). Fix or rerun it, then rerun this workflow's failed jobs." >&2
+              exit 1
+            fi
+            if [ "$total" -eq 0 ] && [ "$attempt" -ge 20 ]; then
+              echo "::error::No Core CI push run for $GITHUB_SHA after 10 minutes: push the release commit before tagging it." >&2
+              exit 1
+            fi
+            echo "Waiting for Core CI on $GITHUB_SHA ($attempt/100): $total run(s), $pending still running"
+            sleep 30
+          done
+          echo "::error::Core CI on $GITHUB_SHA did not finish within 50 minutes." >&2
+          exit 1
+
+  # Split like release-cli.yml, so the OIDC credential npm accepts is never in a job that runs third-party code.
+  build:
+    name: Build and pack @diffci.com/vitest
+    runs-on: ubuntu-26.04
+    env:
+      GIT_SSH_COMMAND: /bin/false
+    outputs:
+      tarball: ${{ steps.pack.outputs.tarball }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # No npm cache in a release build.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # Pinned by hash (OpenSSF Scorecard Pinned-Dependencies): npm's own registry tarball, checked against its
+      # dist.integrity (sha512, hex below) and run in place, so nothing is installed and no script runs. npm's
+      # bin/npm shim defers to a global npm when one exists, hence the wrapper that calls npm-cli.js directly.
+      # To move npm: `npm view npm@<v> dist.integrity`, base64-decode it to hex, change every release job.
+      - name: Use the npm version that packs and publishes
+        shell: bash
+        env:
+          NPM_VERSION: 11.21.2
+          NPM_SHA512: ec73c0a64f807e53146af4ac78bd4f9ba0a762a3081e4e77c7e2a6ba1aa64c3a8f9233cc8312294cf713aac13dd4428dc3880504957d7e75e249d1a6d435eaf4
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/npm-$NPM_VERSION"
+          mkdir -p "$dir/bin"
+          curl --fail --silent --show-error --location --output "$dir/npm.tgz" "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz"
+          echo "$NPM_SHA512  $dir/npm.tgz" | sha512sum --check --strict -
+          tar -xzf "$dir/npm.tgz" -C "$dir"
+          printf '#!/bin/sh\nexec node "%s/package/bin/npm-cli.js" "$@"\n' "$dir" > "$dir/bin/npm"
+          chmod +x "$dir/bin/npm"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          test "$("$dir/bin/npm" --version)" = "$NPM_VERSION"
+
+      - name: Require the tag to match the package version
+        if: ${{ github.event_name == 'push' }}
+        working-directory: packages/diffci-vitest
+        shell: bash
+        run: test "$GITHUB_REF_NAME" = "vitest-v$(node -p "require('./package.json').version")"
+
+      # Scripts stay on: the pinned @diffci.com/core git dependency builds its dist/ in `prepare`.
+      - name: Install, build and test
+        working-directory: packages/diffci-vitest
+        run: |
+          npm ci --no-audit --fund=false
+          npm run typecheck
+          npm test
+
+      - name: Pack and check the release tarball
+        id: pack
+        working-directory: packages/diffci-vitest
+        shell: bash
+        run: |
+          set -euo pipefail
+          # publish gets a tarball, so npm cannot record the commit itself; the re-run check in publish reads it back.
+          npm pkg set "gitHead=$GITHUB_SHA"
+          out="$RUNNER_TEMP/release-package"
+          mkdir -p "$out"
+          npm pack --ignore-scripts --pack-destination "$out" --json > "$RUNNER_TEMP/pack.json"
+          tarball=$(jq -r '.[0].filename' "$RUNNER_TEMP/pack.json")
+          integrity="sha512-$(openssl dgst -sha512 -binary "$out/$tarball" | base64 -w0)"
+          test "$integrity" = "$(jq -r '.[0].integrity' "$RUNNER_TEMP/pack.json")"
+          node scripts/check-package.mjs "$out/$tarball"
+          # The check runs third-party code; what is uploaded must still be what was packed.
+          test "$integrity" = "sha512-$(openssl dgst -sha512 -binary "$out/$tarball" | base64 -w0)"
+          echo "tarball=$tarball" >> "$GITHUB_OUTPUT"
+          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+          echo "$tarball $integrity" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vitest-plugin-package
+          path: ${{ runner.temp }}/release-package/${{ steps.pack.outputs.tarball }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish @diffci.com/vitest
+    needs: [require-green-ci, build]
+    if: ${{ github.event_name == 'push' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      # Only the OIDC token npm trusted publishing exchanges. No checkout, no install and no lifecycle scripts.
+      id-token: write
+    env:
+      TARBALL: ${{ needs.build.outputs.tarball }}
+      INTEGRITY: ${{ needs.build.outputs.integrity }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      # Pinned by hash (OpenSSF Scorecard Pinned-Dependencies): npm's own registry tarball, checked against its
+      # dist.integrity (sha512, hex below) and run in place, so nothing is installed and no script runs. npm's
+      # bin/npm shim defers to a global npm when one exists, hence the wrapper that calls npm-cli.js directly.
+      # To move npm: `npm view npm@<v> dist.integrity`, base64-decode it to hex, change every release job.
+      - name: Use the npm version that packs and publishes
+        shell: bash
+        env:
+          NPM_VERSION: 11.21.2
+          NPM_SHA512: ec73c0a64f807e53146af4ac78bd4f9ba0a762a3081e4e77c7e2a6ba1aa64c3a8f9233cc8312294cf713aac13dd4428dc3880504957d7e75e249d1a6d435eaf4
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/npm-$NPM_VERSION"
+          mkdir -p "$dir/bin"
+          curl --fail --silent --show-error --location --output "$dir/npm.tgz" "https://registry.npmjs.org/npm/-/npm-$NPM_VERSION.tgz"
+          echo "$NPM_SHA512  $dir/npm.tgz" | sha512sum --check --strict -
+          tar -xzf "$dir/npm.tgz" -C "$dir"
+          printf '#!/bin/sh\nexec node "%s/package/bin/npm-cli.js" "$@"\n' "$dir" > "$dir/bin/npm"
+          chmod +x "$dir/bin/npm"
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          test "$("$dir/bin/npm" --version)" = "$NPM_VERSION"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vitest-plugin-package
+          path: ${{ runner.temp }}/release-package
+
+      - name: Require the tarball build packed for this tag and commit
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          file="$RUNNER_TEMP/release-package/$TARBALL"
+          test "$INTEGRITY" = "sha512-$(openssl dgst -sha512 -binary "$file" | base64 -w0)"
+          manifest=$(tar --extract --gzip --to-stdout --file "$file" package/package.json)
+          version=$(jq -r .version <<<"$manifest")
+          test "$(jq -r .name <<<"$manifest")" = "@diffci.com/vitest"
+          test "$GITHUB_REF_NAME" = "vitest-v$version"
+          test "$(jq -r .gitHead <<<"$manifest")" = "$GITHUB_SHA"
+          echo "name=@diffci.com/vitest" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+
+      - name: Publish or verify the immutable npm package
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+          PACKAGE_FILE: ${{ steps.package.outputs.file }}
+        run: |
+          set -euo pipefail
+          if published=$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" gitHead 2>/dev/null); then
+            test "$published" = "$GITHUB_SHA" || {
+              echo "::error::$PACKAGE_NAME@$PACKAGE_VERSION already exists but is from $published, not $GITHUB_SHA" >&2
+              exit 1
+            }
+            echo "$PACKAGE_NAME@$PACKAGE_VERSION is already published from this commit."
+          else
+            npm publish "$PACKAGE_FILE" --access public --provenance --ignore-scripts
+          fi
+
+      - name: Wait for npm registry propagation
+        shell: bash
+        env:
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          PACKAGE_VERSION: ${{ steps.package.outputs.version }}
+        run: |
+          set -euo pipefail
+          for attempt in {1..30}; do
+            published_version=$(npm view "$PACKAGE_NAME@$PACKAGE_VERSION" version 2>/dev/null || true)
+            if [ "$published_version" = "$PACKAGE_VERSION" ]; then
+              exit 0
+            fi
+            echo "Waiting for $PACKAGE_NAME@$PACKAGE_VERSION on npm ($attempt/30)"
+            if [ "$attempt" -lt 30 ]; then
+              sleep 10
+            fi
+          done
+          echo "$PACKAGE_NAME@$PACKAGE_VERSION was not available from npm after 290 seconds" >&2
+          exit 1

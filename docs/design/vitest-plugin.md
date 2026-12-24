@@ -197,7 +197,8 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core and
    honojs/hono runs were made by hand.
 
-Next: decide on a first npm release that states the limits above.
+Next: a first npm release that states the limits above. `release-vitest.yml` packs and checks the tarball; version
+0.1.0 is published by hand, because npm accepts a trusted publisher only for a package that exists.
 
 Later: watch mode, using `onFilterWatchedSpecification`; coverage limited to the selected files; and a
 `--base` range for CI.
