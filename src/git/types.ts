@@ -109,6 +109,10 @@ export interface GitDeltaAnalysis {
    * (pnpmDroppedWithoutBin). Only a file that still names one, or a package that depends on it, can load
    * it after the change. Absent when not computed. */
   pnpmDroppedWithoutBin?: string[];
+  /** Every package, direct or transitive, whose installed tree a modelled lockfile change moved, with its
+   * executables (#564). ImpactAnalyzer selects the code that runs, resolves or reads one without importing
+   * it. A changedDependencies name absent here has unknown executables. */
+  movedPackages?: import("../repo/package-uses.js").MovedPackages;
   /** Workspace lockfiles (#505). An undeclared import of a moved tree requires full validation.
    * Inspect additional possible consumers when the lockfile omits relationships such as peers. */
   workspaceTrees?: { moved: string[]; inspect: string[] };

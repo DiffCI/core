@@ -13,13 +13,13 @@ import {
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
 import { bunLockImpact } from "../repo/bun-lockfile.js";
-import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
-import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
-import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
+import { npmLockAffectedDependencies, npmLockChangedTrees, npmMovedPackages } from "../repo/npm-lockfile.js";
+import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmMovedPackages, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
+import { yarnLockAffectedDependencies, yarnMovedPackages } from "../repo/yarn-lockfile.js";
 import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
 import { goModuleChange } from "../repo/go-module-diff.js";
 import { isGoDiscoveryIgnoredPath } from "../repo/adapters/go.js";
-import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
+import { berryLockAffectedDependencies, berryMovedPackages, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
 import { inspectCiConfigChanges } from "./ci-config-findings.js";
@@ -915,6 +915,8 @@ export async function analyzeGitDelta(
         analysis.changedDependencies = impact.dependencies;
         analysis.dependencyImporters = impact.declared;
         analysis.workspaceTrees = { moved: impact.trees, inspect: impact.trees };
+        // The Bun reader refuses a lockfile that records any executable, so none of these has one.
+        analysis.movedPackages = Object.fromEntries([...impact.trees, ...impact.dependencies].map((name) => [name, { bins: [] }]));
         narrowed.add(bunLock);
         if (manifests.length) {
           analysis.specifiersOnlyManifests = manifests.map((file) => file.path).sort();
@@ -954,7 +956,10 @@ export async function analyzeGitDelta(
         analysis.lockfileChanged = false;
         analysis.changedDependencies = affected;
         const trees = npmLockChangedTrees(baseLock, headLock);
-        if (trees) analysis.npmChangedTrees = trees;
+        if (trees) {
+          analysis.npmChangedTrees = trees;
+          analysis.movedPackages = npmMovedPackages(baseLock, headLock, trees);
+        }
         narrowed.add(changedLockfile);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);
@@ -1001,6 +1006,10 @@ export async function analyzeGitDelta(
         analysis.lockfileChanged = false;
         analysis.changedDependencies = affected;
         analysis.dependencyLockfile = "yarn.lock";
+        const moved = berry
+          ? berryMovedPackages(oldYarnLock, newYarnLock, beforeDirect!, afterDirect!, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
+          : yarnMovedPackages(oldYarnLock, newYarnLock, [...Object.keys(beforeDirect!), ...Object.keys(afterDirect!)]);
+        if (moved) analysis.movedPackages = moved;
         narrowed.add(changedYarnLock);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);
@@ -1045,6 +1054,8 @@ export async function analyzeGitDelta(
         analysis.dependencyLockfile = "pnpm-lock.yaml";
         const trees = pnpmChangedTrees(oldLock, newLock);
         if (trees) analysis.pnpmChangedTrees = trees;
+        const moved = pnpmMovedPackages(oldLock, newLock);
+        if (moved) analysis.movedPackages = moved;
         const removed = pnpmDroppedWithoutBin(oldLock, newLock);
         if (removed?.length) analysis.pnpmDroppedWithoutBin = removed;
         narrowed.add(changedPnpmLock);
@@ -1115,6 +1126,8 @@ export async function analyzeGitDelta(
           analysis.dependencyImporters = impact.declared;
           const trees = pnpmChangedTrees(oldLock, newLock);
           if (trees) analysis.pnpmChangedTrees = trees;
+          const moved = pnpmMovedPackages(oldLock, newLock);
+          if (moved) analysis.movedPackages = moved;
           const removed = pnpmDroppedWithoutBin(oldLock, newLock);
           if (removed?.length) analysis.pnpmDroppedWithoutBin = removed;
           narrowed.add(changedPnpmLock);

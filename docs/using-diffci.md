@@ -833,6 +833,9 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `Dependency change (…) and …/package.json cannot be read; full validation required` | Bump a pnpm workspace dependency while a workspace package's `package.json` is unparseable | No |
 | `… and … loads it; full validation required` | Bump a Babel plugin that `babel.config.js` loads | No |
 | `… and …, which loads it, is outside the dependency graph; full validation required` | Bump a package that a config file outside the graph loads | No |
+| `… changed and a script uses an affected package (… …); full validation required` | Bump a package whose executable the `test` script runs, including one that only another dependency installs | No |
+| `… changed and a file tooling loads uses an affected package (… …); full validation required` | `vitest.config.ts` calls `require.resolve()` on a package the lockfile change affects | No |
+| `… changed and what runs a file using an affected package could not be resolved (… …); full validation required` | A script that runs an affected package's executable is started in a way DiffCI cannot follow | Yes: declare it in `selectsNoTests` if no test runs it |
 | `package.json test script now lists …, which does not exist; full validation required` | Add `tests/missing.test.js` to the `test` script without creating it | No |
 
 ### Tests and the dependency graph
