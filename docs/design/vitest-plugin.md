@@ -175,8 +175,16 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
     files that failed, and ran 81 of 185 files on average.
   - 0 misses in 82 puts the miss rate for bugs like these below about 4% (95% confidence). It does not show
     that the rate is zero. In six of the 82 the plugin ran nearly every test, so those say little.
-  - Not covered: new, deleted or renamed files, configuration, non-TypeScript files a test reads, several
-    changes at once, browser tests, and any other repository.
+- **Injected faults, second repository:** the same day, the same test ran on
+  [honojs/hono](https://github.com/honojs/hono) (Vitest 5.0.1, 112 test files, some of them in three Vitest
+  projects):
+  - 88 of the 100 bugs broke a test, and the plugin's run caught all 88. It selected all 311 test files they
+    broke, and ran 16 of 112 files on average. For 56 of the 88, only one test file broke.
+  - 0 misses in 88 puts the miss rate for bugs like these below about 3% (95% confidence), again not at zero.
+  - Two Hono tests are left out of these counts. They need the built package, which this run did not build,
+    so they fail without any injected bug.
+- **Not covered by either repository:** new, deleted or renamed files, configuration, non-TypeScript files a
+  test reads, tests that read build output, several changes at once, and browser tests.
 
 ## First slice
 
@@ -186,10 +194,10 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
    - narrows the run on a selective plan;
    - prints the reasons, or the fallback reason;
    - changes nothing when the plugin is disabled.
-3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core runs
-   were made by hand.
+3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core and
+   honojs/hono runs were made by hand.
 
-Next, before publishing: repeat the injected-fault test on a second repository.
+Next: decide on a first npm release that states the limits above.
 
 Later: watch mode, using `onFilterWatchedSpecification`; coverage limited to the selected files; and a
 `--base` range for CI.
