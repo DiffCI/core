@@ -224,6 +224,78 @@ describe("Django test labels (#87)", { skip: pythonInterpreter(process.cwd()) ? 
     assert.equal(plan("two/shop/prices.py").djangoAdvisory?.groups[0]?.cwd, "two");
   });
 
+  const urls = (root = "") => ({
+    ...project(root),
+    [root + "config/settings.py"]: "INSTALLED_APPS = ['shop', 'pages']\nROOT_URLCONF = 'config.urls'\n",
+    [root + "config/urls.py"]: "from django.urls import include, path\nurlpatterns = [path('shop/', include('shop.urls'))]\n",
+    [root + "shop/urls.py"]: "from django.urls import path\nfrom . import views\nurlpatterns = [path('', views.index)]\n",
+    [root + "shop/views.py"]: "def index(request): pass\n",
+    [root + "shop/test_views.py"]: testCase.replace("from .prices import total", "from .views import index"),
+    [root + "pages/__init__.py"]: "",
+    [root + "pages/tests.py"]: "from django.test import TestCase\nclass PageTests(TestCase):\n    def test_shop(self): self.client.get('/shop/')\n",
+  });
+
+  it("withholds labels when a change reaches the root URL configuration", async (t) => {
+    const { plan } = await fixture(t, { ...urls("one/"), ...urls("two/") });
+    for (const path of ["one/shop/views.py", "one/shop/urls.py"]) {
+      const result = plan("one/shop/tests.py", path);
+      assert.equal(result.mode, "FULL");
+      assert.deepEqual(result.djangoAdvisory?.groups, []);
+      assert.match(result.djangoAdvisory?.refusalReason ?? "", /one\/(?:config|shop)\/urls\.py/);
+    }
+    // No view imports prices.py, and the sibling project's URLs are unaffected.
+    assert.deepEqual(plan("one/shop/prices.py").djangoAdvisory?.groups[0]?.args.slice(-1), ["shop.tests"]);
+  });
+
+  it("finds a URL configuration and middleware named by shared settings", async (t) => {
+    const { plan } = await fixture(t, {
+      ...urls("backend/"),
+      "backend/config/settings.py": "from common.base import *\n",
+      "common/base.py": "ROOT_URLCONF = 'config.urls'\nMIDDLEWARE = ['shop.middleware.Audit']\n",
+      "backend/shop/middleware.py": "class Audit: pass\n",
+      "backend/shop/test_middleware.py": testCase.replace("from .prices import total", "from .middleware import Audit"),
+    });
+    assert.match(plan("backend/shop/views.py").djangoAdvisory?.refusalReason ?? "", /urls\.py/);
+    assert.match(plan("backend/shop/middleware.py").djangoAdvisory?.refusalReason ?? "", /shop\/middleware\.py/);
+    assert.equal(plan("backend/shop/prices.py").djangoAdvisory?.groups.length, 1);
+  });
+
+  for (const [name, settings, reason] of [
+    ["a computed ROOT_URLCONF", "import os\nROOT_URLCONF = os.environ['URLS']\n", /computed ROOT_URLCONF/],
+    ["a missing ROOT_URLCONF", "ROOT_URLCONF = 'installed.urls'\n", /cannot locate ROOT_URLCONF installed\.urls/],
+    ["settings from an installed package", "from company_settings import *\n", /company_settings/],
+  ] as const) {
+    it("withholds labels for " + name, async (t) => {
+      const { plan } = await fixture(t, { ...project(), "config/settings.py": settings });
+      const advisory = plan("shop/prices.py").djangoAdvisory;
+      assert.deepEqual(advisory?.groups, []);
+      assert.match(advisory?.refusalReason ?? "", reason);
+    });
+  }
+
+  it("follows settings imports outside the project to TEST_RUNNER", async (t) => {
+    const { plan } = await fixture(t, {
+      ...project("backend/"), ...project("other/"),
+      "backend/config/settings.py": "from common.base import *\n",
+      "common/base.py": "from common.runner import *\n",
+      "common/runner.py": "TEST_RUNNER = 'custom.Runner'\n",
+    });
+    const result = plan("backend/shop/prices.py");
+    assert.deepEqual(result.djangoAdvisory?.groups, []);
+    assert.match(result.djangoAdvisory?.refusalReason ?? "", /TEST_RUNNER in common\/runner\.py/);
+    assert.equal(plan("other/shop/prices.py").djangoAdvisory?.groups[0]?.cwd, "other");
+  });
+
+  it("does not take a sibling project's TEST_RUNNER for its own", async (t) => {
+    const { plan } = await fixture(t, {
+      ...project("one/"), ...project("two/"),
+      "one/shop/conf.py": "from config.settings import *\n",
+      "two/config/settings.py": "TEST_RUNNER = 'custom.Runner'\n",
+    });
+    assert.equal(plan("one/shop/prices.py").djangoAdvisory?.groups[0]?.cwd, "one");
+    assert.match(plan("two/shop/prices.py").djangoAdvisory?.refusalReason ?? "", /TEST_RUNNER/);
+  });
+
   it("keeps an unrelated pytest suite runnable and refuses a mixed subset", async (t) => {
     const { plan } = await fixture(t, {
       ...project("backend/"),

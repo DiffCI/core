@@ -88,8 +88,16 @@ def django_settings_reads(tree, parents):
 
 # Report only static runner signals. Never import manage.py or the settings module.
 def django_runner(tree):
-    info, bindings = {}, set()
+    info, bindings, urlconfs = {}, set(), []
     for node in ast.walk(tree):
+        # A settings module assigns ROOT_URLCONF. A test can pass it to override_settings() or self.settings().
+        if isinstance(node, ast.keyword) and node.arg == "ROOT_URLCONF":
+            if not (isinstance(node.value, ast.Name) and node.value.id == "__name__"):
+                urlconfs.append(node.value)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "ROOT_URLCONF" for t in targets):
+                urlconfs.append(node.value)
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             bindings.add(node.id)
         elif isinstance(node, ast.ImportFrom):
@@ -104,6 +112,9 @@ def django_runner(tree):
         info["loadTests"] = True
     if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test") for n in tree.body):
         info["functionTests"] = True
+    if urlconfs:
+        # None marks a computed value.
+        info["urlconfs"] = [v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else None for v in urlconfs]
     return info
 
 def django_references(tree, root):
@@ -336,12 +347,16 @@ for path in files:
         reads = django_settings_reads(tree, parents)
         if reads:
             out[path]["settingsReads"] = reads
+        # A project's settings can import a shared module outside its directory.
+        runner = django_runner(tree)
+        request_modules = (django_references(tree, "") or {}).get("modules")
+        if request_modules:
+            runner["requestModules"] = request_modules
+        if runner:
+            out[path]["runner"] = runner
     for root in django_roots:
         if not root or path.startswith(root + "/"):
             references = django_references(tree, root)
-            runner = django_runner(tree)
-            if runner:
-                out[path]["runner"] = runner
             if references:
                 out[path]["django"] = references
             break
@@ -374,7 +389,13 @@ export interface PythonFileImports {
   imports?: PythonImport[];
   /** A module importing settings.py and assigning uppercase names may derive new settings. */
   definesSettings?: boolean;
-  runner?: { customRunner?: boolean; management?: boolean; loadTests?: boolean; functionTests?: boolean };
+  runner?: {
+    customRunner?: boolean; management?: boolean; loadTests?: boolean; functionTests?: boolean;
+    /** ROOT_URLCONF values, null when computed. */
+    urlconfs?: Array<string | null>;
+    /** URL configurations and middleware named by string, which Django loads to serve a request. */
+    requestModules?: string[];
+  };
   /** Reads through django.conf.settings, including possible fixtures and re-exports. */
   settingsReads?: { names: string[]; dynamic: boolean };
   /** Literal references and AppConfig declarations within a detected Django project (#87). */
@@ -1487,6 +1508,65 @@ function djangoTestLabels(
   return routes;
 }
 
+/**
+ * Settings can come from shared modules outside the project, and a test can reach a view by URL through
+ * Django's test client without importing it. Withholds labels when shared settings make the runner uncertain,
+ * and returns the project files that serve requests: a change reaching one can affect any test client user.
+ */
+function djangoSharedSettings(
+  roots: readonly string[], files: readonly string[], parsed: Record<string, PythonFileImports>,
+  edges: readonly { from: string; to: string }[], routes: NonNullable<AdapterContribution["djangoTestLabels"]>,
+): string[] {
+  const owner = (path: string) => roots.find((dir) => !dir || path.startsWith(dir + "/"));
+  const known = new Set(files);
+  const targets = new Map<string, string[]>();
+  for (const { from, to } of edges) {
+    const list = targets.get(from);
+    if (list) list.push(to);
+    else targets.set(from, [to]);
+  }
+  // Match by path suffix: a shared module may sit under any import root. The project's own copy wins.
+  const locate = (module: string, root: string) => {
+    const path = module.replaceAll(".", "/");
+    const own = [`${path}.py`, `${path}/__init__.py`].map((file) => posix.join(root, file)).filter((file) => known.has(file));
+    return own.length ? own : files.filter((file) => `/${file}`.endsWith(`/${path}.py`) || `/${file}`.endsWith(`/${path}/__init__.py`));
+  };
+  const requestFiles = new Set<string>();
+  for (const root of roots) {
+    const reached = new Set(files.filter((file) => owner(file) === root));
+    let reason: string | undefined;
+    // A Set also visits the entries added while iterating.
+    for (const file of reached) {
+      for (const to of targets.get(file) ?? []) {
+        // Projects can use the same module names. An import that this project satisfies isn't its sibling's.
+        const other = owner(to);
+        if (other !== undefined && other !== root && known.has(posix.join(root, to.slice(other ? other.length + 1 : 0)))) continue;
+        if (known.has(to)) reached.add(to);
+      }
+      const { runner, imports, definesSettings } = parsed[file] ?? {};
+      if (runner?.customRunner) reason ??= `TEST_RUNNER in ${file}`;
+      if (definesSettings || /(?:^|\/)settings(?:\/|\.py$)/.test(file)) {
+        // An installed settings package can set TEST_RUNNER or ROOT_URLCONF where DiffCI can't read it.
+        for (const [module, level, names, options] of imports ?? []) {
+          if (level || options?.guarded || !names.includes("*") || /^django(?:\.|$)/.test(module) || locate(module, root).length) continue;
+          reason ??= `settings imported from ${module} in ${file}, which is outside the repository`;
+        }
+      }
+      for (const urlconf of runner?.urlconfs ?? []) {
+        if (urlconf === null) reason ??= `computed ROOT_URLCONF in ${file}`;
+        else if (!locate(urlconf, root).length) reason ??= `cannot locate ROOT_URLCONF ${urlconf} from ${file}`;
+        else for (const path of locate(urlconf, root)) requestFiles.add(path);
+      }
+      for (const module of runner?.requestModules ?? []) for (const path of locate(module, root)) requestFiles.add(path);
+    }
+    if (!reason) continue;
+    for (const [path, route] of Object.entries(routes)) {
+      if ("cwd" in route && route.cwd === (root || ".")) routes[path] = { reason };
+    }
+  }
+  return [...requestFiles].sort();
+}
+
 /** An installed app owns the conventional directories immediately below it, even when the template
  * name refers to a different app (an override). A nested tests/fixtures/ directory is unrelated. */
 function addDjangoAssets(files: readonly string[], apps: readonly DjangoApp[], result: AdapterContribution): void {
@@ -1575,6 +1655,9 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   });
   result.sourcePaths.push(...files);
   addDjangoAssets(context.files, graph.djangoApps, result);
+  if (result.djangoTestLabels) {
+    result.djangoRequestFiles = djangoSharedSettings(djangoRoots, files, parsed, graph.edges, result.djangoTestLabels);
+  }
   if (django.size) {
     const projectsByRoot = new Map<string, DjangoSettingsProject>(djangoRoots.map((root) => [root, { root, files: [], readers: [] }]));
     const settingsModules = new Map<string, DjangoSettingsProject>();

@@ -57,6 +57,7 @@ export interface AdapterContribution {
   djangoProjectDirectories?: string[];
   djangoSettings?: RepositoryProfile["djangoSettings"];
   djangoTestLabels?: RepositoryProfile["djangoTestLabels"];
+  djangoRequestFiles?: string[];
   /** Source files with a computed runtime module load. The shared impact analyzer selects the tests
    * that can run one, rather than treating an unreachable load as a repository-wide blocker. */
   computedImportPaths?: string[];

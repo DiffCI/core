@@ -14,6 +14,9 @@ function djangoAdvisory(profile: RepositoryProfile, impact: ImpactResult): Execu
   // The Django blocker is expected. Any other cause can leave gaps in the affected files.
   const refusalReason = impact.fallbackReasons.find((reason) => !/^Django project detected in .+ requires full validation$/.test(reason));
   if (refusalReason) return { groups: [], refusalReason };
+  // Tests can run a view by URL through Django's test client, with no import to select them.
+  const requestFile = profile.djangoRequestFiles?.find((path) => impact.affectedSourceFiles.includes(path));
+  if (requestFile) return { groups: [], refusalReason: `The change reaches ${requestFile}, which tests can run by URL without importing it` };
   const [executable, ...args] = profile.pythonInterpreter ?? [];
   if (!executable) return { groups: [], refusalReason: "No Python interpreter found for manage.py test" };
   const byProject = new Map<string, { paths: string[]; labels: string[] }>();
