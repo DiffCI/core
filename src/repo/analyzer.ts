@@ -19,7 +19,7 @@ import { readRepositoryConfig } from "./repo-config.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { LOCKFILE_NAMES } from "./lockfiles.js";
 import { detectNativeTestSelection } from "./native-selection.js";
-import { workflowRunCommands } from "./workflow-test-steps.js";
+import { workflowRunSteps } from "./workflow-test-steps.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -525,12 +525,15 @@ export function analyzeRepository(
   // A monorepo often declares Vitest or Jest only in its packages, so a package's tool counts too.
   // moon is often called only from CI, so its workflow steps count as well (#449). Static read only.
   const moonWorkspace = existsSync(join(repoPath, ".moon", "workspace.yml")) || existsSync(join(repoPath, ".moon", "workspace.yaml"));
-  const workflowCommands = moonWorkspace ? workflows.flatMap(({ path }) => {
+  const bazelWorkspace = ["MODULE.bazel", "WORKSPACE.bazel", "WORKSPACE"].some((name) => existsSync(join(repoPath, name)) && statSync(join(repoPath, name)).isFile());
+  let bazelCiConfig: string | undefined;
+  if (bazelWorkspace) try { bazelCiConfig = readFileSync(join(repoPath, ".bazelci", "presubmit.yml"), "utf8"); } catch { /* not tested by Bazel's own CI */ }
+  const workflowCommands = moonWorkspace || bazelWorkspace ? workflows.flatMap(({ path }) => {
     let text: string;
     try { text = readFileSync(join(repoPath, path), "utf8"); } catch { return []; }
-    return workflowRunCommands(text).map((command) => ({ workflow: basename(path), command }));
+    return workflowRunSteps(text).map((step) => ({ workflow: basename(path), ...step }));
   }) : [];
-  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies, moonWorkspace, workflowCommands })
+  const detectedNative = detectNativeTestSelection({ scripts, dependencies, devDependencies, moonWorkspace, bazelWorkspace, ...(bazelCiConfig === undefined ? {} : { bazelCiConfig }), workflowCommands })
     ?? workspaceTestPackages.map((suite) => suite.profile.nativeTestSelection).find((found) => found !== undefined);
   const nativeTestSelection = diffciConfig.testSelection === "diffci" ? undefined
     : diffciConfig.testSelection === "repository" ? detectedNative ?? { tool: "repository" as const, evidence: "diffci.json testSelection" }

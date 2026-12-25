@@ -15,7 +15,7 @@ server), and one when an agent client starts and initializes the local MCP serve
 | `command` | `plan` | `plan`, `check`, `observe`, `verify`, `gate`, or `mcp` for an MCP server start |
 | `outcome` | `selective` | for example `selective`, `full`, `passed`, `failed`, `observed`, `error`; `started` for `mcp` |
 | `version` | `0.3.30` | CLI version |
-| `surface` | `github-action` | `cli`, `local-mcp`, `github-action`, `gitlab-component` or `azure-devops-task` |
+| `surface` | `github-action` | `cli`, `local-mcp`, `github-action`, `gitlab-component`, `azure-devops-task`, `circleci-orb` or `bitbucket-pipe` |
 | `ci` | `true` | whether the run happened in CI |
 | `activity` | `external` | `internal` when labelled with `--internal-usage` or `DIFFCI_USAGE_INTERNAL=1` |
 | `installation_id` | random UUID | CLI 0.3.81+: created on the first counted run outside CI and saved in `~/.diffci/telemetry.json`, then sent with every run from that home directory, so the project can tell a returning installation from a new one. It is random and names no person or machine. CI runs do not create one (their home directory is usually fresh), but send one saved earlier with `diffci telemetry --mode repo`. `count-only` deletes it. Before 0.3.81 it was sent only after `diffci telemetry --mode repo` |

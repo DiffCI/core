@@ -931,6 +931,59 @@ describe("Python repositories end to end", { skip: pythonAvailable ? false : "no
     }
   });
 
+  it("keeps built Sphinx pages and workflow files no Python file names out of computed imports (#561)", async () => {
+    // Torch-TensorRT's shape: every test imports a package that loads a module by a computed name, and docs/ holds the built site.
+    const files: Record<string, string> = {
+      "pyproject.toml": "[project]\nname = \"shop\"\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+      "shop/__init__.py": "import importlib\n\ndef load(name):\n    return importlib.import_module(name)\n",
+      "shop/server.py": "INDEX = \"/index.html\"\n",
+      "shop/help.py": "import os\nPAGE = os.path.join(\"..\", \"docs\", \"help.html\")\nGUIDE = \"docs/guide/start.html\"\n",
+      "shop/ci.py": "WORKFLOW = \".github/workflows/release.yml\"\n",
+      "shop/templates/base.html": "<body></body>\n",
+      "tests/test_shop.py": "import shop\n\ndef test_shop():\n    assert shop.load(\"shop.server\")\n",
+      "docs/objects.inv": "", "docs/searchindex.js": "Search.setIndex({})\n", "docs/index.html": "", "docs/help.html": "", "docs/guide/start.html": "",
+      "docs/_sources/index.rst.txt": "", "docs/_downloads/examples_python.zip": "", "docs/_downloads/example.py": "",
+      "docs/v1/objects.inv": "", "docs/v1/searchindex.js": "", "docs/v1/index.html": "",
+      "site/index.html": "", "site/objects.inv": "", "notes/data.txt": "", "vendor/plugins.zip": "",
+      ".github/workflows/lint.yml": "on: push\njobs: {}\n", ".github/workflows/release.yml": "on: push\njobs: {}\n",
+    };
+    const root = fixture(files);
+    try {
+      const graph = await buildDependencyGraph({ repoPath: root });
+      // Pages under docs/ are documentation by themselves; the search index, inventory and archives beside them are not.
+      const analyze = (paths: string[], options: { list?: boolean } = {}) => new ImpactAnalyzer().analyze(
+        delta(paths.map((path) => ({ path, changeType: "modified" }))), graph, graph.profile, {
+          ...(options.list === false ? {} : { repositoryFiles: new Set(Object.keys(files)) }),
+          readRepositoryFile: (path: string) => { try { return readFileSync(join(root, path), "utf8"); } catch { return undefined; } },
+        });
+      const viaComputed = (paths: string[], options: { list?: boolean } = {}) => analyze(paths, options).affectedTests
+        .some((test) => test.path === "tests/test_shop.py" && test.reasons.includes("COMPUTED_IMPORT"));
+
+      const site = ["docs/index.html", "docs/objects.inv", "docs/searchindex.js", "docs/_sources/index.rst.txt", "docs/_downloads/examples_python.zip"];
+      for (const paths of [site, ["docs/v1/searchindex.js", "docs/v1/objects.inv"], [".github/workflows/lint.yml"], [...site, ".github/workflows/lint.yml"]]) {
+        assert.equal(viaComputed(paths), false, paths.join(", "));
+      }
+      const pages = analyze(site);
+      assert.equal(pages.fallbackRequired, false, pages.fallbackReasons.join("; "));
+      assert.deepEqual(pages.affectedTests, []);
+      for (const [paths, why] of [
+        [["docs/searchindex.js", "docs/help.html"], "named by directory and basename"],
+        [["docs/searchindex.js", "docs/guide/start.html"], "named by path"],
+        [["docs/_downloads/example.py"], "Python in the site"],
+        [["site/objects.inv"], "not a complete Sphinx build"],
+        [["shop/templates/base.html"], "a template"],
+        [["notes/data.txt"], "a data file"],
+        [["vendor/plugins.zip"], "an importable archive"],
+        [[".github/workflows/release.yml"], "a workflow Python names"],
+        [[...site, "shop/server.py"], "mixed with Python"],
+        [[...site, "notes/data.txt"], "mixed with data"],
+      ] as Array<[string[], string]>) assert.equal(viaComputed(paths), true, why);
+      assert.equal(viaComputed(["docs/searchindex.js", "docs/objects.inv"], { list: false }), true, "no repository file list");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("does not claim a JavaScript repository with a stray Python script", () => {
     assert.equal(pythonAdapter.detect({ repoPath: ".", files: ["package.json", "tsconfig.json", "src/a.ts", "scripts/train.py"], profile: {} as never }), false);
   });

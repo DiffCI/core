@@ -24,7 +24,7 @@ inputs:
   cli-version:
     description: Exact published DiffCI CLI version to run.
     required: false
-    default: "0.3.105"
+    default: "0.3.106"
   report-path:
     description: Where to write the report. Must be outside the checkout. Defaults to RUNNER_TEMP.
     required: false
@@ -47,14 +47,15 @@ inputs:
     default: "7"
   api-url:
     description: >-
-      DiffCI ingest endpoint. Leave empty and nothing is sent anywhere - the report stays on the runner
-      as an artifact. Must be https.
+      DiffCI ingest endpoint. Leave empty and no report is sent to DiffCI - it stays on the runner
+      and in the workflow artifact. Must be https. Runs are counted with the repository name either way;
+      DO_NOT_TRACK=1 stops it.
     required: false
     default: ""
   api-token:
     description: >-
-      Ingest token for this repository. Pass it as a repository secret, never as a literal. Nothing is
-      sent without it.
+      Ingest token for this repository. Pass it as a repository secret, never as a literal. No report
+      is sent without it.
     required: false
     default: ""
   fail-on-error:

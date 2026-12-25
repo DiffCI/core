@@ -3,8 +3,9 @@
 The CircleCI orb version of the [DiffCI change impact Action](https://github.com/DiffCI/core/blob/main/docs/github-action-observer.md)
 and the [GitLab component](../gitlab/README.md). On each pipeline it writes a summary saying which tests
 the change affects and why (or that the full suite is needed and why), plus the full JSON report. It is
-observation only: it runs no tests, skips or cancels no jobs, does not change the checkout, and sends
-nothing anywhere.
+observation only: it runs no tests, skips or cancels no jobs, does not change the checkout, and
+uploads no code or report. It does [count the run](https://github.com/DiffCI/core/blob/main/docs/telemetry.md)
+with the repository's name; set `DO_NOT_TRACK=1` in the job's environment to stop that.
 
 The orb is [`diffci/diffci`](https://circleci.com/developer/orbs/orb/diffci/diffci) in the CircleCI registry.
 
@@ -16,7 +17,7 @@ The orb is [`diffci/diffci`](https://circleci.com/developer/orbs/orb/diffci/diff
 ```yaml
 version: 2.1
 orbs:
-  diffci: diffci/diffci@0.3.105
+  diffci: diffci/diffci@0.3.106
 workflows:
   build:
     jobs:
@@ -50,7 +51,7 @@ what the workflow runs or decides.
 | Parameter | Default | Meaning |
 | --- | --- | --- |
 | `node-tag` | `lts` | Tag of the `cimg/node` image (Node 22 or later) |
-| `cli-version` | `0.3.105` | Exact published `@diffci.com/diffci` version |
+| `cli-version` | `0.3.106` | Exact published `@diffci.com/diffci` version |
 | `default-branch` | `main` | The repository's default branch |
 | `base-revision` | empty | Base for default-branch pipelines; pass `<< pipeline.git.base_revision >>` |
 | `redact-paths` | `false` | Replace every path in the report with a stable 12-character digest |

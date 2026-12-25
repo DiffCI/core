@@ -1,0 +1,29 @@
+name: DiffCI change impact
+image: ghcr.io/diffci/bitbucket-pipe:0.3.106
+category: Testing
+description: Say which tests a pull request affects and why, or that the full suite is needed and why. Runs no tests, skips nothing and never fails the step by default.
+repository: https://bitbucket.org/diffci/diffci
+maintainer:
+  name: DiffCI
+  website: https://diffci.com
+vendor:
+  name: DiffCI
+  website: https://diffci.com
+variables:
+  - name: DEFAULT_BRANCH
+    default: main
+  - name: OUTPUT_DIR
+    default: ''
+  - name: REDACT_PATHS
+    default: 'false'
+  - name: FAIL_ON_ERROR
+    default: 'false'
+  - name: DO_NOT_TRACK
+    default: ''
+tags:
+  - testing
+  - test-impact-analysis
+  - affected-tests
+  - test-selection
+  - monorepo
+  - ai-agents

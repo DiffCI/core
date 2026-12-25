@@ -109,9 +109,16 @@ export interface GitDeltaAnalysis {
    * (pnpmDroppedWithoutBin). Only a file that still names one, or a package that depends on it, can load
    * it after the change. Absent when not computed. */
   pnpmDroppedWithoutBin?: string[];
+  /** Every package, direct or transitive, whose installed tree a modelled lockfile change moved, with its
+   * executables (#564). ImpactAnalyzer selects the code that runs, resolves or reads one without importing
+   * it. A changedDependencies name absent here has unknown executables. */
+  movedPackages?: import("../repo/package-uses.js").MovedPackages;
+  /** Workspace lockfiles (#505). An undeclared import of a moved tree requires full validation.
+   * Inspect additional possible consumers when the lockfile omits relationships such as peers. */
+  workspaceTrees?: { moved: string[]; inspect: string[] };
   /** A modeled lockfile whose raw readers must still be resolved, including for semantic no-ops.
    * Its dependency effects are covered by changedDependencies. */
-  dependencyLockfile?: "yarn.lock" | "pnpm-lock.yaml";
+  dependencyLockfile?: "yarn.lock" | "pnpm-lock.yaml" | "bun.lock";
   /** #445: a root Cargo.lock change was modelled. The local packages (`name version`) whose resolved
    * closure changed; ImpactAnalyzer routes each to its manifest, or keeps the full suite when one is not
    * a workspace member it knows. Absent when the change was not modelled. */
@@ -123,7 +130,7 @@ export interface GitDeltaAnalysis {
   /** With cargoLockChangedPackages: the root Cargo.toml changed only dependency pins, which the
    * lockfile diff covers (cargoManifestPinsOnly). */
   cargoManifestPinsOnly?: boolean;
-  /** pnpm workspaces only (2026-11-27): each lockfile importer directory ("." for the root) and every
+  /** Workspace lockfiles: each importer directory ("." for the root) and every
    * name its package.json declares, workspace links included. ImpactAnalyzer accepts an import of a
    * package only when the importing file's own workspace package or an enclosing one declares it. */
   dependencyImporters?: Record<string, string[]>;

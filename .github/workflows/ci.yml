@@ -317,6 +317,9 @@ jobs:
         run: npm run typecheck
       - working-directory: packages/diffci-vitest
         run: npm test
+      # Installs the packed tarball with npm, as a user would, and runs real Vitest with it.
+      - working-directory: packages/diffci-vitest
+        run: npm run package:check
 
   # The nightly full run is the safety net for selective push runs, so its failure must reach a person: it opens
   # (or comments on) an issue labelled nightly-full-suite, and the next passing full run closes it. A manual run on

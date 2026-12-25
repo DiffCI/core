@@ -37,7 +37,8 @@ repository, the step warns and the observation refuses with what to add.
 From v0.3.37 the CLI does the same in GitHub Actions and GitLab CI, so a
 `diffci observe` or `diffci verify` step needs neither `fetch-depth: 0` nor
 `GIT_DEPTH: "0"`; it never fetches into a local clone. By default, the report remains as a seven-day workflow artifact and
-nothing is sent to a DiffCI endpoint. Set both `api-url` and `api-token` only
+no code, paths or report are sent to DiffCI. The run is [counted](telemetry.md) with the
+repository name; `DO_NOT_TRACK=1` stops it. Set both `api-url` and `api-token` only
 when the repository has deliberately configured ingest; pass the token through
 a repository secret, never as a literal.
 
@@ -176,7 +177,8 @@ jobs:
   own range. Neither changes the checkout.
 - **`verify-checks: "false"`** skips lint and typecheck when other jobs already
   run them first.
-- Nothing is sent anywhere and no outcome log is kept on the runner. The
+- No code, paths or report are sent to DiffCI and no outcome log is kept on the
+  runner; the run is [counted](telemetry.md) like the observation. The
   verification receipt is uploaded with the observation report, and the
   verification output is in the job summary.
 

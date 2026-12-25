@@ -16,7 +16,9 @@ steps:
 The summary appears in the run's **Extensions** tab, and the JSON report is kept as the
 `diffci-observation` artifact.
 
-**Observation only.** It runs nothing, skips nothing, changes nothing and sends nothing. A DiffCI
+**Observation only.** It runs nothing, skips nothing, changes nothing and uploads no code or report. It does
+[count the run](https://github.com/DiffCI/core/blob/main/docs/telemetry.md) with the repository's name; set
+the pipeline variable `DO_NOT_TRACK` to `1` to stop that. A DiffCI
 problem ends the step "succeeded with issues"; it never becomes the pipeline's result. Your required
 tests keep running as they do today.
 

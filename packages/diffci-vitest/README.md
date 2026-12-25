@@ -4,7 +4,14 @@ A Vitest plugin that runs only the test files your uncommitted change affects, u
 [DiffCI](https://github.com/DiffCI/core)'s dependency graph. When DiffCI can't be sure, it runs everything and
 says why.
 
-> Status: first slice of [#331](https://github.com/DiffCI/core/issues/331). Not published to npm yet.
+> Early release. Keep a full test run in CI: use the plugin for faster local runs, not as the only check before a
+> merge. [How it was tested, and what was not](#tested).
+
+## Install
+
+```sh
+npm install --save-dev @diffci.com/vitest
+```
 
 ## Use
 
@@ -73,6 +80,23 @@ Nothing leaves the machine: the plugin makes no network calls and sends no telem
 - Vitest 4.1.12 or later in 4.x, or 5.0.3 or later in 5.x. The plugin is tested on 4.1 and 5.x.
 - Git, with the project inside a Git repository.
 - Node 22.5 or later.
+
+## Tested
+
+On 24 December 2026 we put small bugs, one at a time, into two open-source projects, ran every unit test, and when
+one failed ran again with the plugin:
+
+| Project                                            | Bugs that broke a test | Caught by the plugin's run | Test files run, on average |
+| -------------------------------------------------- | ---------------------- | -------------------------- | -------------------------- |
+| [vuejs/core](https://github.com/vuejs/core)        | 82 of 100              | 82                         | 81 of 185                  |
+| [honojs/hono](https://github.com/honojs/hono)      | 88 of 100              | 88                         | 16 of 112                  |
+
+No misses in 170 bugs does not mean none are possible: it puts the miss rate for bugs like these below about 2%
+(95% confidence). The runs used a slightly older build of the plugin's engine than the one in this package.
+
+**Not tested this way:** new, deleted or renamed files, configuration, non-TypeScript files a test reads, tests that
+read build output, several changes at once, and browser tests. If the plugin ever skips a test it should have run,
+please [open an issue](https://github.com/DiffCI/core/issues).
 
 ## Projects
 

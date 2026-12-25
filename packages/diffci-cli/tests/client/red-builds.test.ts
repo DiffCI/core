@@ -523,3 +523,41 @@ describe("pickMainWorkflow", () => {
     await assert.rejects(collectRedBuilds({ repository: REPO, get, maxRuns: 200 }), /looks like the main CI.*--workflow <file>; likely candidates: tests\.yml \("Tests"\)/);
   });
 });
+
+describe("plural, nested and result-only job names (hermes-agent, openmeter, langwatch, bb)", () => {
+  it("reads plural check names as local checks", () => {
+    for (const name of ["Python lints / Python lints", "JS & TS checks / JS & TS checks (1/2)", "Checks (ubuntu-latest, Node 24.x)", "app / checks"]) {
+      assert.equal(bucketJob(job(1, name)), "check", name);
+    }
+    assert.equal(bucketJob(job(1, "E2E checks")), "ci-only", "a strong CI-only word still wins");
+  });
+
+  it("lets a lint, type-check or unit-test caller name its job", () => {
+    assert.equal(bucketJob(job(1, "Lint / Go")), "check");
+    assert.equal(bucketJob(job(1, "Lint / Go", ["Set up job"])), "infra");
+    assert.equal(bucketJob(job(1, "CI / Go")), "ci-only", "a generic caller says nothing");
+    assert.equal(bucketJob(job(1, "Code Generators / Go")), "ci-only");
+    assert.equal(bucketJob(job(1, "Lint / Release notes")), "ci-only", "a CI-side job name still wins");
+    assert.equal(bucketJob(job(1, "Lint / Playwright")), "ci-only");
+    assert.equal(bucketJob(job(1, "E2E unit tests / Go")), "ci-only");
+    assert.equal(bucketJob(job(1, "Lint / Go"), DEFAULT_PATTERNS, "Deploy preview"), "ci-only");
+  });
+
+  it("treats sentence and completion gates as result-only jobs", () => {
+    for (const name of ["All required checks pass (v2)", "All checks passed", "ci-complete", "app / langwatch-app-complete", "PR Checks Passed", "Required PR Quality Checks"]) assert.ok(isAggregateJob(job(1, name)), name);
+    for (const name of ["Autocomplete tests", "auto-complete", "All checks for Windows", "Complete test suite"]) assert.ok(!isAggregateJob(job(1, name)), name);
+    assert.equal(bucketJob(job(1, "All required checks pass (v2)")), "ci-only", "a gate failing alone is not a local check");
+    assert.equal(bucketJob(job(1, "Lint / ci-complete")), "ci-only");
+    assert.equal(bucketJob(job(1, "All required checks pass"), { ...DEFAULT_PATTERNS, checkJob: /required/i }), "check", "an explicit --check-jobs wins");
+  });
+
+  it("counts a lint failure behind a result-only gate as preventable", () => {
+    const jobs = new Map<number, JobSummary[]>([
+      [1, [job(11, "Python lints / Python lints"), job(12, "All required checks pass (v2)", ["Evaluate"])]],
+      [2, [job(21, "Lint / Go"), job(22, "ci-complete", ["Evaluate"])]],
+    ]);
+    const annotations = new Map<number, Annotation[]>([[11, [fail("agent/a.py", "F401 unused import")]], [21, [fail("api/b.go", "ineffassign")]]]);
+    const rows = classify({ repository: REPO, runs: [run(1), run(2)], jobs, annotations });
+    assert.deepEqual(rows.map((r) => r.verdict), ["preventable", "preventable"]);
+  });
+});

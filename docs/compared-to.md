@@ -19,6 +19,8 @@ DiffCI does not select tests for a repository whose own tooling already narrows 
   runs plain `vitest run` gets DiffCI's selection.
 - **moon** counts in a moon workspace (`.moon/workspace.yml`) when a test-gating script, or a GitHub Actions
   step, runs `moon ci`, `moon check`, or `moon run` of a test task with `--affected` (see below).
+- **Bazel** counts in a Bazel workspace (`MODULE.bazel`, `WORKSPACE` or `WORKSPACE.bazel`) whose scripts or
+  CI run `bazel test` and no other test runner (see below).
 - **Vitest and Jest** narrow only when asked, so they count only when a gating script (`test`, `ci`,
   `check`, `verify`, ...) passes `--changed`, `related`, `--onlyChanged`, `--changedSince` or
   `--findRelatedTests`. A plain `vitest run` or `jest` runs every test, and DiffCI's selection applies.
@@ -69,6 +71,11 @@ It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
   decide whether config or manifest changes affect a task. Nx treats a lockfile
   change as affecting every task by default; `projectsAffectedByDependencyUpdates: "auto"`
   can narrow that behavior.
+- **Checks:** when `diffci verify` plans a gate check that only calls `nx run-many -t <targets>`, it runs
+  `nx affected -t <targets> --base=<base commit>` instead, so Nx picks the affected projects. The whole check
+  still runs when a changed file is outside every project, when the repository root is itself a project, when
+  the script names projects, when a lockfile or global configuration changed, or when Nx is not installed. The
+  receipt records Nx's own cache count in `checks[].cached_tasks`.
 - **Use it:** prefer Nx when accurate task inputs, project orchestration, and
   caching are the main goal. Pair it with DiffCI inside a selected test task.
 
@@ -81,6 +88,11 @@ It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
   always account for `package.json`, `turbo.json`, and lockfiles; root metadata
   is global, and `globalDependencies` covers shared config. That is cache
   invalidation, so keep it distinct from `--affected` package selection.
+- **Checks:** when `diffci verify` plans a gate check that only calls `turbo run <tasks>`, it adds
+  `--filter=...[<base commit>]`, so Turborepo runs the tasks of the changed packages and their dependents. The
+  whole check still runs when a changed file is outside every workspace package, when a `turbo.json` has a root
+  task (`//#lint`) or reads files outside its package, when a lockfile or global configuration changed, or when
+  Turborepo is not installed. The receipt records Turborepo's own cache count in `checks[].cached_tasks`.
 - **Use it:** prefer Turbo for package-task orchestration and caching; pair it
   with DiffCI inside a selected test task when test-file selection is useful.
 
@@ -100,6 +112,22 @@ It works like `"testSelection": "diffci"`. `diffci plan` doesn't read it yet.
 - **Use it:** keep moon for task orchestration and caching; DiffCI still plans checks, result reuse and
   red-build prevention. Set `"testSelection": "diffci"` in `diffci.json` if you want DiffCI to select test
   files inside moon's test tasks instead.
+
+## Bazel: `test`
+
+- **Selects:** [`bazel test`](https://bazel.build/docs/user-manual#running-tests) reuses the cached result of
+  every test target whose inputs did not change, so the targets that run are the affected ones.
+- **How DiffCI detects it:** `MODULE.bazel`, `WORKSPACE` or `WORKSPACE.bazel` at the root, and a test-gating
+  `package.json` script or a `run:` step in `.github/workflows/` that runs `bazel test` or `bazel coverage` at the
+  root (`bazelisk` and a checked-in `bazelw` or `tools/bazel` count), or `test_targets` in
+  `.bazelci/presubmit.yml`. If a workflow or the `test` script also runs
+  another test runner, such as `go test` or `vitest`, nobody narrows that suite, so DiffCI's own selection stays.
+- **What `diffci verify` runs:** a `package.json` `test` script when there is one, otherwise the `bazel test`
+  command CI uses. It is used only when CI has exactly one and every option means the same on any machine: a command
+  with `--config=ci` or a remote cache is not run for you, and `verify` says so. DiffCI does not run `bazel query`
+  or read BUILD files.
+- **Use it:** keep Bazel for tests, caching and remote execution; DiffCI plans checks, result reuse and red-build
+  prevention above it.
 
 ## Predictive test selection services
 

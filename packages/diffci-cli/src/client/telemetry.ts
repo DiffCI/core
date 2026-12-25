@@ -151,13 +151,14 @@ export function repositoryName(repoPath: string | undefined, env: NodeJS.Process
 
 function surfaceOf(env: NodeJS.ProcessEnv): UsageSurface {
   if (env.DIFFCI_MCP === "1") return "local-mcp";
-  // Each CI wrapper sets its own value: action/, integrations/gitlab, integrations/azure-devops (#303) and
-  // integrations/circleci.
+  // Each CI wrapper sets its own value: action/, integrations/gitlab, integrations/azure-devops (#303),
+  // integrations/circleci and integrations/bitbucket.
   if (
     env.DIFFCI_SURFACE === "github-action"
     || env.DIFFCI_SURFACE === "gitlab-component"
     || env.DIFFCI_SURFACE === "azure-devops-task"
     || env.DIFFCI_SURFACE === "circleci-orb"
+    || env.DIFFCI_SURFACE === "bitbucket-pipe"
   ) return env.DIFFCI_SURFACE;
   return "cli";
 }

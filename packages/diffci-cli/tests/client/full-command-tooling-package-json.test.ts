@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { inferFullCommand } from "../../src/client/full-command.js";
+import { bazelFullCommand, inferFullCommand } from "../../src/client/full-command.js";
 
 const hasPython = [["python3"], ["python"], ["py", "-3"]].some((candidate) => spawnSync(candidate[0]!, [...candidate.slice(1), "-c", "print(1)"], { encoding: "utf8" }).status === 0);
 
@@ -111,5 +111,21 @@ test("a Turborepo root with no test script runs its orchestrated test:unit scrip
 test("a test:unit script that does not call an orchestrator is not taken as the full command", () => {
   withRepository({ "package.json": JSON.stringify({ scripts: { "test:unit": "vitest run src" } }) }, (dir) => {
     assert.deepEqual(inferFullCommand(dir), { reason: "package.json has no test script" });
+  });
+});
+
+test("where Bazel runs the tests, the full command is CI's bazel test, or none with the reason (#116)", () => {
+  const native = { tool: "bazel", evidence: "workflow ci.yml: bazel test //..." };
+  assert.deepEqual(bazelFullCommand({ ...native, fullCommand: "bazel test //..." }, undefined), { command: "bazel test //...", reason: "Bazel test command from CI (workflow ci.yml: bazel test //...)" });
+  const unknown = bazelFullCommand(native, 'echo "Error: no test specified" && exit 1');
+  assert.equal(unknown?.command, undefined);
+  assert.match(unknown?.reason ?? "", /Bazel runs the tests .*add a package\.json test script/);
+  assert.equal(bazelFullCommand(native, "bazel test //..."), undefined, "the test script is the full command");
+  assert.equal(bazelFullCommand({ tool: "turbo", evidence: "x" }, undefined), undefined);
+});
+
+test("a Bazel workspace file whose tests plain go test runs keeps go test", () => {
+  withRepository({ "MODULE.bazel": "", "go.mod": "module example.com/x\n\ngo 1.22\n" }, (dir) => {
+    assert.equal(inferFullCommand(dir).command, "go test ./...");
   });
 });

@@ -316,7 +316,7 @@ function rustMacroRules(tokens: readonly RustToken[]): Array<{ name: string; exp
  * `macroCalls` is false for a macro name some call passes anything but plain OUT_DIR-safe string
  * literals; `uses` holds every name a `use` mentions (a macro re-exported under another name). */
 function rustInputs(source: string, options: { library?: boolean } = {}): { inputs: Array<{ path: string; code: boolean; module?: string[]; doctest?: boolean; outDir?: boolean; macro?: string }>; paths: string[]; compiles: boolean; navigates: boolean; documentation: boolean; docNames: string[]; docWalk: boolean; macroCalls: Record<string, boolean>; uses: string[];
-  climbCalls: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; declaresInputs: boolean; words: string[] } | undefined {
+  climbCalls: string[]; climbStores: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; declaresInputs: boolean; words: string[] } | undefined {
   const lexed = rustTokens(source);
   const tokens = lexed && options.library ? withoutTestItems(lexed) : lexed;
   if (!tokens) return undefined;
@@ -479,7 +479,7 @@ function rustInputs(source: string, options: { library?: boolean } = {}): { inpu
   const declaresInputs = tokens.some(token => /^cargo::?rerun-if-changed=/.test(token.literal ?? ""));
   // Code that climbs out of its crate can walk to README or docs without naming them.
   return { inputs, paths, compiles, navigates, documentation: docNames.length > 0 || docWalk || navigates, docNames, docWalk, macroCalls, uses: [...uses],
-    climbCalls: navigation.calls, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs, words: [...words] };
+    climbCalls: navigation.calls, climbStores: navigation.stores, anchorFunctions: navigation.anchorFunctions, functionCalls: navigation.functionCalls, declaresInputs, words: [...words] };
 }
 
 /** The tokens a build without `--test` compiles: items marked exactly `#[test]` or `#[cfg(test)]`
@@ -545,6 +545,295 @@ const STD_PATH_TYPES = new Set(["Path", "PathBuf", "OsStr", "OsString", "String"
 const CWD_PATH_CALLS = new Set(["new", "from", "read_dir", "read_to_string", "read", "canonicalize", "metadata", "symlink_metadata",
   "set_current_dir", "current_dir", "open", "create", "exists", "is_dir", "is_file", "copy", "rename", "remove_dir_all", "remove_file", "write", "walk_dir", "WalkDir"]);
 
+/** Methods and macros that hand a path to nothing that could climb it. Any other call given a path from
+ * the executable, unless this file defines it, may climb anywhere. */
+const PLAIN_PATH_METHODS = new Set(["push", "push_back", "extend", "insert", "contains", "join", "starts_with", "ends_with", "strip_prefix", "eq", "ne", "cmp",
+  "unwrap_or", "unwrap_or_else", "unwrap_or_default", "or", "or_else", "and", "and_then", "map", "map_or", "map_or_else", "is_some_and", "is_ok_and", "is_none_or",
+  "filter", "filter_map", "flat_map", "find", "find_map", "any", "all", "for_each", "inspect", "chain", "zip", "then", "then_some", "expect", "with_file_name", "with_extension", "get_or_init", "store", "set"]);
+const CLOSURE_METHODS = new Set(["map", "and_then", "map_or", "map_or_else", "is_some_and", "is_ok_and", "is_none_or", "filter", "filter_map", "flat_map",
+  "find", "find_map", "any", "all", "for_each", "inspect", "then"]);
+const PLAIN_MACROS = new Set(["format", "print", "println", "eprint", "eprintln", "write", "writeln", "assert", "assert_eq", "assert_ne", "debug_assert",
+  "debug_assert_eq", "debug_assert_ne", "vec", "matches", "panic"]);
+/** Standard wrappers around a value or a closure. */
+const PLAIN_WRAPPERS = new Set(["LazyLock", "LazyCell", "OnceLock", "OnceCell", "Mutex", "RwLock", "RefCell", "Cell"]);
+/** Ways to take a path apart, and so to rebuild any of its ancestors. */
+const PATH_SPLITS = new Set(["components", "iter_mut", "split", "rsplit", "splitn", "rsplitn", "split_once", "rsplit_once", "rfind", "split_at", "strip_suffix"]);
+const CONTROL_WORDS = new Set(["if", "while", "match", "for", "in", "return", "let", "else", "loop", "move", "as", "mut", "ref"]);
+
+/**
+ * Whether a path that starts at `current_exe()` may climb out of Cargo's target directory. A program
+ * Cargo builds is at least two directories below the repository root (`target/debug/app`; tests are
+ * deeper), so one or two steps up stay in the target directory and three can reach the sources. A
+ * program that looks for its data beside itself (`../Resources`, `../share/app`) therefore reads no
+ * other crate; Storytold's crates/text does this, and every VectorCraft change selected the crates
+ * above it (2026-12-24).
+ *
+ * Steps are counted through variables, loops, closures, `match` arms and functions of this file, and
+ * added up where branches meet, so the count is never too low. Everything this cannot count escapes:
+ * `.ancestors()` (except a search for Cargo's own `build` or `deps` folder), `.pop()`, a path taken
+ * apart, a climb on a field, and a call to a function defined elsewhere.
+ * `returns`: functions of this file that hand out such a path, and `stores`: fields and statics that
+ * keep one. Climbs from those count in full, wherever in the crate they are.
+ */
+function executableEscapesTarget(tokens: readonly RustToken[], scan: {
+  isExecutable: (i: number) => boolean; identifier: (i: number) => boolean; callAt: (i: number) => boolean; chainStart: (end: number) => number;
+  key: (i: number) => string; functions: ReadonlyArray<{ name: string; open: number; close: number }>; owned: ReadonlySet<string>;
+  returned: (open: number, close: number) => Array<[number, number]>;
+}): { escapes: boolean; returns: Set<string>; stores: Set<string> } {
+  const { isExecutable, identifier, chainStart, key, functions } = scan;
+  const ESCAPED = 3;
+  const value = (i: number) => tokens[i]?.value;
+  const method = (i: number) => identifier(i) && value(i - 1) === "." && value(i + 1) === "(";
+  const receiver = (i: number): [number, number] => [chainStart(i - 1), i - 1];
+  // End of the statement starting at `i`, blocks included.
+  const statementEnd = (i: number) => {
+    for (let depth = 0; i < tokens.length; i++) {
+      if (["(", "[", "{"].includes(value(i)!)) depth++;
+      else if ([")", "]", "}"].includes(value(i)!)) { if (!depth) break; depth--; }
+      else if (!depth && value(i) === ";") break;
+    }
+    return i;
+  };
+  // `.ancestors().find(|p| p.file_name()... == "build")`: Cargo's own folder, at most two steps below the root.
+  const cargoFolderSearch = (i: number) => {
+    if (value(i + 2) !== ")" || value(i + 3) !== "." || value(i + 4) !== "find" || value(i + 5) !== "(") return false;
+    const close = closingToken(tokens, i + 5);
+    if (close < 0) return false;
+    const body = tokens.slice(i + 6, close);
+    const text = body.map(token => token.value).join(" ");
+    const literals = body.filter(token => token.value === "string");
+    return literals.length === 1 && ["build", "deps"].includes(literals[0]!.literal ?? "")
+      && /^\| (\w+) \| \1 \. file_name \( \) \. is_some_and \( \| (\w+) \| \2 = = string \)$/.test(text);
+  };
+  const climb = (i: number): number => {
+    const literal = tokens[i]!.literal;
+    if (literal !== undefined) return literal.split(/[\\/]/).filter(part => part === "..").length;
+    // A string whose escapes were not decoded may hold anything.
+    if (value(i) === "string") return ESCAPED;
+    // `.and_then(Path::parent)`, `Path::parent(dir)`.
+    if (value(i - 1) === ":" && value(i - 2) === ":") return value(i) === "parent" ? 1 : value(i) === "ancestors" ? ESCAPED : 0;
+    if (!method(i)) return 0;
+    if (value(i) === "parent") return 1;
+    if (value(i) === "ancestors") return cargoFolderSearch(i) ? 2 : ESCAPED;
+    return 0;
+  };
+  // `impl Type {` and `impl Trait for Type {` blocks: `Type::new(` is not another type's `new`.
+  const impls: Array<{ type: string; open: number; close: number }> = [];
+  for (let i = 0; i < tokens.length; i++) {
+    if (value(i) !== "impl" || !["}", ";", "]", "{", undefined, "unsafe"].includes(value(i - 1))) continue;
+    let type = "", angle = 0, open = i + 1;
+    for (; open < tokens.length && value(open) !== "{" && value(open) !== ";"; open++) {
+      if (value(open) === "<") angle++;
+      else if (value(open) === ">" && value(open - 1) !== "-") angle--;
+      else if (!angle && value(open) === "where") break;
+      else if (!angle && identifier(open) && value(open) !== "for") type = value(open)!;
+    }
+    while (open < tokens.length && value(open) !== "{") open++;
+    const close = closingToken(tokens, open);
+    if (close >= 0) impls.push({ type, open, close });
+  }
+  type Body = { index: number; type?: string; params: string[]; ranges: Array<[number, number]> };
+  const byName = new Map<string, Body[]>();
+  /** Functions returning a list, whose `.pop()` takes an element and climbs nothing. */
+  const lists = new Set<string>();
+  for (const [index, { name, open, close }] of functions.entries()) {
+    let start = open;
+    while (start > 0 && !(value(start) === "fn" && value(start + 1) === name)) start--;
+    const params: string[] = [];
+    for (let k = start + 2; k < open; k++) {
+      if (identifier(k) && value(k + 1) === ":" && value(k + 2) !== ":" && value(k - 1) !== ":") params.push(`${index}\0${value(k)}`);
+      if (value(k) === "-" && value(k + 1) === ">" && tokens.slice(k, open).some(token => token.value === "Vec")) lists.add(name);
+    }
+    const type = impls.filter(block => block.open < open && close < block.close).at(-1)?.type;
+    (byName.get(name) ?? byName.set(name, []).get(name)!).push({ index, type, params, ranges: scan.returned(open, close) });
+  }
+  /** This file's functions a call at `i` may reach. */
+  const callees = (i: number): Body[] => {
+    const bodies = byName.get(value(i)!);
+    if (!bodies || value(i - 1) === "fn") return [];
+    if (value(i - 1) === ".") return bodies.filter(body => body.type !== undefined);
+    if (value(i - 1) !== ":" || value(i - 2) !== ":") return bodies;
+    const qualifier = value(i - 3) ?? "";
+    if (qualifier === "Self" || qualifier === ">") return bodies;
+    return /^[A-Z]/.test(qualifier) ? bodies.filter(body => body.type === qualifier) : bodies.filter(body => body.type === undefined);
+  };
+
+  const depths = new Map<string, number>();
+  const returns = new Map<number, number>();
+  let changed = true;
+  const raise = <K>(map: Map<K, number>, name: K, depth: number) => {
+    if ((map.get(name) ?? -1) < depth) { map.set(name, depth); changed = true; }
+  };
+  /** Steps up from the executable a range may have taken; undefined when nothing in it starts there. */
+  const depthIn = (from: number, to: number): number | undefined => {
+    let base: number | undefined, steps = 0;
+    for (let k = from; k < to; k++) {
+      const here = isExecutable(k) ? 0 : !identifier(k) ? undefined
+        : Math.max(depths.get(key(k)) ?? -1, ...(value(k + 1) === "(" ? callees(k).map(body => returns.get(body.index) ?? -1) : []));
+      if (here !== undefined && here >= 0) base = Math.max(base ?? 0, here);
+      steps += climb(k);
+    }
+    return base === undefined ? undefined : Math.min(ESCAPED, base + steps);
+  };
+
+  const bindings: Array<{ names: string[]; from: number; to: number }> = [];
+  const names = (from: number, to: number) => {
+    const found: string[] = [];
+    for (let k = from; k < to; k++) if (identifier(k) && !CONTROL_WORDS.has(value(k)!) && /^[a-z_]/.test(value(k)!)) found.push(key(k));
+    return found;
+  };
+  for (let i = 0; i < tokens.length; i++) {
+    if (value(i) === "let" || value(i) === "for") {
+      const separator = value(i) === "let" ? "=" : "in";
+      let j = i + 1;
+      while (j < tokens.length && value(j) !== separator && ![";", "}"].includes(value(j)!)) j++;
+      if (value(j) !== separator) continue;
+      const conditional = value(i) === "for" || ["if", "while", "&"].includes(value(i - 1) ?? "");
+      let to = conditional ? j + 1 : statementEnd(j + 1);
+      if (conditional) for (let depth = 0; to < tokens.length; to++) {
+        if (["(", "["].includes(value(to)!)) depth++;
+        else if ([")", "]"].includes(value(to)!)) depth--;
+        else if (!depth && ["{", ";"].includes(value(to)!)) break;
+      }
+      bindings.push({ names: names(i + 1, j), from: j + 1, to });
+    } else if (identifier(i) && value(i + 1) === "=" && !["=", ">"].includes(value(i + 2) ?? "") && [";", "{", "}", "*", ">"].includes(value(i - 1) ?? "")) {
+      bindings.push({ names: [key(i)], from: i + 2, to: statementEnd(i + 2) });
+    } else if (value(i) === "match") {
+      let open = i + 1;
+      for (let depth = 0; open < tokens.length; open++) {
+        if (["(", "["].includes(value(open)!)) depth++;
+        else if ([")", "]"].includes(value(open)!)) depth--;
+        else if (!depth && value(open) === "{") break;
+      }
+      const close = closingToken(tokens, open);
+      // Over-inclusive: every name before a `=>` of the body, whichever `match` it belongs to.
+      for (let k = open + 1; k < close; k++) {
+        if (value(k) !== "=" || value(k + 1) !== ">") continue;
+        let start = k - 1;
+        for (let depth = 0; start > open; start--) {
+          if ([")", "]"].includes(value(start)!)) depth++;
+          else if (["(", "["].includes(value(start)!)) depth--;
+          else if (!depth && [",", "{", "}", ";"].includes(value(start)!)) break;
+        }
+        bindings.push({ names: names(start + 1, k), from: i + 1, to: open });
+      }
+    } else if (value(i) === "|" && ["(", ",", "move"].includes(value(i - 1) ?? "") && value(i + 1) !== "|") {
+      // A closure's parameters come from what the method taking it was called on.
+      let open = i - 1;
+      for (let depth = 0; open >= 0; open--) {
+        if ([")", "]", "}"].includes(value(open)!)) depth++;
+        else if (["(", "[", "{"].includes(value(open)!)) { if (!depth) break; depth--; }
+      }
+      let end = i + 1;
+      while (end < tokens.length && value(end) !== "|") end++;
+      if (method(open - 1)) { const [from, to] = receiver(open - 1); bindings.push({ names: names(i + 1, end), from, to }); }
+    }
+    if (method(i) && ["push", "push_back", "extend", "insert", "get_or_init"].includes(value(i)!) && identifier(i - 2)) {
+      const close = closingToken(tokens, i + 1);
+      if (close >= 0) bindings.push({ names: [key(i - 2)], from: i + 2, to: close });
+    }
+  }
+
+  let escapes = false;
+  while (changed && !escapes) {
+    changed = false;
+    for (const { names: bound, from, to } of bindings) {
+      const depth = depthIn(from, to);
+      if (depth !== undefined) for (const name of bound) raise(depths, name, depth);
+    }
+    for (const bodies of byName.values()) for (const { index, ranges } of bodies) for (const [from, to] of ranges) {
+      const depth = depthIn(from, to);
+      if (depth !== undefined) raise(returns, index, depth);
+    }
+    for (let i = 0; i < tokens.length && !escapes; i++) {
+      // Steps up, and other ways to reach an ancestor.
+      if (method(i)) {
+        const [from, to] = receiver(i);
+        const depth = depthIn(from, to);
+        const steps = climb(i);
+        if (depth !== undefined) {
+          if (steps && (value(i) === "ancestors" ? steps >= ESCAPED : depth + steps >= ESCAPED)) escapes = true;
+          if (PATH_SPLITS.has(value(i)!)) escapes = true;
+          if (value(i) === "pop" && !(identifier(i - 2) && !scan.owned.has(key(i - 2)) && bindings.some(({ names: bound, from: a, to: b }) => bound.includes(key(i - 2))
+            && tokens.slice(a, b).some((token, at) => ["collect", "vec", "Vec"].includes(token.value) || (lists.has(token.value) && value(a + at + 1) === "("))))) escapes = true;
+        }
+        // A field may hold the path: where it was set is not followed.
+        if (steps) for (let k = from; k < to; k++) if (identifier(k) && value(k - 1) === "." && value(k + 1) !== "(" && value(k) !== "await") escapes = true;
+      } else if (climb(i)) {
+        if (value(i + 1) === "(") {
+          const close = closingToken(tokens, i + 1);
+          if (close < 0 || (depthIn(i + 2, close) ?? -ESCAPED) + climb(i) >= ESCAPED) escapes = true;
+        }
+        let open = i - 1;
+        for (let depth = 0; open >= 0; open--) {
+          if ([")", "]"].includes(value(open)!)) depth++;
+          else if (["(", "["].includes(value(open)!)) { if (!depth) break; depth--; }
+          else if (!depth && [";", "{", "}"].includes(value(open)!)) { open = -1; break; }
+        }
+        // An attribute (`#[path = "../list.rs"]`) is not an expression.
+        if (open >= 0 && value(open - 1) !== "#") {
+          const close = closingToken(tokens, open);
+          const depth = depthIn(chainStart(open), close < 0 ? tokens.length : close);
+          // `p.push("..")` climbs in place, as often as it runs.
+          if (depth !== undefined && (depth >= ESCAPED || (value(open - 1) === "push" && scan.owned.has(key(open - 3))))) escapes = true;
+        }
+      }
+      if (value(i) === "ParentDir") escapes = true;
+      // What the path is given to.
+      if (value(i + 1) !== "(" && !(value(i + 1) === "!" && ["(", "[", "{"].includes(value(i + 2) ?? ""))) continue;
+      if (!identifier(i) || value(i - 1) === "fn" || CONTROL_WORDS.has(value(i)!)) continue;
+      const macro = value(i + 1) === "!";
+      const open = macro ? i + 2 : i + 1;
+      const close = closingToken(tokens, open);
+      if (close < 0) { escapes = true; break; }
+      // `x.map(|..| ..)` is the standard method, also in a file with a `fn map` of its own; `self.map(..)` is not.
+      const closure = method(i) && CLOSURE_METHODS.has(value(i)!) && value(i - 2) !== "self" && ["|", "move"].includes(value(open + 1) ?? "");
+      const own = macro || closure ? [] : callees(i);
+      const given = depthIn(open + 1, close);
+      if (method(i) && CLOSURE_METHODS.has(value(i)!)) {
+        // `.map(helper)`: the receiver is handed to a named function.
+        const on = depthIn(...receiver(i));
+        const argument = tokens.slice(open + 1, close).map(token => token.value);
+        const last = argument.at(-1) ?? "";
+        if (on !== undefined && /^\w+(?: : : \w+)*$/.test(argument.join(" "))) {
+          const target = byName.get(last);
+          if (target) for (const { params } of target) for (const param of params) raise(depths, param, on);
+          else if (!STD_PATH_TYPES.has(argument.at(-4) ?? argument[0]!)) escapes = true;
+        }
+      }
+      if (given === undefined) continue;
+      for (const { params } of own) for (const param of params) raise(depths, param, given);
+      const plain = macro ? PLAIN_MACROS.has(value(i)!) : method(i) ? PLAIN_PATH_METHODS.has(value(i)!)
+        : ["Some", "Ok", "Err", "drop"].includes(value(i)!) || (value(i - 1) === ":" && (STD_PATH_TYPES.has(value(i - 3) ?? "") || PLAIN_WRAPPERS.has(value(i - 3) ?? "")));
+      if (!own.length && !plain) escapes = true;
+    }
+  }
+  const stores = new Set<string>();
+  const keep = (name: number, from: number, to: number) => { if (depthIn(from, to) !== undefined) stores.add(value(name)!); };
+  if (!escapes) for (let i = 0; i < tokens.length; i++) {
+    if (!identifier(i)) continue;
+    if (value(i) === "static" || value(i) === "const") {
+      const name = value(i + 1) === "mut" ? i + 2 : i + 1;
+      if (identifier(name) && value(name + 1) === ":") keep(name, name + 2, statementEnd(name + 2));
+    } else if (["{", ",", "]"].includes(value(i - 1) ?? "") && value(i + 1) === ":" && value(i + 2) !== ":") {
+      // `Folder { dir: path, .. }`; also takes in declarations, which name no path.
+      let to = i + 2;
+      for (let depth = 0; to < tokens.length; to++) {
+        if (["(", "[", "{"].includes(value(to)!)) depth++;
+        else if ([")", "]", "}"].includes(value(to)!)) { if (!depth) break; depth--; }
+        else if (!depth && value(to) === ",") break;
+      }
+      keep(i, i + 2, to);
+    } else if (["{", ","].includes(value(i - 1) ?? "") && ["}", ","].includes(value(i + 1) ?? "")) keep(i, i, i + 1);
+    else if (value(i - 1) === "." && value(i + 1) === "=" && value(i + 2) !== "=") keep(i, i + 2, statementEnd(i + 2));
+    else if (value(i + 1) === "." && value(i + 3) === "(" && ["push", "push_back", "extend", "insert", "set", "store", "get_or_init"].includes(value(i + 2)!)) {
+      const close = closingToken(tokens, i + 3);
+      if (close >= 0) keep(i, i + 4, close);
+    }
+  }
+  return { escapes, stores, returns: new Set([...returns.keys()].map(index => functions[index]!.name)) };
+}
+
 /**
  * Climbing out of a crate (`.parent()`, `.ancestors()`, `PathBuf::pop`, a `..` joined or formatted
  * onto a path) reaches other crates only from a path that starts at the crate: `CARGO_MANIFEST_DIR`,
@@ -557,14 +846,18 @@ const CWD_PATH_CALLS = new Set(["new", "from", "read_dir", "read_to_string", "re
  * calls or derives from, for the caller to check against the crate's `anchorFunctions` (functions
  * whose body names a starting point; `functionCalls` lets the caller close that over calls).
  * Not followed: a crate path passed as an argument or stored in a field and climbed elsewhere.
+ * A climb from `current_exe()` alone counts only when it can leave the target directory: see
+ * `executableEscapesTarget`.
  */
-function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; calls: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; named: string[] } {
-  const isStart = (i: number) => {
+function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; calls: string[]; stores: string[]; anchorFunctions: string[]; functionCalls: Record<string, string[]>; named: string[] } {
+  const isExecutable = (i: number) => tokens[i]!.value === "current_exe" && tokens[i + 1]?.value === "(";
+  const isCrateStart = (i: number) => {
     const token = tokens[i]!;
     if (["CARGO_MANIFEST_DIR", "CARGO_WORKSPACE_DIR"].includes(token.literal ?? "")) return true;
     if (token.value === "file" && tokens[i + 1]?.value === "!") return true;
-    return (token.value === "current_dir" || token.value === "current_exe") && tokens[i + 1]?.value === "(";
+    return token.value === "current_dir" && tokens[i + 1]?.value === "(";
   };
+  const isStart = (i: number) => isCrateStart(i) || isExecutable(i);
   const identifier = (i: number) => /^[A-Za-z_]/.test(tokens[i]?.value ?? "") && tokens[i]!.literal === undefined;
   // A call that may reach a function of this crate: a free call, `Type::f(` other than the standard
   // library's path and string types, or `self.f(`. Other method calls (`x.join(`, `p.new(`) name methods
@@ -593,9 +886,11 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
     if (tokens[i]!.value !== "fn" || !identifier(i + 1)) continue;
     let open = i + 2;
     let arrow = -1;
-    while (open < tokens.length && tokens[open]!.value !== "{" && tokens[open]!.value !== ";") {
+    // The `;` of an array type (`-> [PathBuf; 3]`) does not end the signature.
+    for (let depth = 0; open < tokens.length && (depth > 0 || (tokens[open]!.value !== "{" && tokens[open]!.value !== ";")); open++) {
+      if (tokens[open]!.value === "[") depth++;
+      else if (tokens[open]!.value === "]") depth--;
       if (tokens[open]!.value === "-" && tokens[open + 1]?.value === ">") arrow = open;
-      open++;
     }
     if (tokens[open]?.value !== "{") continue;
     const close = closingToken(tokens, open);
@@ -610,6 +905,8 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
   // Variables bound from a starting point, the functions other variables derive from, and variables
   // that hold an owned path (so `.pop()` on them climbs, unlike `Vec::pop`).
   const tainted = new Set<string>();
+  /** The tainted variables that start at the crate itself, not only at the running executable. */
+  const crateTainted = new Set<string>();
   const derived = new Map<string, Set<string>>();
   const owned = new Set<string>();
   const bindings: Array<{ names: string[]; from: number; to: number }> = [];
@@ -644,10 +941,15 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
     for (let k = from; k < to; k++) if (isStart(k) || (identifier(k) && tainted.has(key(k)))) return true;
     return false;
   };
+  const startsAtCrate = (from: number, to: number) => {
+    for (let k = from; k < to; k++) if (isCrateStart(k) || (identifier(k) && crateTainted.has(key(k)))) return true;
+    return false;
+  };
   const callsIn = (from: number, to: number) => {
     const calls = new Set<string>();
     for (let k = from; k < to; k++) {
       if (callAt(k)) calls.add(tokens[k]!.value);
+      else if (identifier(k) && (tokens[k - 1]?.value === "." || /^[A-Z][A-Z0-9_]*$/.test(tokens[k]!.value))) calls.add(`.${tokens[k]!.value}`);
       if (identifier(k)) for (const name of derived.get(key(k)) ?? []) calls.add(name);
     }
     return calls;
@@ -656,9 +958,11 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
     changed = false;
     for (const { names, from, to } of bindings) {
       const starts = startsIn(from, to);
+      const atCrate = starts && startsAtCrate(from, to);
       const calls = callsIn(from, to);
       for (const name of names) {
         if (starts && !tainted.has(name)) { tainted.add(name); changed = true; }
+        if (atCrate && !crateTainted.has(name)) { crateTainted.add(name); changed = true; }
         const set = derived.get(name) ?? new Set<string>();
         const size = set.size;
         for (const call of calls) set.add(call);
@@ -667,11 +971,36 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
       }
     }
   }
+  // What a function body returns: its tail expression and every `return` expression.
+  const returned = (open: number, close: number) => {
+    const ranges: Array<[number, number]> = [];
+    let tail = open + 1;
+    for (let k = open + 1, depth = 0; k < close; k++) {
+      const value = tokens[k]!.value;
+      if (value === "(" || value === "[" || value === "{") depth++;
+      else if (value === ")" || value === "]" || value === "}") depth--;
+      else if (!depth && value === ";") tail = k + 1;
+      if (value === "return") {
+        let end = k + 1;
+        for (let inner = 0; end < close; end++) {
+          const v = tokens[end]!.value;
+          if (v === "(" || v === "[" || v === "{") inner++;
+          else if (v === ")" || v === "]" || v === "}") { if (!inner) break; inner--; }
+          else if (!inner && (v === ";" || v === ",")) break;
+        }
+        ranges.push([k + 1, end]);
+      }
+    }
+    ranges.push([tail, close]);
+    return ranges;
+  };
+  const executable = tokens.some((_, i) => isExecutable(i))
+    ? executableEscapesTarget(tokens, { isExecutable, identifier, callAt, chainStart, key, functions, owned, returned }) : undefined;
   let anchored = false;
   const calls = new Set<string>();
   const named: string[] = [];
   const judge = (from: number, to: number) => {
-    if (startsIn(from, to)) anchored = true;
+    if (startsAtCrate(from, to) || (startsIn(from, to) && executable?.escapes !== false)) anchored = true;
     else for (const call of callsIn(from, to)) calls.add(call);
   };
   for (let i = 0; i < tokens.length; i++) {
@@ -706,29 +1035,6 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
     const popsPath = token.value === "pop" && identifier(i - 2) && owned.has(key(i - 2));
     if (token.value === "parent" || token.value === "ancestors" || popsPath) judge(chainStart(i - 1), i - 1);
   }
-  // What a function body returns: its tail expression and every `return` expression.
-  const returned = (open: number, close: number) => {
-    const ranges: Array<[number, number]> = [];
-    let tail = open + 1;
-    for (let k = open + 1, depth = 0; k < close; k++) {
-      const value = tokens[k]!.value;
-      if (value === "(" || value === "[" || value === "{") depth++;
-      else if (value === ")" || value === "]" || value === "}") depth--;
-      else if (!depth && value === ";") tail = k + 1;
-      if (value === "return") {
-        let end = k + 1;
-        for (let inner = 0; end < close; end++) {
-          const v = tokens[end]!.value;
-          if (v === "(" || v === "[" || v === "{") inner++;
-          else if (v === ")" || v === "]" || v === "}") { if (!inner) break; inner--; }
-          else if (!inner && (v === ";" || v === ",")) break;
-        }
-        ranges.push([k + 1, end]);
-      }
-    }
-    ranges.push([tail, close]);
-    return ranges;
-  };
   // Functions that return a path starting at the crate, and for each function returning a path, the
   // calls its returned expressions make: through those alone can it hand out a path from the crate.
   // A function returning anything else (a list of rows, a save plan) never does, whatever it calls
@@ -738,10 +1044,13 @@ function rustNavigation(tokens: readonly RustToken[]): { anchored: boolean; call
   for (const { name, open, close, returnsPath } of functions) {
     if (!returnsPath) continue;
     const ranges = returned(open, close);
-    if (ranges.some(([from, to]) => startsIn(from, to))) anchorFunctions.push(name);
+    if (ranges.some(([from, to]) => startsIn(from, to)) || executable?.returns.has(name)) anchorFunctions.push(name);
     functionCalls[name] = [...new Set([...(functionCalls[name] ?? []), ...ranges.flatMap(([from, to]) => [...callsIn(from, to)])])];
   }
-  return { anchored, calls: [...calls], anchorFunctions, functionCalls, named };
+  // Fields and statics keeping a path from the executable, as `.name`: a climb from one, here or in
+  // another file of the crate, counts in full.
+  for (const store of executable?.stores ?? []) anchorFunctions.push(`.${store}`);
+  return { anchored, calls: [...calls].filter(call => !call.startsWith(".")), stores: [...calls].filter(call => call.startsWith(".")), anchorFunctions, functionCalls, named };
 }
 
 /** The file modules a Rust file declares at its top level (`mod name;`, any visibility), each with whether
@@ -962,6 +1271,7 @@ function rustSourceInputs(source: string, options: { library?: boolean } = {}): 
   // rustInputs gains later (such as one #250 adds), instead of silently dropping the doctests' value.
   for (const [key, value] of Object.entries(docs)) if (typeof value === "boolean") merged[key] = merged[key] === true || value;
   merged.climbCalls = [...new Set([...code.climbCalls, ...docs.climbCalls])];
+  merged.climbStores = [...new Set([...code.climbStores, ...docs.climbStores])];
   merged.words = [...new Set([...code.words, ...docs.words])];
   merged.anchorFunctions = [...new Set([...code.anchorFunctions, ...docs.anchorFunctions])];
   merged.functionCalls = Object.assign(Object.create(null) as Record<string, string[]>, docs.functionCalls, code.functionCalls);
@@ -1268,7 +1578,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
     const readsOf = (source: string, scanned: NonNullable<ReturnType<typeof rustInputs>>, anchorFunctions: ReadonlySet<string>) => {
       const sourceOwner = owner(source)!;
       const reached = new Set<string>();
-      const climbs = !declaringBuildScripts.has(source) && (scanned.navigates || scanned.climbCalls.some(call => anchorFunctions.has(call)));
+      const climbs = !declaringBuildScripts.has(source) && (scanned.navigates || [...scanned.climbCalls, ...scanned.climbStores].some(call => anchorFunctions.has(call)));
       if (scanned.compiles || climbs) for (const other of packages) reached.add(other.manifest);
       for (const literal of scanned.paths) {
         const clean = literal.replace(/\\/g, "/").replace(/^(?:[A-Za-z]:)?\/+/, "");
@@ -1306,6 +1616,31 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
         if (!tokens) return false;
         const modules = rustFileModules(tokens);
         return !modules.unclear && !modules.modules.length;
+      } catch { return false; }
+    };
+    // A module file below an unmodelled Cargo boundary (a cargo-fuzz package with its own `[workspace]`)
+    // that a crate compiles in with `#[path]`. No package owns it, so changing it keeps the full suite
+    // (impact.ts), and the borrowing crate is modelled without it. That holds only when the file adds
+    // nothing to what the crate reads, runs or includes, and declares no file modules of its own
+    // (VectorCraft: crates/freehand's tests compile crates/freehand/fuzz/fuzz_targets/read.rs).
+    const inertBoundaryModule = (path: string, borrower: CargoPackage) => {
+      if (!path.endsWith(".rs") || owner(path) || !unmodeledBoundary(path)
+        || [...localInside.values()].some(manifest => under(path, dirname(manifest)))) return false;
+      try {
+        const text = readFileSync(resolve(root, path), "utf8");
+        const tokens = rustTokens(text);
+        const scan = rustSourceInputs(text);
+        if (!tokens || !scan) return false;
+        const modules = rustFileModules(tokens);
+        if (modules.unclear || modules.modules.length) return false;
+        if (scan.compiles || scan.navigates || scan.documentation || scan.climbCalls.length || scan.paths.length || scan.inputs.length) return false;
+        // A bare word can still name a tracked file or directory.
+        const names = new Set([...known].flatMap(file => file.split("/")));
+        if (scan.words.some(word => names.has(word))) return false;
+        // Its functions could hand the crate a path to climb from, or its macro calls name generated code.
+        const anchorFunctions = crateAnchorFunctions.get(borrower.id)!;
+        if (scan.anchorFunctions.length || scan.climbStores.some(store => anchorFunctions.has(store)) || Object.values(scan.functionCalls).some(calls => calls.some(call => anchorFunctions.has(call)))) return false;
+        return !buildScriptCrates.has(borrower.id) || Object.values(scan.macroCalls).every(Boolean);
       } catch { return false; }
     };
     const borrowedFiles = new Set<string>();
@@ -1352,6 +1687,7 @@ export function analyzeRustMetadata(context: AdapterContext, output: string, res
           result.edges.push({ from: source, to: path, kind: "import" });
           continue;
         }
+        if (path && input.module && !input.doctest && inertBoundaryModule(path, sourceOwner.pkg)) continue;
         // Data (`include_str!`, `include_bytes!`) of a tracked file anywhere in the repository is an
         // asset of the including source: Cargo rebuilds the crate when it changes, and so does
         // selection. Storytold embeds shared `assets/icons` and `assets/fonts` this way (#412).

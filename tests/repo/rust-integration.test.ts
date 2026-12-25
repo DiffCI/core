@@ -86,6 +86,58 @@ test("Rust shared from another workspace crate with #[path] reaches both crates'
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("a unit test compiling a nested fuzz workspace's target with #[path] does not block other changes", async t => {
+  // VectorCraft: crates/freehand/src/tests.rs compiles two cargo-fuzz targets; fuzz/Cargo.toml is its own workspace.
+  const inert = '#![cfg_attr(not(test), no_main)]\n#[cfg(not(test))]\nuse libfuzzer_sys::fuzz_target;\n#[cfg(not(test))]\nfuzz_target!(|bytes: &[u8]| { let _ = exercise(bytes); });\n'
+    + 'pub(crate) fn exercise(bytes: &[u8]) -> usize { bytes.len() }\n#[test]\nfn reads() { assert_eq!(exercise(b"ab"), 2, "two bytes"); }\n';
+  const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["reader", "app", "other"]\n', ".github/workflows/test.yml": workflow() };
+  for (const name of ["reader", "app", "other"]) {
+    files[`${name}/Cargo.toml`] = `[package]\nname="${name}"\nversion="0.1.0"\n`;
+    files[`${name}/src/lib.rs`] = "pub fn value() {}";
+    files[`${name}/tests/api.rs`] = "#[test] fn api() {}";
+  }
+  files["reader/src/lib.rs"] = "pub fn value() {}\n#[cfg(test)]\nmod tests;";
+  files["reader/src/tests.rs"] = 'use super::*;\n#[path = "../fuzz/fuzz_targets/read.rs"]\nmod fuzz_read;\n';
+  files["reader/fuzz/Cargo.toml"] = '[package]\nname="reader-fuzz"\nversion="0.0.0"\n[workspace]\nmembers=["."]\n';
+  files["reader/fuzz/fuzz_targets/read.rs"] = inert;
+  files["reader/fuzz/seeds"] = "";
+  const root = fixture(files);
+  const packages = ["reader", "app", "other"].map(name => ({ id: name, name, manifest_path: join(root, name, "Cargo.toml"), dependencies: [], features: {}, targets: [
+    { name, kind: ["lib"], src_path: join(root, name, "src/lib.rs"), test: true, doctest: true },
+    { name: "api", kind: ["test"], src_path: join(root, name, "tests/api.rs"), test: true, doctest: false },
+  ] }));
+  const metadata = JSON.stringify({ packages, workspace_members: packages.map(p => p.id), workspace_default_members: packages.map(p => p.id), workspace_root: root,
+    resolve: { nodes: packages.map(p => ({ id: p.id, dependencies: p.id === "app" ? ["reader"] : [] })) } });
+  t.mock.method(rustAdapter, "analyze", (context: AdapterContext) => analyzeRustMetadata(context, metadata));
+  try {
+    const graph = await buildDependencyGraph({ repoPath: root });
+    assert.deepEqual(graph.adapterBlockers, []);
+    const analyze = (path: string) => new ImpactAnalyzer().analyze(delta(path), graph, graph.profile);
+    const other = analyze("other/src/lib.rs");
+    assert.equal(other.fallbackRequired, false, `${other.fallbackReasons}`);
+    assert.deepEqual(other.affectedTests.map(test => test.path).sort(), ["other/src/lib.rs", "other/tests/api.rs"]);
+    // The borrowing crate and its dependents still run for a change to it.
+    assert.deepEqual(analyze("reader/src/lib.rs").affectedTests.map(test => test.path).sort(), ["app/src/lib.rs", "app/tests/api.rs", "reader/src/lib.rs", "reader/tests/api.rs"]);
+    // No package owns the fuzz target, so a change to it keeps the full suite.
+    for (const path of ["reader/fuzz/fuzz_targets/read.rs", "reader/fuzz/Cargo.toml"]) assert.equal(analyze(path).fallbackRequired, true, path);
+    // A borrowed file that reads, includes, climbs, runs programs, names a tracked file or declares modules still blocks.
+    for (const body of ["mod nested;", 'const S: &str = include_str!("../seeds");', 'fn f() { let _ = std::fs::read("../other/src/lib.rs"); }',
+      'fn f() { let _ = std::fs::read("seeds"); }', 'fn f() { let _ = std::process::Command::new("cargo").arg("build").status(); }',
+      'pub fn root() -> std::path::PathBuf { std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")) }',
+      'fn f() { let _ = std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()); }']) {
+      writeFileSync(join(root, "reader/fuzz/fuzz_targets/read.rs"), body);
+      const blocked = analyzeRustMetadata({ repoPath: root, files: Object.keys(files), profile: graph.profile }, metadata);
+      assert.ok(blocked.blockers.some(reason => /Rust include outside its crate/.test(reason)), body);
+    }
+    writeFileSync(join(root, "reader/fuzz/fuzz_targets/read.rs"), inert);
+    // A local dependency on the nested package makes it a bridge: it keeps blocking.
+    const bridge = { ...packages[0]!, id: "fuzz", name: "reader-fuzz", manifest_path: join(root, "reader/fuzz/Cargo.toml"), source: null,
+      targets: [{ name: "read", kind: ["bin"], src_path: join(root, "reader/fuzz/fuzz_targets/read.rs"), test: false, doctest: false }] };
+    const bridged = JSON.stringify({ ...JSON.parse(metadata) as object, packages: [...packages, bridge], resolve: { nodes: [...packages, bridge].map(p => ({ id: p.id, dependencies: [] })) } });
+    assert.deepEqual(analyzeRustMetadata({ repoPath: root, files: Object.keys(files), profile: graph.profile }, bridged).blockers, ["Rust include outside its crate or unavailable requires full validation: reader/src/tests.rs"]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a self-contained Rust file shared from a crate that reads the repository reaches only its borrowers' tests", async t => {
   const files: Record<string, string> = { "Cargo.toml": '[workspace]\nmembers=["cli", "app", "other"]\n', ".github/workflows/test.yml": workflow() };
   for (const name of ["cli", "app", "other"]) {

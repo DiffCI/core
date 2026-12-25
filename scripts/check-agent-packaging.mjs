@@ -60,6 +60,11 @@ for (const relativePath of ["integrations/circleci/orb.yml", "integrations/circl
   assert(pins.length > 0 && pins.every((pin) => pin === version), `${relativePath} must pin the CLI package version everywhere (found ${[...new Set(pins)].join(", ") || "none"}).`);
 }
 assert(readText("integrations/circleci/orb.yml").includes('--package "@diffci.com/diffci@$DIFFCI_CLI_VERSION"'), "CircleCI orb must use the validated CLI version.");
+// Bitbucket pipe (2026-12-23): the pipe, its image and the CLI in it share one version.
+for (const relativePath of ["integrations/bitbucket/pipe.yml", "integrations/bitbucket/Dockerfile", "integrations/bitbucket/README.md"]) {
+  const pins = [...readText(relativePath).matchAll(/(?:diffci\/diffci:|bitbucket-pipe:|DIFFCI_CLI_VERSION=)(\d+\.\d+\.\d+)/g)].map((match) => match[1]);
+  assert(pins.length > 0 && pins.every((pin) => pin === version), `${relativePath} must pin the CLI package version everywhere (found ${[...new Set(pins)].join(", ") || "none"}).`);
+}
 const checkPlanExample = readText("examples/github-actions-check-plan.yml");
 assert(checkPlanExample.includes(`DIFFCI_CLI_VERSION: "${version}"`), "check-plan example must pin the CLI package version.");
 assert(checkPlanExample.includes('"@diffci.com/diffci@$DIFFCI_CLI_VERSION"'), "check-plan example must install the pinned CLI version.");

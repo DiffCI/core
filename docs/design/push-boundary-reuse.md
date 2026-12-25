@@ -145,7 +145,7 @@ estimate.
 
 One Core CI entry, `check (windows-latest, 26)`, skips the tests a trusted receipt covers. It was the Node 24
 entry; it moved to Node 26 because the maintainer's machine runs 26 and a receipt matches only its own Node
-major. Until the base `diffci.json` has a `receipts` policy, nothing is trusted and nothing is skipped.
+major. The policy and one signer were added to `diffci.json` on 2026-12-24, so receipts count from the next push.
 
 - **Safety net.** The Linux entries run every test on every push, so a test skipped wrongly fails the same push.
   The Windows Node 22 entry runs the affected tests as before.

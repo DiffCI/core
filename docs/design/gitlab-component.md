@@ -122,7 +122,7 @@ for `action.yml`.
 
 Choices that differ from the Action, and why:
 
-- **Sends nothing (`--no-send`), with no `api-url` or `api-token` input.** Cloud accepts GitHub
+- **Uploads no report (`--no-send`; the run is still [counted](../telemetry.md)), with no `api-url` or `api-token` input.** Cloud accepts GitHub
   repositories only, so a GitLab report has nowhere to go yet. When it does, the token must come
   from a masked, protected CI/CD variable, never an input: inputs are interpolated into the
   pipeline config, so a token passed as one would sit in plain text in the merged YAML.

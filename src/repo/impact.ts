@@ -18,6 +18,7 @@ import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./r
 import { exportLevelReach } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
+import { binNames, commandUse, EXECUTABLE_OWNERS, findPackageUse, packageUseMatcher, pnpmHoistsPublicly } from "./package-uses.js";
 import { pnpmInstalledManifests } from "./pnpm-lockfile.js";
 import { runnerSetupFiles, scopedConfigDirectory } from "./runner-setup-files.js";
 
@@ -30,8 +31,39 @@ function isLockfile(filePath: string): boolean { return LOCKFILE.test(posix.base
 function isSourceFilePath(filePath: string): boolean { return SOURCE_EXTENSIONS.has(extname(filePath).toLowerCase()); }
 /** JavaScript and TypeScript code, which a tool can load by name (failToolLoadedOrphan). */
 const JS_TS_CODE = /\.[cm]?[jt]sx?$/;
+/**
+ * The directory of the built Sphinx site that holds `path` (#561): the outermost one with both files every
+ * Sphinx HTML build writes. A site at the repository root is not recognised, since it would hold everything.
+ */
+function sphinxSiteOf(path: string, repositoryFiles: ReadonlySet<string> | undefined): string | undefined {
+  if (!repositoryFiles) return undefined;
+  const parts = path.split("/");
+  for (let depth = 1; depth < parts.length; depth++) {
+    const dir = parts.slice(0, depth).join("/");
+    if (repositoryFiles.has(`${dir}/objects.inv`) && repositoryFiles.has(`${dir}/searchindex.js`)) return dir;
+  }
+  return undefined;
+}
+
+/**
+ * Whether Python source names one of the site's changed pages: its path, or its basename beside a string that
+ * ends in the site's directory (`os.path.join(ROOT, "docs", "index.html")`). A basename alone is not enough:
+ * every site has an `index.html`, and so do most web servers and URLs.
+ */
+function sitePageNamer(pages: ReadonlyArray<{ path: string; site: string }>): (content: string) => boolean {
+  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const paths = referencePattern(pages.map(({ path }) => ({ value: path, bare: false })));
+  const names = referencePattern(pages.map(({ path }) => ({ value: posix.basename(path), bare: false })));
+  const sites = [...new Set(pages.map(({ site }) => escape(posix.basename(site))))].join("|");
+  const directory = new RegExp(`["'](?:[^"'\\s:]*/)?(?:${sites})/?["']`);
+  return (content) => paths.test(content) || (directory.test(content) && names.test(content));
+}
+
 /** Python source a Python computed import can load (#461). */
 const PYTHON_SOURCE = /\.py[iw]?$/i;
+/** Files Python can import straight from a directory: source, bytecode and compiled extensions. */
+const PYTHON_IMPORTABLE = /\.(?:py[iwcd]?|so|dll|dylib)$/i;
+const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/i;
 /** `karma.conf.js`, `ava.config.mjs`, `.c8rc.js`, `.mocharc.cjs`: names a tool looks for, not a module. */
 const TOOL_LOADED_NAME = /(?:\.(?:config|conf)\.[cm]?[jt]sx?|^\.[^/]*rc\.[cm]?[jt]s)$/;
 function isAssetFilePath(filePath: string): boolean { return ASSET_EXTENSIONS.has(extname(filePath).toLowerCase()); }
@@ -255,11 +287,6 @@ function declaredNoTests(path: string, profile: RepositoryProfile): { files: str
   return (profile.diffciConfig?.selectsNoTests ?? []).find((entry) => entry.files.some((glob) => matchesTestGlob(path, glob)));
 }
 function makeEvidence(reason: ImpactReason, changedFile: string, message: string, affectedFile?: string, path?: ImpactEvidencePath): ImpactEvidence { return { reason, source: impactReasonSource(reason), changedFile, affectedFile, message, path }; }
-
-/** The executables a manifest's `bin` declares: a string is one named after the package. */
-function binNames(name: string, bin: unknown): string[] {
-  return typeof bin === "string" ? [name.split("/").pop()!] : bin && typeof bin === "object" ? Object.keys(bin) : [];
-}
 
 function classifyChangedFile(file: ChangedFile, isTestFile: IsTestFile, layout: RepositoryLayout, repositoryFiles?: ReadonlySet<string>, referenceResolved: ReadonlySet<string> = new Set(), pythonSources: ReadonlySet<string> = new Set()): ChangedImpact["category"] {
   const path = file.path;
@@ -1429,16 +1456,16 @@ export class ImpactAnalyzer {
       const parts = specifier.split("/");
       return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
     };
-    if (yarnCandidates) {
+    const workspaceTrees = delta.analysis.workspaceTrees;
+    if (yarnCandidates && !workspaceTrees) {
       // Yarn's node-modules linkers can hoist packages that repository code imports without declaring them.
       // All-root widening covers peers, but cannot attribute these additional importers to a root.
       const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref))
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !packages.includes(name)))].sort();
       if (undeclared.length) fail(`Yarn lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
-    if (delta.analysis.dependencyLockfile === "pnpm-lock.yaml") {
-      // pnpm is strict by default, but `public-hoist-pattern` and a hoisted node-linker expose
-      // transitive packages at the root. An undeclared import of one is not attributed to a root.
+    if (delta.analysis.dependencyLockfile === "pnpm-lock.yaml" || workspaceTrees) {
+      // Hoisting can expose transitive packages outside their declaring workspace.
       // In a workspace (2026-11-27) a file resolves the packages its own workspace package or an enclosing
       // one declares, the root included, so each import is checked against those importers.
       const rootDeclared = new Set([...profile.packageJson.dependencies, ...profile.packageJson.devDependencies]);
@@ -1448,10 +1475,12 @@ export class ImpactAnalyzer {
         : rootDeclared;
       // Only an undeclared package whose installed tree this change may have moved can behave differently
       // (pnpmChangedTrees, #439); one the lockfile left alone, or never installed, loads the same files.
-      const moved = delta.analysis.pnpmChangedTrees ? new Set(delta.analysis.pnpmChangedTrees) : undefined;
+      const trees = workspaceTrees?.moved ?? delta.analysis.pnpmChangedTrees;
+      const moved = trees ? new Set(trees) : undefined;
       const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && isInstalledPackage(ref) && !declaredFor(ref.importer).has(packageRoot(ref.specifier)))
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !moved || moved.has(name)))].sort();
-      if (undeclared.length) fail(`pnpm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
+      const subject = workspaceTrees ? changedFile : "pnpm lockfile";
+      if (undeclared.length) fail(`${subject} changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
     if (!delta.analysis.dependencyLockfile && delta.files.some((file) => file.path === "package-lock.json")) {
       // npm hoists transitive packages to the root node_modules, where repository code can import them
@@ -1507,8 +1536,24 @@ export class ImpactAnalyzer {
     }
     const reachable = taskRunnerUnmodelled || turboUnreadable ? undefined
       : testReachableWorkspaceScripts(manifests, [...closureBodies, ...(delta.analysis.workflowTestCommands ?? []).map((entry) => entry.command)], turbo);
-    const workspaceScripts = reachable ?? allScripts;
-    for (const name of packages) {
+    if (workspaceTrees) {
+      // A linked package with an implicit entry point can leave a gap between its dependency
+      // importer and its consumers. Require the graph to have resolved local package imports.
+      const local = new Set(manifests.filter((pkg) => pkg.dir !== ".").map((pkg) => pkg.name));
+      const gap = graphResult.references.find((ref) => ref.resolution === "unresolved"
+        || (ref.resolution === "external-package" && local.has(packageRoot(ref.specifier))));
+      if (gap) {
+        fail(`${changedFile} changed and ${gap.importer} has an unresolved import; full validation required`);
+        return;
+      }
+    }
+    const workspaceScripts = workspaceTrees ? allScripts : reachable ?? allScripts;
+    // A transitive package can also reach scripts, tooling or code outside the graph. It need
+    // not have a direct importer of its own.
+    const inspected = workspaceTrees ? new Set([...packages, ...workspaceTrees.inspect]) : packages;
+    // Packages resolveUnimportedPackage traced through every file naming them or their executables.
+    const traced = new Set<string>();
+    for (const name of inspected) {
       const importers = [...new Set(graphResult.references
         .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name)
         .map((ref) => ref.importer))].sort();
@@ -1525,12 +1570,14 @@ export class ImpactAnalyzer {
       const outsideImporters = importers.length === 0
         ? this.sortedRepositoryFiles.filter((path) => isSourceFilePath(path) && !hasNode(graph, path) && importsIt.test(this.readRepositoryFile!(path) ?? ""))
         : [];
-      if (importers.length === 0 && (outsideImporters.length === 0 || outsideImporters.some((path) => this.isTestFile(path)))) {
+      if (workspaceTrees && !packages.includes(name)) {
+        if (outsideImporters.length) fail(`${changedFile} changed and ${outsideImporters[0]} imports undeclared dependency ${name}; full validation required`);
+      } else if (importers.length === 0 && (outsideImporters.length === 0 || outsideImporters.some((path) => this.isTestFile(path)))) {
         const blocker = this.resolveUnimportedPackage(name, changedFile, closureBodies, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
         if (blocker) {
           evidence.push(makeEvidence("DEPENDENCY", changedFile, `${name}: ${blocker}`));
           fail(`${dependencyChange(name)} and no repository source imports it; full validation required`);
-        }
+        } else traced.add(name);
         continue;
       }
       const quoted = new RegExp(`["'\`]${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:/[^"'\`]*)?["'\`]`);
@@ -1574,6 +1621,111 @@ export class ImpactAnalyzer {
           fail(`${dependencyChange(name)} and ${path}, which loads it, is outside the dependency graph; full validation required`);
           break;
         }
+      }
+    }
+    if (fallbackReasons.length > 0) return;
+    this.collectUnimportedUses(delta, traced, changedFile, { test: closureBodies, workspace: workspaceScripts }, manifests, graph, profile,
+      affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, fail);
+  }
+
+  /**
+   * Selects the code that uses a package the lockfile change moved without importing it (#564): by running an
+   * executable it installs, resolving or preloading it by name, or reading its installed files
+   * (package-uses.ts). It covers transitive packages, which no import attributes, and imported ones, whose
+   * importers were already selected. The change cannot narrow when a script or a file tooling loads uses one.
+   */
+  private collectUnimportedUses(
+    delta: GitDelta,
+    traced: ReadonlySet<string>,
+    changedFile: string,
+    scripts: { test: readonly string[]; workspace: readonly string[] },
+    manifests: readonly WorkspaceScripts[],
+    graph: DependencyGraph,
+    profile: RepositoryProfile,
+    affectedSources: Map<string, ImpactEvidence[]>,
+    affectedEntryPoints: Map<string, EntryPointImpact>,
+    affectedTests: Map<string, TestImpact>,
+    affectedScripts: Map<string, ImpactEvidence[]>,
+    evidence: ImpactEvidence[],
+    fail: (message: string) => void,
+  ): void {
+    const read = (path: string) => this.readRepositoryFile!(path);
+    const moved = delta.analysis.movedPackages ?? {};
+    const direct = delta.analysis.changedDependencies ?? [];
+    const requested = new Set([...profile.packageJson.dependencies, ...profile.packageJson.devDependencies,
+      ...Object.values(delta.analysis.dependencyImporters ?? {}).flat(), ...direct]);
+    const pnpm = delta.analysis.dependencyLockfile === "pnpm-lock.yaml";
+    const hoisted = pnpm && pnpmHoistsPublicly(`${read(".npmrc") ?? ""}\n${read("pnpm-workspace.yaml") ?? ""}`);
+    const executables: Record<string, readonly string[] | null> = {};
+    for (const name of new Set([...direct, ...delta.analysis.workspaceTrees?.moved ?? [], ...Object.keys(moved)])) {
+      if (traced.has(name)) continue;
+      let bins = moved[name]?.bins ?? null;
+      // pnpm links only a requested package's executables into node_modules/.bin, unless it hoists publicly.
+      if (!bins && pnpm && moved[name] && !requested.has(name) && !hoisted) bins = [];
+      if (!bins) {
+        // The lockfile does not name them. An installed manifest does, at exactly a version it resolves.
+        const expected = pnpm ? pnpmInstalledManifests(read("pnpm-lock.yaml"), name)
+          : moved[name]?.versions?.map((version) => ({ path: `node_modules/${name}/package.json`, name, version }));
+        const installed = [...new Set(expected?.map((entry) => entry.path))].map((path) => {
+          try {
+            const manifest = JSON.parse(read(path) ?? "") as { name?: unknown; version?: unknown; bin?: unknown };
+            return expected!.some((entry) => entry.path === path && entry.name === manifest.name && entry.version === manifest.version) ? binNames(String(manifest.name), manifest.bin) : undefined;
+          } catch { return undefined; }
+        });
+        if (installed.length > 0 && installed.every((names) => names !== undefined)) bins = [...new Set(installed.flat() as string[])];
+      }
+      executables[name] = bins;
+    }
+    // Commands no moved package provides: unmoved dependencies, and the repository's own scripts and executables.
+    const known = new Set([...requested].filter((name) => !Object.hasOwn(executables, name)));
+    for (const [bin, owner] of Object.entries(EXECUTABLE_OWNERS)) if (known.has(owner)) known.add(bin);
+    for (const script of [...Object.keys(profile.packageJson.scripts), ...manifests.flatMap((manifest) => Object.keys(manifest.scripts))]) known.add(script);
+    for (const path of this.sortedRepositoryFiles) {
+      if (posix.basename(path) !== "package.json") continue;
+      try {
+        const manifest = JSON.parse(read(path) ?? "") as { name?: unknown; bin?: unknown } | null;
+        if (typeof manifest?.name === "string") for (const bin of binNames(manifest.name, manifest.bin)) if (!Object.values(executables).some((bins) => bins?.includes(bin))) known.add(bin);
+      } catch { /* not a manifest */ }
+    }
+    const matcher = packageUseMatcher(executables, known);
+    if (matcher.names.size === 0) return;
+    for (const [kind, bodies] of [["the test script", scripts.test], ["a workspace package script", scripts.workspace]] as const) {
+      for (const body of bodies) {
+        const use = commandUse(body, matcher);
+        if (use) return fail(`${changedFile} changed and a script uses an affected package (${kind} ${use}); full validation required`);
+      }
+    }
+    // A config names a package it registers as a plain string (a preset, a plugin). Direct dependencies were checked by the caller.
+    const transitive = [...matcher.names].filter((name) => !direct.includes(name));
+    const quoted = transitive.length > 0 ? new RegExp(`["'\`](${transitive.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?:/[^"'\`]*)?["'\`]`) : undefined;
+    for (const path of this.sortedRepositoryFiles) {
+      const source = isSourceFilePath(path);
+      const shell = /\.(?:sh|bash|zsh|ps1|cmd|bat)$/i.test(path);
+      const tooling = isImplicitlyLoadedFile(path) && posix.basename(path) !== "package.json" && !path.startsWith(".github/");
+      if ((!source && !shell && !tooling) || isLockfile(path) || this.layout.isDocumentationPath(path) || isAgentConfigurationPath(path)) continue;
+      const content = read(path);
+      if (content === undefined) continue;
+      const use = source ? findPackageUse(content, matcher)
+        : shell ? content.split(/\r?\n/).filter((line) => !/^\s*#/.test(line)).map((line) => commandUse(line, matcher)).find(Boolean) : undefined;
+      const registers = tooling && quoted && compilerConfigNames(path, content, quoted) ? `names ${quoted.exec(content)?.[1]}` : undefined;
+      const how = use ?? registers;
+      if (!how) continue;
+      const declared = declaredNoTests(path, profile);
+      if (declared) {
+        evidence.push(makeEvidence("DECLARED_INPUT", changedFile, `${path} ${how} but selects no tests: ${declared.because} (diffci.json selectsNoTests)`, path));
+        continue;
+      }
+      if (tooling) return fail(`${changedFile} changed and a file tooling loads uses an affected package (${path} ${how}); full validation required`);
+      evidence.push(makeEvidence("DEPENDENCY", changedFile, `${path} ${how}, which the ${changedFile} change affects`, path));
+      if (source && this.isTestFile(path)) {
+        this.addAffectedTest(changedFile, path, graph, affectedTests, "DEPENDENCY", evidence);
+        if (hasNode(graph, path)) this.processSourceChange(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+        continue;
+      }
+      if (hasNode(graph, path)) this.processSourceChange(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+      // Whoever runs or reads the file without importing it is reached by reference; no reader means no test.
+      if (!this.resolveByReference(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true })) {
+        return fail(`${changedFile} changed and what runs a file using an affected package could not be resolved (${path} ${how}); full validation required`);
       }
     }
   }
@@ -2620,7 +2772,7 @@ export class ImpactAnalyzer {
     }
     if (computedByImporter.size === 0) return;
     const changedPaths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
-    const pythonUnreachable = this.changeOnlyInUnnamedScriptSource(graph, changedImpacts);
+    const pythonUnreachable = this.changeOnlyInUnnamedNonPythonFiles(graph, changedImpacts);
     for (const [importer, allRefs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
       let refs = allRefs;
       if (!hasNode(graph, importer)) {
@@ -2641,11 +2793,11 @@ export class ImpactAnalyzer {
       }
       refs = liveRefs;
       // A Python computed import loads Python modules and the files Python code names (#461). A change
-      // that is only JavaScript/TypeScript source no Python file names, and that no graph edge leads from
-      // to the importer, cannot be what it loads.
+      // that is only JavaScript/TypeScript source, built Sphinx pages or workflow files (#561) no Python
+      // file names, and that no graph edge leads from to the importer, cannot be what it loads.
       if (refs.every((ref) => ref.reason === PYTHON_COMPUTED_IMPORT_REASON) && pythonUnreachable()
         && !changedPaths.some((path) => path === importer || graph.transitiveDependentsOf(path).includes(importer))) {
-        evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed Python module; the change is only JavaScript/TypeScript source that no Python file names, so it cannot be the target`));
+        evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed Python module; the change is only JavaScript/TypeScript source, built Sphinx pages or workflow files that no Python file names, so it cannot be the target`));
         continue;
       }
       const generated = refs.every((ref) => ref.generated);
@@ -2686,26 +2838,39 @@ export class ImpactAnalyzer {
   }
 
   /**
-   * #461: true when every changed path (documentation included) is JavaScript/TypeScript source and no
-   * Python file at HEAD names any of them (its path or basename as a string). Without the repository's
-   * file list or contents nothing can be shown, so the Python computed-import rule is kept. Lazy and
-   * memoised: Python sources are read only when a Python computed import meets a script-only change.
+   * #461: true when every changed path (documentation included) is JavaScript/TypeScript source, part of a
+   * built Sphinx site or a GitHub workflow (#561), and no Python file at HEAD names any of them (its path or
+   * basename as a string). Without the repository's file list or contents nothing can be shown, so the Python
+   * computed-import rule is kept. Lazy and memoised: Python sources are read only when a Python computed
+   * import meets such a change.
+   *
+   * Other data stays broad on purpose. A template can be included by another template, and a `.txt` or `.json`
+   * read through a computed name, so "no Python file names it" does not show that a loaded module ignores it.
    */
-  private changeOnlyInUnnamedScriptSource(graph: DependencyGraph, changedImpacts: ChangedImpact[]): () => boolean {
+  private changeOnlyInUnnamedNonPythonFiles(graph: DependencyGraph, changedImpacts: ChangedImpact[]): () => boolean {
     let answer: boolean | undefined;
     return () => {
       if (answer !== undefined) return answer;
       const paths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
       const read = this.readRepositoryFile;
       answer = false;
-      if (!read || paths.length === 0 || !paths.every((path) => JS_TS_CODE.test(path.toLowerCase()))) return answer;
+      if (!read || paths.length === 0) return answer;
+      const sitePages: Array<{ path: string; site: string }> = [];
+      const others: string[] = [];
+      for (const path of paths) {
+        const site = PYTHON_IMPORTABLE.test(path) ? undefined : sphinxSiteOf(path, this.repositoryFiles);
+        if (site) sitePages.push({ path, site });
+        else if (JS_TS_CODE.test(path.toLowerCase()) || WORKFLOW_FILE.test(path)) others.push(path);
+        else return answer;
+      }
       const candidates = this.repositoryFiles ?? new Set(graph.nodes.map((node) => node.path));
-      const pattern = referencePattern(paths.flatMap((path) => referenceTokens(path, { ancestors: false })));
+      const pattern = others.length ? referencePattern(others.flatMap((path) => referenceTokens(path, { ancestors: false }))) : undefined;
+      const namesSitePage = sitePages.length ? sitePageNamer(sitePages) : undefined;
       for (const path of candidates) {
         if (!PYTHON_SOURCE.test(path)) continue;
         const content = read(path);
         // An unreadable Python file may name the change.
-        if (content === undefined || pattern.test(content)) return answer;
+        if (content === undefined || pattern?.test(content) || namesSitePage?.(content)) return answer;
       }
       answer = true;
       return answer;

@@ -48,7 +48,7 @@ function jobDisabled(job: object): boolean {
   const condition = (job as { if?: unknown }).if;
   return condition === false || (typeof condition === "string" && /^\s*(?:\$\{\{\s*)?false(?:\s*\}\})?\s*$/.test(condition));
 }
-const TEST_RUNNERS = /(?:^|[\s/"'`(;&|])(?:vitest|jest|mocha|ava|tap|playwright|cypress|karma|jasmine|pytest|tox|nox|phpunit|rspec|ctest)(?=$|[\s"'`);&|])|(?:node|tsx|bun|deno)(?:\s+-\S*)*\s+--?test\b|\b(?:go|cargo|dotnet|swift|mix|zig)\s+test\b|\b(?:mvn|mvnw|gradle|gradlew|sbt|bazel|make|just)\b/;
+export const TEST_RUNNERS = /(?:^|[\s/"'`(;&|])(?:vitest|jest|mocha|ava|tap|playwright|cypress|karma|jasmine|pytest|tox|nox|phpunit|rspec|ctest)(?=$|[\s"'`);&|])|(?:node|tsx|bun|deno)(?:\s+-\S*)*\s+--?test\b|\b(?:go|cargo|dotnet|swift|mix|zig)\s+test\b|\b(?:mvn|mvnw|gradle|gradlew|sbt|bazel|make|just)\b/;
 const PACKAGE_SCRIPT = /\b(?:npm|pnpm|yarn|bun)\s+(?:(?:run|run-script|-w\s+\S+|--workspace[= ]\S+|--prefix[= ]\S+|--if-present|-r|--recursive|--silent|-s)\s+)*([\w:.-]+)/g;
 const INTERPRETER_FILE = /\b(?:node|tsx|ts-node|bash|sh|zsh|pwsh|powershell|python3?|ruby|perl|deno\s+run|bun(?:\s+run)?|npx\s+(?:--\S+\s+)*tsx)\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*\.{0,2}\/?[\w./-]+\.(?:m?[jt]s|c[jt]s|sh|ps1|py|rb|pl)\b|(?:^|[\s;&|])\.{1,2}\/[\w./-]+/;
 const PACKAGE_MANAGER_BUILTINS = new Set(["ci", "install", "i", "add", "remove", "uninstall", "publish", "pack", "version", "view", "info", "whoami", "login", "config", "cache", "audit", "outdated", "ls", "list", "exec", "dlx", "init", "create", "link", "prune", "dedupe", "rebuild", "set-script", "pkg", "fund", "doctor", "help", "--version", "-v"]);
@@ -140,18 +140,26 @@ export function workflowFeedsTests(workflowText: string, names: RegExp | ((text:
 /** The `run:` commands of every job that can run (a job with literal `if: false` cannot). Unreadable YAML
  * yields none: callers use this as positive evidence only, never as proof that nothing runs. */
 export function workflowRunCommands(workflowText: string): string[] {
+  return workflowRunSteps(workflowText).map((step) => step.command);
+}
+
+/** workflowRunCommands with the directory each step runs in, when it or a `defaults.run` sets one. */
+export function workflowRunSteps(workflowText: string): Array<{ command: string; directory?: string }> {
   let document: unknown;
   try { document = parse(workflowText); } catch { return []; }
   const jobs = document && typeof document === "object" ? (document as { jobs?: unknown }).jobs : undefined;
   if (!jobs || typeof jobs !== "object") return [];
-  const commands: string[] = [];
+  const defaultDirectory = (value: unknown): unknown => (value as { defaults?: { run?: { "working-directory"?: unknown } } }).defaults?.run?.["working-directory"];
+  const commands: Array<{ command: string; directory?: string }> = [];
   for (const job of Object.values(jobs as Record<string, unknown>)) {
     if (!job || typeof job !== "object" || jobDisabled(job)) continue;
     const steps = (job as { steps?: unknown }).steps;
     if (!Array.isArray(steps)) continue;
     for (const step of steps) {
       const run = step && typeof step === "object" ? (step as { run?: unknown }).run : undefined;
-      if (typeof run === "string") commands.push(run);
+      if (typeof run !== "string") continue;
+      const directory = (step as { "working-directory"?: unknown })["working-directory"] ?? defaultDirectory(job) ?? defaultDirectory(document);
+      commands.push({ command: run, ...(directory === undefined || directory === null ? {} : { directory: String(directory) }) });
     }
   }
   return commands;
