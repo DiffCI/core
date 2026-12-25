@@ -30,7 +30,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 29: retain Django settings readers by project (#87).
 // 30: `#[path]` modules in a nested Cargo workspace no longer block the repository when they read nothing.
 // 31: a Rust climb from `current_exe()` that stays in the target directory reads no other crate.
-export const GRAPH_CACHE_SCHEMA_VERSION = "31";
+// 32: Django test module discovery and advisory labels (#87).
+export const GRAPH_CACHE_SCHEMA_VERSION = "32";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

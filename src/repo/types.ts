@@ -106,6 +106,10 @@ export interface RepositoryProfile {
   /** Templates, static files and fixtures under installed Django apps (#87). */
   pythonAssets?: string[];
   djangoSettings?: DjangoSettingsProject[];
+  /** Candidate Django test modules and their project-relative labels or the reason to withhold them. */
+  djangoTestLabels?: Record<string, { cwd: string; label: string } | { reason: string }>;
+  /** URL configurations and middleware. Any test using Django's test client can run code behind them. */
+  djangoRequestFiles?: string[];
   /** Zig files and embedded or imported data files the Zig adapter modelled (adapters/zig.ts), and the
    * commands that run each test root. Only these files are Zig code; any other changed path falls back. */
   zigSources?: string[];

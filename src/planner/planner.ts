@@ -6,6 +6,36 @@ import type { CIPlanner, CIPlannerInput, CommandSpec, ExecutionPlan, PlanEvidenc
 
 const PLAN_VERSION = "5.0.0";
 
+/** Advisory only. A partial list of labels could be mistaken for the whole affected set. */
+function djangoAdvisory(profile: RepositoryProfile, impact: ImpactResult): ExecutionPlan["djangoAdvisory"] {
+  const routes = profile.djangoTestLabels;
+  const affected = impact.affectedTests.map((test) => test.path);
+  if (!routes || !affected.some((path) => Object.hasOwn(routes, path))) return;
+  // The Django blocker is expected. Any other cause can leave gaps in the affected files.
+  const refusalReason = impact.fallbackReasons.find((reason) => !/^Django project detected in .+ requires full validation$/.test(reason));
+  if (refusalReason) return { groups: [], refusalReason };
+  // Tests can run a view by URL through Django's test client, with no import to select them.
+  const requestFile = profile.djangoRequestFiles?.find((path) => impact.affectedSourceFiles.includes(path));
+  if (requestFile) return { groups: [], refusalReason: `The change reaches ${requestFile}, which tests can run by URL without importing it` };
+  const [executable, ...args] = profile.pythonInterpreter ?? [];
+  if (!executable) return { groups: [], refusalReason: "No Python interpreter found for manage.py test" };
+  const byProject = new Map<string, { paths: string[]; labels: string[] }>();
+  for (const path of [...new Set(affected)].sort()) {
+    const route = routes[path];
+    if (!route) return { groups: [], refusalReason: `${path} is outside the Django test selection` };
+    if ("reason" in route) return { groups: [], refusalReason: `${path}: ${route.reason}` };
+    const group = byProject.get(route.cwd) ?? { paths: [], labels: [] };
+    group.paths.push(path);
+    group.labels.push(route.label);
+    byProject.set(route.cwd, group);
+  }
+  return {
+    groups: [...byProject].map(([cwd, { paths, labels }]) => ({
+      cwd, paths, executable, args: [...args, "manage.py", "test", ...labels],
+    })),
+  };
+}
+
 function expandBraces(pattern: string): string[] {
   const match = /\{([^{}]*)\}/.exec(pattern);
   if (!match) return [pattern];
@@ -126,6 +156,7 @@ export class DefaultCIPlanner implements CIPlanner {
         testSelection: { owner: "REPOSITORY", tool: native.tool, evidence: native.evidence, reason },
       };
     }
+    const advisory = fallbackRequired && profile.djangoTestLabels ? djangoAdvisory(profile, impact) : undefined;
     const selectedTests = fallbackRequired ? allTestPaths : impact.affectedTests.map((t) => t.path);
     const skippedTests = fallbackRequired ? [] : allTestPaths.filter((p) => !selectedTests.includes(p));
     const tasks = this.buildTasks(fallbackRequired, fallbackReasons, changedPaths, impact, selectedTests, allTestPaths);
@@ -198,6 +229,7 @@ export class DefaultCIPlanner implements CIPlanner {
       },
       commandSpecs,
       commandSynthesis,
+      ...(advisory ? { djangoAdvisory: advisory } : {}),
       ...(rustSelection ? { rustSelection } : {}),
     };
   }
