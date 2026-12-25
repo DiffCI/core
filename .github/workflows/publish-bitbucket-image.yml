@@ -1,0 +1,63 @@
+name: Publish Bitbucket pipe image
+# Builds integrations/bitbucket with the CLI version it pins, runs it once, and pushes it as
+# ghcr.io/diffci/bitbucket-pipe:<version>. A version is pushed once: a pinned pipe must never change.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  DO_NOT_TRACK: "1"
+
+jobs:
+  publish:
+    name: Build, run and push the image
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Build the pinned version
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./packages/diffci-cli/package.json').version")
+          image="ghcr.io/diffci/bitbucket-pipe:$version"
+          grep -Fxq "image: $image" integrations/bitbucket/pipe.yml
+          grep -Fxq "ARG DIFFCI_CLI_VERSION=$version" integrations/bitbucket/Dockerfile
+          test "$(npm view "@diffci.com/diffci@$version" version)" = "$version"
+          docker build --label "org.opencontainers.image.version=$version" --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" integrations/bitbucket
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Run it on this commit
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker run --rm --env DO_NOT_TRACK --env FAIL_ON_ERROR=true --env BITBUCKET_BRANCH=main \
+            --env "BITBUCKET_CLONE_DIR=$GITHUB_WORKSPACE" --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE:ro" "$IMAGE" | tee "$RUNNER_TEMP/pipe.log"
+          grep -Fxq "DiffCI observation: OBSERVED" "$RUNNER_TEMP/pipe.log"
+
+      - name: Push it, once per version
+        shell: bash
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+          REGISTRY_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          if docker manifest inspect "$IMAGE" > /dev/null 2>&1; then
+            echo "$IMAGE is already published; nothing pushed"
+            exit 0
+          fi
+          docker push "$IMAGE"
+          docker logout ghcr.io

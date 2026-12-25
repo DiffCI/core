@@ -93,6 +93,7 @@
     "integrations/azure-devops/DiffCIObserve/icon.png",
     "tests/azure-devops-task.test.ts",
     ".github/workflows/bitbucket-pipe.yml",
+    ".github/workflows/publish-bitbucket-image.yml",
     "integrations/bitbucket/Dockerfile",
     "integrations/bitbucket/README.md",
     "integrations/bitbucket/pipe.sh",
