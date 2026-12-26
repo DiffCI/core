@@ -172,16 +172,28 @@ export function yarnWorkspaceLockImpact(oldLock: string, newLock: string, before
   // needs to run, even when its recorded tree did not move. That alone needn't force FULL.
   const inspect = !berry && affected.size ? installed : trees;
   if (new Set([...dependencies, ...inspect]).size > 256) return undefined;
-  // As berryMovedPackages and yarnMovedPackages (#564): Berry records executables, Classic only versions.
-  const movedPackages: MovedPackages = {};
-  for (const name of new Set([...dependencies, ...trees])) movedPackages[name] = berry ? { bins: [] } : { bins: null, versions: [] };
+  // Berry can link an executable even when the lock entry omits bin. A known
+  // list for one version cannot stand in for a missing list on another.
+  const movedPackages: MovedPackages = Object.create(null);
+  for (const name of new Set([...dependencies, ...trees])) movedPackages[name] = { bins: [], versions: [] };
   const add = (list: string[] | null | undefined, value: string) => { if (list && !list.includes(value)) list.push(value); };
   for (const lock of [a, b]) {
     const entries: Entries = lock.entries;
     for (const [key, entry] of entries) {
       const moved = movedPackages[packageName(key)];
-      for (const bin of entry.bins ?? []) add(moved?.bins, bin);
-      if (lock === b) add(moved?.versions, entry.version);
+      if (!moved) continue;
+      if (entry.bins?.length) {
+        if (!moved.bins) return undefined;
+        for (const bin of entry.bins) add(moved.bins, bin);
+        delete moved.versions;
+      } else {
+        if (moved.bins?.length) return undefined;
+        moved.bins = null;
+        // Only a single version can be checked against the root manifest.
+        // A nested copy at another version may install different commands.
+        if (lock === b) add(moved.versions, entry.version);
+        if (moved.versions && moved.versions.length > 1) delete moved.versions;
+      }
     }
   }
   return { dependencies: [...dependencies].sort(), declared, movedPackages, trees: [...trees].sort(), inspect: [...inspect].sort() };

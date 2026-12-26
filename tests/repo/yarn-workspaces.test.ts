@@ -248,3 +248,47 @@ for (const yarn of ["Classic", "Berry"] as const) {
     }), [...expected, runner]);
   });
 }
+
+it("Classic keeps a nested version's executable when the root version has none", async () => {
+  const layout = (alpha: string) => {
+    const tree = files("Classic", { alpha });
+    const root = JSON.parse(tree["package.json"]);
+    tree["package.json"] = JSON.stringify({ ...root, dependencies: { alpha: "^2.0.0" } });
+    tree["yarn.lock"] += '\nalpha@^2.0.0:\n  version "2.0.0"\n  resolved "https://registry.example.invalid/alpha/-/alpha-2.0.0.tgz#' + "c".repeat(40) + '"\n';
+    return tree;
+  };
+  const runner = "src/runner.test.js";
+  const rootTest = "src/root.test.js";
+  selected(await analyze(layout("1.0.0"), layout("1.0.1"), {
+    ".gitignore": "node_modules/\n",
+    "node_modules/alpha/package.json": JSON.stringify({ name: "alpha", version: "2.0.0" }),
+    "node_modules/beta/package.json": JSON.stringify({ name: "beta", version: "1.0.0" }),
+    "node_modules/leaf/package.json": JSON.stringify({ name: "leaf", version: "1.0.0" }),
+    "packages/a/node_modules/alpha/package.json": JSON.stringify({ name: "alpha", version: "1.0.1", bin: { "alpha-runner": "cli.js" } }),
+    [rootTest]: 'require("alpha");\n',
+    [runner]: 'const { execFileSync } = require("node:child_process");\nexecFileSync("packages/a/node_modules/.bin/alpha-runner");\n',
+  }), [alphaTest, betaTest, rootTest, runner]);
+});
+
+it("Berry keeps a test that runs an installed executable omitted from the lock entry", async () => {
+  const runner = "src/runner.test.js";
+  const before = files("Berry");
+  const after = files("Berry", { leaf: "1.0.1" });
+  selected(await analyze(before, after, {
+    ".gitignore": "node_modules/\n",
+    "node_modules/alpha/package.json": JSON.stringify({ name: "alpha", version: "1.0.0" }),
+    "node_modules/leaf/package.json": JSON.stringify({ name: "leaf", version: "1.0.1", bin: { "leaf-runner": "cli.js" } }),
+    [runner]: 'const { execFileSync } = require("node:child_process");\nexecFileSync("leaf-runner");\n',
+    "src/other.test.js": 'const { execFileSync } = require("node:child_process");\nexecFileSync("other-tool");\n',
+  }), [alphaTest, runner]);
+});
+
+it("Berry keeps full validation when only one version records its executables", async () => {
+  const before = files("Berry");
+  before["yarn.lock"] = before["yarn.lock"].replace('resolution: "leaf@npm:1.0.0"\n',
+    'resolution: "leaf@npm:1.0.0"\n  bin:\n    legacy-runner: cli.js\n');
+  const result = await analyze(before, files("Berry", { leaf: "1.0.1" }), {
+    "src/runner.test.js": 'const { execFileSync } = require("node:child_process");\nexecFileSync("leaf-runner");\n',
+  });
+  assert.equal(result.plan.mode, "FULL");
+});
