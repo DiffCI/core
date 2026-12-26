@@ -4,7 +4,7 @@
  * Like Classic, a semantic change widens to every direct dependency: the lockfile does not record
  * the installed hoisting layout. Unknown formats, protocols, fields and missing edges fail closed.
  * A lone workspace:. record describes the project itself, not a workspace dependency; when present
- * it must agree with the manifest. All other workspace records and edges are unsupported.
+ * it must agree with the manifest. In a workspace install every local locator must be accounted for.
  */
 import { parseDocument, visit } from "yaml";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
@@ -102,7 +102,49 @@ function dependencies(value: unknown): Map<string, string> | undefined {
 const sorted = (map: Map<string, unknown>) => [...map].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
 function parse(content: string | undefined, direct: Direct, projectName?: string): Lock | undefined {
   const raw = yaml(content);
+  return raw && parseEntries(raw, direct, projectName);
+}
+
+/** Match the local records against manifests before parsing the remaining registry graph.
+ * A key can group the canonical locator with requests such as "lib@workspace:*". */
+export function berryWorkspaceLock(content: string, workspaces: ReadonlyMap<string, { name: string; direct: Direct }>): Lock | undefined {
+  const raw = yaml(content);
   if (!raw) return undefined;
+  const expected = new Map<string, Set<string>>();
+  for (const [dir, { name }] of workspaces) expected.set(name, new Set([`${name}@workspace:${dir}`]));
+  for (const { direct } of workspaces.values()) {
+    for (const [name, request] of Object.entries(direct)) {
+      if (request.startsWith("workspace:")) expected.get(name)?.add(`${name}@${request}`);
+    }
+  }
+  const records = new Map<string, string>();
+  for (const [key, value] of raw) {
+    if (!record(value) || value.get("linkType") !== "soft") continue;
+    const locator = value.get("resolution");
+    if (typeof locator !== "string" || records.has(locator)) return undefined;
+    records.set(locator, key);
+  }
+  for (const [dir, { name, direct }] of workspaces) {
+    const key = records.get(`${name}@workspace:${dir}`);
+    if (!key) return undefined;
+    const keys = key.split(/, */);
+    const selectors = expected.get(name)!;
+    const entry = raw.get(key);
+    if (keys.length !== selectors.size || keys.some((selector) => !selectors.delete(selector))
+      || !record(entry) || entry.get("version") !== "0.0.0-use.local"
+      || (entry.has("languageName") && entry.get("languageName") !== "unknown")
+      || [...entry.keys()].some((field) => !["version", "resolution", "dependencies", "languageName", "linkType"].includes(field))) return undefined;
+    const deps = entry.has("dependencies") ? entry.get("dependencies") : new Map();
+    if (!record(deps) || deps.size !== Object.keys(direct).length) return undefined;
+    for (const [dep, request] of Object.entries(direct)) {
+      if (deps.get(dep) !== (request.startsWith("workspace:") ? request : `npm:${request}`)) return undefined;
+    }
+    raw.delete(key);
+  }
+  return parseEntries(raw, {});
+}
+
+function parseEntries(raw: RecordMap, direct: Direct, projectName?: string): Lock | undefined {
   const metadata = raw.get("__metadata");
   const cacheKey = record(metadata) ? metadata.get("cacheKey") : undefined;
   // Known Berry formats only; a future serializer needs a separate review.

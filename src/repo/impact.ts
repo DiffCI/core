@@ -1538,8 +1538,9 @@ export class ImpactAnalyzer {
       : testReachableWorkspaceScripts(manifests, [...closureBodies, ...(delta.analysis.workflowTestCommands ?? []).map((entry) => entry.command)], turbo);
     if (workspaceTrees) {
       // A linked package with an implicit entry point can leave a gap between its dependency
-      // importer and its consumers. Require the graph to have resolved local package imports.
-      const local = new Set(manifests.filter((pkg) => pkg.dir !== ".").map((pkg) => pkg.name));
+      // importer and its consumers. Require the graph to have resolved local package imports. The root
+      // counts too: a member can depend on it, and its link is missing before an install.
+      const local = new Set(manifests.map((pkg) => pkg.name));
       const gap = graphResult.references.find((ref) => ref.resolution === "unresolved"
         || (ref.resolution === "external-package" && local.has(packageRoot(ref.specifier))));
       if (gap) {

@@ -16,6 +16,7 @@ import { bunLockImpact } from "../repo/bun-lockfile.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees, npmMovedPackages } from "../repo/npm-lockfile.js";
 import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmMovedPackages, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
 import { yarnLockAffectedDependencies, yarnMovedPackages } from "../repo/yarn-lockfile.js";
+import { yarnWorkspaceDirs, yarnWorkspaceLockImpact, yarnWorkspaceManifest, type YarnWorkspace } from "../repo/yarn-workspaces.js";
 import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
 import { goModuleChange } from "../repo/go-module-diff.js";
 import { isGoDiscoveryIgnoredPath } from "../repo/adapters/go.js";
@@ -387,12 +388,13 @@ const DEPENDENCY_FIELDS = new Set(["dependencies", "devDependencies", "optionalD
 
 /** Exact root requests for the supported Yarn layouts. Unlike scriptRecord, never discard an
  * invalid dependency value: an omitted root would make the lockfile attribution incomplete. */
-function yarnDirectDependencies(content: string | undefined, berry = false): Record<string, string> | undefined {
+function yarnDirectDependencies(content: string | undefined, berry = false, workspaceRoot = false): Record<string, string> | undefined {
   let manifest: Record<string, unknown>;
   try { manifest = JSON.parse(content ?? "") as Record<string, unknown>; } catch { return undefined; }
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return undefined;
   if (berry && manifest.name !== undefined && typeof manifest.name !== "string") return undefined;
-  if (["workspaces", "resolutions", "flat", "installConfig", "peerDependencies", "bundledDependencies", "bundleDependencies"].some((field) => manifest[field] !== undefined)) return undefined;
+  if (!workspaceRoot && manifest.workspaces !== undefined) return undefined;
+  if (["resolutions", "flat", "installConfig", "peerDependencies", "bundledDependencies", "bundleDependencies"].some((field) => manifest[field] !== undefined)) return undefined;
   if (berry && ["dependenciesMeta", "peerDependenciesMeta"].some((field) => manifest[field] !== undefined)) return undefined;
   if (berry && /yarn_/i.test(JSON.stringify(manifest.scripts ?? {}))) return undefined;
   if (manifest.packageManager !== undefined && (typeof manifest.packageManager !== "string" || !(berry ? /^yarn@[234]\.\d+\.\d+(?:\+sha(?:224|512)\.[a-f0-9]+)?$/ : /^yarn@1\.\d+\.\d+$/).test(manifest.packageManager))) return undefined;
@@ -407,6 +409,44 @@ function yarnDirectDependencies(content: string | undefined, berry = false): Rec
     }
   }
   return direct;
+}
+
+/** Inspect the same workspace layout at both commits. No install, working-tree globbing, or
+ * resolution by package name alone. Only an edit to existing registry requests can accompany
+ * the lockfile. Root manifest changes and unrelated configuration retain the global signal. */
+function yarnWorkspaceChange(base: string, head: string, repo: string | undefined, commits: CommitFiles, root: string,
+  oldLock: string, newLock: string, berry: boolean, edits: ChangedFile[]) {
+  const rootDirect = yarnDirectDependencies(root, berry, true);
+  if (!rootDirect) return undefined;
+  const manifest = yarnWorkspaceManifest(root);
+  if (!manifest?.workspaces || (!berry && manifest.private !== true)) return undefined;
+  const snapshots: Map<string, YarnWorkspace>[] = [];
+  for (const sha of [base, head]) {
+    const paths = workspaceFilesAtSha(sha, repo);
+    if (!paths.includes("yarn.lock") || !paths.includes("package.json") || paths.some((path) =>
+      (path !== "yarn.lock" && LOCKFILE.test(posix.basename(path))) || (path !== ".yarnrc.yml"
+        && /^(?:\.yarnrc(?:\.yml)?|\.npmrc|pnpm-workspace\.yaml|\.env\.yarn)$/.test(posix.basename(path))))) return undefined;
+    const dirs = yarnWorkspaceDirs(manifest.workspaces, paths);
+    if (!dirs || edits.some((file) => file.changeType !== "modified" || !dirs.includes(posix.dirname(file.path)))) return undefined;
+    commits.prefetch([sha], dirs.map((dir) => `${dir}/package.json`));
+    const members = new Map<string, YarnWorkspace>();
+    for (const dir of [".", ...dirs]) {
+      const content = dir === "." ? root : commits.read(sha, `${dir}/package.json`);
+      const direct = dir === "." ? rootDirect : yarnDirectDependencies(content, berry);
+      if (!direct) return undefined;
+      const pkg = dir === "." ? manifest : yarnWorkspaceManifest(content!);
+      if (!pkg || (dir !== "." && pkg.packageManager !== undefined)) return undefined;
+      members.set(dir, { name: pkg.name, direct });
+    }
+    snapshots.push(members);
+  }
+  const [before, after] = snapshots;
+  if (before.size !== after.size) return undefined;
+  for (const { path } of edits) {
+    const change = packageJsonChange(commits.read(base, path), commits.read(head, path));
+    if (change.kind !== "dependencies" || !change.specifiersOnly) return undefined;
+  }
+  return yarnWorkspaceLockImpact(oldLock, newLock, before, after, berry);
 }
 
 export interface PackageJsonChange {
@@ -975,7 +1015,9 @@ export async function analyzeGitDelta(
     const changedYarnLock = filesWithBinary.find((f) => f.path === "yarn.lock" && f.changeType === "modified");
     // Path-level signals only cover some root configurations. Do not let narrowing this root lock
     // hide a simultaneous nested manifest, lockfile or other configuration change.
-    const otherConfiguration = allPaths.some((path) => path !== "yarn.lock" && path !== "package.json" && (
+    const yarnManifests = changedYarnLock ? filesWithBinary.filter((file) =>
+      file.path.endsWith("/package.json") || file.oldPath?.endsWith("/package.json")) : [];
+    const otherConfiguration = allPaths.some((path) => path !== "yarn.lock" && path !== "package.json" && !path.endsWith("/package.json") && (
       LOCKFILE.test(posix.basename(path))
       || CONFIG_PATTERNS.some((pattern) => pattern.test(path) || pattern.test(posix.basename(path)))
       || isImplicitlyLoadedFile(path)));
@@ -996,7 +1038,7 @@ export async function analyzeGitDelta(
           || (berry && (!roots.has(".yarnrc.yml") || !berryNodeModulesConfig(commits.read(sha, ".yarnrc.yml"))));
       });
       const berrySetup = !berry || (berryRuntimeConfig(repoPath) && [baseSha, headSha].every((sha) => berrySetupSupported(sha, repoPath, commits)));
-      const affected = beforeDirect && afterDirect && !unsupportedLayout && berrySetup
+      const affected = beforeDirect && afterDirect && !yarnManifests.length && !unsupportedLayout && berrySetup
         ? berry
           ? berryLockAffectedDependencies(oldYarnLock, newYarnLock, beforeDirect, afterDirect, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
           : yarnLockAffectedDependencies(oldYarnLock, newYarnLock, beforeDirect, afterDirect)
@@ -1016,6 +1058,23 @@ export async function analyzeGitDelta(
           if (packageChange!.kind !== "metadata" && !referenceResolvedPaths.includes("package.json")) referenceResolvedPaths.push("package.json");
           if (packageChange!.testScriptAddedPaths.length > 0) analysis.testScriptAddedPaths = packageChange!.testScriptAddedPaths;
           if (packageChange!.specifiersOnly) analysis.packageJsonSpecifiersOnly = true;
+        }
+      } else if (!beforeDirect && !unsupportedLayout && berrySetup && oldPackageJson && oldPackageJson === newPackageJson
+        && !allPaths.includes("package.json") && oldYarnLock && newYarnLock) {
+        const impact = yarnWorkspaceChange(baseSha, headSha, repoPath, commits, oldPackageJson, oldYarnLock, newYarnLock, berry, yarnManifests);
+        if (impact) {
+          analysis.lockfileChanged = false;
+          analysis.changedDependencies = impact.dependencies;
+          analysis.dependencyLockfile = "yarn.lock";
+          analysis.dependencyImporters = impact.declared;
+          analysis.workspaceTrees = { moved: impact.trees, inspect: impact.inspect };
+          analysis.movedPackages = impact.movedPackages;
+          narrowed.add(changedYarnLock);
+          for (const file of yarnManifests) {
+            narrowed.add(file);
+            referenceResolvedPaths.push(file.path);
+          }
+          if (yarnManifests.length) analysis.specifiersOnlyManifests = yarnManifests.map((file) => file.path).sort();
         }
       }
     }
