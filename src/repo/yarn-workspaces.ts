@@ -189,9 +189,9 @@ export function yarnWorkspaceLockImpact(oldLock: string, newLock: string, before
       } else {
         if (moved.bins?.length) return undefined;
         moved.bins = null;
-        // Only a single version can be checked against the root manifest.
-        // A nested copy at another version may install different commands.
-        if (lock === b) add(moved.versions, entry.version);
+        // Only a single version, in both locks, can be checked against the root manifest.
+        // A nested copy or the version the change replaced may have other commands.
+        add(moved.versions, entry.version);
         if (moved.versions && moved.versions.length > 1) delete moved.versions;
       }
     }

@@ -272,6 +272,7 @@ it("Classic keeps a nested version's executable when the root version has none",
 
 it("Berry keeps a test that runs an installed executable omitted from the lock entry", async () => {
   const runner = "src/runner.test.js";
+  const other = "src/other.test.js";
   const before = files("Berry");
   const after = files("Berry", { leaf: "1.0.1" });
   selected(await analyze(before, after, {
@@ -279,8 +280,9 @@ it("Berry keeps a test that runs an installed executable omitted from the lock e
     "node_modules/alpha/package.json": JSON.stringify({ name: "alpha", version: "1.0.0" }),
     "node_modules/leaf/package.json": JSON.stringify({ name: "leaf", version: "1.0.1", bin: { "leaf-runner": "cli.js" } }),
     [runner]: 'const { execFileSync } = require("node:child_process");\nexecFileSync("leaf-runner");\n',
-    "src/other.test.js": 'const { execFileSync } = require("node:child_process");\nexecFileSync("other-tool");\n',
-  }), [alphaTest, runner]);
+    // The replaced leaf may have provided this one: nothing installed can rule it out.
+    [other]: 'const { execFileSync } = require("node:child_process");\nexecFileSync("other-tool");\n',
+  }), [alphaTest, other, runner]);
 });
 
 it("Berry keeps full validation when only one version records its executables", async () => {
@@ -292,3 +294,16 @@ it("Berry keeps full validation when only one version records its executables", 
   });
   assert.equal(result.plan.mode, "FULL");
 });
+
+for (const yarn of ["Classic", "Berry"] as const) {
+  it(`${yarn} keeps a workspace test that runs a command the new version no longer has`, async () => {
+    const runner = "packages/b/src/runner.test.js";
+    selected(await analyze(files(yarn), files(yarn, { leaf: "1.0.1" }), {
+      ".gitignore": "node_modules/\n",
+      "node_modules/alpha/package.json": JSON.stringify({ name: "alpha", version: "1.0.0" }),
+      "node_modules/beta/package.json": JSON.stringify({ name: "beta", version: "1.0.0" }),
+      "node_modules/leaf/package.json": JSON.stringify({ name: "leaf", version: "1.0.1", bin: { "new-runner": "cli.js" } }),
+      [runner]: 'const { execFileSync } = require("node:child_process");\nexecFileSync("old-runner");\n',
+    }), yarn === "Classic" ? [alphaTest, betaTest, runner] : [alphaTest, runner]);
+  });
+}
