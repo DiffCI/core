@@ -50,7 +50,7 @@ If DiffCI saves you CI time, a ⭐ helps others find it.
 
 Add `with: comment: "true"` (and `pull-requests: write` on the job) and the same answer appears on the pull request itself as the comment shown at the top, updated in place on each push.
 
-[Full workflow](examples/github-actions-observer.yml) · [GitLab CI/CD component](integrations/gitlab/README.md) · [CircleCI orb](integrations/circleci/README.md) · [Keeping it up to date](docs/github-action-observer.md#keeping-diffci-up-to-date)
+[Full workflow](examples/github-actions-observer.yml) · [GitLab CI/CD component](integrations/gitlab/README.md) · [CircleCI orb](integrations/circleci/README.md) · [Bitbucket pipe](integrations/bitbucket/README.md) · [Keeping it up to date](docs/github-action-observer.md#keeping-diffci-up-to-date)
 
 ### It's just your CI
 
