@@ -29,7 +29,7 @@ initialize:
         platform: github
 ```
 
-Tested with `@grnsft/if` 1.1.1. The [example manifest](example.yml) uses one plugin instance per runner type and
+Tested with `@grnsft/if` 1.1.1 and 1.2.0. The [example manifest](example.yml) uses one plugin instance per runner type and
 divides by CI runs with the `sci` builtin.
 
 ## Input
@@ -66,6 +66,9 @@ Unknown keys are rejected, so a typo does not silently fall back to a default.
 | `diffci/method` | none | A label saying the figures are modelled, with the preset and runner size used. |
 
 All numeric outputs aggregate with `sum` over time and components.
+
+IF's `time-sync` builtin sets `diffci/method` to `null`, because its aggregation method is `none`. The numbers
+are not affected, but state that they are modelled wherever you publish time-synced output.
 
 ## Method
 
