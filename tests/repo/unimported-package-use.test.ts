@@ -173,6 +173,12 @@ it("findPackageUse says what it matched, and treats a command as unknown only wh
   assert.match(findPackageUse(`import { spawn } from "child_process"; spawn("other-tool");`, unknown) ?? "", /other-tool/);
   assert.equal(findPackageUse(`import { spawn } from "child_process"; spawn("other"); spawn("git"); spawn("./local.sh");`, unknown), undefined);
   assert.equal(findPackageUse(`const m = /x/.exec("other-tool");`, unknown), undefined);
+  // The module loaded and called in one expression.
+  assert.match(findPackageUse(`require("node:child_process").execFileSync("other-tool");`, unknown) ?? "", /other-tool/);
+  assert.match(findPackageUse(`require('child_process')\n  .spawnSync("other-tool");`, unknown) ?? "", /other-tool/);
+  assert.match(findPackageUse(`(await import("node:child_process")).execFileSync("other-tool");`, unknown) ?? "", /other-tool/);
+  assert.equal(findPackageUse(`require("node:child_process").execFileSync("git");`, unknown), undefined);
+  assert.equal(findPackageUse(`require("./db").exec("other-tool");`, unknown), undefined);
 });
 
 it("Yarn Berry records executables, and a transitive bump moves the packages that depend on it", () => {

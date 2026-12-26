@@ -112,7 +112,8 @@ export function commandUse(text: string, matcher: PackageUseMatcher): string | u
 const MANAGER_VERBS = new Set("run exec dlx x install ci test start add remove pack publish view version config ls list link init cache store why update cross-env dotenv".split(" "));
 
 const SPAWNS = /child_process|\bexeca\b|cross-spawn|["']zx|tinyexec|tinyspawn|nano-spawn|shelljs|node-pty|\bBun\.(?:spawn|\$)|Deno\.Command|\.bin\b/;
-const SPAWN_CALL = /(?:(?<![.\w])|\b(?:cp|child_process|childProcess|shell|Bun)\.)(?:exec|execSync|execFile|execFileSync|execAsync|execFileAsync|spawn|spawnSync|spawnAsync|execa\w*|\$)\s*\(?\s*$/;
+// The module can be loaded in the same expression: `require("node:child_process").execFileSync(`, `(await import(...)).spawn(`.
+const SPAWN_CALL = /(?:(?<![.\w])|\b(?:cp|child_process|childProcess|shell|Bun)\.|\b(?:require|import)\s*\(\s*["'`](?:node:)?child_process["'`]\s*\)\s*\)?\s*\.\s*)(?:exec|execSync|execFile|execFileSync|execAsync|execFileAsync|spawn|spawnSync|spawnAsync|execa\w*|\$)\s*\(?\s*$/;
 const COMMANDISH_CALL = /(?<!\.)\b\w*(?:exec|spawn|run|shell|command|cmd|cli)\w*\s*\(\s*$/i;
 const RESOLVES = /\brequire\.resolve\b|import\.meta\.resolve\b|\bcreateRequire\b|\bnode_modules\b|resolve-from|import-meta-resolve/;
 const RESOLVE_CALL = /\b\w*(?:resolve|require|import|mock)\w*(?:\.\w+)?\s*\(\s*$/i;
