@@ -381,7 +381,12 @@ export function pnpmMovedPackages(oldContent: string | undefined, newContent: st
       const entry = lock.packages[packageKey(key)];
       return isRecord(entry) && entry.hasBin !== undefined;
     }));
-    result[name] = { bins: executable ? null : [] };
+    // Each importer must still get the version it had, or that version's executables are no longer installed.
+    const replaced = executable && Object.entries(before.importers).some(([dir, importer]) => {
+      const [was, is] = [importer, after.importers[dir]].map((side) => side && Object.hasOwn(side.requests, name) ? snapshotKey(name, side.requests[name]!.version) : undefined);
+      return was !== undefined && (is === undefined || packageKey(was) !== packageKey(is));
+    });
+    result[name] = { bins: executable ? null : [], ...(replaced ? { replaced: true as const } : {}) };
   }
   return result;
 }

@@ -15,7 +15,7 @@ import { isExactVersion, isRegistryRequest, movedNames, selectorName } from "./y
 
 type Direct = Readonly<Record<string, string>>;
 type RecordMap = Map<string, unknown>;
-interface Entry { edges: string[]; fingerprint: string; bins: string[] }
+interface Entry { version: string; edges: string[]; fingerprint: string; bins: string[] }
 interface Lock { entries: Map<string, Entry>; metadata: string; project?: string }
 const NAME = /^(?:@[a-zA-Z0-9][a-zA-Z0-9._-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const record = (value: unknown): value is RecordMap => value instanceof Map && [...value.keys()].every((key) => typeof key === "string");
@@ -137,7 +137,7 @@ function parse(content: string | undefined, direct: Direct, projectName?: string
     if (checksum !== undefined && (typeof checksum !== "string" || !/^(?:[a-zA-Z0-9]+\/)?[a-f0-9]{128}$/.test(checksum))) return undefined;
     const bin = value.get("bin");
     if (bin !== undefined && (!record(bin) || [...bin.values()].some((path) => typeof path !== "string"))) return undefined;
-    const entry: Entry = { bins: binNames(name, bin ? Object.fromEntries(bin as RecordMap) : undefined), edges: [...deps.values()], fingerprint: JSON.stringify([version, value.get("resolution"), checksum ?? null, sorted(deps), bin ? sorted(bin as RecordMap) : null]) };
+    const entry: Entry = { version, bins: binNames(name, bin ? Object.fromEntries(bin as RecordMap) : undefined), edges: [...deps.values()], fingerprint: JSON.stringify([version, value.get("resolution"), checksum ?? null, sorted(deps), bin ? sorted(bin as RecordMap) : null]) };
     for (const selector of keys) {
       if (entries.has(selector) || entries.size >= 100_000) return undefined;
       entries.set(selector, entry);
@@ -165,7 +165,8 @@ function reachable(lock: Lock, direct: Direct): Set<Entry> | undefined {
   return seen;
 }
 
-/** As yarnMovedPackages (#564); Berry records each package's executables. */
+/** As yarnMovedPackages (#564). Berry records executables, but an entry without `bin` may still install one,
+ * so its executables are then unknown. Undefined when only some of a package's entries list theirs. */
 export function berryMovedPackages(oldContent: string | undefined, newContent: string | undefined, beforeDirect: Direct, afterDirect: Direct, beforeName?: string, afterName?: string): MovedPackages | undefined {
   const before = parse(oldContent, beforeDirect, beforeName);
   const after = parse(newContent, afterDirect, afterName);
@@ -174,9 +175,16 @@ export function berryMovedPackages(oldContent: string | undefined, newContent: s
   const names = movedNames([...new Set(locks.flatMap((entries) => [...entries.keys()]))],
     (key) => before.entries.get(key)?.fingerprint !== after.entries.get(key)?.fingerprint,
     (key) => locks.flatMap((entries) => entries.get(key)?.edges ?? []), [...Object.keys(beforeDirect), ...Object.keys(afterDirect)]);
-  const bins = new Map<string, Set<string>>(names.map((name) => [name, new Set()]));
-  for (const entries of locks) for (const [key, entry] of entries) for (const bin of entry.bins) bins.get(selectorName(key))?.add(bin);
-  return Object.fromEntries([...bins].map(([name, set]) => [name, { bins: [...set].sort() }]));
+  const found = new Map<string, Entry[]>(names.map((name) => [name, []]));
+  for (const entries of locks) for (const [key, entry] of entries) found.get(selectorName(key))?.push(entry);
+  const result: MovedPackages = {};
+  for (const [name, entries] of found) {
+    const listed = entries.filter((entry) => entry.bins.length > 0);
+    if (listed.length > 0 && listed.length < entries.length) return undefined;
+    result[name] = listed.length > 0 ? { bins: [...new Set(listed.flatMap((entry) => entry.bins))].sort() }
+      : { bins: null, versions: [...new Set(entries.map((entry) => entry.version))] };
+  }
+  return result;
 }
 
 /** Possible affected roots, or undefined to retain full validation. Call only after linker proof. */

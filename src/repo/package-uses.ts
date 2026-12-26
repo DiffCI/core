@@ -21,8 +21,11 @@ export type PackageExecutables = Readonly<Record<string, readonly string[] | nul
 export type MovedPackages = Record<string, {
   /** The executables either side installs, or null when the lockfile does not name them. */
   bins: string[] | null;
-  /** With null `bins`: the versions the new lockfile can install, whose manifest would name them. */
+  /** With null `bins`: every version either lockfile resolves. Only a single one can be read from the installed
+   * manifest: a replaced or nested version may have installed other executables. */
   versions?: string[];
+  /** pnpm: an importer's old version is gone, so no installed manifest names the executables it had. */
+  replaced?: true;
 }>;
 
 /** The executables a manifest's `bin` declares: a string is one named after the package. */

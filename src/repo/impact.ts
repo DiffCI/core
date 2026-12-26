@@ -1662,10 +1662,12 @@ export class ImpactAnalyzer {
       let bins = moved[name]?.bins ?? null;
       // pnpm links only a requested package's executables into node_modules/.bin, unless it hoists publicly.
       if (!bins && pnpm && moved[name] && !requested.has(name) && !hoisted) bins = [];
-      if (!bins) {
-        // The lockfile does not name them. An installed manifest does, at exactly a version it resolves.
+      const versions = moved[name]?.versions;
+      if (!bins && !moved[name]?.replaced && (pnpm || versions?.length === 1)) {
+        // The lockfile does not name them. An installed manifest does, at exactly a version it resolves, but
+        // only for that version: one the change replaced may have had an executable a test still runs.
         const expected = pnpm ? pnpmInstalledManifests(read("pnpm-lock.yaml"), name)
-          : moved[name]?.versions?.map((version) => ({ path: `node_modules/${name}/package.json`, name, version }));
+          : versions?.map((version) => ({ path: `node_modules/${name}/package.json`, name, version }));
         const installed = [...new Set(expected?.map((entry) => entry.path))].map((path) => {
           try {
             const manifest = JSON.parse(read(path) ?? "") as { name?: unknown; version?: unknown; bin?: unknown };

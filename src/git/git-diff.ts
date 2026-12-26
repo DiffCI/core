@@ -1001,15 +1001,15 @@ export async function analyzeGitDelta(
           ? berryLockAffectedDependencies(oldYarnLock, newYarnLock, beforeDirect, afterDirect, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
           : yarnLockAffectedDependencies(oldYarnLock, newYarnLock, beforeDirect, afterDirect)
         : undefined;
-      if (affected && (packageChange?.changedDependencies ?? []).every((name) => affected.includes(name))) {
+      const moved = !affected ? undefined : berry
+        ? berryMovedPackages(oldYarnLock, newYarnLock, beforeDirect!, afterDirect!, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
+        : yarnMovedPackages(oldYarnLock, newYarnLock, [...Object.keys(beforeDirect!), ...Object.keys(afterDirect!)]);
+      if (affected && moved && (packageChange?.changedDependencies ?? []).every((name) => affected.includes(name))) {
         analysis.dependencyManifestChanged = false;
         analysis.lockfileChanged = false;
         analysis.changedDependencies = affected;
         analysis.dependencyLockfile = "yarn.lock";
-        const moved = berry
-          ? berryMovedPackages(oldYarnLock, newYarnLock, beforeDirect!, afterDirect!, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
-          : yarnMovedPackages(oldYarnLock, newYarnLock, [...Object.keys(beforeDirect!), ...Object.keys(afterDirect!)]);
-        if (moved) analysis.movedPackages = moved;
+        analysis.movedPackages = moved;
         narrowed.add(changedYarnLock);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);

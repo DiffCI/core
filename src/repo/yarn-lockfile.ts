@@ -305,7 +305,7 @@ export function yarnMovedPackages(oldContent: string | undefined, newContent: st
     return entry ? [...entry.dependencies, ...entry.optionalDependencies].map(([name, request]) => `${name}@${request}`) : [];
   });
   const names = movedNames(selectors, (selector) => old.get(selector) !== now.get(selector), edges, direct);
-  return Object.fromEntries(names.map((name) => [name, { bins: null, versions: [...new Set([...after].filter(([selector]) => selectorName(selector) === name).map(([, entry]) => entry.version))] }]));
+  return Object.fromEntries(names.map((name) => [name, { bins: null, versions: [...new Set([...before, ...after].filter(([selector]) => selectorName(selector) === name).map(([, entry]) => entry.version))] }]));
 }
 
 export const selectorName = (selector: string): string => selector.slice(0, selector.indexOf("@", selector.startsWith("@") ? 1 : 0));
