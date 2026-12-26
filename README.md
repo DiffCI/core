@@ -33,6 +33,8 @@ Run it in any Git checkout with Node.js 22.5+. [What the output means](docs/usin
 
 This repository's own CI runs only the tests DiffCI selects, with the full suite every night as the safety net. The CI time badge is the test-step runner time DiffCI has saved on Core and DiffCI.com since November 28, net of DiffCI's own planning and recomputed daily ([how it's measured](https://diffci.com/case-studies/dogfood-record#ci-time-saved)).
 
+**Model the energy behind the CI time you avoid** with the [Impact Framework plugin](packages/diffci-cli/impact-framework/README.md) that ships in the CLI. DiffCI is listed in the Green Software Foundation's [Awesome Green Software](https://github.com/Green-Software-Foundation/awesome-green-software#code-based).
+
 **Used in production by [DentalPresence](https://dentalpresence.in)**, our own dental-practice directory, which runs on Cloudflare. Its repository is private, so it doesn't appear in GitHub's dependents list. Every staging build there plans its tests with DiffCI and checks the plan against the full run behind it. Every push to main also runs a paired experiment: DiffCI's selection side by side with all 666 test files. Its results are part of the [dogfood record](https://diffci.com/case-studies/dogfood-record), misses included.
 
 If DiffCI saves you CI time, a ⭐ helps others find it.
