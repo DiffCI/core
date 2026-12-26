@@ -212,3 +212,39 @@ it("Berry rejects a changed workspace request even when its resolution stays loc
   assert.equal(changed.plan.mode, "FULL");
   assert.match(changed.impact.fallbackReasons.join("\n"), /Lockfile changed; full validation required: yarn\.lock/);
 });
+
+// Before an install the root has no link in node_modules, so its import is not an edge to its source.
+it("Berry keeps full validation when a member depends on the root workspace without an install", async () => {
+  const layout = (beta: string): Files => {
+    const tree = files("Berry", { beta });
+    const root = JSON.parse(tree["package.json"]);
+    const member = JSON.parse(tree[manifestA]);
+    tree["package.json"] = JSON.stringify({ ...root, main: "./index.js", dependencies: { beta: "^1.0.0" } });
+    tree[manifestA] = JSON.stringify({ ...member, dependencies: { ...member.dependencies, fixture: "workspace:*" } });
+    tree["index.js"] = 'module.exports = require("beta");\n';
+    tree[alphaTest] = 'require("fixture");\n';
+    tree["yarn.lock"] = tree["yarn.lock"]
+      .replace('"fixture@workspace:."', '"fixture@workspace:*, fixture@workspace:."')
+      .replace('resolution: "fixture@workspace:."\n', 'resolution: "fixture@workspace:."\n  dependencies:\n    beta: "npm:^1.0.0"\n')
+      .replace('    alpha: "npm:^1.0.0"\n', '    alpha: "npm:^1.0.0"\n    fixture: "workspace:*"\n');
+    return tree;
+  };
+  const result = await analyze(layout("1.0.0"), layout("1.1.0"));
+  assert.equal(result.plan.mode, "FULL");
+  assert.match(result.impact.fallbackReasons.join("\n"), /alpha\.test\.js has an unresolved import/);
+});
+
+for (const yarn of ["Classic", "Berry"] as const) {
+  it(`${yarn} selects a workspace test that runs a moved transitive package's executable`, async () => {
+    const withBin = (leaf: string) => {
+      const tree = files(yarn, { leaf });
+      if (yarn === "Berry") tree["yarn.lock"] = tree["yarn.lock"].replace(`resolution: "leaf@npm:${leaf}"\n`, `resolution: "leaf@npm:${leaf}"\n  bin:\n    leaf-runner: cli.js\n`);
+      return tree;
+    };
+    const runner = "packages/b/src/runner.test.js";
+    const expected = yarn === "Classic" ? [alphaTest, betaTest] : [alphaTest];
+    selected(await analyze(withBin("1.0.0"), withBin("1.0.1"), {
+      [runner]: 'const { execFileSync } = require("node:child_process");\nexecFileSync("leaf-runner");\n',
+    }), [...expected, runner]);
+  });
+}

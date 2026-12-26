@@ -15,6 +15,8 @@
  * parser intentionally accepts less than Yarn's general parser; it never repairs merge conflicts.
  */
 
+import type { MovedPackages } from "./package-uses.js";
+
 type DirectDependencies = Readonly<Record<string, string>>;
 
 interface LockEntry {
@@ -300,6 +302,41 @@ export function classicWorkspaceLock(content: string) {
     index.set(selector, { version: entry.version, edges: edges.get(entry)!, fingerprint: hashes.get(selector)! });
   }
   return { entries: index, metadata: "v1" };
+}
+
+/**
+ * Every package whose entry changed or that depends on one that did, and every direct dependency, since
+ * Classic omits peer relationships (#564). It records no executables. Call only for a modelled change.
+ */
+export function yarnMovedPackages(oldContent: string | undefined, newContent: string | undefined, direct: readonly string[]): MovedPackages | undefined {
+  const before = parse(oldContent);
+  const after = parse(newContent);
+  if (!before || !after) return undefined;
+  const [old, now] = [fingerprints(before), fingerprints(after)];
+  const selectors = [...new Set([...before.keys(), ...after.keys()])];
+  const edges = (selector: string) => [before, after].flatMap((lock) => {
+    const entry = lock.get(selector);
+    return entry ? [...entry.dependencies, ...entry.optionalDependencies].map(([name, request]) => `${name}@${request}`) : [];
+  });
+  const names = movedNames(selectors, (selector) => old.get(selector) !== now.get(selector), edges, direct);
+  return Object.fromEntries(names.map((name) => [name, { bins: null, versions: [...new Set([...after].filter(([selector]) => selectorName(selector) === name).map(([, entry]) => entry.version))] }]));
+}
+
+export const selectorName = (selector: string): string => selector.slice(0, selector.indexOf("@", selector.startsWith("@") ? 1 : 0));
+
+/** `direct`, and the names of the selectors that changed or reach one that did. */
+export function movedNames(selectors: readonly string[], changed: (selector: string) => boolean, edges: (selector: string) => readonly string[], direct: readonly string[]): string[] {
+  const parents = new Map<string, string[]>();
+  for (const selector of selectors) {
+    for (const child of edges(selector)) {
+      const list = parents.get(child);
+      if (list) list.push(selector); else parents.set(child, [selector]);
+    }
+  }
+  const moved = new Set(selectors.filter(changed));
+  if (moved.size === 0) return [];
+  for (const selector of moved) for (const parent of parents.get(selector) ?? []) moved.add(parent);
+  return [...new Set([...direct, ...[...moved].map(selectorName)])].sort();
 }
 
 /**

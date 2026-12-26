@@ -10,11 +10,12 @@ import { parseDocument, visit } from "yaml";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { isExactVersion, isRegistryRequest } from "./yarn-lockfile.js";
+import { binNames, type MovedPackages } from "./package-uses.js";
+import { isExactVersion, isRegistryRequest, movedNames, selectorName } from "./yarn-lockfile.js";
 
 type Direct = Readonly<Record<string, string>>;
 type RecordMap = Map<string, unknown>;
-interface Entry { version: string; edges: string[]; fingerprint: string }
+interface Entry { version: string; edges: string[]; fingerprint: string; bins: string[] }
 interface Lock { entries: Map<string, Entry>; metadata: string; project?: string }
 const NAME = /^(?:@[a-zA-Z0-9][a-zA-Z0-9._-]*\/)?[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const record = (value: unknown): value is RecordMap => value instanceof Map && [...value.keys()].every((key) => typeof key === "string");
@@ -178,7 +179,7 @@ function parseEntries(raw: RecordMap, direct: Direct, projectName?: string): Loc
     if (checksum !== undefined && (typeof checksum !== "string" || !/^(?:[a-zA-Z0-9]+\/)?[a-f0-9]{128}$/.test(checksum))) return undefined;
     const bin = value.get("bin");
     if (bin !== undefined && (!record(bin) || [...bin.values()].some((path) => typeof path !== "string"))) return undefined;
-    const entry: Entry = { version, edges: [...deps.values()], fingerprint: JSON.stringify([version, value.get("resolution"), checksum ?? null, sorted(deps), bin ? sorted(bin as RecordMap) : null]) };
+    const entry: Entry = { version, bins: binNames(name, bin ? Object.fromEntries(bin as RecordMap) : undefined), edges: [...deps.values()], fingerprint: JSON.stringify([version, value.get("resolution"), checksum ?? null, sorted(deps), bin ? sorted(bin as RecordMap) : null]) };
     for (const selector of keys) {
       if (entries.has(selector) || entries.size >= 100_000) return undefined;
       entries.set(selector, entry);
@@ -204,6 +205,20 @@ function reachable(lock: Lock, direct: Direct): Set<Entry> | undefined {
     for (const key of entry.edges) queue.push(lock.entries.get(key)!);
   }
   return seen;
+}
+
+/** As yarnMovedPackages (#564); Berry records each package's executables. */
+export function berryMovedPackages(oldContent: string | undefined, newContent: string | undefined, beforeDirect: Direct, afterDirect: Direct, beforeName?: string, afterName?: string): MovedPackages | undefined {
+  const before = parse(oldContent, beforeDirect, beforeName);
+  const after = parse(newContent, afterDirect, afterName);
+  if (!before || !after) return undefined;
+  const locks = [before.entries, after.entries];
+  const names = movedNames([...new Set(locks.flatMap((entries) => [...entries.keys()]))],
+    (key) => before.entries.get(key)?.fingerprint !== after.entries.get(key)?.fingerprint,
+    (key) => locks.flatMap((entries) => entries.get(key)?.edges ?? []), [...Object.keys(beforeDirect), ...Object.keys(afterDirect)]);
+  const bins = new Map<string, Set<string>>(names.map((name) => [name, new Set()]));
+  for (const entries of locks) for (const [key, entry] of entries) for (const bin of entry.bins) bins.get(selectorName(key))?.add(bin);
+  return Object.fromEntries([...bins].map(([name, set]) => [name, { bins: [...set].sort() }]));
 }
 
 /** Possible affected roots, or undefined to retain full validation. Call only after linker proof. */

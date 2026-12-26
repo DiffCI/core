@@ -594,9 +594,10 @@ jobs:
           echo "$CIRCLECI_CLI_SHA256  $archive" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/circleci-cli"
           tar -xzf "$archive" -C "$RUNNER_TEMP/circleci-cli"
-          binary=$(find "$RUNNER_TEMP/circleci-cli" -type f -name circleci -print -quit)
-          test -n "$binary"
-          dirname "$binary" >> "$GITHUB_PATH"
+          # The program is at the top of the archive. Its bash completion file is also named circleci, so a search
+          # by name put that on PATH and 0.3.106's orb was not published.
+          "$RUNNER_TEMP/circleci-cli/circleci" version
+          echo "$RUNNER_TEMP/circleci-cli" >> "$GITHUB_PATH"
 
       - name: Publish integrations/circleci/orb.yml as the CLI version
         shell: bash

@@ -1015,6 +1015,8 @@ export async function buildDependencyGraph(
       !pythonContribution.djangoProjectDirectories?.some((dir) => !dir || file.startsWith(dir + "/"))).sort();
     if (pythonContribution.interpreter) profile.pythonInterpreter = pythonContribution.interpreter;
     if (pythonContribution.djangoSettings) profile.djangoSettings = pythonContribution.djangoSettings;
+    if (pythonContribution.djangoTestLabels) profile.djangoTestLabels = pythonContribution.djangoTestLabels;
+    if (pythonContribution.djangoRequestFiles) profile.djangoRequestFiles = pythonContribution.djangoRequestFiles;
   }
   const adapterTests = contributions.flatMap((item) => item.testFiles);
   profile.testFilePaths = [...new Set([...profile.testFilePaths, ...adapterTests])].sort();

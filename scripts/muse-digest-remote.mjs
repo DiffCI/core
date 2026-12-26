@@ -20,7 +20,9 @@ run("git", ["fetch", "-q", "origin"]);
 let temporary;
 if (!run("git", ["branch", "-r", "--contains", head])) {
   temporary = `muse-digest/${head.slice(0, 12)}`;
-  run("git", ["push", "-q", "origin", `${head}:refs/heads/${temporary}`]);
+  // --no-verify: the branch only carries the commit to the runner. The pre-push hook would run the affected tests
+  // (for a release, the whole suite) on this machine; the push to main is checked on its own.
+  run("git", ["push", "--no-verify", "-q", "origin", `${head}:refs/heads/${temporary}`]);
 }
 
 const listRuns = () => JSON.parse(run("gh", ["run", "list", "--workflow", workflow, "--event", "workflow_dispatch", "--limit", "20", "--json", "databaseId,displayTitle"]));

@@ -8,7 +8,7 @@ It does [count the run](https://github.com/DiffCI/core/blob/main/docs/telemetry.
 
 ```yaml
 include:
-  - component: $CI_SERVER_FQDN/diffci/diffci/observe@0.3.105
+  - component: $CI_SERVER_FQDN/diffci/diffci/observe@0.3.106
 ```
 
 Keep every existing test, build, lint and security job unchanged. The observer adds one job beside
@@ -59,7 +59,7 @@ creates.
 | `stage` | `test` | Stage of the observer job |
 | `job-name` | `diffci-observe` | Job name; redefine the job to override `rules` or `allow_failure` |
 | `image` | `node:22` | Needs Node 22+, git and bash. Alpine images lack bash. Pin by digest in production |
-| `cli-version` | `0.3.105` | Exact published `@diffci.com/diffci` version |
+| `cli-version` | `0.3.106` | Exact published `@diffci.com/diffci` version |
 | `redact-paths` | `false` | Replace every path in the report with a stable 12-character digest |
 | `artifact-expire-in` | `7 days` | How long the report artifact is kept |
 

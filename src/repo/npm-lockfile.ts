@@ -22,11 +22,14 @@
  * cannot attribute).
  */
 
+import { binNames, type MovedPackages } from "./package-uses.js";
+
 interface LockEntry {
   dependencies?: Record<string, string>;
   optionalDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
   link?: boolean;
+  bin?: unknown;
 }
 
 interface Lockfile {
@@ -110,6 +113,12 @@ export function npmLockChangedTrees(oldContent: string | undefined, newContent: 
     if (touched) trees.push(name);
   }
   return trees.sort();
+}
+
+/** npmLockChangedTrees with the executables each package installs on either side (#564), which npm records. */
+export function npmMovedPackages(oldContent: string | undefined, newContent: string | undefined, trees: readonly string[]): MovedPackages {
+  const locks = [parse(oldContent), parse(newContent)];
+  return Object.fromEntries(trees.map((name) => [name, { bins: [...new Set(locks.flatMap((packages) => binNames(name, packages?.[`node_modules/${name}`]?.bin)))].sort() }]));
 }
 
 /**

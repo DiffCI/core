@@ -106,6 +106,10 @@ export interface RepositoryProfile {
   /** Templates, static files and fixtures under installed Django apps (#87). */
   pythonAssets?: string[];
   djangoSettings?: DjangoSettingsProject[];
+  /** Candidate Django test modules and their project-relative labels or the reason to withhold them. */
+  djangoTestLabels?: Record<string, { cwd: string; label: string } | { reason: string }>;
+  /** URL configurations and middleware. Any test using Django's test client can run code behind them. */
+  djangoRequestFiles?: string[];
   /** Zig files and embedded or imported data files the Zig adapter modelled (adapters/zig.ts), and the
    * commands that run each test root. Only these files are Zig code; any other changed path falls back. */
   zigSources?: string[];
@@ -167,7 +171,7 @@ export interface RepositoryProfile {
   /** What this repository declares about how DiffCI should treat it (src/repo/repo-config.ts).
    * Absent means the repository has declared nothing, which is not the same as a default. */
   diffciConfig?: DiffCiRepositoryConfig;
-  /** Set when the repository's own tooling already narrows tests: Nx, Turbo or Lerna, or a Vitest or Jest
+  /** Set when the repository's own tooling already narrows tests: Nx, Turbo, Lerna, moon or Bazel, or a Vitest or Jest
    * script with a change-based flag. The planner then delegates test selection to that tool. */
   nativeTestSelection?: import("./native-selection.js").NativeTestSelection;
   /** What the repository declares it tests with, and whether DiffCI could actually see any of it

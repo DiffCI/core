@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // DiffCIObserve: the Azure Pipelines version of the DiffCI change impact Action and GitLab component.
-// Observation only. Runs nothing, skips nothing, changes nothing, sends nothing, and never decides the
-// pipeline's result: a DiffCI problem ends the step "succeeded with issues".
+// Observation only. Runs nothing, skips nothing, changes nothing, uploads no code or report, and never decides
+// the pipeline's result: a DiffCI problem ends the step "succeeded with issues". The CLI counts the run with
+// the repository name (docs/telemetry.md); DO_NOT_TRACK=1 stops it.
 //
 // No dependencies on purpose (no azure-pipelines-task-lib): it writes Azure Pipelines logging commands
 // itself. Restricted command mode is not declared because it refuses task.uploadsummary and
@@ -14,7 +15,7 @@ const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
 /** The CLI release this task was published with. Moved by every release's version bump. */
-const DEFAULT_CLI_VERSION = "0.3.105";
+const DEFAULT_CLI_VERSION = "0.3.106";
 const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/;
 const MAX_TESTS_OUTPUT_BYTES = 64 * 1024;
 

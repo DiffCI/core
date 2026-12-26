@@ -417,6 +417,85 @@ test("Rust runtime reads of another crate become dependencies; non-rs included c
       'use std::path::Path; fn scan() { let _ = std::fs::read_dir(Path::new(file!()).parent().unwrap().parent().unwrap()); }',
       'fn scan() { let here = std::env::current_dir().unwrap(); let _ = std::fs::read_dir(here.parent().unwrap()); }',
     ]) assert.deepEqual(reads(source), ["other/Cargo.toml", "third/Cargo.toml"], source);
+    // Data beside the running program (VectorCraft crates/text, 2026-12-24): Cargo builds programs at
+    // least two directories below the repository root, so one or two steps up stay in target/.
+    for (const source of [
+      'fn data() { let exe = std::env::current_exe().unwrap(); let _ = std::fs::read(exe.parent().unwrap().join("fonts")); }',
+      'fn data() { let exe = std::env::current_exe().unwrap(); let _ = std::fs::read(exe.parent().unwrap().join("../Resources").join("fonts")); }',
+      `use std::path::{Path, PathBuf};
+       fn beside(dir: &Path) -> [PathBuf; 3] { [dir.join("fonts"), dir.join("../Resources").join("fonts"), dir.join("../share/app").join("fonts")] }
+       fn relocated(exe: &Path, folder: &Path) -> Option<PathBuf> {
+         let original = folder.ancestors().find(|path| path.file_name().is_some_and(|name| name == "build"))?;
+         let suffix = folder.strip_prefix(original).ok()?;
+         let dir = exe.parent()?;
+         let runtime = match dir.file_name()?.to_str()? {
+           "deps" => dir.parent()?.join("build"),
+           "out" => dir.ancestors().find(|path| path.file_name().is_some_and(|name| name == "build"))?.to_path_buf(),
+           _ => return None,
+         };
+         Some(runtime.join(suffix))
+       }
+       fn candidates(folder: &Path) -> Vec<PathBuf> {
+         let mut out = Vec::new();
+         if let Ok(exe) = std::env::current_exe() {
+           let resolved = exe.canonicalize().ok();
+           let exes = [Some(exe), resolved];
+           for exe in exes.iter().flatten() {
+             if let Some(dir) = exe.parent() { for c in beside(dir) { if !out.contains(&c) { out.push(c); } } }
+             if let Some(path) = relocated(exe, folder) && path != folder { out.push(path); }
+           }
+         }
+         out
+       }`,
+      // Another type's `new` is not this file's.
+      'use std::path::Path; struct Up; impl Up { fn new(p: &Path) -> Up { let _ = p.ancestors().last(); Up } } fn data() { let exe = std::env::current_exe().unwrap(); let _ = std::sync::Mutex::new(exe.parent().unwrap()); }',
+    ]) assert.deepEqual(reads(source), [], source);
+    // From the same start, three steps up, or steps that cannot be counted, can reach the sources.
+    const exe = "let exe = std::env::current_exe().unwrap();";
+    for (const source of [
+      `fn scan() { ${exe} let _ = std::fs::read_dir(exe.parent().unwrap().parent().unwrap().parent().unwrap()); }`,
+      `fn scan() { ${exe} let a = exe.parent().unwrap(); let b = a.parent().unwrap(); let _ = std::fs::read_dir(b.join("..")); }`,
+      `fn scan() { ${exe} let _ = std::fs::read_dir(exe.parent().unwrap().join("../../..")); }`,
+      `use std::path::Path; fn scan() { ${exe} let _ = exe.parent().and_then(Path::parent).and_then(Path::parent).map(std::fs::read_dir); }`,
+      `use std::path::Path; fn scan() { ${exe} let a = exe.parent().unwrap(); let b = Path::parent(a).unwrap(); let c = Path::parent(b).unwrap(); let _ = std::fs::read_dir(c); }`,
+      `fn scan() { ${exe} let root = exe.ancestors().find(|p| p.join("Cargo.toml").exists()).unwrap(); let _ = std::fs::read_dir(root); }`,
+      `fn scan() { ${exe} let root = exe.ancestors().find(|p| !p.file_name().is_some_and(|name| name == "build")).unwrap(); let _ = std::fs::read_dir(root); }`,
+      `fn scan() { ${exe} let build = exe.ancestors().find(|p| p.file_name().is_some_and(|name| name == "build")).unwrap(); let _ = std::fs::read_dir(build.parent().unwrap()); }`,
+      `fn scan() { ${exe} let mut dir = exe.parent().unwrap(); while let Some(up) = dir.parent() { dir = up; } let _ = std::fs::read_dir(dir); }`,
+      `fn scan() { ${exe} let mut dir = exe.parent().unwrap(); for _ in 0..4 { dir = dir.parent().unwrap(); } let _ = std::fs::read_dir(dir); }`,
+      `fn scan() { let mut dir = std::env::current_exe().unwrap(); while !dir.join("Cargo.toml").exists() { dir.pop(); } let _ = std::fs::read_dir(dir); }`,
+      `fn scan() { ${exe} let mut dir = exe.parent().unwrap().to_path_buf(); loop { dir.push(".."); if dir.join("Cargo.toml").exists() { break; } } }`,
+      `fn scan() { ${exe} exe.parent().map(|d| d.parent().unwrap().parent().unwrap()).map(std::fs::read_dir); }`,
+      `fn scan() { ${exe} match exe.parent() { Some(d) => { let _ = std::fs::read_dir(d.parent().unwrap().parent().unwrap()); } None => {} } }`,
+      `use std::path::Path; fn root(p: &Path) -> &Path { p.parent().unwrap().parent().unwrap() } fn scan() { ${exe} let _ = std::fs::read_dir(root(exe.parent().unwrap())); }`,
+      `use std::path::Path; fn root(p: &Path) -> &Path { p.ancestors().nth(3).unwrap() } fn scan() { ${exe} let _ = exe.parent().map(root); }`,
+      `use std::path::Path; fn up(p: &Path) -> &Path { if p.join("Cargo.toml").exists() { p } else { up(p.parent().unwrap()) } } fn scan() { ${exe} let _ = std::fs::read_dir(up(exe.parent().unwrap())); }`,
+      `use std::path::PathBuf; fn dir() -> PathBuf { ${exe} exe.parent().unwrap().parent().unwrap().to_path_buf() } fn scan() { let _ = std::fs::read_dir(dir().parent().unwrap()); }`,
+      `struct S { dir: std::path::PathBuf } fn scan() { ${exe} let s = S { dir: exe.parent().unwrap().to_path_buf() }; let _ = std::fs::read_dir(s.dir.parent().unwrap()); }`,
+      `static DIR: std::sync::LazyLock<std::path::PathBuf> = std::sync::LazyLock::new(|| std::env::current_exe().unwrap().parent().unwrap().to_path_buf()); fn scan() { let _ = std::fs::read_dir(DIR.parent().unwrap().parent().unwrap()); }`,
+      `static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new(); fn init() { ${exe} DIR.set(exe.parent().unwrap().to_path_buf()).unwrap(); } fn scan() { let dir = DIR.get().unwrap(); let _ = std::fs::read_dir(dir.parent().unwrap()); }`,
+      `fn scan() { ${exe} let _ = helpers::root(exe.parent().unwrap()); }`,
+      `fn scan() { ${exe} let _ = std::iter::successors(exe.parent(), |d| d.parent()).last(); }`,
+      `fn scan() { ${exe} let dir = exe.parent().unwrap(); let root: std::path::PathBuf = dir.components().take(3).collect(); let _ = std::fs::read_dir(root); }`,
+      `fn scan() { ${exe} let dir = exe.parent().unwrap(); let _ = std::fs::read_dir(format!("{}/../../..", dir.display())); }`,
+      // The crate's own location is not the executable's, wherever else the file looks.
+      `fn scan() { ${exe} let _ = exe.parent(); let _ = std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()); }`,
+    ]) assert.deepEqual(reads(source), ["other/Cargo.toml", "third/Cargo.toml"], source);
+    // A path kept in a field or a static may be climbed in another file; an unrelated field may be too.
+    const stored = `pub struct Place { pub dir: std::path::PathBuf } pub static HOME: std::sync::LazyLock<Place> = std::sync::LazyLock::new(|| { ${exe} let dir = exe.parent().unwrap().to_path_buf(); Place { dir } });`;
+    for (const [climb, expected] of [
+      ["pub fn up(p: &crate::place::Place) { let _ = std::fs::read_dir(p.dir.parent().unwrap().parent().unwrap()); }", ["other/Cargo.toml", "third/Cargo.toml"]],
+      ["pub fn up() { let home = &crate::place::HOME; let _ = std::fs::read_dir(home.dir.join(\"../../..\")); }", ["other/Cargo.toml", "third/Cargo.toml"]],
+      ["pub fn up(node: &Node) { let _ = node.syntax.parent(); }", []],
+    ] as Array<[string, string[]]>) {
+      writeFileSync(join(root, "app/src/place.rs"), stored);
+      writeFileSync(join(root, "app/src/up.rs"), climb);
+      writeFileSync(join(root, "app/src/lib.rs"), "mod place;\nmod up;\n");
+      const result = analyzeRustMetadata({ ...context, files: [...context.files, "app/src/place.rs", "app/src/up.rs"] }, output);
+      assert.deepEqual(result.edges.filter(edge => edge.from === "app/Cargo.toml" && !edge.to.startsWith("app/")).map(edge => edge.to).sort(), expected, climb);
+      rmSync(join(root, "app/src/place.rs"));
+      rmSync(join(root, "app/src/up.rs"));
+    }
     // The anchoring function may live in another file of the crate.
     writeFileSync(join(root, "app/src/paths.rs"), 'pub fn workspace() -> std::path::PathBuf { std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf() }\n');
     try {

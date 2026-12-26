@@ -69,9 +69,10 @@ function sessionA(dir: string, value = 3, testValue = value): void {
   write(dir, "test/alpha.test.js", testFile("alpha", "import { alpha } from '../src/alpha.js';", `assert.equal(alpha(), ${testValue});`));
 }
 
+/** Without the caller's signing key: a fixture run must not sign, and a redacted receipt cannot be signed. */
 function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   return {
-    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_"))),
+    ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && name !== "DIFFCI_SIGN_KEY" && !name.startsWith("GITHUB_"))),
     DO_NOT_TRACK: "1",
     ...extra,
   };

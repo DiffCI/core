@@ -33,6 +33,7 @@
  * registry request reaches. The single-project entry point still rejects any importer other than ".".
  */
 import { posix } from "node:path";
+import type { MovedPackages } from "./package-uses.js";
 import { parse } from "yaml";
 
 type YamlRecord = Record<string, unknown>;
@@ -340,6 +341,49 @@ export function pnpmInstalledManifests(content: string | undefined, name: string
     found.push({ path: `${dir === "." ? "" : `${dir}/`}node_modules/${name}/package.json`, name: real, version: resolved.slice(real.length + 1) });
   }
   return found.length > 0 ? found : undefined;
+}
+
+/**
+ * Every installed name whose set of snapshots differs between the two lockfiles, or whose snapshots reach a
+ * changed one (#564). pnpm records that a package has executables, not their names, so those are null.
+ * Unlike pnpmChangedTrees, a name with several versions counts only when one of them moved, and a workspace
+ * link never does: its files are graph source. Undefined when the change cannot be read.
+ */
+export function pnpmMovedPackages(oldContent: string | undefined, newContent: string | undefined): MovedPackages | undefined {
+  const before = parseLockfile(oldContent, true);
+  const after = parseLockfile(newContent, true);
+  const names = before && after ? [installedNames(before), installedNames(after)] : [];
+  if (!before || !after || !names[0] || !names[1]) return undefined;
+  // Changed snapshots, then everything that depends on one, over both sides' edges.
+  const moved = new Set<string>();
+  const parents = new Map<string, string[]>();
+  for (const key of new Set([...Object.keys(before.snapshots), ...Object.keys(after.snapshots)])) {
+    if (JSON.stringify(before.snapshots[key]) !== JSON.stringify(after.snapshots[key])
+      || JSON.stringify(before.packages[packageKey(key)]) !== JSON.stringify(after.packages[packageKey(key)])) moved.add(key);
+    for (const lock of [before, after]) {
+      for (const field of SNAPSHOT_EDGE_FIELDS) {
+        const edges = lock.snapshots[key]?.[field];
+        if (!isRecord(edges)) continue;
+        for (const [name, reference] of Object.entries(edges)) {
+          const child = typeof reference === "string" ? snapshotKey(name, reference) : undefined;
+          if (child !== undefined) parents.set(child, [...(parents.get(child) ?? []), key]);
+        }
+      }
+    }
+  }
+  for (const key of moved) for (const parent of parents.get(key) ?? []) moved.add(parent);
+  const result: MovedPackages = {};
+  for (const name of new Set([...names[0].keys(), ...names[1].keys()])) {
+    const [old, now] = [names[0].get(name) ?? new Set<string>(), names[1].get(name) ?? new Set<string>()];
+    const keys = new Set([...old, ...now]);
+    if (![...keys].some((key) => moved.has(key) || old.has(key) !== now.has(key))) continue;
+    const executable = [...keys].some((key) => [before, after].some((lock) => {
+      const entry = lock.packages[packageKey(key)];
+      return isRecord(entry) && entry.hasBin !== undefined;
+    }));
+    result[name] = { bins: executable ? null : [] };
+  }
+  return result;
 }
 
 /**

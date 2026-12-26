@@ -8,8 +8,9 @@ complete, falls back to a full run when it is not, and leaves a receipt.
 npx --yes @diffci.com/diffci@latest observe --no-send
 ```
 
-The command writes reports locally and sends nothing unless an explicit
-destination is configured. Keep required project CI authoritative.
+The command writes reports locally and uploads no code, paths or reports. Runs are
+[counted with the repository name](https://github.com/DiffCI/core/blob/main/docs/telemetry.md);
+`DO_NOT_TRACK=1` stops it. Keep required project CI authoritative.
 
 ## MCP for coding agents
 

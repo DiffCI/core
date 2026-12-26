@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 /** Yarn workspace membership and attribution for an unchanged root manifest (#505). */
 import { parseDocument } from "yaml";
+import type { MovedPackages } from "./package-uses.js";
 import { berryWorkspaceLock } from "./yarn-berry-lockfile.js";
 import { classicWorkspaceLock, isExactVersion, isRegistryRequest } from "./yarn-lockfile.js";
 
 export interface YarnWorkspace { name: string; direct: Record<string, string> }
 type Workspaces = Map<string, YarnWorkspace>;
-type Entries = Map<string, { version: string; edges: string[]; fingerprint: string }>;
+type Entries = Map<string, { version: string; edges: string[]; fingerprint: string; bins?: string[] }>;
 const packageName = (selector: string) => selector.slice(0, selector.indexOf("@", 1));
 
 /** Called after JSON.parse has accepted the file. Its last-key-wins behavior would hide
@@ -171,5 +172,17 @@ export function yarnWorkspaceLockImpact(oldLock: string, newLock: string, before
   // needs to run, even when its recorded tree did not move. That alone needn't force FULL.
   const inspect = !berry && affected.size ? installed : trees;
   if (new Set([...dependencies, ...inspect]).size > 256) return undefined;
-  return { dependencies: [...dependencies].sort(), declared, trees: [...trees].sort(), inspect: [...inspect].sort() };
+  // As berryMovedPackages and yarnMovedPackages (#564): Berry records executables, Classic only versions.
+  const movedPackages: MovedPackages = {};
+  for (const name of new Set([...dependencies, ...trees])) movedPackages[name] = berry ? { bins: [] } : { bins: null, versions: [] };
+  const add = (list: string[] | null | undefined, value: string) => { if (list && !list.includes(value)) list.push(value); };
+  for (const lock of [a, b]) {
+    const entries: Entries = lock.entries;
+    for (const [key, entry] of entries) {
+      const moved = movedPackages[packageName(key)];
+      for (const bin of entry.bins ?? []) add(moved?.bins, bin);
+      if (lock === b) add(moved?.versions, entry.version);
+    }
+  }
+  return { dependencies: [...dependencies].sort(), declared, movedPackages, trees: [...trees].sort(), inspect: [...inspect].sort() };
 }

@@ -166,8 +166,25 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
   - The 16 narrowed source changes ran 49 to 108 of 185 test files (49% on average) in 48 s instead of 64 s,
     25% less time. The 17th changes only an end-to-end test and needed no unit test.
   - When it ran everything, the plugin took about 5 s longer than plain Vitest.
-  - **This does not show that narrowed runs catch failures.** Every full run passed, so there was no failure
-    to miss. That still needs commits with failing tests, or injected faults.
+  - Every full run passed, so these commits could not show whether narrowed runs catch failures. The next
+    test does.
+- **Injected faults:** on 2026-12-24, one small bug at a time went into 100 vuejs/core source files (a negated
+  condition, a swapped operator, a dropped call, a wrong return value or a flipped boolean). Every unit test
+  ran, and when one failed, the plugin ran too:
+  - 82 of the 100 bugs failed a unit test, and the plugin's run failed on all 82. It selected all 733 test
+    files that failed, and ran 81 of 185 files on average.
+  - 0 misses in 82 puts the miss rate for bugs like these below about 4% (95% confidence). It does not show
+    that the rate is zero. In six of the 82 the plugin ran nearly every test, so those say little.
+- **Injected faults, second repository:** the same day, the same test ran on
+  [honojs/hono](https://github.com/honojs/hono) (Vitest 5.0.1, 112 test files, some of them in three Vitest
+  projects):
+  - 88 of the 100 bugs broke a test, and the plugin's run caught all 88. It selected all 311 test files they
+    broke, and ran 16 of 112 files on average. For 56 of the 88, only one test file broke.
+  - 0 misses in 88 puts the miss rate for bugs like these below about 3% (95% confidence), again not at zero.
+  - Two Hono tests are left out of these counts. They need the built package, which this run did not build,
+    so they fail without any injected bug.
+- **Not covered by either repository:** new, deleted or renamed files, configuration, non-TypeScript files a
+  test reads, tests that read build output, several changes at once, and browser tests.
 
 ## First slice
 
@@ -177,10 +194,11 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
    - narrows the run on a selective plan;
    - prints the reasons, or the fallback reason;
    - changes nothing when the plugin is disabled.
-3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core run was
-   made once, by hand.
+3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core and
+   honojs/hono runs were made by hand.
 
-Next, before publishing: check that narrowed runs catch real failures.
+Next: a first npm release that states the limits above. `release-vitest.yml` packs and checks the tarball; version
+0.1.0 is published by hand, because npm accepts a trusted publisher only for a package that exists.
 
 Later: watch mode, using `onFilterWatchedSpecification`; coverage limited to the selected files; and a
 `--base` range for CI.

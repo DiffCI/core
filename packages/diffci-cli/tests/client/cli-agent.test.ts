@@ -28,6 +28,34 @@ describe("agent-facing CLI commands", () => {
     assert.match(result.stdout, /check analyzes the change, runs inferred full and selected commands/);
   });
 
+  it("replaces instructions that say verify sends nothing, and keeps an edited Cursor rule", () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-agent-reinit-"));
+    const files = ["AGENTS.md", "CLAUDE.md", ".cursor/rules/diffci.mdc", ".github/copilot-instructions.md"];
+    const claim = /uploads no code, paths or reports by default; runs are counted with the repository name \(`DO_NOT_TRACK=1` stops it\)\./;
+    const read = (file: string) => readFileSync(join(dir, file), "utf8");
+    try {
+      assert.equal(runCli(["init", "--repo", dir], ROOT).status, 0);
+      const current = files.map(read);
+      for (const [index, file] of files.entries()) {
+        assert.match(current[index]!, claim, file);
+        const old = current[index]!.replace(claim, "sends nothing.");
+        assert.match(old, /sends nothing/);
+        writeFileSync(join(dir, file), old, "utf8");
+      }
+      const again = runCli(["init", "--repo", dir], ROOT);
+      assert.equal(again.status, 0, again.stderr);
+      assert.match(again.stdout, /updated \.cursor\/rules\/diffci\.mdc/);
+      assert.deepEqual(files.map(read), current);
+
+      const edited = current[2]!.replace(claim, "sends nothing.") + "\nOur own rule.\n";
+      writeFileSync(join(dir, files[2]!), edited, "utf8");
+      assert.match(runCli(["init", "--repo", dir], ROOT).stdout, /kept \.cursor\/rules\/diffci\.mdc/);
+      assert.equal(read(files[2]!), edited);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("initializes AI-agent instruction files without overwriting existing files by default", () => {
     const dir = mkdtempSync(join(tmpdir(), "diffci-agent-init-"));
     try {

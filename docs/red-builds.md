@@ -60,8 +60,10 @@ report counts these runs separately as never started.
 
 Job names decide the first table. A job named only by its matrix ("JavaScript (Node.js 24) 1/4") takes its
 workflow's kind when the workflow is plainly a local check (unit tests, lint, typecheck, static analysis); in a
-workflow called "CI" it stays CI-only. Gate jobs that only report other jobs' results ("all checks passed",
-"Unit Tests - Status Check", "require-all-checks-to-pass") are ignored when another job failed. If your repository names its jobs differently, override the lists with
+workflow called "CI" it stays CI-only. The same goes for a job in a reusable workflow: "Lint / Go" is a lint job, "CI / Go"
+is not. Gate jobs that only report other jobs' results ("all required checks pass", "ci-complete",
+"Unit Tests - Status Check", "require-all-checks-to-pass") are ignored when another job failed. If your repository
+names its jobs differently, override the lists with
 `--check-jobs '<regex>'` and `--ci-only-jobs '<regex>'` (case-insensitive, matched against the job name).
 
 ## Reading the result

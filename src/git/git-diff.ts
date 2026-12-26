@@ -12,14 +12,15 @@ import {
 } from "./types.js";
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
 import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
-import { npmLockAffectedDependencies, npmLockChangedTrees } from "../repo/npm-lockfile.js";
-import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
-import { yarnLockAffectedDependencies } from "../repo/yarn-lockfile.js";
+import { bunLockImpact } from "../repo/bun-lockfile.js";
+import { npmLockAffectedDependencies, npmLockChangedTrees, npmMovedPackages } from "../repo/npm-lockfile.js";
+import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmMovedPackages, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
+import { yarnLockAffectedDependencies, yarnMovedPackages } from "../repo/yarn-lockfile.js";
 import { yarnWorkspaceDirs, yarnWorkspaceLockImpact, yarnWorkspaceManifest, type YarnWorkspace } from "../repo/yarn-workspaces.js";
 import { cargoLockChangedPackages, cargoManifestPinsOnly } from "../repo/cargo-lockfile.js";
 import { goModuleChange } from "../repo/go-module-diff.js";
 import { isGoDiscoveryIgnoredPath } from "../repo/adapters/go.js";
-import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
+import { berryLockAffectedDependencies, berryMovedPackages, berryNodeModulesConfig, berryRuntimeConfig } from "../repo/yarn-berry-lockfile.js";
 import { LOCKFILE, LOCKFILE_NAMES } from "../repo/lockfiles.js";
 import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } from "./ci-config-paths.js";
 import { inspectCiConfigChanges } from "./ci-config-findings.js";
@@ -932,6 +933,40 @@ export async function analyzeGitDelta(
       if (packageChange.kind === "data") referenceResolvedPaths.push("package.json");
       if (packageChange.kind === "data" && packageChange.testScriptAddedPaths.length > 0) analysis.testScriptAddedPaths = packageChange.testScriptAddedPaths;
     }
+    // #505: only a modified root text lockfile, with no root manifest edit. The Bun reader checks
+    // both tracked layouts and all manifests before accepting changes to workspace requests.
+    const bunLock = filesWithBinary.find((file) => file.path === "bun.lock" && file.changeType === "modified");
+    const otherBunConfiguration = bunLock && allPaths.some((path) => path !== "bun.lock" && !path.endsWith("/package.json") && (
+      path === "package.json" || LOCKFILE.test(posix.basename(path))
+      || CONFIG_PATTERNS.some((pattern) => pattern.test(path) || pattern.test(posix.basename(path)))
+      || isImplicitlyLoadedFile(path)));
+    if (bunLock && !otherBunConfiguration) {
+      const revision = (sha: string) => ({
+        files: workspaceFilesAtSha(sha, repoPath),
+        read: (path: string) => commits.read(sha, path),
+        prefetch: (paths: string[]) => commits.prefetch([sha], paths),
+      });
+      const manifests = filesWithBinary.filter((file) => file.path.endsWith("/package.json") || file.oldPath?.endsWith("/package.json"));
+      const impact = manifests.every((file) => file.changeType === "modified")
+        ? bunLockImpact(revision(baseSha), revision(headSha)) : undefined;
+      if (impact) {
+        analysis.lockfileChanged = false;
+        analysis.dependencyLockfile = "bun.lock";
+        analysis.changedDependencies = impact.dependencies;
+        analysis.dependencyImporters = impact.declared;
+        analysis.workspaceTrees = { moved: impact.trees, inspect: impact.trees };
+        // The Bun reader refuses a lockfile that records any executable, so none of these has one.
+        analysis.movedPackages = Object.fromEntries([...impact.trees, ...impact.dependencies].map((name) => [name, { bins: [] }]));
+        narrowed.add(bunLock);
+        if (manifests.length) {
+          analysis.specifiersOnlyManifests = manifests.map((file) => file.path).sort();
+          for (const file of manifests) {
+            narrowed.add(file);
+            referenceResolvedPaths.push(file.path);
+          }
+        }
+      }
+    }
     // 2026-10-28: a dependency change is narrowed to the direct dependencies whose installed tree the
     // npm lockfile shows changed (src/repo/npm-lockfile.ts); ImpactAnalyzer selects the tests that
     // import them, or falls back. Both files must agree: a manifest dependency change without a
@@ -961,7 +996,10 @@ export async function analyzeGitDelta(
         analysis.lockfileChanged = false;
         analysis.changedDependencies = affected;
         const trees = npmLockChangedTrees(baseLock, headLock);
-        if (trees) analysis.npmChangedTrees = trees;
+        if (trees) {
+          analysis.npmChangedTrees = trees;
+          analysis.movedPackages = npmMovedPackages(baseLock, headLock, trees);
+        }
         narrowed.add(changedLockfile);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);
@@ -1010,6 +1048,10 @@ export async function analyzeGitDelta(
         analysis.lockfileChanged = false;
         analysis.changedDependencies = affected;
         analysis.dependencyLockfile = "yarn.lock";
+        const moved = berry
+          ? berryMovedPackages(oldYarnLock, newYarnLock, beforeDirect!, afterDirect!, JSON.parse(oldPackageJson!).name, JSON.parse(newPackageJson!).name)
+          : yarnMovedPackages(oldYarnLock, newYarnLock, [...Object.keys(beforeDirect!), ...Object.keys(afterDirect!)]);
+        if (moved) analysis.movedPackages = moved;
         narrowed.add(changedYarnLock);
         if (changedPackageJson) {
           narrowed.add(changedPackageJson);
@@ -1026,6 +1068,7 @@ export async function analyzeGitDelta(
           analysis.dependencyLockfile = "yarn.lock";
           analysis.dependencyImporters = impact.declared;
           analysis.workspaceTrees = { moved: impact.trees, inspect: impact.inspect };
+          analysis.movedPackages = impact.movedPackages;
           narrowed.add(changedYarnLock);
           for (const file of yarnManifests) {
             narrowed.add(file);
@@ -1070,6 +1113,8 @@ export async function analyzeGitDelta(
         analysis.dependencyLockfile = "pnpm-lock.yaml";
         const trees = pnpmChangedTrees(oldLock, newLock);
         if (trees) analysis.pnpmChangedTrees = trees;
+        const moved = pnpmMovedPackages(oldLock, newLock);
+        if (moved) analysis.movedPackages = moved;
         const removed = pnpmDroppedWithoutBin(oldLock, newLock);
         if (removed?.length) analysis.pnpmDroppedWithoutBin = removed;
         narrowed.add(changedPnpmLock);
@@ -1140,6 +1185,8 @@ export async function analyzeGitDelta(
           analysis.dependencyImporters = impact.declared;
           const trees = pnpmChangedTrees(oldLock, newLock);
           if (trees) analysis.pnpmChangedTrees = trees;
+          const moved = pnpmMovedPackages(oldLock, newLock);
+          if (moved) analysis.movedPackages = moved;
           const removed = pnpmDroppedWithoutBin(oldLock, newLock);
           if (removed?.length) analysis.pnpmDroppedWithoutBin = removed;
           narrowed.add(changedPnpmLock);
