@@ -183,6 +183,7 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
   - 0 misses in 88 puts the miss rate for bugs like these below about 3% (95% confidence), again not at zero.
   - Two Hono tests are left out of these counts. They need the built package, which this run did not build,
     so they fail without any injected bug.
+  - The same 100 bugs ran again on the packed 0.1.0 release candidate, with the same result for every bug.
 - **Not covered by either repository:** new, deleted or renamed files, configuration, non-TypeScript files a
   test reads, tests that read build output, several changes at once, and browser tests.
 
