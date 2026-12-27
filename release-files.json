@@ -403,6 +403,7 @@
     "tests/repo/dispatch-registry.test.ts",
     "tests/repo/export-reach.test.ts",
     "tests/repo/maven-failsafe-names.test.ts",
+    "tests/repo/packaging-readers.test.ts",
     "tests/repo/path-literals.test.ts",
     "tests/repo/maven-pom-comments.test.ts",
     "tests/repo/maven-test-source-directory.test.ts",

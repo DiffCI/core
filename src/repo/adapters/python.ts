@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join, posix } from "node:path";
 import type { DjangoSettingsProject } from "../types.js";
+import { NATIVE_SOURCE } from "../file-references.js";
 import { rootGitIgnoreMatcher } from "../gitignore.js";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
@@ -885,8 +886,6 @@ export function declaredPythonDependencies(allFiles: readonly string[], read: (p
   return names;
 }
 
-/** Compiled sources a native extension build reads: C, C++, CUDA, HIP, Metal, assembly and Cython. */
-const NATIVE_SOURCE = /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+|inl|ipp|tpp|cu|cuh|hip|cl|metal|s|S|asm|pyx|pxd|pxi|ispc)$/;
 const isCMakeFile = (path: string) => posix.basename(path) === "CMakeLists.txt" || path.endsWith(".cmake");
 
 /** One project's compiled extension modules and the files their build reads. */

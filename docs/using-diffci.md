@@ -1080,6 +1080,8 @@ These groups are advisory. DiffCI still plans the full suite, skips no tests and
 
 For a package under a custom source directory, DiffCI reads literal setuptools `package-dir` and package discovery `where` settings in `pyproject.toml` and `setup.cfg`, plus literal `setup(package_dir=...)` mappings in `setup.py`. Paths are relative to the packaging file. For example, `package-dir = { "" = "py" }` under `[tool.setuptools]` lets `import shop` reach `py/shop/__init__.py`. If an import is found under none of these directories, DiffCI looks for it in the rest of the repository: a change to any file the import could name selects the tests that reach the importer. If only the package is found and the imported module is missing from it, changes reaching that package's directory or the importer's directory require full validation. You can declare the root in pytest's `pythonpath` when the build computes it dynamically.
 
+A changed file that only packaging files name (`pyproject.toml`, `setup.py`, `setup.cfg` or `Cargo.toml`) falls back with `Unknown changed file`: they show what goes into the package, not who uses it. A C, C++ or CUDA source built by `setup.py` selects the extension's importers only when its source list is literal and something imports the extension. With `glob(...)`, or a library loaded by path such as `torch.ops.load_library(...)`, it falls back too.
+
 When a change to `uv.toml`, `poetry.toml`, `pdm.toml` or `hatch.toml` already requires the full suite, DiffCI reports `Tool configuration changed: Python packaging settings`. For `.coveragerc`, it reports `Tool configuration changed: coverage settings`.
 
 | Reason | Example change | Narrow |

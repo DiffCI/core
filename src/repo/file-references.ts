@@ -279,6 +279,22 @@ export interface ReferenceResolution {
   phases: string[];
 }
 
+/** Compiled sources a native extension build reads: C, C++, CUDA, HIP, Metal, assembly and Cython. */
+export const NATIVE_SOURCE = /\.(?:c|cc|cpp|cxx|c\+\+|h|hh|hpp|hxx|h\+\+|inl|ipp|tpp|cu|cuh|hip|cl|metal|s|S|asm|pyx|pxd|pxi|ispc)$/;
+
+const PACKAGING_FILES = new Set(["pyproject.toml", "setup.py", "setup.cfg", "Cargo.toml"]);
+
+/**
+ * Whether `path` is a file that packages or builds a project (#573, #569). It names what goes into the
+ * package - often just the project's own name, which is also its folder - and nothing about who uses it, so
+ * it is never evidence that a search for readers is complete. A `setup.py` inside a regular package is a
+ * module of that package (#460).
+ */
+function isPackagingFile(path: string, files: ReadonlySet<string>): boolean {
+  const base = posix.basename(path);
+  return PACKAGING_FILES.has(base) && !(base === "setup.py" && files.has(posix.join(posix.dirname(path), "__init__.py")));
+}
+
 const MAX_DEPTH = 5;
 const MAX_TRANSITIVE_READERS = 50;
 const LOCKFILES: ReadonlySet<string> = new Set(LOCKFILE_NAMES);
@@ -1526,6 +1542,22 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
   const executableReaders = resolution.readers.some((reader) => reader.kind === "transitive");
   if (resolution.unresolvable.length === 0 && tests.size === 0 && code.size === 0 && !executableReaders && !input.allowNoReaders && !input.removed && !loadedOnlyOutsideTests(filePath, input, read)) {
     block(`no test or source file names ${filePath}`, filePath);
+  }
+  if (resolution.unresolvable.length === 0 && !input.allowNoReaders) {
+    const fileSet = new Set(input.files);
+    const packaging = resolution.readers.filter((reader) => reader.via === filePath && isPackagingFile(reader.path, fileSet)).map((reader) => reader.path);
+    // A compiled source reaches tests through the module the build makes of it, which no reader of its text
+    // shows. An extension the Python adapter recognised has its inputs in the graph and never gets here, so
+    // for a source some setup.py builds the importers are unknown, whatever else names it (#569). A deleted
+    // one is no longer named by a glob, so its removal is never shown to be unobserved.
+    const builder = NATIVE_SOURCE.test(filePath) ? packaging.find((path) => posix.basename(path) === "setup.py") : undefined;
+    // Everything found through a packaging file only says who reads that file (a test checking the version
+    // in pyproject.toml), so one reader of the changed file itself has to be something else (#573).
+    const otherReader = resolution.readers.some((reader) => reader.via === filePath && !packaging.includes(reader.path)
+      && (reader.kind !== "documentation" && (reader.kind !== "stylesheet" || tests.size > 0 || code.size > 0)));
+    if (builder) block(`${builder} builds ${filePath}, and no import of what it builds could be traced`, filePath);
+    else if (input.removed && NATIVE_SOURCE.test(filePath) && !otherReader) block(`the build that compiled the removed ${filePath} could not be traced`, filePath);
+    else if (packaging.length > 0 && !otherReader) block(`only packaging files name ${filePath} (${packaging.join(", ")}), which does not show who uses it`, filePath);
   }
   resolution.phases = resolution.unresolvable.length === 0 ? [...phases].sort() : [];
   resolution.tests = [...tests].sort();
