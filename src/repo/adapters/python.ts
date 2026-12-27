@@ -25,8 +25,8 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * plugin module that `addopts` loads with `-p`. A directory of modules without `__init__.py` is a PEP 420
  * namespace package (#451); one that only namespace directories provide yields to a declared dependency of
  * the same name, as an installed regular package does in Python (#452). An import guarded by a runtime check
- * or an ImportError handler whose module is absent from the tree is internal-only code, not a hole (#454); so is one
- * guarded by an Exception handler that does not raise, when nothing in the tree looks like its source (#568); so is one
+ * whose module is absent from the tree is internal-only code, not a hole (#454); so is one in a `try` that catches
+ * ImportError, or Exception without raising, when nothing in the tree looks like its source (#568, #579); so is one
  * after a guard clause on such a check, or in a local helper its function only calls under one (#462).
  * A compiled extension module the build declares (`setup.py` `Extension(...)` names, CMake targets with a
  * literal package destination) resolves to its build inputs instead (#455, pythonNativeExtensions).
@@ -355,7 +355,7 @@ for path in files:
             elif isinstance(parent, ast.If) and not is_type_checking(parent.test) and is_runtime_check(parent.test) and any(statement is current for statement in parent.body + parent.orelse):
                 guarded = True
             if isinstance(parent, ast.Try) and any(statement is current for statement in parent.body) and any(handler.type is not None and catches_import_error(handler.type) for handler in parent.handlers):
-                guarded = True
+                errors_absorbed = True
             # The body of a function defined in the try runs later, outside it.
             if isinstance(parent, ast.Try) and not deferred and any(statement is current for statement in parent.body) and any(handler.type is not None and absorbs_any_error(handler) for handler in parent.handlers):
                 errors_absorbed = True
@@ -547,12 +547,11 @@ export interface PythonImportOptions {
   /** The import is in the body of `if TYPE_CHECKING:` (or `typing.TYPE_CHECKING`), which never runs. */
   typeChecking?: boolean;
   /**
-   * The import runs only behind a runtime check (`if is_fbcode():`, `if not IS_OSS:`) or inside a `try`
-   * that catches ImportError. Open-source mirrors of internal code guard modules absent from the public
-   * tree this way (#454).
+   * The import runs only behind a runtime check (`if is_fbcode():`, `if not IS_OSS:`). Open-source mirrors
+   * of internal code guard modules absent from the public tree this way (#454).
    */
   guarded?: boolean;
-  /** The import is inside a `try` that catches Exception in a handler that does not raise (#568). */
+  /** The import is inside a `try` that catches ImportError, or Exception in a handler that does not raise (#568). */
   errorsAbsorbed?: boolean;
 }
 
@@ -836,6 +835,9 @@ export function isPytestFile(path: string, settings: PytestSettings): boolean {
     return path === clean || path.startsWith(`${clean}/`);
   });
 }
+
+/** Sources and templates of a Python module that NATIVE_SOURCE leaves out. */
+const MODULE_TEMPLATE = /\.(?:in|tmpl|template|jinja2?|j2|mako|rs|f|f90|pyf|i)$/i;
 
 /** Repository layout the import resolver needs beyond the Python files themselves. */
 export interface PythonLayout {
@@ -1273,10 +1275,14 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   // (`_fast.pyx`, `version.py.in`), or a compiled source below the module's directory. A copy to fill in by
   // hand (`local_settings.py.example`) and prose are not.
   const buildInputs = new Set<string>();
+  // The same for `from pkg import _fast`, where the name may be anything the package defines: only a file that
+  // is source code or a template of it says that the name is a module (#579).
+  const moduleSources = new Set<string>();
   for (const file of layout.allFiles ?? []) {
     if (known.has(file) || /\.(?:example|sample|dist|md|rst|txt)$/i.test(file)) continue;
     const name = posix.basename(file).split(".")[0]!;
     if (name) buildInputs.add(posix.join(posix.dirname(file), name));
+    if (name && (NATIVE_SOURCE.test(file) || MODULE_TEMPLATE.test(file))) moduleSources.add(posix.join(posix.dirname(file), name));
     if (NATIVE_SOURCE.test(file)) for (let dir = posix.dirname(file); dir !== "."; dir = posix.dirname(dir)) buildInputs.add(`${dir}/`);
   }
   const maybeBuilt = (bases: readonly string[], parts: readonly string[]): boolean => bases.some((base) =>
@@ -1405,8 +1411,8 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         && options!.fallbackWhen!.every(([tryModule, tryLevel, tryNames]) => importResolves(tryModule, tryLevel, tryNames, false));
       // A guarded import of a module whose path is absent from the tree is internal-only code of an
       // open-source mirror (`if is_fbcode(): from pkg.fb import x`); the guard keeps it from running here.
-      // `except Exception` also hides a compiled or generated module that failed to load, so there the tree must
-      // hold nothing it could be built from: a change to that source has to keep reaching the importer (#568).
+      // A `try` also covers a compiled or generated module that may not be built, so there the tree must hold
+      // nothing it could be built from: a change to that source has to keep reaching the importer (#568, #579).
       const recordMissing = (reason: string, absent: boolean, built: () => boolean, candidates?: readonly string[]) => {
         if (optionalFallback || options?.typeChecking || (options?.guarded && absent)) return;
         if (options?.errorsAbsorbed && absent && !built()) return;
@@ -1433,6 +1439,10 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         }
         add(target);
         for (const found of submodules) add(found);
+        if (options?.errorsAbsorbed) for (const name of names) {
+          const path = [...parts, name];
+          if (!resolveModule([base], path) && moduleSources.has(posix.join(base, ...path)) && !addNative(dottedUnder(base, path))) recordMissing(`Unresolved relative import in ${file}: ${".".repeat(level)}${path.join(".")}`, true, () => true);
+        }
         continue;
       }
       const parts = module.split(".");
@@ -1474,7 +1484,9 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
       for (const name of names) {
         const found = resolveAbsolute(fileRoots, [...parts, name]);
         if (found) add(found);
-        else addNative([`${module}.${name}`]);
+        else if (!addNative([`${module}.${name}`]) && options?.errorsAbsorbed && fileRoots.some((root) => moduleSources.has(posix.join(root, ...parts, name)))) {
+          recordMissing(`Unresolved first-party Python import in ${file}: ${module}.${name}`, true, () => true);
+        }
       }
     }
     // pytest loads every conftest.py from the rootdir down to the test's directory first.

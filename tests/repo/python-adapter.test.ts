@@ -1177,6 +1177,33 @@ describe("Python guards end to end (#454, #462)", { skip: pythonAvailable ? fals
       assert.deepEqual(await missing(optional, { "pkg/local_conf.py.example": "", "pkg/.gitkeep": "", "native/other.c": "", "pkg.json": "{}" }), []);
     });
 
+    it("counts under `except ImportError` too when the tree holds the module's source, however it is imported (#579)", async () => {
+      const forms = {
+        "from pkg._fast import f": "Unresolved first-party Python import in pkg/conf.py: pkg._fast",
+        "import pkg._fast": "Unresolved first-party Python import in pkg/conf.py: pkg._fast",
+        "from pkg import _fast": "Unresolved first-party Python import in pkg/conf.py: pkg._fast",
+        "from ._fast import f": "Unresolved relative import in pkg/conf.py: ._fast",
+        "from . import _fast": "Unresolved relative import in pkg/conf.py: ._fast",
+      };
+      for (const handler of ["ImportError", "ModuleNotFoundError", "Exception"]) {
+        for (const [form, reason] of Object.entries(forms)) {
+          const conf = `try:\n    ${form}\nexcept ${handler}:\n    pass\n`;
+          assert.deepEqual(await missing(conf, { "pkg/_fast.pyx": "" }), [reason], `${handler}: ${form}`);
+          assert.deepEqual(await missing(conf), [], `${handler}: ${form}, no source`);
+        }
+      }
+    });
+
+    it("does not take a name the package defines for a module when only data shares it (#579)", async () => {
+      const conf = "try:\n    from pkg import limits\nexcept ImportError:\n    limits = None\n";
+      assert.deepEqual(await missing(conf, { "pkg/limits.json": "{}", "pkg/src/other.c": "" }), []);
+      assert.deepEqual(await missing(conf, { "pkg/limits.py": "" }), []);
+    });
+
+    it("leaves an import behind a runtime check as it was (#454)", async () => {
+      assert.deepEqual(await missing("if is_internal():\n    from pkg._fast import f\n", { "pkg/_fast.pyx": "" }), []);
+    });
+
     it("keeps the edges of the protected import and of the handler's fallback", async () => {
       await build({
         "pkg/conf.py": "DEBUG = False\ntry:\n    from pkg.new import X\nexcept Exception:\n    from pkg.old import X\n",
