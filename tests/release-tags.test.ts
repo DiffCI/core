@@ -3,11 +3,12 @@
 // created in the local clone, so running it again must recreate them instead of stopping on "already exists".
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 
 const script = fileURLToPath(new URL("../scripts/release-tags.mjs", import.meta.url));
 const env = {
@@ -80,4 +81,10 @@ test("a rerun after a rejected push recreates the local tags it left behind", ()
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 3 });
   }
+});
+
+test("pushing the release tags does not start Core CI again", () => {
+  const workflow = parse(readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"));
+  // A push filter that names branches and no tags ignores every tag push.
+  assert.deepEqual(workflow.on.push, { branches: ["**"] });
 });

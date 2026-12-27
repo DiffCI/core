@@ -1,6 +1,9 @@
 name: Core CI
 on:
+  # Branches only. A release pushes three tags at the commit it just pushed to main; CI in full for each of them
+  # repeated the main run and queued behind it. release-cli.yml waits for the main run.
   push:
+    branches: ["**"]
   pull_request:
   # The full suite on every platform, every night and on demand. Pushes and pull requests already run it on
   # Linux; a failure only here is a Windows one DiffCI did not select, or a flake. Record a miss as one.
