@@ -26,7 +26,7 @@ import ts from "typescript";
  * false green. Over-inclusion only wastes compute.
  *
  * So a declaration may replace the defaults ONLY when it was completely understood. The moment an
- * element is a spread, an unresolved identifier, an interpolated template or a call, `complete` goes
+ * element is a spread, an unresolved identifier, a template with an unresolved part or a call, `complete` goes
  * false and the caller keeps the old over-inclusive union. Half-understanding a config must never be
  * enough to hide a test.
  *
@@ -134,6 +134,23 @@ export function blankCoverageBlocks(source: string): string {
 /** A single-quoted, double-quoted or NON-interpolated template literal, and nothing else. */
 const PLAIN_LITERAL = /^(?:'([^'\n]*)'|"([^"\n]*)"|`([^`\n$]*)`)$/;
 
+/** A one-line template literal without escapes, whose `${NAME}` parts may be literal constants. */
+const TEMPLATE_LITERAL = /^`([^`\n\\]*)`$/;
+
+/** The text of a template whose every substitution is a known literal constant, e.g. `tests/*.${ext}`. */
+function resolvedTemplate(element: string, literals: ReadonlyMap<string, string>): string | undefined {
+  const body = TEMPLATE_LITERAL.exec(element)?.[1];
+  if (body === undefined) return undefined;
+  let known = true;
+  const text = body.replace(/\$\{\s*([^{}]*?)\s*\}/g, (_part, name: string) => {
+    const value = literals.get(name);
+    if (value === undefined) known = false;
+    return value ?? "";
+  });
+  // Checked on the template itself: a resolved value may legitimately contain "${".
+  return known && !body.replace(/\$\{[^{}]*\}/g, "").includes("${") ? text : undefined;
+}
+
 function literalConstantValue(value: ts.Expression): string | undefined {
   while (ts.isParenthesizedExpression(value) || ts.isAsExpression(value) || ts.isSatisfiesExpression(value)
     || ts.isNonNullExpression(value) || ts.isTypeAssertionExpression(value)) value = value.expression;
@@ -167,6 +184,17 @@ function topLevelLiteralConstants(source: string): Map<string, string> {
     }
   }
   for (const name of duplicate) values.delete(name);
+  // The config may read a parameter or inner binding of the same name instead, so a name bound more
+  // than once anywhere in the file is not resolved.
+  const bindings = new Map<string, number>();
+  const visit = (node: ts.Node): void => {
+    if ((ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isBindingElement(node)) && ts.isIdentifier(node.name)) {
+      bindings.set(node.name.text, (bindings.get(node.name.text) ?? 0) + 1);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  for (const [name, count] of bindings) if (count > 1) values.delete(name);
   return values;
 }
 
@@ -243,9 +271,12 @@ export function extractTestPatterns(source: string): ExtractedTestPatterns {
     const out: string[] = [];
     for (const element of elementsOf(body)) {
       const m = PLAIN_LITERAL.exec(element);
+      const template = m ? undefined : resolvedTemplate(element, literals);
       const configDefaultsExclude = /^\.\.\.\s*([A-Za-z_$][\w$]*)\.exclude$/.exec(element);
       if (m) {
         out.push(m[1] ?? m[2] ?? m[3] ?? "");
+      } else if (template !== undefined) {
+        out.push(template);
       } else if (/^[A-Za-z_$][\w$]*$/.test(element) && literals.has(element)) {
         out.push(literals.get(element)!);
       } else if (key === "exclude" && configDefaultsExclude && vitestConfigDefaultNames.has(configDefaultsExclude[1]!)) {
@@ -253,7 +284,7 @@ export function extractTestPatterns(source: string): ExtractedTestPatterns {
         // Omitting it can over-select, but can never hide a test, and preserves the custom literals.
         continue;
       } else {
-        // A spread, an identifier, an interpolated template, a call. Not understood.
+        // A spread, an unknown identifier, a template with an unknown part, a call. Not understood.
         markIncomplete(key);
       }
     }

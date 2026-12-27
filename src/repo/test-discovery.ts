@@ -21,8 +21,9 @@
  * unaffected.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { jestTestRegexGlobs } from "./jest-test-regex.js";
 import { compileIgnoreRegexes, extractTestPatterns, isIgnoredPath, isUnderRoots, type ExtractedTestPatterns } from "./runner-universe.js";
-import { join, posix } from "node:path";
+import { join, posix, resolve } from "node:path";
 import ts from "typescript";
 
 export type TestFamily = "unit" | "snapshot" | "e2e" | "integration" | "benchmark";
@@ -203,6 +204,101 @@ function unsupportedRoot(source: string, runner: "vitest" | "jest", projectRange
   };
   visit(ast);
   return unsupported ? `Unsupported ${runner} ${key}; root-relative test discovery requires full validation` : undefined;
+}
+
+/**
+ * Why a Jest config's `testMatch` could not be read, or undefined when it was read or is absent.
+ *
+ * The conventional defaults stand in for globs DiffCI cannot read, but they only cover `.test.` and
+ * `.spec.` names. A suite named by the unread glob (Expensify's `tests/unit/**\/*.${extension}`, about
+ * 2,850 of 3,300 files) would then be neither selected nor missed: a silent false green.
+ */
+function unreadJestTestMatch(source: string, includesComplete: boolean): string | undefined {
+  const ast = ts.createSourceFile("jest.config.ts", source, ts.ScriptTarget.Latest, true);
+  let mentioned = false;
+  let unread = false;
+  const visit = (node: ts.Node): void => {
+    if ((ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && node.text === "testMatch") {
+      mentioned = true;
+      // `extractTestPatterns` reads exactly `testMatch: [...]` and `testMatch: NAME`. Any other place the
+      // key appears (quoted or shorthand key, assignment, a call on the array) is not read there.
+      const property = node.parent;
+      if (!ts.isPropertyAssignment(property) || property.name !== node || !ts.isIdentifier(node)
+        || !(ts.isArrayLiteralExpression(property.initializer) || ts.isIdentifier(property.initializer))) unread = true;
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return mentioned && (unread || !includesComplete)
+    ? "Jest testMatch is not a list of literal globs; full validation required" : undefined;
+}
+
+/**
+ * The globs of a Jest config's `testRegex`, "unread" when any could not be read, undefined when it has none.
+ * Left unread, the suite would be assumed to be the conventional `.test.`/`.spec.` one, as for `testMatch`.
+ */
+function jestRegexIncludes(repoPath: string, source: string): string[] | "unread" | undefined {
+  const ast = ts.createSourceFile("jest.config.ts", source, ts.ScriptTarget.Latest, true);
+  const constants = uniqueTopLevelConstants(ast);
+  const directory = checkoutPath(repoPath);
+  const globs: string[] = [];
+  let unread = false;
+  const visit = (node: ts.Node): void => {
+    if ((ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && node.text === "testRegex"
+      // `const testRegex = ...` and the value in `testRegex: testRegex` only name a constant.
+      && !(ts.isVariableDeclaration(node.parent) && node.parent.name === node)
+      && !(ts.isIdentifier(node) && ts.isPropertyAssignment(node.parent) && node.parent.initializer === node)) {
+      const property = node.parent;
+      const value = ts.isPropertyAssignment(property) && property.name === node ? property.initializer
+        : ts.isShorthandPropertyAssignment(property) ? property.name : undefined;
+      const regexes = value && (jestStringList(value, constants, true) ?? staticGlobArray(value, constants, new Set(), false));
+      if (!regexes) unread = true;
+      for (const regex of regexes ?? []) {
+        // Jest ignores an empty testRegex.
+        if (!regex) continue;
+        const found = regex.includes(ROOT_DIR_TOKEN) ? undefined : jestTestRegexGlobs(regex, directory);
+        if (found) globs.push(...found);
+        else unread = true;
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return unread ? "unread" : globs.length ? [...new Set(globs)] : undefined;
+}
+
+/** `/<checkout folder>/<path inside it>/`: the end of `repoPath`, which may be a workspace package. */
+function checkoutPath(repoPath: string): string {
+  const directory = resolve(repoPath).replaceAll("\\", "/").replace(/\/+$/, "");
+  let root = directory;
+  while (!existsSync(join(root, ".git"))) {
+    const parent = posix.dirname(root);
+    if (parent === root || !parent.includes("/")) { root = directory; break; }
+    root = parent;
+  }
+  return `${directory.slice(root.lastIndexOf("/"))}/`;
+}
+
+/** Whether `value` sets `testMatch` or `testRegex` anywhere, inline `projects` included. */
+function namesJestTests(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) => !Array.isArray(value) && (key === "testMatch" || key === "testRegex") || namesJestTests(item));
+}
+
+/**
+ * The `jest` settings of a package.json, as the source of an equivalent config file, when they say which
+ * files are tests. Without that they add nothing to the conventional suite, so they are left out.
+ */
+function manifestJestSource(repoPath: string): string | undefined {
+  let settings: unknown;
+  try { settings = (JSON.parse(readFileSync(join(repoPath, "package.json"), "utf8").replace(/^\uFEFF/, "")) as { jest?: unknown } | null)?.jest; } catch { return; }
+  if (!namesJestTests(settings)) return;
+  const write = (value: unknown): string => {
+    if (Array.isArray(value)) return `[${value.map(write).join(", ")}]`;
+    if (value === null || typeof value !== "object") return JSON.stringify(value);
+    return `{ ${Object.entries(value).map(([key, item]) => `${/^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key)}: ${write(item)}`).join(", ")} }`;
+  };
+  return `module.exports = ${write(settings)};\n`;
 }
 
 /**
@@ -951,6 +1047,15 @@ function staticVitestRootObject(ast: ts.SourceFile, context?: VitestReadContext)
 function staticLiteralString(value: ts.Expression, constants: ReadonlyMap<string, ts.Expression>, seen = new Set<string>()): string | undefined {
   const expression = unwrapConfigExpression(value);
   if (ts.isStringLiteral(expression) || ts.isNoSubstitutionTemplateLiteral(expression)) return expression.text;
+  if (ts.isTemplateExpression(expression)) {
+    let text = expression.head.text;
+    for (const span of expression.templateSpans) {
+      const part = staticLiteralString(span.expression, constants, seen);
+      if (part === undefined) return;
+      text += part + span.literal.text;
+    }
+    return text;
+  }
   if (!ts.isIdentifier(expression) || seen.has(expression.text)) return;
   const constant = constants.get(expression.text);
   if (!constant) return;
@@ -1154,6 +1259,43 @@ function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; 
  */
 function hasStaticVitestImplicitInclude(config: StaticVitestConfig | undefined): boolean {
   return Boolean(config?.implicitInclude);
+}
+
+/**
+ * The `test.include` globs written in a Vitest config that was not understood as a whole (a wrapper, a
+ * callback, an unread glob), so its suite is assumed to be the conventional `.test.`/`.spec.` one.
+ * Readable globs widen that assumption; one that is not could name any file, so `unread` keeps the full run.
+ */
+function partialVitestIncludes(source: string): { globs: string[]; unread: boolean } {
+  const ast = ts.createSourceFile("vitest.config.mts", source, ts.ScriptTarget.Latest, true);
+  const constants = uniqueTopLevelConstants(ast);
+  const defaultNames = vitestConfigDefaultNames(ast);
+  const globs: string[] = [];
+  let unread = false;
+  const read = (value: ts.Expression): void => {
+    const array = unwrapConfigExpression(value);
+    const elements = ts.isArrayLiteralExpression(array) ? array.elements : undefined;
+    for (const element of elements ?? [array]) {
+      const spread = ts.isSpreadElement(element) ? unwrapConfigExpression(element.expression) : elements ? undefined : element;
+      // `configDefaults.include` is the conventional suite itself.
+      if (spread && ts.isPropertyAccessExpression(spread) && ts.isIdentifier(spread.expression)
+        && defaultNames.has(spread.expression.text) && spread.name.text === "include") continue;
+      const literal = spread ? undefined : staticLiteralString(element, constants);
+      const found = spread ? staticGlobArray(spread, constants, defaultNames, false) : literal === undefined ? undefined : [literal];
+      if (found) globs.push(...found.filter((glob) => glob && !glob.startsWith("!")));
+      else unread = true;
+    }
+  };
+  const visit = (node: ts.Node): void => {
+    if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && projectPropertyName(node) === "include") {
+      let owner: ts.Node = node.parent.parent;
+      while (ts.isParenthesizedExpression(owner) || ts.isAsExpression(owner) || ts.isSatisfiesExpression(owner)) owner = owner.parent;
+      if (ts.isPropertyAssignment(owner) && projectPropertyName(owner) === "test") read(ts.isPropertyAssignment(node) ? node.initializer : node.name);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(ast);
+  return { globs: [...new Set(globs)], unread };
 }
 
 function safeProjectDirectory(value: ts.Expression | undefined): string | undefined {
@@ -1438,6 +1580,7 @@ function familyOfConfigName(file: string): TestFamily | undefined {
 }
 
 const CONFIG_NAME = /^(vitest|jest)(\.[a-z0-9-]+)?\.config\.(ts|mts|cts|js|mjs|cjs)$/i;
+const JEST_DEFAULT_CONFIG_NAME = /^jest\.config\.(ts|mts|cts|js|mjs|cjs|json)$/i;
 const VITE_CONFIG_NAME = /^vite\.config\.(ts|mts|cts|js|mjs|cjs)$/i;
 const VITEST_DEFAULT_CONFIG_NAME = /^vitest\.config\.(ts|mts|cts|js|mjs|cjs)$/i;
 
@@ -1540,6 +1683,13 @@ export function extractIncludeGlobs(source: string): string[] {
   return Array.from(new Set(globs.filter((g) => /[*/]/.test(g) && !g.startsWith("!"))));
 }
 
+/** A Jest config's declared globs with those of its `testRegex` added. */
+function withRegexIncludes(extracted: ExtractedTestPatterns, regexIncludes: string[] | "unread" | undefined): ExtractedTestPatterns {
+  return Array.isArray(regexIncludes)
+    ? { ...extracted, includes: [...new Set([...extracted.includes, ...regexIncludes])], declaresTests: true }
+    : extracted;
+}
+
 function scriptsInvoking(scripts: Record<string, string>, runner: "vitest" | "jest", configFile: string, isDefault: boolean): string[] {
   const result: string[] = [];
   for (const [name, cmd] of Object.entries(scripts)) {
@@ -1574,18 +1724,23 @@ export function discoverTestRunnerConfigs(
 ): TestDiscovery {
   const readModule = (options.moduleReader ?? relativeModuleReader)(repoPath);
   const configs: TestRunnerConfig[] = [];
+  const unreadGlobReasons = new Map<TestRunnerConfig, string>();
   let entries: string[] = [];
   try { entries = existsSync(repoPath) ? readdirSync(repoPath) : []; } catch { entries = []; }
   const hasDefaultVitestConfig = entries.some((name) => VITEST_DEFAULT_CONFIG_NAME.test(name));
   let viteConfigTaken = false;
+  // Jest reads package.json's `jest` settings when there is no default config file.
+  const manifestJest = entries.some((name) => JEST_DEFAULT_CONFIG_NAME.test(name)) ? undefined : manifestJestSource(repoPath);
   for (const name of entries.sort()) {
-    const m = CONFIG_NAME.exec(name);
+    const manifest = name === "package.json" && manifestJest !== undefined;
+    const m = manifest ? ["package.json", "jest"] : CONFIG_NAME.exec(name);
     const vite = !m && !hasDefaultVitestConfig && !viteConfigTaken && VITE_CONFIG_NAME.test(name);
     if (!m && !vite) continue;
     const full = join(repoPath, name);
     try { if (!statSync(full).isFile()) continue; } catch { continue; }
     let source = "";
-    try { source = readFileSync(full, "utf8"); } catch { continue; }
+    if (manifest) source = manifestJest;
+    else try { source = readFileSync(full, "utf8"); } catch { continue; }
     if (vite && !viteConfigDeclaresTests(source)) continue;
     if (vite) viteConfigTaken = true;
     const runner = vite ? "vitest" : m![1]!.toLowerCase() as "vitest" | "jest";
@@ -1604,23 +1759,31 @@ export function discoverTestRunnerConfigs(
     const jestModelled = jestModel && !("error" in jestModel) ? jestModel : undefined;
     // The modelled globs are already repo-relative and fold in `roots`. Ignore patterns are dropped: they
     // can only narrow, and the root's were written against a rootDir the generic reader does not know.
+    const regexIncludes = runner === "jest" && !jestModelled ? jestRegexIncludes(repoPath, source) : undefined;
     const extracted = jestModelled
       ? { includes: jestModelled.includes, includesComplete: true, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: true, declaresTests: true, complete: true }
       : runner === "vitest"
         ? staticVitest ?? { includes: vite ? extractIncludeGlobs(source) : [], includesComplete: false, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: false, declaresTests: false, complete: false }
-        : extractTestPatterns(source);
+        : withRegexIncludes(extractTestPatterns(source), regexIncludes);
+    const partialIncludes = runner === "vitest" && !extracted.includesComplete && !staticVitest?.hasProjects
+      ? partialVitestIncludes(source) : undefined;
+    const unreadGlobs = runner === "jest"
+      ? jestModelled ? undefined : unreadJestTestMatch(source, extracted.includesComplete)
+        ?? (regexIncludes === "unread" ? "Jest testRegex is not a pattern DiffCI can read; full validation required" : undefined)
+      : partialIncludes?.unread ? "Vitest test.include is not a list of literal globs; full validation required" : undefined;
     const projects = runner === "vitest" && staticVitest?.hasProjects ? helperProjectDiscovery?.projects ?? inlineProjects(source) : undefined;
     // A missing Vitest include is not an unknown suite: Vitest documents one default glob. Only use it
     // for a statically plain configuration; projects have their own per-project universe.
     const implicitVitestInclude = runner === "vitest" && projects === undefined && hasStaticVitestImplicitInclude(staticVitest);
     const projectIncludes = Array.isArray(projects) && projects.length ? projects.flatMap(project => project.includes) : undefined;
-    const includes = projectIncludes ?? (extracted.includes.length ? extracted.includes : implicitVitestInclude ? [VITEST_DEFAULT_INCLUDE] : []);
+    const includes = projectIncludes ?? (extracted.includes.length || partialIncludes?.globs.length
+      ? [...new Set([...extracted.includes, ...(partialIncludes?.globs ?? [])])] : implicitVitestInclude ? [VITEST_DEFAULT_INCLUDE] : []);
     const declaresTests = projectIncludes?.length ? true : extracted.declaresTests || implicitVitestInclude;
     const projectsComplete = projects === undefined || projects !== null;
     // An unreadable exclude or ignore can only remove tests from a fully known include/root set.
     // Preserve that boundary, so an ambiguous named config blocks the tests it could run rather than
     // unrelated packages or suites. Unknown includes, roots, projects and runner roots remain global.
-    const errorScopeIncludes = !discoveryError && projects === undefined && !helperProjectDiscovery?.errors.length
+    const errorScopeIncludes = !discoveryError && !unreadGlobs && projects === undefined && !helperProjectDiscovery?.errors.length
       && extracted.includesComplete && extracted.rootsComplete && includes.length > 0 ? includes : undefined;
     configs.push({
       ...(discoveryError ? { discoveryError } : {}),
@@ -1639,8 +1802,9 @@ export function discoverTestRunnerConfigs(
       roots: extracted.roots,
       declaresTests,
       isDefault,
-      authoritative: !discoveryError && !helperProjectDiscovery?.errors.length && projectsComplete && declaresTests && extracted.complete && includes.length > 0,
+      authoritative: !discoveryError && !unreadGlobs && !helperProjectDiscovery?.errors.length && projectsComplete && declaresTests && extracted.complete && includes.length > 0,
     });
+    if (unreadGlobs) unreadGlobReasons.set(configs[configs.length - 1]!, unreadGlobs);
   }
 
   // A bare runner config still has a real default suite. Until those defaults can be
@@ -1653,6 +1817,9 @@ export function discoverTestRunnerConfigs(
       }
     }
   }
+
+  // One config whose globs could not be read names files the conventional defaults may not cover.
+  for (const [config, reason] of unreadGlobReasons) config.discoveryError ??= reason;
 
   // THE REPLACEMENT RULE, and it is deliberately narrow.
   //
