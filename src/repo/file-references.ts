@@ -305,6 +305,9 @@ const UNIT_LIFECYCLE = ["preunit", "unit", "postunit", "prepare", "preinstall", 
  * followed to their own readers. */
 export const DIRECTING_EXTENSIONS = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|rb|pl|json|jsonc|json5|ya?ml|toml|ini|cfg|conf|css|scss|sass|less)$/i;
 
+/** The DIRECTING_EXTENSIONS that run as programs, rather than hold data for one. */
+const SCRIPT_EXTENSIONS = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|rb|pl)$/i;
+
 /** Script names reachable from `npm test`, or from the conventional `unit` fallback when no test script
  * exists, including lifecycle hooks and any script one of those bodies names. Over-inclusive by design:
  * a script name appearing anywhere in a reachable body is followed. */
@@ -1558,6 +1561,19 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
     if (builder) block(`${builder} builds ${filePath}, and no import of what it builds could be traced`, filePath);
     else if (input.removed && NATIVE_SOURCE.test(filePath) && !otherReader) block(`the build that compiled the removed ${filePath} could not be traced`, filePath);
     else if (packaging.length > 0 && !otherReader) block(`only packaging files name ${filePath} (${packaging.join(", ")}), which does not show who uses it`, filePath);
+    else if (!input.removed && !loadedOnlyOutsideTests(filePath, input, read)) {
+      // A linter's or coverage tool's config and a script nothing runs mention folders all the time, which
+      // does not show who reads a file in one (#578). A folder counts when a test or graph code names it, or
+      // a script one of those or the test command reaches; a reader that names the file itself counts as it always did.
+      const exact = namers(filePath, false);
+      const reached = new Set(resolution.readers.flatMap((reader) => reader.kind === "test" || reader.kind === "graph-code" || reader.kind === "package-script" ? chainOf(reader.via)[1] ?? [] : []));
+      const direct = resolution.readers.filter((reader) => reader.via === filePath && !packaging.includes(reader.path));
+      const folderOnly = direct.filter((reader) => reader.kind === "transitive" && !exact.has(reader.path)
+        && !(reached.has(reader.path) && (input.isCodeFile(reader.path) || SCRIPT_EXTENSIONS.test(reader.path))));
+      const shown = direct.some((reader) => reader.kind !== "documentation" && !folderOnly.includes(reader)
+        && (reader.kind !== "stylesheet" || tests.size > 0 || code.size > 0));
+      if (folderOnly.length > 0 && !shown) block(`only the folder of ${filePath} is named (${folderOnly.slice(0, 5).map((reader) => reader.path).join(", ")}), which does not show who reads it`, filePath);
+    }
   }
   resolution.phases = resolution.unresolvable.length === 0 ? [...phases].sort() : [];
   resolution.tests = [...tests].sort();

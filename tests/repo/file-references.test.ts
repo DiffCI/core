@@ -131,6 +131,40 @@ describe("resolveFileReferences", () => {
     const result = resolveFileReferences("scripts/orphan.py", input({ "scripts/orphan.py": "print(1)", "tests/a.test.ts": "x" }));
     assert.match(result.unresolvable[0] ?? "", /no test or source file names/);
   });
+  describe("a mention of only the file's folder (#578)", () => {
+    const data = { "pkg/t.dat": "x" };
+    const folderOnly: Record<string, Record<string, string>> = {
+      "a linter config": { "ruff.toml": `src = ["pkg"]` },
+      "a coverage config": { "codecov.yml": `ignore:\n  - "pkg/"\n` },
+      "a Python script nothing runs": { "tools/fmt.py": `subprocess.run(["black", "pkg"])` },
+      "a shell script nothing runs": { "scripts/x.sh": `ls "pkg"` },
+      "a JavaScript file nothing runs": { "scripts/x.mjs": `readdirSync("pkg")` },
+      "a config that a test checks": { "codecov.yml": `ignore:\n  - "pkg/"\n`, "tests/ci.test.ts": `readFileSync("codecov.yml")` },
+      "a linter config beside a script another test runs": { "ruff.toml": `src = ["pkg"]`, "tools/a.sh": "echo ruff.toml", "tests/a.test.ts": `execFileSync("bash", ["tools/a.sh"])` },
+    };
+    for (const [name, files] of Object.entries(folderOnly)) {
+      it(`${name} does not show who reads the file`, () => {
+        const result = resolveFileReferences("pkg/t.dat", input({ ...data, ...files }, []));
+        assert.match(result.unresolvable[0] ?? "", /only the folder of pkg\/t\.dat is named/);
+      });
+    }
+
+    it("counts when a test or graph code lists the folder, or a test runs the script that does", () => {
+      const listed = resolveFileReferences("pkg/t.dat", input({ ...data, ...folderOnly["a linter config"], "tests/a.test.ts": `readdirSync("pkg")` }, []));
+      assert.deepEqual([listed.unresolvable, listed.tests], [[], ["tests/a.test.ts"]]);
+      const code = resolveFileReferences("pkg/t.dat", input({ ...data, "src/load.ts": `readdirSync("pkg")` }, ["src/load.ts"]));
+      assert.deepEqual([code.unresolvable, code.code], [[], ["src/load.ts"]]);
+      const script = resolveFileReferences("pkg/t.dat", input({ ...data, "scripts/x.sh": `ls "pkg"`, "tests/a.test.ts": `execFileSync("bash", ["scripts/x.sh"])` }, []));
+      assert.deepEqual([script.unresolvable, script.tests], [[], ["tests/a.test.ts"]]);
+    });
+
+    it("leaves a script that names the file itself as it was", () => {
+      const plan = (text: string) => resolveFileReferences("pkg/t.dat", input({ ...data, "ruff.toml": `src = ["pkg"]`, "scripts/x.sh": text }, []));
+      assert.deepEqual([plan("cat pkg/t.dat").unresolvable, plan("cat pkg/t.dat").tests], [[], []]);
+      // A glob over the folder is a mention of the folder.
+      assert.match(plan("cat pkg/*.dat").unresolvable[0] ?? "", /only the folder of/);
+    });
+  });
   it("follows a reader outside the dependency graph to whatever runs it", () => {
     // Read only by a script nothing in the suite runs: the suite cannot observe it.
     const orphan = resolveFileReferences("data/x.json", input({ "data/x.json": "{}", "tools/read.ts": `read("data/x.json")` }, []));

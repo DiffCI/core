@@ -1085,6 +1085,8 @@ For a package under a custom source directory, DiffCI reads literal setuptools `
 
 A changed file that only packaging files name (`pyproject.toml`, `setup.py`, `setup.cfg` or `Cargo.toml`) falls back with `Unknown changed file`: they show what goes into the package, not who uses it. A C, C++ or CUDA source built by `setup.py` selects the extension's importers only when its source list is literal and something imports the extension. With `glob(...)`, or a library loaded by path such as `torch.ops.load_library(...)`, it falls back too.
 
+The same holds when only the file's folder is named, by a linter or coverage config or by a script no test runs. A folder counts when a test or the code it imports names it, or when a test runs the script that does.
+
 When a change to `uv.toml`, `poetry.toml`, `pdm.toml` or `hatch.toml` already requires the full suite, DiffCI reports `Tool configuration changed: Python packaging settings`. For `.coveragerc`, it reports `Tool configuration changed: coverage settings`.
 
 | Reason | Example change | Narrow |
