@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { analyzeGitDelta } from "../../src/git/git-diff.js";
-import { exportLevelReach } from "../../src/repo/export-reach.js";
+import { exportLevelReach, wholeModuleReachers } from "../../src/repo/export-reach.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
@@ -180,5 +180,44 @@ test("load", () => load);
     for (const sideEffects of [undefined, true, ["./src/setup.ts"]]) {
       assert.deepEqual((await selected(sideEffects, { "packages/lib/src/a.ts": `export const a = 2;\n` })).tests, ["tests/a.test.ts", "tests/b.test.ts", "tests/c.test.ts"]);
     }
+  });
+});
+
+describe("files certain to reach a target without a walk each (#566)", () => {
+  it("only names files whose own walk finds the target, whatever bindings the other files have", () => {
+    let seed = 566;
+    const random = (below: number) => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let mixed = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+      return ((mixed ^ (mixed >>> 14)) >>> 0) % below;
+    };
+    let certain = 0;
+    let onlyByWalk = 0;
+    for (let round = 0; round < 200; round++) {
+      const files = Array.from({ length: 12 }, (_, i) => `f${i}`);
+      const forward = new Map(files.map((file) => [file, [...new Set(Array.from({ length: random(4) }, () => files[random(12)]!))].filter((to) => to !== file)]));
+      const bindings: Record<string, ModuleBindings> = {};
+      for (const file of files) {
+        if (random(2)) continue; // No bindings, as for Python.
+        const own: ModuleBindings = { imports: {}, reexports: {}, locals: ["a"], opaque: random(4) === 0, sideEffectFree: random(3) > 0 };
+        for (const target of forward.get(file)!) {
+          if (random(2)) own.imports[target] = random(2) ? "*" : [random(2) ? "a" : "b"];
+          else own.reexports[target] = { star: random(2) === 0, namespaces: [], pairs: random(2) ? [["b", "a"]] : [] };
+        }
+        bindings[file] = own;
+      }
+      const importers = new Map<string, string[]>();
+      for (const [from, targets] of forward) for (const to of targets) importers.set(to, [...importers.get(to) ?? [], from]);
+      for (const target of files) {
+        const reaching = wholeModuleReachers(target, bindings, importers);
+        for (const file of files) {
+          const found = exportLevelReach(file, bindings, (path) => forward.get(path) ?? []).has(target);
+          if (reaching.has(file)) { certain++; assert.ok(found, `round ${round}: ${file} -> ${target}`); }
+          else if (found) onlyByWalk++;
+        }
+      }
+    }
+    assert.ok(certain > 1_000 && onlyByWalk > 100, `${certain} certain, ${onlyByWalk} only by walk`);
   });
 });

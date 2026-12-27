@@ -90,3 +90,21 @@ export function exportLevelReach(
   for (const file of ran) touched.add(file);
   return touched;
 }
+
+/**
+ * Files certain to be reaching `target`: those with a chain of imports to it in which every importing file
+ * has no bindings. `exportLevelReach` takes such a file whole and follows each of its imports, so walking
+ * from any of them would find `target` too. Python files never have bindings, and one walk back from the
+ * target replaces a walk per test (#566). A file not in the result may still reach it by name.
+ */
+export function wholeModuleReachers(
+  target: string,
+  bindings: Readonly<Record<string, ModuleBindings>>,
+  importersOf: ReadonlyMap<string, readonly string[]>,
+): Set<string> {
+  const reaching = new Set<string>([target]);
+  for (const file of reaching) {
+    for (const importer of importersOf.get(file) ?? []) if (!bindings[importer]) reaching.add(importer);
+  }
+  return reaching;
+}

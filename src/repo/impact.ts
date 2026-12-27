@@ -15,7 +15,7 @@ import { workflowFeedsTests } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
 import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./route-visits.js";
-import { exportLevelReach } from "./export-reach.js";
+import { exportLevelReach, wholeModuleReachers } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
 import { binNames, commandUse, EXECUTABLE_OWNERS, findPackageUse, packageUseMatcher, pnpmHoistsPublicly } from "./package-uses.js";
@@ -502,6 +502,7 @@ export class ImpactAnalyzer {
   /** Export-level bindings (export-reach.ts) and each test's reach under them, per analysis. */
   private bindings: DependencyGraphResult["bindings"];
   private runtimeForward = new Map<string, string[]>();
+  private runtimeImporters: Map<string, string[]> | undefined;
   private exportReach = new Map<string, Set<string>>();
   /** Declared dispatch registries (dispatch-registry.ts), read once per analysis, and the walks they need. */
   private dispatchRegistries: DispatchRegistry[] | undefined;
@@ -783,7 +784,19 @@ export class ImpactAnalyzer {
   private computedLoadRunners(importer: string, loaders: string[]): string[] {
     const bindings = this.bindings;
     if (!bindings || bindings[importer]?.computedAtLoad || !bindings[importer]) return loaders;
-    return loaders.filter((test) => test === importer || this.isTypeTest(test) || this.reachOf(test, bindings).has(importer));
+    const certain = wholeModuleReachers(importer, bindings, this.runtimeReverse());
+    return loaders.filter((test) => test === importer || this.isTypeTest(test) || certain.has(test) || this.reachOf(test, bindings).has(importer));
+  }
+
+  private runtimeReverse(): ReadonlyMap<string, readonly string[]> {
+    if (!this.runtimeImporters) {
+      this.runtimeImporters = new Map();
+      for (const [from, targets] of this.runtimeForward) for (const to of targets) {
+        const importers = this.runtimeImporters.get(to);
+        if (importers) importers.push(from); else this.runtimeImporters.set(to, [from]);
+      }
+    }
+    return this.runtimeImporters;
   }
 
   private reachOf(test: string, bindings: NonNullable<DependencyGraphResult["bindings"]>): Set<string> {
@@ -804,9 +817,10 @@ export class ImpactAnalyzer {
     const kept = new Set<string>();
     const droppedTests: string[] = [];
     let reaching = 0;
+    const certain = wholeModuleReachers(path, bindings, this.runtimeReverse());
     for (const test of tests) {
       if (!this.isTestFile(test) || this.isTypeTest(test)) { kept.add(test); continue; }
-      if (this.reachOf(test, bindings).has(path)) { kept.add(test); reaching++; } else droppedTests.push(test);
+      if (certain.has(test) || this.reachOf(test, bindings).has(path)) { kept.add(test); reaching++; } else droppedTests.push(test);
     }
     if (!droppedTests.length) return kept;
     // A barrel still loads every module it re-exports, so an error thrown while `path` loads fails every
@@ -972,6 +986,7 @@ export class ImpactAnalyzer {
     this.allForward = undefined;
     this.outsideRegistryClosures = new Map();
     this.runtimeForward = new Map();
+    this.runtimeImporters = undefined;
     // Where tests may be type-checked as they run (no runtime test selection: Jest, ts-jest, tstyche, tsd,
     // --typecheck), a type import can fail a test too, so the walk follows it as a whole-module edge.
     if (this.bindings) for (const edge of graph.edges) {
