@@ -17,6 +17,7 @@ import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOpt
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
 import { runnerSetupFiles } from "./runner-setup-files.js";
+import { scriptConfigs } from "./script-configs.js";
 import { maySpawnNode, spawnedEntries } from "./spawned-entries.js";
 import { WorkspaceSources } from "./workspace-sources.js";
 import { gitIgnoreMatcher } from "./gitignore.js";
@@ -2251,6 +2252,11 @@ function runtimeTestSelectionEligible(repoPath: string, files: readonly string[]
       // off runtime selection for all of payloadcms/payload's Vitest tests).
       const scripts = Object.values(manifest.scripts ?? {});
       if (scripts.some((script) => typeof script !== "string" || /--typecheck/.test(script))) return false;
+      // A Vitest config only a script names can turn type checking on too.
+      for (const named of scriptConfigs(manifest.scripts ?? {}, "vitest").keys()) {
+        const text = read(posix.join(posix.dirname(file), named));
+        if (text !== undefined && vitestTypecheckMayCheckRegularTests(named, text)) return false;
+      }
       if (atRoot && (packages.some((name) => ["jest", "ts-jest"].includes(name)) || scripts.some((script) => /(?:^|[\s&;|(])jest(?:\s|$)/.test(String(script))))) return false;
     }
   }
