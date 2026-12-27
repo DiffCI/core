@@ -88,10 +88,76 @@ def django_settings_reads(tree, parents):
     if names or dynamic:
         return {"names": sorted(names), "dynamic": dynamic}
 
+# The first argument of each call to Django's include(), wherever the module imports it. Names are resolved,
+# including aliases, so an unrelated helper called include is ignored.
+def django_includes(tree):
+    includes = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and not node.level and node.module in ("django.urls", "django.conf.urls"):
+            includes.update("include" if a.name == "*" else a.asname or a.name for a in node.names if a.name in ("include", "*"))
+        elif isinstance(node, ast.ImportFrom) and not node.level and node.module in ("django", "django.conf"):
+            includes.update((a.asname or a.name) + ".include" for a in node.names if a.name == "urls")
+        elif isinstance(node, ast.Import):
+            includes.update((a.asname or a.name) + ".include" for a in node.names if a.name in ("django.urls", "django.conf.urls"))
+    targets = []
+    for node in ast.walk(tree) if includes else ():
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        func, parts = node.func, []
+        while isinstance(func, ast.Attribute):
+            parts.append(func.attr)
+            func = func.value
+        if not isinstance(func, ast.Name) or ".".join([func.id] + parts[::-1]) not in includes:
+            continue
+        target = node.args[0]
+        # include((urlconf, app_name), namespace=...) loads only the first item.
+        if isinstance(target, ast.Tuple) and len(target.elts) == 2:
+            target = target.elts[0]
+        targets.append(target)
+    return targets
+
+# Whether an include() may load a module by a name this file computes (#568). A list of patterns, an imported
+# module and an object's attribute (router.urls) are reached by ordinary imports.
+def computed_include(tree, targets):
+    imported, assigned, stores = set(), {}, {}
+    for node in ast.walk(tree) if targets else ():
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            imported.update((a.asname or a.name).split(".")[0] for a in node.names)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                if isinstance(t, ast.Name):
+                    assigned.setdefault(t.id, []).append(node.value)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            stores[node.id] = stores.get(node.id, 0) + 1
+    def computed(value, seen):
+        if isinstance(value, (ast.Constant, ast.List, ast.ListComp)):
+            return bool(seen) and isinstance(value, ast.Constant)
+        if isinstance(value, ast.Attribute):
+            return value.attr.isupper()
+        if isinstance(value, ast.BinOp) and isinstance(value.op, ast.Add):
+            return computed(value.left, seen) or computed(value.right, seen)
+        if not isinstance(value, ast.Name) or value.id in seen:
+            return True
+        values = assigned.get(value.id, [])
+        if not stores.get(value.id):
+            return value.id not in imported or value.id.isupper()
+        # A loop, parameter or with target is stored without an assignment to read.
+        return len(values) != stores[value.id] or any(computed(v, seen | {value.id}) for v in values)
+    return any(computed(target, frozenset()) for target in targets)
+
 # Report only static runner signals. Never import manage.py or the settings module.
 def django_runner(tree):
-    info, bindings, urlconfs = {}, set(), []
+    info, bindings, urlconfs, settings_modules = {}, set(), [], []
     for node in ast.walk(tree):
+        # os.environ.setdefault("DJANGO_SETTINGS_MODULE", X) or os.environ["DJANGO_SETTINGS_MODULE"] = X
+        if isinstance(node, ast.Call) and leaf_name(node.func) == "setdefault" and len(node.args) == 2:
+            key, value = node.args
+            if isinstance(key, ast.Constant) and key.value == "DJANGO_SETTINGS_MODULE":
+                settings_modules.append(value)
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Subscript) and any(isinstance(n, ast.Constant) and n.value == "DJANGO_SETTINGS_MODULE" for n in ast.walk(t.slice)):
+                    settings_modules.append(node.value)
         # A settings module assigns ROOT_URLCONF. A test can pass it to override_settings() or self.settings().
         if isinstance(node, ast.keyword) and node.arg == "ROOT_URLCONF":
             if not (isinstance(node.value, ast.Name) and node.value.id == "__name__"):
@@ -114,14 +180,25 @@ def django_runner(tree):
         info["loadTests"] = True
     if any(isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test") for n in tree.body):
         info["functionTests"] = True
+    # None marks a computed value.
+    literal = lambda v: v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else None
     if urlconfs:
-        # None marks a computed value.
-        info["urlconfs"] = [v.value if isinstance(v, ast.Constant) and isinstance(v.value, str) else None for v in urlconfs]
+        info["urlconfs"] = [literal(v) for v in urlconfs]
+    if settings_modules:
+        info["settingsModules"] = [literal(v) for v in settings_modules]
+    if computed_include(tree, django_includes(tree)):
+        info["computedInclude"] = True
+    if any(name.isupper() for name in bindings):
+        # Django loads middleware, context processors, backends and more by the dotted names in its settings,
+        # however the lists are built. Its own modules are never in the repository.
+        names = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                 and "." in n.value and not n.value.startswith("django.") and all(part.isidentifier() for part in n.value.split("."))}
+        if names:
+            info["dottedNames"] = sorted(names)
     return info
 
 def django_references(tree, root):
     modules, apps, user_labels, configs = [], [], [], []
-    includes = set()
     def dotted(node):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and all(part.isidentifier() for part in node.value.split(".")):
             return node.value
@@ -132,14 +209,7 @@ def django_references(tree, root):
             yield from items(node.left)
             yield from items(node.right)
     for node in tree.body:
-        # Resolve imported names, including aliases, so an unrelated helper called include is ignored.
-        if isinstance(node, ast.ImportFrom) and not node.level and node.module in ("django.urls", "django.conf.urls"):
-            includes.update(a.asname or a.name for a in node.names if a.name == "include")
-        elif isinstance(node, ast.ImportFrom) and not node.level and node.module in ("django", "django.conf"):
-            includes.update((a.asname or a.name) + ".include" for a in node.names if a.name == "urls")
-        elif isinstance(node, ast.Import):
-            includes.update((a.asname or a.name) + ".include" for a in node.names if a.name in ("django.urls", "django.conf.urls"))
-        elif isinstance(node, ast.ClassDef) and any(leaf_name(base) == "AppConfig" for base in node.bases):
+        if isinstance(node, ast.ClassDef) and any(leaf_name(base) == "AppConfig" for base in node.bases):
             attrs = {t.id: dotted(stmt.value) for stmt in node.body if isinstance(stmt, ast.Assign)
                      for t in stmt.targets if isinstance(t, ast.Name) and t.id in ("name", "label")}
             if attrs.get("name") and ("label" not in attrs or attrs["label"]):
@@ -164,22 +234,7 @@ def django_references(tree, root):
                         apps.append(value)
                     elif value and "." in value:
                         modules.append(value.rsplit(".", 1)[0])
-    if includes:
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.Call) or not node.args:
-                continue
-            func, parts = node.func, []
-            while isinstance(func, ast.Attribute):
-                parts.append(func.attr)
-                func = func.value
-            if not isinstance(func, ast.Name) or ".".join([func.id] + parts[::-1]) not in includes:
-                continue
-            target = node.args[0]
-            # include((urlconf, app_name), namespace=...) loads only the first item.
-            if isinstance(target, ast.Tuple) and len(target.elts) == 2:
-                target = target.elts[0]
-            if dotted(target):
-                modules.append(target.value)
+    modules.extend(target.value for target in django_includes(tree) if dotted(target))
     if modules or apps or configs or user_labels:
         return {"root": root, "modules": modules, "apps": apps, "userLabels": user_labels, "configs": configs}
 
@@ -497,6 +552,12 @@ export interface PythonFileImports {
     urlconfs?: Array<string | null>;
     /** URL configurations and middleware named by string, which Django loads to serve a request. */
     requestModules?: string[];
+    /** DJANGO_SETTINGS_MODULE values this file sets, null when computed. */
+    settingsModules?: Array<string | null>;
+    /** An include() whose module name the file computes. */
+    computedInclude?: boolean;
+    /** Every dotted name written as a string in a module that assigns uppercase names. */
+    dottedNames?: string[];
   };
   /** Reads through django.conf.settings, including possible fixtures and re-exports. */
   settingsReads?: { names: string[]; dynamic: boolean };
@@ -1631,20 +1692,48 @@ function djangoSharedSettings(
     const own = [`${path}.py`, `${path}/__init__.py`].map((file) => posix.join(root, file)).filter((file) => known.has(file));
     return own.length ? own : files.filter((file) => `/${file}`.endsWith(`/${path}.py`) || `/${file}`.endsWith(`/${path}/__init__.py`));
   };
-  const requestFiles = new Set<string>();
+  const moduleName = (file: string) => posix.basename(file) === "__init__.py" ? posix.basename(posix.dirname(file)) : posix.basename(file, ".py");
+  const moduleNames = new Set(files.map(moduleName));
+  // A template loads a tag library by its file name, and Django imports every app's apps.py at startup, where
+  // ready() can connect signal handlers. Neither needs an import in the test (#568).
+  const requestFiles = new Set(files.filter((file) => /(?:^|\/)(?:templatetags\/.+|apps)\.py$/.test(file)));
+  // Projects can use the same module names. An import that this project satisfies isn't its sibling's.
+  const siblings = (to: string, root: string) => {
+    const other = owner(to);
+    return other !== undefined && other !== root && known.has(posix.join(root, to.slice(other ? other.length + 1 : 0)));
+  };
   for (const root of roots) {
     const reached = new Set(files.filter((file) => owner(file) === root));
     let reason: string | undefined;
+    const settings = new Set([...reached].filter((file) => /(?:^|\/)settings(?:\/|\.py$)/.test(file)));
+    // Nothing in the project has to import the settings module manage.py names (#568).
+    const manage = posix.join(root, "manage.py");
+    for (const module of parsed[manage]?.runner?.settingsModules ?? []) {
+      const found = module === null ? [] : locate(module, root);
+      if (!found.length) reason ??= module === null ? `computed DJANGO_SETTINGS_MODULE in ${manage}` : `cannot locate settings module ${module} from ${manage}`;
+      for (const file of found) { reached.add(file); settings.add(file); }
+    }
+    // Follow the settings files' own imports, not the apps and URL configurations they name.
+    for (const file of settings) {
+      const imported = new Set((parsed[file]?.imports ?? []).flatMap(([module, , names]) => [module.split(".").pop()!, ...names]));
+      for (const to of targets.get(file) ?? []) {
+        if (known.has(to) && parsed[to]?.definesSettings && imported.has(moduleName(to)) && !siblings(to, root)) settings.add(to);
+      }
+      for (const name of parsed[file]?.runner?.dottedNames ?? []) {
+        // The name is a module, or a class or function in one.
+        for (const module of [name, name.slice(0, name.lastIndexOf("."))]) {
+          if (moduleNames.has(module.split(".").pop()!)) for (const path of locate(module, root)) requestFiles.add(path);
+        }
+      }
+    }
     // A Set also visits the entries added while iterating.
     for (const file of reached) {
       for (const to of targets.get(file) ?? []) {
-        // Projects can use the same module names. An import that this project satisfies isn't its sibling's.
-        const other = owner(to);
-        if (other !== undefined && other !== root && known.has(posix.join(root, to.slice(other ? other.length + 1 : 0)))) continue;
-        if (known.has(to)) reached.add(to);
+        if (known.has(to) && !siblings(to, root)) reached.add(to);
       }
       const { runner, imports, definesSettings } = parsed[file] ?? {};
       if (runner?.customRunner) reason ??= `TEST_RUNNER in ${file}`;
+      if (runner?.computedInclude) reason ??= `computed include() in ${file}`;
       if (definesSettings || /(?:^|\/)settings(?:\/|\.py$)/.test(file)) {
         // An installed settings package can set TEST_RUNNER or ROOT_URLCONF where DiffCI can't read it.
         for (const [module, level, names, options] of imports ?? []) {
