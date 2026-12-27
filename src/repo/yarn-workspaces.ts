@@ -2,6 +2,7 @@
 /** Yarn workspace membership and attribution for an unchanged root manifest (#505). */
 import { parseDocument } from "yaml";
 import type { MovedPackages } from "./package-uses.js";
+import { satisfiesRegistryRange } from "./registry-range.js";
 import { berryWorkspaceLock } from "./yarn-berry-lockfile.js";
 import { classicWorkspaceLock, isExactVersion, isRegistryRequest } from "./yarn-lockfile.js";
 
@@ -52,23 +53,6 @@ export function yarnWorkspaceDirs(declaration: unknown, paths: string[]): string
   return [...dirs].sort();
 }
 
-/** Prove compatibility only for ordinary numeric requests. A syntactically valid selector
- * alone doesn't prove that the lockfile resolved it within range. */
-function accepts(request: string, version: string): boolean {
-  if (request === version) return true;
-  if (!/^\d+\.\d+\.\d+$/.test(version)) return false;
-  if (request === "*") return true;
-  const match = /^([~^]?)(\d+(?:\.\d+){0,2})$/.exec(request);
-  if (!match) return false;
-  const parts = match[2].split(".").map(Number);
-  const [major, minor = 0, patch = 0] = parts;
-  const [a, b, c] = version.split(".").map(Number);
-  if (![major, minor, patch, a, b, c].every(Number.isSafeInteger) || a !== major || b < minor || (b === minor && c < patch)) return false;
-  if (parts.length === 1) return true;
-  if (match[1] === "^") return major > 0 || (b === minor && (minor > 0 || parts.length === 2 || c === patch));
-  return b === minor && (match[1] === "~" || parts.length === 2 || c === patch);
-}
-
 /** A grouped selector shares one outgoing edge list. Visit each list once, even for cycles.
  * Reverse edges propagate a changed leaf to every request whose installed tree contains it. */
 function movedSelectors(entries: Entries, roots: Set<string>, changed: Set<string>): Set<string> | undefined {
@@ -84,7 +68,7 @@ function movedSelectors(entries: Entries, roots: Set<string>, changed: Set<strin
     if (!entry) return undefined;
     const name = packageName(key);
     const request = key.slice(name.length + 1).replace(/^npm:/, "");
-    if (!accepts(request, entry.version)) return undefined;
+    if (!satisfiesRegistryRange(request, entry.version, "yarn")) return undefined;
     const locator = `${name}@${entry.version}`;
     if (resolutions.has(locator) && resolutions.get(locator) !== entry.fingerprint) return undefined;
     resolutions.set(locator, entry.fingerprint);

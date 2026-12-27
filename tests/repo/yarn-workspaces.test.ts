@@ -45,7 +45,8 @@ function files(yarn: Yarn, versions: Versions = {}): Files {
   if (yarn === "Classic") {
     const entry = (name: string, version: string, range = "^1.0.0") => {
       const pin = (version === "1.0.0" ? "a" : "b").repeat(40);
-      return `${name}@${range}:\n  version "${version}"\n  resolved "https://registry.example.invalid/${name}/-/${name}-${version}.tgz#${pin}"\n`;
+      const key = `${name}@${range}`;
+      return `${/[ >|]/.test(range) ? JSON.stringify(key) : key}:\n  version "${version}"\n  resolved "https://registry.example.invalid/${name}/-/${name}-${version}.tgz#${pin}"\n`;
     };
     tree["yarn.lock"] = "# yarn lockfile v1\n\n" + entry("alpha", alpha, request) + '  dependencies:\n    leaf "^1.0.0"\n\n'
       + entry("beta", beta) + "\n" + entry("leaf", leaf) + (orphan ? "\n" + entry("orphan", orphan) : "");
@@ -119,6 +120,18 @@ for (const yarn of ["Classic", "Berry"] as const) {
     selected(await analyze(before, bump, { [reader]: 'require("node:fs").readFileSync("yarn.lock");\n' }), [...expected, reader]);
   });
 
+  for (const request of [">=1.0.0", "^0.9.0 || ^1.0.0"]) {
+    it(`${yarn} narrows a beta bump with an unchanged alpha request of ${request}`, async () => {
+      const result = await analyze(files(yarn, { request }), files(yarn, { request, beta: "1.1.0" }));
+      selected(result, yarn === "Classic" ? [alphaTest, betaTest] : [betaTest]);
+    });
+  }
+
+  it(`${yarn} follows an upgrade from one matching alternative to another`, async () => {
+    const request = "^0.9.0 || >=1.0.0";
+    selected(await analyze(files(yarn, { request, alpha: "0.9.4" }), files(yarn, { request, alpha: "2.0.0" })), expected);
+  });
+
   it(`${yarn} follows a transitive bump through the declaring workspace`, async () => {
     selected(await analyze(before, transitive), expected);
   });
@@ -152,6 +165,9 @@ for (const yarn of ["Classic", "Berry"] as const) {
   const duplicate = { "packages/c/package.json": before[manifestA] };
   const pnp = { ".yarnrc.yml": "nodeLinker: pnp\n" };
   for (const [reason, base, head] of [
+    ["base below the minimum", files(yarn, { request: ">=1.1.0" }), files(yarn, { request: ">=1.1.0", alpha: "1.1.0" })],
+    ["prerelease under a stable range", before, files(yarn, { request: ">=1.0.0", alpha: "1.1.0-rc.1" })],
+    ["unsupported alternative after a match", before, files(yarn, { request: "^1.0.0 || <0.9.0" })],
     ["resolution outside the requested range", before, files(yarn, { alpha: "2.0.0" })],
     ...['"scripts":{"test":false}', '"name":"other"'].map((invalid) => {
       const member = { [manifestA]: before[manifestA].replace('{"name"', `{${invalid},"name"`) };
