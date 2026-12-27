@@ -1409,6 +1409,14 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         const reason = `Unresolved first-party Python import in ${file}: ${module}`;
         const located = locateModule(parts, names);
         add(located);
+        // `from jax.tests.numerics import util` in jax-ml/jax means the root's `tests/numerics/`: its Bazel build
+        // puts the repository's name before every path (#576). The import stays unresolved, since an installed
+        // package could provide it, but a change to that file has to reach the importer.
+        if (firstParty.has(top) && parts.length > 1) {
+          const rest = parts.slice(1);
+          const target = resolveModule([""], rest);
+          if (target) add([...target, ...names.flatMap((name) => resolveModule([""], [...rest, name]) ?? [])]);
+        }
         // Check bare imports too. An unrecognised root hides even the package initializer.
         if (!firstParty.has(top)) {
           const candidates = layout.mappedPackages?.get(top) ?? (located.length ? undefined : packageDirs.get(top));

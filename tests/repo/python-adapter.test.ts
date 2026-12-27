@@ -1239,3 +1239,49 @@ describe("parsing Python files in several processes (#566)", () => {
     });
   });
 });
+
+describe("imports that put the repository's name before a root folder (#576)", { skip: pythonAvailable ? false : "no Python 3 interpreter on PATH" }, () => {
+  // jax-ml/jax: `jax/` and `tests/` are both at the root, and tests import `jax.tests.numerics`.
+  const contents = {
+    "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '--import-mode=importlib'\n",
+    "jax/__init__.py": "",
+    "tests/helpers/util.py": "def one(): return 1\n",
+    "tests/helpers/other.py": "def two(): return 2\n",
+    "tests/unit/test_name.py": "from jax.tests.helpers import util\n\ndef test_one(): assert util.one() == 1\n",
+    "tests/unit/test_module.py": "import jax.tests.helpers.util as util\n\ndef test_one(): assert util.one() == 1\n",
+    "tests/plain/test_jax.py": "import jax\n\ndef test_jax(): assert jax\n",
+  };
+  const analyze = async (changed: string) => {
+    const root = mkdtempSync(join(tmpdir(), "diffci-python-prefix-"));
+    try {
+      for (const [path, text] of Object.entries(contents)) {
+        mkdirSync(dirname(join(root, path)), { recursive: true });
+        writeFileSync(join(root, path), text);
+      }
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const files: ChangedFile[] = [{ path: changed, changeType: "modified" }];
+      const delta: GitDelta = {
+        baseSha: "base", headSha: "head", files, directories: [],
+        summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+        analysis: computeAnalysis(files),
+      };
+      const impact = new ImpactAnalyzer().analyze(delta, graph, graph.profile, { repositoryFiles: new Set(Object.keys(contents)) });
+      return { full: impact.fallbackRequired, reasons: impact.fallbackReasons.join("; "), tests: impact.affectedTests.map((test) => test.path).sort() };
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  };
+
+  it("a change to the file reaches the tests that import it, and still needs the full suite", async () => {
+    const result = await analyze("tests/helpers/util.py");
+    assert.deepEqual(result.tests, ["tests/unit/test_module.py", "tests/unit/test_name.py"]);
+    assert.equal(result.full, true);
+    assert.match(result.reasons, /Unresolved first-party Python import in tests\/unit\/test_name\.py: jax\.tests\.helpers/);
+  });
+
+  it("leaves changes that do not reach such an import selective", async () => {
+    for (const [changed, tests] of [["tests/plain/test_jax.py", ["tests/plain/test_jax.py"]], ["tests/helpers/other.py", []]] as const) {
+      const result = await analyze(changed);
+      assert.equal(result.full, false, `${changed}: ${result.reasons}`);
+      assert.deepEqual(result.tests, tests, changed);
+    }
+  });
+});
