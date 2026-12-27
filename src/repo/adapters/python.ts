@@ -26,6 +26,7 @@ import { contribution, type AdapterContext, type AdapterContribution, type Repos
  * namespace package (#451); one that only namespace directories provide yields to a declared dependency of
  * the same name, as an installed regular package does in Python (#452). An import guarded by a runtime check
  * or an ImportError handler whose module is absent from the tree is internal-only code, not a hole (#454); so is one
+ * guarded by an Exception handler that does not raise, when nothing in the tree looks like its source (#568); so is one
  * after a guard clause on such a check, or in a local helper its function only calls under one (#462).
  * A compiled extension module the build declares (`setup.py` `Extension(...)` names, CMake targets with a
  * literal package destination) resolves to its build inputs instead (#455, pythonNativeExtensions).
@@ -260,6 +261,11 @@ for path in files:
         return leaf_name(node) in ("ImportError", "ModuleNotFoundError")
     def catches_import_error(node):
         return is_import_error(node)
+    def absorbs_any_error(handler):
+        # except Exception: a missing module is expected here too, unless the handler raises: then the
+        # code needs the module, however it is made (#568).
+        caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        return any(leaf_name(item) == "Exception" for item in caught) and not any(isinstance(node, ast.Raise) for node in ast.walk(handler))
     def pytest_raises_import_error(expr):
         if not isinstance(expr, ast.Call) or not expr.args:
             return False
@@ -335,8 +341,9 @@ for path in files:
         calls = [use for use in uses if isinstance(parents.get(id(use)), ast.Call) and parents[id(use)].func is use]
         return bool(calls) and len(calls) == len(uses) and all(gated_within(parents[id(call)], scope) for call in calls)
     def import_options(node):
-        fallback_imports, expected_missing, type_checking, guarded = [], False, False, False
+        fallback_imports, expected_missing, type_checking, guarded, errors_absorbed = [], False, False, False, False
         current = node
+        deferred = False
         while id(current) in parents:
             parent = parents[id(current)]
             if after_guard_clause(parent, current) or (isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)) and probe_gated_helper(parent)):
@@ -349,6 +356,10 @@ for path in files:
                 guarded = True
             if isinstance(parent, ast.Try) and any(statement is current for statement in parent.body) and any(handler.type is not None and catches_import_error(handler.type) for handler in parent.handlers):
                 guarded = True
+            # The body of a function defined in the try runs later, outside it.
+            if isinstance(parent, ast.Try) and not deferred and any(statement is current for statement in parent.body) and any(handler.type is not None and absorbs_any_error(handler) for handler in parent.handlers):
+                errors_absorbed = True
+            deferred = deferred or isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef))
             if isinstance(parent, (ast.With, ast.AsyncWith)) and any(pytest_raises_import_error(item.context_expr) for item in parent.items):
                 expected_missing = True
             current = parent
@@ -361,6 +372,8 @@ for path in files:
             options["typeChecking"] = True
         if guarded:
             options["guarded"] = True
+        if errors_absorbed:
+            options["errorsAbsorbed"] = True
         return options
     def add_import(module, level, names, node):
         options = import_options(node)
@@ -539,6 +552,8 @@ export interface PythonImportOptions {
    * tree this way (#454).
    */
   guarded?: boolean;
+  /** The import is inside a `try` that catches Exception in a handler that does not raise (#568). */
+  errorsAbsorbed?: boolean;
 }
 
 export type PythonImport = [module: string, level: number, names: string[], options?: PythonImportOptions];
@@ -832,6 +847,8 @@ export interface PythonLayout {
   dependencies?: ReadonlySet<string>;
   /** Dotted names of compiled extension modules the build declares, to the node that stands for their build inputs (#455). */
   nativeModules?: ReadonlyMap<string, string>;
+  /** Every repository file, to tell a module that is absent from one a build makes from a file here (#568). */
+  allFiles?: readonly string[];
 }
 
 /** PEP 503 name normalisation, also applied to import names so `ruamel_yaml` meets `ruamel.yaml`. */
@@ -1252,6 +1269,24 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
   /** Whether some segment of the module path exists nowhere under any of `bases`: the code is absent, not mis-resolved (#454). */
   const pathAbsent = (bases: readonly string[], parts: string[]): boolean => bases.every((base) =>
     parts.some((_, index) => !moduleFiles(base, parts.slice(0, index + 1)) && !isNamespaceDir(base, parts.slice(0, index + 1))));
+  // What a build could make a missing module from: a file with its name and another extension
+  // (`_fast.pyx`, `version.py.in`), or a compiled source below the module's directory. A copy to fill in by
+  // hand (`local_settings.py.example`) and prose are not.
+  const buildInputs = new Set<string>();
+  for (const file of layout.allFiles ?? []) {
+    if (known.has(file) || /\.(?:example|sample|dist|md|rst|txt)$/i.test(file)) continue;
+    const name = posix.basename(file).split(".")[0]!;
+    if (name) buildInputs.add(posix.join(posix.dirname(file), name));
+    if (NATIVE_SOURCE.test(file)) for (let dir = posix.dirname(file); dir !== "."; dir = posix.dirname(dir)) buildInputs.add(`${dir}/`);
+  }
+  const maybeBuilt = (bases: readonly string[], parts: readonly string[]): boolean => bases.some((base) =>
+    parts.some((_, index) => {
+      const prefix = parts.slice(0, index + 1);
+      // A `config.json` beside the package `config/` says nothing about `config.local_settings`.
+      if (moduleFiles(base, prefix) || isNamespaceDir(base, prefix)) return false;
+      const path = posix.join(base, ...prefix);
+      return buildInputs.has(path) || (index === parts.length - 1 && buildInputs.has(`${posix.dirname(path)}/`));
+    }));
   /** A top-level name that only namespace directories provide; an installed regular package of that name wins (#452). */
   const namespaceOnly = (name: string) => roots.every((root) => !moduleFiles(root, [name])) && roots.some((root) => isNamespaceDir(root, [name]));
   // pytest's default `prepend` import mode puts the basedir on sys.path: the file's own directory when
@@ -1370,8 +1405,11 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         && options!.fallbackWhen!.every(([tryModule, tryLevel, tryNames]) => importResolves(tryModule, tryLevel, tryNames, false));
       // A guarded import of a module whose path is absent from the tree is internal-only code of an
       // open-source mirror (`if is_fbcode(): from pkg.fb import x`); the guard keeps it from running here.
-      const recordMissing = (reason: string, absent: boolean, candidates?: readonly string[]) => {
+      // `except Exception` also hides a compiled or generated module that failed to load, so there the tree must
+      // hold nothing it could be built from: a change to that source has to keep reaching the importer (#568).
+      const recordMissing = (reason: string, absent: boolean, built: () => boolean, candidates?: readonly string[]) => {
         if (optionalFallback || options?.typeChecking || (options?.guarded && absent)) return;
+        if (options?.errorsAbsorbed && absent && !built()) return;
         unresolved.push({ importer: file, reason, ...(candidates && { packageDirs: [...candidates] }) });
       };
       if (level > 0) {
@@ -1389,7 +1427,8 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         if (!target && !submodules.length) {
           const generated = (parts.length ? moduleCandidates(base, parts) : names.flatMap((name) => moduleCandidates(base, [...parts, name]))).some(isIgnored);
           const absent = parts.length ? pathAbsent([base], parts) : names.every((name) => pathAbsent([base], [name]));
-          if (!generated) recordMissing(`Unresolved relative import in ${file}: ${".".repeat(level)}${module}`, absent);
+          const built = () => parts.length ? maybeBuilt([base], parts) : names.some((name) => maybeBuilt([base], [name]));
+          if (!generated) recordMissing(`Unresolved relative import in ${file}: ${".".repeat(level)}${module}`, absent, built);
           continue;
         }
         add(target);
@@ -1420,14 +1459,14 @@ export function resolvePythonGraph(files: readonly string[], parsed: Record<stri
         // Check bare imports too. An unrecognised root hides even the package initializer.
         if (!firstParty.has(top)) {
           const candidates = layout.mappedPackages?.get(top) ?? (located.length ? undefined : packageDirs.get(top));
-          if (candidates) recordMissing(reason, false, candidates);
+          if (candidates) recordMissing(reason, false, () => true, candidates);
           continue;
         }
         // Only check gitignore for a known first-party submodule (#460).
         if (parts.length <= 1) continue;
         const generated = fileRoots.some((root) => moduleCandidates(root, parts).some(isIgnored));
         const external = namespaceOnly(top) && Boolean(layout.dependencies?.has(normalizeDistribution(top)));
-        if (!generated && !external) recordMissing(reason, pathAbsent(fileRoots, parts));
+        if (!generated && !external) recordMissing(reason, pathAbsent(fileRoots, parts), () => maybeBuilt(fileRoots, parts));
         continue;
       }
       add(target);
@@ -1745,7 +1784,7 @@ function djangoSharedSettings(
       if (definesSettings || /(?:^|\/)settings(?:\/|\.py$)/.test(file)) {
         // An installed settings package can set TEST_RUNNER or ROOT_URLCONF where DiffCI can't read it.
         for (const [module, level, names, options] of imports ?? []) {
-          if (level || options?.guarded || !names.includes("*") || /^django(?:\.|$)/.test(module) || locate(module, root).length) continue;
+          if (level || options?.guarded || options?.errorsAbsorbed || !names.includes("*") || /^django(?:\.|$)/.test(module) || locate(module, root).length) continue;
           reason ??= `settings imported from ${module} in ${file}, which is outside the repository`;
         }
       }
@@ -1848,7 +1887,7 @@ export function analyzePythonRepository(context: AdapterContext, parse: (files: 
   const setuptools = setuptoolsPackages(context.files, read, parsed);
   const graph = resolvePythonGraph(files, parsed, combined, tests, isIgnored, {
     projectRoots: [...pythonProjectRoots(context.files), ...setuptools.roots],
-    mappedPackages: setuptools.mappedPackages, dependencies, nativeModules,
+    mappedPackages: setuptools.mappedPackages, dependencies, nativeModules, allFiles: context.files,
   });
   result.sourcePaths.push(...files);
   addDjangoAssets(context.files, graph.djangoApps, result);

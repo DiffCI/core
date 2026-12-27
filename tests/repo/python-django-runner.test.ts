@@ -273,6 +273,16 @@ describe("Django test labels (#87)", { skip: pythonInterpreter(process.cwd()) ? 
     });
   }
 
+  it("accepts local settings that may be missing under `except Exception` (#568)", async (t) => {
+    const settings = (handler: string) => ({ ...project(), "config/settings.py": `try:\n    from config.local_settings import *\nexcept Exception:\n    ${handler}\n` });
+    const optional = await fixture(t, settings("pass"));
+    assert.equal(optional.plan("shop/prices.py").mode, "FULL");
+    assert.deepEqual(optional.plan("shop/prices.py").djangoAdvisory?.groups[0]?.args.slice(-1), ["shop.tests"]);
+    const required = await fixture(t, settings("raise"));
+    assert.deepEqual(required.plan("shop/prices.py").djangoAdvisory?.groups, []);
+    assert.match(required.plan("shop/prices.py").djangoAdvisory?.refusalReason ?? "", /local_settings/);
+  });
+
   it("follows settings imports outside the project to TEST_RUNNER", async (t) => {
     const { plan } = await fixture(t, {
       ...project("backend/"), ...project("other/"),

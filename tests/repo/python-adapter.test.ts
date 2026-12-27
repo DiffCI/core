@@ -1127,6 +1127,85 @@ describe("Python guards end to end (#454, #462)", { skip: pythonAvailable ? fals
     }
   });
 
+  describe("a missing import under `except Exception` (#568)", () => {
+    const base = {
+      "pyproject.toml": "[project]\nname = \"conf\"\n",
+      "pkg/__init__.py": "",
+      "tests/test_conf.py": "from pkg.conf import DEBUG\n\ndef test_debug():\n    assert DEBUG is False\n",
+      "tests/test_other.py": "def test_other():\n    assert True\n",
+    };
+    const build = async <T>(files: Record<string, string>, check: (graph: Awaited<ReturnType<typeof buildDependencyGraph>>) => T) => {
+      const root = mkdtempSync(join(tmpdir(), "diffci-python-except-"));
+      try {
+        for (const [path, content] of Object.entries({ ...base, ...files })) {
+          mkdirSync(dirname(join(root, path)), { recursive: true });
+          writeFileSync(join(root, path), content);
+        }
+        return check(await buildDependencyGraph({ repoPath: root }));
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    };
+    const missing = (conf: string, files: Record<string, string> = {}) => build({ "pkg/conf.py": `DEBUG = False\n${conf}`, ...files }, (graph) => {
+      assert.deepEqual(graph.adapterBlockers ?? [], []);
+      return (graph.scopedAdapterBlockers ?? []).map((blocker) => blocker.reason);
+    });
+
+    it("is expected, as under `except ImportError`", async () => {
+      for (const handler of ["ImportError", "Exception", "Exception as error", "(ImportError, Exception)"]) {
+        assert.deepEqual(await missing(`try:\n    from pkg.local_conf import *\nexcept ${handler}:\n    pass\n`), [], handler);
+      }
+      assert.deepEqual(await missing("def load():\n    try:\n        from .local_conf import X\n        return X\n    except Exception:\n        return None\n"), []);
+    });
+
+    it("still counts when the handler raises, or the import runs outside the try", async () => {
+      for (const conf of [
+        "try:\n    from pkg.local_conf import X\nexcept Exception as error:\n    raise RuntimeError('build first') from error\n",
+        "try:\n    from pkg.local_conf import X\nexcept Exception:\n    if DEBUG:\n        raise\n",
+        "try:\n    def load():\n        from pkg.local_conf import X\nexcept Exception:\n    pass\n",
+        "try:\n    pass\nexcept Exception:\n    from pkg.local_conf import X\n",
+        "try:\n    pass\nexcept Exception:\n    pass\nelse:\n    from pkg.local_conf import X\n",
+        "try:\n    from pkg.local_conf import X\nexcept ValueError:\n    pass\n",
+      ]) assert.deepEqual(await missing(conf), ["Unresolved first-party Python import in pkg/conf.py: pkg.local_conf"], conf);
+    });
+
+    it("still counts when the tree holds a file the module could be built from", async () => {
+      const optional = "try:\n    from pkg.local_conf import X\nexcept Exception:\n    pass\n";
+      for (const path of ["pkg/local_conf.pyx", "pkg/local_conf.c", "pkg/local_conf.py.in", "pkg/src/confmodule.c"]) {
+        assert.equal((await missing(optional, { [path]: "" })).length, 1, path);
+      }
+      assert.equal((await missing(optional.replace("pkg.local_conf", ".local_conf"), { "pkg/local_conf.pyx": "" })).length, 1);
+      // A template to copy by hand, a dotfile, a source elsewhere and a file named after the package are not such files.
+      assert.deepEqual(await missing(optional, { "pkg/local_conf.py.example": "", "pkg/.gitkeep": "", "native/other.c": "", "pkg.json": "{}" }), []);
+    });
+
+    it("keeps the edges of the protected import and of the handler's fallback", async () => {
+      await build({
+        "pkg/conf.py": "DEBUG = False\ntry:\n    from pkg.new import X\nexcept Exception:\n    from pkg.old import X\n",
+        "pkg/new.py": "X = 1\n", "pkg/old.py": "X = 2\n",
+      }, (graph) => {
+        for (const path of ["pkg/new.py", "pkg/old.py"]) assert.ok(graph.graph.transitiveDependentsOf(path).includes("tests/test_conf.py"), path);
+      });
+    });
+
+    it("plans the importer's tests for a change, and the same for a deleted module as under `except ImportError`", async () => {
+      const plan = (handler: string, file: ChangedFile) => build({ "pkg/conf.py": `DEBUG = False\ntry:\n    from pkg.local_conf import *\nexcept ${handler}:\n    pass\n` }, (graph) => {
+        const files = [file];
+        const removed = file.changeType === "deleted" ? 1 : 0;
+        const delta: GitDelta = {
+          baseSha: "base", headSha: "head", files, directories: [],
+          summary: { total: 1, added: 0, modified: 1 - removed, deleted: removed, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+          analysis: computeAnalysis(files),
+        };
+        const impact = new ImpactAnalyzer().analyze(delta, graph, graph.profile, { repositoryFiles: new Set([...Object.keys(base), "pkg/conf.py"]) });
+        return { full: impact.fallbackRequired, tests: impact.affectedTests.map((test) => test.path) };
+      });
+      assert.deepEqual(await plan("Exception", { path: "pkg/conf.py", changeType: "modified" }), { full: false, tests: ["tests/test_conf.py"] });
+      const deleted: ChangedFile = { path: "pkg/local_conf.py", changeType: "deleted" };
+      const result = await plan("Exception", deleted);
+      assert.deepEqual(result, await plan("ImportError", deleted));
+      assert.ok(result.full || result.tests.includes("tests/test_conf.py"), JSON.stringify(result));
+    });
+  });
+
   it("treats a guard clause on a probe and a helper only called under one as guards (#462)", async () => {
     const root = mkdtempSync(join(tmpdir(), "diffci-python-"));
     const files: Record<string, string> = {
