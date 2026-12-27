@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join, posix } from "node:path";
 import type { DjangoSettingsProject } from "../types.js";
 import { rootGitIgnoreMatcher } from "../gitignore.js";
@@ -182,7 +183,8 @@ def django_references(tree, root):
         return {"root": root, "modules": modules, "apps": apps, "userLabels": user_labels, "configs": configs}
 
 out = {}
-files, django_roots = json.load(sys.stdin)
+# Bytes, because Windows would decode the text with a legacy code page.
+files, django_roots = json.load(sys.stdin.buffer)
 for path in files:
     try:
         with open(path, "rb") as handle:
@@ -364,6 +366,105 @@ for path in files:
         out[path]["packageDirs"] = package_dirs
 json.dump(out, sys.stdout)
 `;
+
+/** Below this many files one process is quicker than starting several. */
+const PARALLEL_PARSE_MIN_FILES = 1_000;
+const MAX_PARSE_WORKERS = 8;
+const PARSE_TIMEOUT_MS = 120_000;
+
+/**
+ * Runs PARSE_SCRIPT over parts of the file list in several processes and joins what they print, in the
+ * order of the list, so the output is the same as one process printing it all (#566). Files are parsed
+ * independently of each other. Any part that fails, or the deadline, fails the whole parse: a graph with
+ * files missing must never be used. The parts are cut by size, several per worker, to keep workers busy.
+ */
+const PARALLEL_PARSE_SCRIPT = String.raw`
+import json, os, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
+
+script, files, django_roots, workers, seconds = json.load(sys.stdin.buffer)
+deadline = time.monotonic() + seconds
+sizes = []
+for path in files:
+    try:
+        sizes.append(os.path.getsize(path) + 1)
+    except OSError:
+        sizes.append(1)
+target = sum(sizes) / (workers * 4)
+parts, current, size = [], [], 0
+for path, file_size in zip(files, sizes):
+    current.append(path)
+    size += file_size
+    if size >= target:
+        parts.append(current)
+        current, size = [], 0
+if current:
+    parts.append(current)
+
+running, lock, failures = set(), threading.Lock(), []
+
+def fail(message):
+    with lock:
+        failures.append(message)
+        for process in running:
+            process.kill()
+
+def parse(part):
+    if time.monotonic() >= deadline:
+        fail("timed out")
+    with lock:
+        if failures:
+            return ""
+        process = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        running.add(process)
+    try:
+        output, errors = process.communicate(json.dumps([part, django_roots]).encode(), timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        fail("timed out")
+        process.communicate()
+        return ""
+    finally:
+        with lock:
+            running.discard(process)
+    text = output.decode().strip()
+    if process.returncode != 0 or not (text.startswith("{") and text.endswith("}")):
+        lines = errors.decode(errors="replace").strip().splitlines()
+        fail(lines[-1] if lines else "a parser process stopped with exit code %s" % process.returncode)
+        return ""
+    return text[1:-1]
+
+with ThreadPoolExecutor(workers) as pool:
+    outputs = list(pool.map(parse, parts))
+if failures:
+    sys.exit(failures[0])
+sys.stdout.write("{" + ", ".join(output for output in outputs if output) + "}")
+`;
+
+/**
+ * Parses `files` with Python's `ast`, or says why it could not. `workers` and `timeoutMs` are parameters
+ * for tests; one worker is a single process.
+ */
+export function parsePythonFiles(
+  interpreter: readonly string[], cwd: string, files: readonly string[], djangoRoots: readonly string[],
+  workers = files.length < PARALLEL_PARSE_MIN_FILES ? 1 : Math.min(MAX_PARSE_WORKERS, availableParallelism()),
+  timeoutMs = PARSE_TIMEOUT_MS,
+): Record<string, PythonFileImports> | string {
+  const parallel = workers > 1;
+  const run = spawnSync(interpreter[0]!, [...interpreter.slice(1), "-c", parallel ? PARALLEL_PARSE_SCRIPT : PARSE_SCRIPT], {
+    cwd, input: JSON.stringify(parallel ? [PARSE_SCRIPT, files, djangoRoots, workers, timeoutMs / 1000] : [files, djangoRoots]),
+    // The parallel script stops its own processes at the deadline; killing it from here would leave them running.
+    encoding: "utf8", timeout: parallel ? timeoutMs + 10_000 : timeoutMs, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
+  });
+  if (run.status !== 0) {
+    const detail = (run.stderr || run.error?.message || "").trim().split(/\r?\n/).pop() || "unknown error";
+    if (detail === "timed out" || (run.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+      return `Python import analysis did not finish: ${files.length} Python files took longer than the ${timeoutMs / 1000}-second limit`;
+    }
+    return `Python import analysis failed: ${detail}`;
+  }
+  try { return JSON.parse(run.stdout) as Record<string, PythonFileImports>; }
+  catch { return "Python import analysis produced unreadable output"; }
+}
 
 /** A static import from the protected `try` block of an ImportError fallback. */
 export type PythonImportTarget = [module: string, level: number, names: string[]];
@@ -1723,12 +1824,7 @@ export const pythonAdapter: RepositoryAdapter = {
     const interpreter = pythonInterpreter(context.repoPath);
     const result = analyzePythonRepository(context, (files, djangoRoots) => {
       if (!interpreter) return "Python analysis needs a Python 3 interpreter (python3, python or py -3) on PATH";
-      const run = spawnSync(interpreter[0]!, [...interpreter.slice(1), "-c", PARSE_SCRIPT], {
-        cwd: context.repoPath, input: JSON.stringify([files, djangoRoots]), encoding: "utf8", timeout: 120_000, maxBuffer: 256 * 1024 * 1024, windowsHide: true,
-      });
-      if (run.status !== 0) return `Python import analysis failed: ${(run.stderr || run.error?.message || "").trim().split(/\r?\n/).pop() ?? "unknown error"}`;
-      try { return JSON.parse(run.stdout) as Record<string, PythonFileImports>; }
-      catch { return "Python import analysis produced unreadable output"; }
+      return parsePythonFiles(interpreter, context.repoPath, files, djangoRoots);
     });
     if (interpreter) result.interpreter = interpreter;
     return result;

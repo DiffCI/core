@@ -253,31 +253,63 @@ function parentRouteDirectory(filePath: string): string | undefined { const idx 
 function isDescendantOf(parentDir: string, candidateFile: string): boolean { const parent = parentDir.endsWith("/") ? parentDir : `${parentDir}/`; return candidateFile.startsWith(parent); }
 function collectDescendantEntryPoints(profile: RepositoryProfile, layout: RepositoryLayout, layoutPath: string): EntryPoint[] { const layoutDir = parentRouteDirectory(layoutPath); if (!layoutDir) return []; return profile.entryPoints.filter((ep) => { if (ep.path === layoutPath) return false; if (!isPotentialNextEntryPoint(ep.path, layout)) return false; return isDescendantOf(layoutDir, ep.path); }); }
 
-function shortestPathBFS(graph: DependencyGraph, start: string, target: string, direction: "dependents" | "dependencies", maxDepth = 8): string[] | undefined {
-  if (start === target) return [start];
-  const adjacency = direction === "dependents" ? (p: string) => graph.dependentsOf(p) : (p: string) => graph.dependenciesOf(p);
-  const visited = new Map<string, string | null>();
-  const queue: Array<{ path: string; depth: number }> = [{ path: start, depth: 0 }];
-  visited.set(start, null);
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (current.depth >= maxDepth) continue;
-    for (const next of adjacency(current.path)) {
-      if (visited.has(next)) continue;
-      visited.set(next, current.path);
-      if (next === target) {
-        const result: string[] = [target];
-        let back: string | null | undefined = current.path;
-        while (back) { result.unshift(back); back = visited.get(back); }
-        return result;
-      }
-      queue.push({ path: next, depth: current.depth + 1 });
-    }
+/** How many dependent edges an evidence path may cross. */
+const MAX_EVIDENCE_PATH_DEPTH = 12;
+/** Searches kept per graph. Callers finish one starting file before the next, so a few are enough. */
+const MAX_KEPT_SEARCHES = 8;
+
+/**
+ * One breadth-first search over dependents from a fixed starting file, resumed for each target. Evidence
+ * needs a path from the same file to every test it selects; a new search per test repeated the whole walk
+ * and never finished on a repository with 10,000 tests and 125 computed imports (#566). Pausing at the
+ * target costs a single lookup no more than a search that stops there, and the first file to reach a node
+ * is the same either way, so the paths are too.
+ */
+class DependentPathSearch {
+  private readonly cameFrom = new Map<string, string | null>();
+  private readonly queue: string[];
+  private readonly depths = [0];
+  private head = 0;
+
+  constructor(private readonly graph: DependencyGraph, start: string) {
+    this.cameFrom.set(start, null);
+    this.queue = [start];
   }
-  return undefined;
+
+  pathTo(target: string): string[] | undefined {
+    while (!this.cameFrom.has(target) && this.head < this.queue.length) {
+      const current = this.queue[this.head]!;
+      const depth = this.depths[this.head]!;
+      this.head++;
+      if (depth >= MAX_EVIDENCE_PATH_DEPTH) continue;
+      for (const next of this.graph.dependentsOf(current)) {
+        if (this.cameFrom.has(next)) continue;
+        this.cameFrom.set(next, current);
+        this.queue.push(next);
+        this.depths.push(depth + 1);
+      }
+    }
+    if (!this.cameFrom.has(target)) return undefined;
+    const path: string[] = [];
+    for (let step: string | null | undefined = target; step; step = this.cameFrom.get(step)) path.push(step);
+    return path.reverse();
+  }
+}
+
+/** A graph does not change once built, so its searches live as long as it does. */
+const dependentPathSearches = new WeakMap<DependencyGraph, Map<string, DependentPathSearch>>();
+function dependentPathSearch(graph: DependencyGraph, start: string): DependentPathSearch {
+  let searches = dependentPathSearches.get(graph);
+  if (!searches) dependentPathSearches.set(graph, searches = new Map());
+  let search = searches.get(start);
+  if (!search) {
+    if (searches.size >= MAX_KEPT_SEARCHES) searches.delete(searches.keys().next().value!);
+    searches.set(start, search = new DependentPathSearch(graph, start));
+  }
+  return search;
 }
 function shortestDependentPathToTest(graph: DependencyGraph, changedFilePath: string, testPath: string): ImpactEvidencePath | undefined {
-  const path = shortestPathBFS(graph, changedFilePath, testPath, "dependents", 12);
+  const path = dependentPathSearch(graph, changedFilePath).pathTo(testPath);
   if (!path) return undefined;
   return { changedFile: changedFilePath, path, pathKind: "dependents" };
 }
@@ -2775,6 +2807,12 @@ export class ImpactAnalyzer {
     }
     if (computedByImporter.size === 0) return;
     const changedPaths = changedImpacts.flatMap((impact) => allChangePaths(impact.file));
+    const changeDependents = new Map<string, ReadonlySet<string>>();
+    const dependentsOfChange = (path: string): ReadonlySet<string> => {
+      let dependents = changeDependents.get(path);
+      if (!dependents) changeDependents.set(path, dependents = new Set(graph.transitiveDependentsOf(path)));
+      return dependents;
+    };
     const pythonUnreachable = this.changeOnlyInUnnamedNonPythonFiles(graph, changedImpacts);
     for (const [importer, allRefs] of [...computedByImporter].sort(([left], [right]) => left.localeCompare(right))) {
       let refs = allRefs;
@@ -2799,7 +2837,7 @@ export class ImpactAnalyzer {
       // that is only JavaScript/TypeScript source, built Sphinx pages or workflow files (#561) no Python
       // file names, and that no graph edge leads from to the importer, cannot be what it loads.
       if (refs.every((ref) => ref.reason === PYTHON_COMPUTED_IMPORT_REASON) && pythonUnreachable()
-        && !changedPaths.some((path) => path === importer || graph.transitiveDependentsOf(path).includes(importer))) {
+        && !changedPaths.some((path) => path === importer || dependentsOfChange(path).has(importer))) {
         evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed Python module; the change is only JavaScript/TypeScript source, built Sphinx pages or workflow files that no Python file names, so it cannot be the target`));
         continue;
       }
@@ -2823,7 +2861,7 @@ export class ImpactAnalyzer {
         const changeInWorkspace = changedPaths.some(inWorkspace);
         // An upstream file in another package can reach the loader through ordinary graph edges, so its
         // change still needs the same computed-load selection even though it is outside the package.
-        const changeReachesImporter = changedPaths.some((path) => path === importer || graph.transitiveDependentsOf(path).includes(importer));
+        const changeReachesImporter = changedPaths.some((path) => path === importer || dependentsOfChange(path).has(importer));
         // An outside consumer can pass its own runtime path to the loader. Its known presence keeps the
         // loader global rather than assuming the computed target is package-local.
         const outsideDependent = importerDependents.some((path) => !inWorkspace(path));

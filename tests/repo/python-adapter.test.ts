@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { declaredPythonDependencies, isPytestFile, PYTHON_INTERPRETER_CANDIDATES, pythonAdapter, pythonInterpreter, readPytestSettings, pythonProjectRoots, resolvePythonGraph, type PythonFileImports, type PythonImportTarget } from "../../src/repo/adapters/python.js";
+import { declaredPythonDependencies, isPytestFile, parsePythonFiles, PYTHON_INTERPRETER_CANDIDATES, pythonAdapter, pythonInterpreter, readPytestSettings, pythonProjectRoots, resolvePythonGraph, type PythonFileImports, type PythonImportTarget } from "../../src/repo/adapters/python.js";
 import { computeAnalysis } from "../../src/git/git-diff.js";
 import type { ChangedFile, GitDelta } from "../../src/git/types.js";
 import { buildDependencyGraph, classifyRepositoryProject } from "../../src/repo/graph.js";
@@ -1181,5 +1181,61 @@ describe("Python guards end to end (#454, #462)", { skip: pythonAvailable ? fals
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+});
+
+describe("parsing Python files in several processes (#566)", () => {
+  const interpreter = pythonInterpreter(process.cwd());
+  const withFiles = (contents: Record<string, string>, check: (root: string, files: string[]) => void) => {
+    const root = mkdtempSync(join(tmpdir(), "diffci-python-parallel-"));
+    try {
+      for (const [path, content] of Object.entries(contents)) {
+        mkdirSync(dirname(join(root, path)), { recursive: true });
+        writeFileSync(join(root, path), content);
+      }
+      check(root, Object.keys(contents));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  it("returns exactly what one process returns, in the same order", { skip: !interpreter }, () => {
+    const contents: Record<string, string> = {
+      "shop/settings.py": "ROOT_URLCONF = 'shop.urls'\nINSTALLED_APPS = ['cart']\n",
+      "broken.py": "def (\n",
+      "empty.py": "",
+      "caf\u00e9.py": "# caf\u00e9\nimport json\n",
+      "loader.py": "import importlib\ndef load(name):\n    return importlib.import_module(name)\n",
+      "large.py": `import os\n${"value = 1\n".repeat(5_000)}`,
+    };
+    for (let i = 0; i < 20; i++) contents[`pkg/m${i}.py`] = `from pkg import m${(i + 1) % 20}\nfrom . import x${i}\n`;
+    withFiles(contents, (root, files) => {
+      const single = parsePythonFiles(interpreter!, root, files, ["shop"], 1);
+      const parallel = parsePythonFiles(interpreter!, root, files, ["shop"], 3);
+      assert.equal(typeof single, "object", String(single));
+      assert.deepEqual(Object.keys(single), files);
+      assert.equal(JSON.stringify(parallel), JSON.stringify(single));
+    });
+  });
+
+  it("fails as a whole when one process fails, so no plan uses a graph with files missing", { skip: !interpreter }, () => {
+    // Too deeply nested for the script's own recursion. Where a Python version refuses to parse it at
+    // all, both forms report that file's error instead; either way they must agree.
+    withFiles({
+      "a.py": "import json\n",
+      "deep.py": `if ${"not ".repeat(1_500)}flag():\n    import os\n`,
+      "z.py": "import json\n",
+    }, (root, files) => {
+      const single = parsePythonFiles(interpreter!, root, files, [], 1);
+      const parallel = parsePythonFiles(interpreter!, root, files, [], 2);
+      assert.deepEqual(parallel, single);
+    });
+  });
+
+  it("names the file count and the limit when time runs out", { skip: !interpreter }, () => {
+    withFiles({ "a.py": "import json\n", "b.py": "import json\n" }, (root, files) => {
+      assert.equal(parsePythonFiles(interpreter!, root, files, [], 2, 0),
+        "Python import analysis did not finish: 2 Python files took longer than the 0-second limit");
+    });
   });
 });

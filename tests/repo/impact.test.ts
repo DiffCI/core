@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { buildDependencyGraph, hydrateDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer, directlyChangedExecutableTests } from "../../src/repo/impact.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, RepositoryProfile } from "../../src/repo/types.js";
 import type { ChangedFile, GitDelta, GitDeltaSummary } from "../../src/git/types.js";
@@ -866,3 +866,49 @@ describe("nested database definitions (issue #402)", () => {
   });
 });
 
+describe("evidence paths on a graph with many computed imports (#566)", () => {
+  // The search each test used to start for itself; the paths must stay exactly these.
+  function separateSearch(graph: DependencyGraph, start: string, target: string): string[] | undefined {
+    if (start === target) return [start];
+    const cameFrom = new Map<string, string | null>([[start, null]]);
+    const queue = [{ path: start, depth: 0 }];
+    for (const { path, depth } of queue) {
+      if (depth >= 12) continue;
+      for (const next of graph.dependentsOf(path)) {
+        if (cameFrom.has(next)) continue;
+        cameFrom.set(next, path);
+        if (next === target) {
+          const result = [target];
+          for (let step: string | null | undefined = path; step; step = cameFrom.get(step)) result.unshift(step);
+          return result;
+        }
+        queue.push({ path: next, depth: depth + 1 });
+      }
+    }
+    return undefined;
+  }
+
+  it("keeps every path, and walks each importer's dependents once instead of once per test", () => {
+    const modules = Array.from({ length: 60 }, (_, i) => `src/m${i}.ts`);
+    const tests = Array.from({ length: 80 }, (_, i) => `tests/t${i}.test.ts`);
+    const edges: Array<{ from: string; to: string; kind: "import" }> = [];
+    // Several routes of equal length, and a chain longer than the depth limit.
+    for (let i = 1; i < modules.length; i++) for (const to of new Set([i - 1, i >> 1, (i * 7) % i])) if (i < 40 || to === i - 1) edges.push({ from: modules[i]!, to: modules[to]!, kind: "import" });
+    tests.forEach((test, i) => { for (const to of new Set([(i * 13) % 60, (i * 29 + 5) % 60])) edges.push({ from: test, to: modules[to]!, kind: "import" }); });
+    const seed = { ...makeGraph([...modules, ...tests], []), edges } as DependencyGraph;
+    const graph = hydrateDependencyGraph(seed, process.cwd());
+    const importers = modules.slice(0, 20);
+    let lookups = 0;
+    const dependentsOf = graph.dependentsOf.bind(graph);
+    graph.dependentsOf = (path) => { lookups++; return dependentsOf(path); };
+    const result = { ...makeDependencyGraphResult(graph), unresolved: importers.map((importer) => ({ importer, specifier: "", reason: "computed", computed: true })) } as unknown as DependencyGraphResult;
+    const impact = new ImpactAnalyzer().analyze(makeDelta("a", "b", [{ path: modules[3]!, changeType: "modified" }], { sourceChanged: true } as Partial<GitDelta["analysis"]>), result, result.profile);
+    const used = lookups;
+
+    const paths = impact.evidence.filter((entry) => entry.reason === "COMPUTED_IMPORT" && entry.affectedFile);
+    assert.ok(paths.length > 500, `${paths.length} evidence entries`);
+    for (const entry of paths) assert.deepEqual(entry.path?.path, separateSearch(graph, entry.changedFile, entry.affectedFile!), `${entry.changedFile} -> ${entry.affectedFile}`);
+    assert.ok(paths.some((entry) => !entry.path), "a test beyond the depth limit has no path");
+    assert.ok(used <= (importers.length + 1) * (modules.length + tests.length), `${used} graph lookups`);
+  });
+});

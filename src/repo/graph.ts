@@ -165,6 +165,7 @@ class DependencyGraphImpl implements DependencyGraph {
   private readonly reverseRuntimeCode: Record<string, string[]> = {};
   /** Readers by the directory whose files they read ("" for the repository root). */
   private readonly readersByDirectory = new Map<string, Array<{ reader: string; terminal: boolean }>>();
+  private readonly normalizedQueries = new Map<string, string>();
 
   constructor(
     sourcePaths: ReadonlySet<string>,
@@ -295,7 +296,12 @@ class DependencyGraphImpl implements DependencyGraph {
   }
 
   private normalizeQuery(filePath: string): string {
-    const rel = toPosix(normalize(relative(this.repoPath, resolve(this.repoPath, filePath))));
+    // A walk asks about the same files many times, and resolving a path costs more than the lookup (#566).
+    let rel = this.normalizedQueries.get(filePath);
+    if (rel === undefined) {
+      rel = toPosix(normalize(relative(this.repoPath, resolve(this.repoPath, filePath))));
+      this.normalizedQueries.set(filePath, rel);
+    }
     return rel;
   }
 }
