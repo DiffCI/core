@@ -10,6 +10,7 @@ import { parseDocument, visit } from "yaml";
 import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
+import { isDeepStrictEqual } from "node:util";
 import { binNames, type MovedPackages } from "./package-uses.js";
 import { isExactVersion, isRegistryRequest, movedNames, selectorName } from "./yarn-lockfile.js";
 
@@ -141,7 +142,178 @@ export function berryWorkspaceLock(content: string, workspaces: ReadonlyMap<stri
     }
     raw.delete(key);
   }
-  return parseEntries(raw, {});
+  return workspaceEntries(raw, workspaces);
+}
+
+const canonical = (value: unknown) => JSON.stringify(value, (_, item) => item instanceof Map ? sorted(item) : item);
+
+/** Recognize Berry's platform groups without evaluating them on the planner's machine. */
+function platformConditions(value: unknown): boolean {
+  if (typeof value !== "string" || value.length > 512) return false;
+  let previous = -1;
+  for (const group of value.split(" & ")) {
+    const alternatives = group.startsWith("(") && group.endsWith(")") ? group.slice(1, -1).split(" | ") : [group];
+    if ((alternatives.length > 1) !== group.startsWith("(")) return false;
+    const seen = new Set<string>();
+    let axis: string | undefined;
+    for (const term of alternatives) {
+      const match = /^!?(os|cpu|libc)=([a-z0-9][a-z0-9_-]*)$/.exec(term);
+      if (!match || (axis && match[1] !== axis) || seen.has(match[2])) return false;
+      axis = match[1];
+      seen.add(match[2]);
+    }
+    const index = ["os", "cpu", "libc"].indexOf(axis!);
+    if (index <= previous) return false;
+    previous = index;
+  }
+  return true;
+}
+
+/** Yarn's automatic compat patch shadows a complete npm record. No user patches,
+ * extra parameters, renamed sources or edits to the package's outgoing edges. */
+function builtinPatch(key: string, value: RecordMap, raw: RecordMap): string[] | undefined {
+  const name = selectorName(key);
+  if (!["typescript", "resolve", "fsevents"].includes(name)) return undefined;
+  const prefix = `${name}@patch:${name}@npm%3A`;
+  const suffix = `#optional!builtin<compat/${name}>`;
+  const sources: string[] = [];
+  for (const selector of key.split(", ")) {
+    if (!selector.startsWith(prefix) || !selector.endsWith(suffix)) return undefined;
+    const request = selector.slice(prefix.length, -suffix.length);
+    if (!isRegistryRequest(request)) return undefined;
+    sources.push(`${name}@npm:${request}`);
+  }
+  const source = raw.get(sources.join(", "));
+  const version = value.get("version");
+  const resolution = value.get("resolution");
+  const checksum = value.get("checksum");
+  if (!record(source) || !source.has("checksum")
+    || typeof version !== "string" || typeof resolution !== "string"
+    || !/&hash=[a-f0-9]{6}$/.test(resolution)
+    || resolution !== `${prefix}${version}${suffix}::version=${version}&hash=${resolution.slice(-6)}`
+    || (checksum === undefined ? !value.has("conditions") : typeof checksum !== "string" || !/^[a-zA-Z0-9]+\/[a-f0-9]{128}$/.test(checksum))) return undefined;
+  const manifest = (entry: RecordMap) => new Map([...entry].filter(([field]) => field !== "resolution" && field !== "checksum"));
+  return isDeepStrictEqual(manifest(source), manifest(value)) ? sources : undefined;
+}
+
+/** Only workspace locks with npm records and their unchanged Berry 4 metadata.
+ * Keep the ordinary graph validator, including its reachability and range checks.
+ * Compare the complete connected npm component rather than guessing which virtual
+ * peer instance or platform-specific copy is installed on a particular runner. */
+function workspaceEntries(raw: RecordMap, workspaces: ReadonlyMap<string, { name: string; direct: Direct }>): Lock | undefined {
+  const plain = new Map(raw);
+  const fixed = new Set<string>();
+  const peers = new Map<string, RecordMap>();
+  const optional = new Set<string>();
+  const conditional = new Set<string>();
+  const patchesWithoutChecksum: string[] = [];
+  for (const [key, value] of raw) {
+    if (key === "__metadata") continue;
+    if (!record(value)) return undefined;
+    const name = selectorName(key);
+    if (key.includes("@patch:")) {
+      const sources = builtinPatch(key, value, raw);
+      if (!sources) return undefined;
+      // Yarn can omit the checksum on an optional platform patch (fsevents)
+      // while retaining the checksum of the original npm archive.
+      if (!value.has("checksum")) patchesWithoutChecksum.push(...sources);
+      fixed.add(name);
+      plain.delete(key);
+      continue;
+    }
+    if (!value.has("conditions") && !value.has("peerDependencies") && !value.has("dependenciesMeta")) continue;
+    fixed.add(name);
+    const entry = new Map(value);
+    const deps = dependencies(entry.get("dependencies"));
+    if (!deps) return undefined;
+    if (entry.has("conditions")) {
+      if (!platformConditions(entry.get("conditions"))) return undefined;
+      for (const selector of key.split(/, */)) conditional.add(selector);
+      entry.delete("conditions");
+    }
+    if (entry.has("dependenciesMeta")) {
+      const meta = entry.get("dependenciesMeta");
+      if (!record(meta) || !meta.size) return undefined;
+      for (const [dep, flags] of meta) {
+        const target = deps.get(dep);
+        if (!target || !record(flags) || flags.size !== 1 || flags.get("optional") !== true) return undefined;
+        optional.add(target);
+      }
+      entry.delete("dependenciesMeta");
+    }
+    if (entry.has("peerDependencies")) {
+      const requests = entry.get("peerDependencies");
+      if (!record(requests) || !requests.size || requests.size > 32) return undefined;
+      for (const [peer, request] of requests) {
+        if (!NAME.test(peer) || peer === name || deps.has(peer) || typeof request !== "string" || !isRegistryRequest(request)) return undefined;
+        fixed.add(peer);
+        // Berry may add the corresponding optional types peer during normalization.
+        fixed.add("@types/" + peer.replace(/^@/, "").replace("/", "__"));
+      }
+      for (const selector of key.split(/, */)) peers.set(selector, requests);
+      entry.delete("peerDependencies");
+    }
+    plain.set(key, entry);
+  }
+  const lock = parseEntries(plain, {});
+  if (!lock || !fixed.size) return lock;
+  const metadata = raw.get("__metadata");
+  if (!record(metadata) || metadata.get("version") !== 8 || [...optional].some((key) => !conditional.has(key))
+    || patchesWithoutChecksum.some((key) => !optional.has(key))) return undefined;
+
+  // Require a direct sibling at every use, including each workspace sharing a
+  // descriptor. The ordinary graph walk checks the issuer's request in range.
+  // Reuse that proof only for the same request, an exact match or a stable '*'.
+  const providers = new Map<string, string>();
+  const supplied = (edges: string[]) => {
+    if (!peers.size) return true;
+    const siblings = new Map(edges.map((edge) => [selectorName(edge), edge]));
+    for (const edge of edges) {
+      for (const [name, range] of peers.get(edge) ?? []) {
+        const provider = siblings.get(name);
+        const version = provider && lock.entries.get(provider)?.version;
+        if (!provider || !version || !/^\d+\.\d+\.\d+$/.test(version) || conditional.has(provider) || peers.has(provider)
+          || (providers.has(name) && providers.get(name) !== version)
+          || (range !== "*" && range !== version && provider !== `${name}@npm:${range}`)) return false;
+        providers.set(name, version);
+      }
+    }
+    return true;
+  };
+  // Include parents and children. A change below a peer provider or a change
+  // to the package bringing in an optional dependency both require a full run.
+  const links = new Map<string, Set<string>>();
+  const link = (name: string, other: string) => {
+    if (!links.has(name)) links.set(name, new Set());
+    links.get(name)!.add(other);
+  };
+  const visited = new Set<Entry>();
+  for (const [selector, entry] of lock.entries) {
+    if (visited.has(entry)) continue;
+    visited.add(entry);
+    if (!supplied(entry.edges)) return undefined;
+    const name = selectorName(selector);
+    for (const edge of entry.edges) {
+      const child = selectorName(edge);
+      link(name, child);
+      link(child, name);
+    }
+  }
+  for (const name of fixed) for (const neighbor of links.get(name) ?? []) fixed.add(neighbor);
+  const roots: [string, string[]][] = [];
+  for (const [dir, { name, direct }] of workspaces) {
+    if (fixed.has(name)) return undefined;
+    const edges = Object.entries(direct).filter(([, request]) => !request.startsWith("workspace:"))
+      .map(([name, request]) => `${name}@npm:${request}`);
+    if (!supplied(edges)) return undefined;
+    roots.push([dir, edges.filter((edge) => fixed.has(selectorName(edge))).sort()]);
+  }
+  // A single npm resolution must group its requests. Separate records could
+  // disagree about peer or platform data stripped from the ordinary graph.
+  const records = sorted(raw).filter(([key]) => key !== "__metadata" && fixed.has(selectorName(key)));
+  if (new Set(records.map(([, value]) => (value as RecordMap).get("resolution"))).size !== records.length) return undefined;
+  lock.metadata = canonical([lock.metadata, roots, records]);
+  return lock;
 }
 
 function parseEntries(raw: RecordMap, direct: Direct, projectName?: string): Lock | undefined {

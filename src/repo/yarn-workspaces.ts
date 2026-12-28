@@ -111,7 +111,7 @@ function movedSelectors(entries: Entries, roots: Set<string>, changed: Set<strin
 }
 
 /** A workspace has its own exact request per name. Classic doesn't record peers, so a change
- * anywhere still implicates every external root. Berry rejects peer records and follows npm edges. */
+ * anywhere still implicates every external root. Berry follows npm edges after checking peer stability. */
 export function yarnWorkspaceLockImpact(oldLock: string, newLock: string, before: Workspaces, after: Workspaces, berry: boolean) {
   const local = new Map<string, string>();
   for (const [dir, { name }] of before) {
