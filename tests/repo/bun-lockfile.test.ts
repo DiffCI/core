@@ -75,6 +75,87 @@ it("Bun comment-only edits still reach tests that read bun.lock", async () => {
   assert.deepEqual(result.plan.selectedTests, ["src/lock.test.js"]);
 });
 
+// Bun 1.4.5 writes bin as a string or a command map, optionalPeers alongside peerDependencies,
+// and single or multiple platforms. The only change here is in alpha's independent tree.
+function withMetadata(metadata: object, leaf = "1.0.0", extra = {}) {
+  return { ...base, "bun.lock": lock({
+    ...packages(leaf), beta: tuple("beta", "1.0.0", metadata), ...extra,
+  }, { lockfileVersion: 2, configVersion: 1 }) };
+}
+
+const peer = { peerDependencies: { host: "^1.0.0" }, optionalPeers: ["host"] };
+const host = { host: tuple("host", "1.0.0") };
+const command = { bin: { "beta-run": "./bin/run.js" } };
+const platform = { os: ["linux", "win32"], cpu: "x64" };
+
+for (const [feature, metadata, extra] of [
+  ["single bin", { bin: "cli.js" }, {}],
+  ["command map", { bin: { "beta-run": "./bin/run.js", other: "other.js" } }, {}],
+  ["optional peer", peer, host],
+  ["platform", platform, {}],
+] as const) {
+  it("Bun narrows a separate tree beside an unchanged " + feature, async () => {
+    const before = withMetadata(metadata, "1.0.0", extra);
+    const after = withMetadata(metadata, "1.0.1", extra);
+    const result = await checkout(before, after);
+    assert.deepEqual(result.plan.selectedTests, ["src/alpha.test.js"]);
+    assert.deepEqual(result.plan.fallbackReasons, []);
+  });
+}
+
+it("Bun keeps both copies of a nested leaf separate, including scoped names", async () => {
+  for (const [parent, child] of [["owner", "shared"], ["@fx/owner", "@fx/shared"]] as const) {
+    const key = parent + "/" + child;
+    const fixture = (leaf: string, outer = "1.0.0", inner = "2.0.0") => withMetadata(
+      { dependencies: { [parent]: "^1.0.0", [child]: "^1.0.0" } }, leaf, {
+        [parent]: tuple(parent, "1.0.0", { dependencies: { [child]: "^2.0.0" } }),
+        [child]: tuple(child, outer), [key]: tuple(child, inner),
+      });
+    const before = fixture("1.0.0");
+    const result = await checkout(before, fixture("1.0.1"));
+    assert.deepEqual(result.plan.selectedTests, ["src/alpha.test.js"]);
+    assert.equal(impact(fixture("1.0.0", "1.0.1"), before), undefined);
+    assert.equal(impact(fixture("1.0.0", "1.0.0", "2.0.1"), before), undefined);
+  }
+});
+
+it("Bun keeps changed commands, their dependencies, peer providers and platform choices global", async () => {
+  const before = withMetadata(command);
+  const removed = await checkout({ ...before, "src/tool.test.js": test('import {execFileSync} from "node:child_process"; execFileSync("beta-run");') },
+    withMetadata({}));
+  assert.equal(removed.plan.mode, "FULL");
+  for (const [a, b] of [
+    [before, withMetadata({ bin: { "beta-run": "new.js" } })],
+    [withMetadata({ bin: { one: "a.js", two: "b.js" } }), withMetadata({ bin: { two: "b.js", one: "a.js" } }, "1.0.1")],
+    [withMetadata(peer, "1.0.0", host), withMetadata(peer, "1.0.0", { host: tuple("host", "1.0.1") })],
+    [withMetadata(platform), withMetadata({ ...platform, os: "linux" })],
+    ...[command, platform].map((fields) => {
+      const metadata = { ...fields, dependencies: { leaf: "^1.0.0" } };
+      return [withMetadata(metadata), withMetadata(metadata, "1.0.1")];
+    }),
+  ]) {
+    assert.equal(impact(a, b), undefined);
+    assert.equal(impact(b, a), undefined);
+  }
+});
+
+it("Bun rejects malformed or ambiguous metadata even when unchanged", () => {
+  for (const [metadata, extra] of [
+    [{ bin: "../cli" }, {}], [{ bin: {} }, {}], [{ bin: { "bad/name": "cli" } }, {}],
+    [{ bin: { run: "cli", "run.cmd": "other" } }, {}], [{ bin: { "run.": "cli" } }, {}],
+    [{ ...command, dependencies: { tool: "*" } }, { tool: tuple("tool", "1.0.0", { bin: { "BETA-RUN": "bin" } }) }],
+    [peer, {}], [{ ...peer, optionalPeers: ["unknown"] }, host], [{ ...peer, optionalPeers: ["host", "host"] }, host],
+    [{ ...peer, optionalPeers: "host" }, host], [{ ...peer, peerDependencies: { host: "^2.0.0" } }, host],
+    [{ os: "mystery" }, {}], [{ cpu: [] }, {}], [{ os: ["linux", 1] }, {}], [{ cpu: true }, {}],
+    ...["missing/leaf", "beta/leaf", "beta/child/leaf", "beta/alias"].map((key) =>
+      [{ dependencies: { leaf: "*" } }, { [key]: tuple("leaf", "2.0.0") }]),
+    [{ dependencies: { leaf: "^2.0.0" } }, { "beta/leaf": tuple("leaf", "3.0.0") }],
+  ]) {
+    const files = withMetadata(metadata, "1.0.0", extra);
+    assert.equal(impact(files, files), undefined, files["bun.lock"]);
+  }
+});
+
 it("Bun follows shared and peer edges through both trees, including cycles and removals", () => {
   const shared = (leaf: string) => ({ ...base, "bun.lock": lock({
     ...packages(leaf),
@@ -152,6 +233,21 @@ it("Bun keeps full validation for malformed workspace scripts", async () => {
   const result = await checkout(member("1.0.0"), member("1.1.0"));
   assert.equal(result.plan.mode, "FULL");
   assert.match(result.impact.fallbackReasons.join("\n"), /Lockfile changed; full validation required: bun\.lock/);
+});
+
+it("Bun keeps workspace requests connected to an executable fixed even when its tuple stays the same", () => {
+  const member = (version: string): Files => {
+    const files = workspace(version);
+    const data = JSON.parse(files["bun.lock"]);
+    data.packages.beta = tuple("beta", "1.1.0", command);
+    return { ...files, "bun.lock": JSON.stringify(data) };
+  };
+  const before = member("1.0.0");
+  assert.deepEqual(impact(before, before)?.dependencies, []);
+  assert.equal(impact(member("1.1.0"), before), undefined);
+  const path = "packages/lib/package.json";
+  const collision = { ...before, [path]: JSON.stringify({ ...JSON.parse(before[path]), ...command }) };
+  assert.equal(impact(collision, collision), undefined);
 });
 
 it("Bun rejects ambiguous workspace membership and malformed manifests even when unchanged", () => {

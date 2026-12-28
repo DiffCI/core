@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-/** Text bun.lock v1 and v2 (#505). Model one registry resolution per name. A nested key can change
- * which copy a hoisting install exposes, so never guess at its parent or strip its prefix. */
+/** Text bun.lock v1 and v2 (#505). Only attribute changes outside dependency groups whose
+ * installed contents depend on command links, nested copies, optional peers or the platform. */
 import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { LOCKFILE } from "./lockfiles.js";
@@ -91,6 +91,36 @@ interface Entry {
   edges: Map<string, string>;
 }
 
+function platform(value: unknown, allowed: string[]): boolean {
+  const values = Array.isArray(value) ? value : [value];
+  return values.length > 0 && values.length <= allowed.length && new Set(values).size === values.length
+    && values.every((item) => typeof item === "string" && allowed.includes(item));
+}
+
+// Validate the recorded forms without looking at the planning machine's platform or installation.
+function validMetadata(name: string, metadata: RecordValue, commands: Set<string>): boolean {
+  if ("os" in metadata && !platform(metadata.os, ["darwin", "linux", "win32", "freebsd", "android"])) return false;
+  if ("cpu" in metadata && !platform(metadata.cpu, ["arm64", "x64", "arm", "ia32", "ppc64", "s390x", "riscv64"])) return false;
+  const { optionalPeers, peerDependencies, bin } = metadata;
+  if ("optionalPeers" in metadata && (!Array.isArray(optionalPeers) || !optionalPeers.length || !object(peerDependencies)
+    || new Set(optionalPeers).size !== optionalPeers.length
+    || !optionalPeers.every((peer) => packageName(peer) && Object.hasOwn(peerDependencies, peer)))) return false;
+  return !("bin" in metadata) || registerCommands(name, bin, commands);
+}
+
+function registerCommands(name: string, bin: unknown, commands: Set<string>): boolean {
+  const bins = typeof bin === "string" ? { [posix.basename(name)]: bin } : bin;
+  if (!object(bins) || !Object.keys(bins).length) return false;
+  for (const [command, path] of Object.entries(bins)) {
+    const key = command.toLowerCase().replace(/\.(?:cmd|exe|bat|ps1)$/, "");
+    if (!/^\w[\w.-]*$/.test(command) || command.endsWith(".") || commands.has(key)
+      || typeof path !== "string" || path.length > 1024
+      || !path.replace(/^\.\//, "").split("/").every((part) => /^[\w@-][\w@.-]*$/.test(part))) return false;
+    commands.add(key);
+  }
+  return true;
+}
+
 function snapshot({ files, read, prefetch }: Revision) {
   if (!files.includes("bun.lock") || files.some((path) => path !== "bun.lock" && (
     LOCKFILE.test(posix.basename(path)) || /^(?:\.?bunfig\.toml|\.npmrc|pnpm-workspace\.yaml|\.yarnrc(?:\.yml)?)$/.test(posix.basename(path))))) return;
@@ -160,22 +190,54 @@ function snapshot({ files, read, prefetch }: Revision) {
   }
 
   const packages = new Map<string, Entry>();
-  for (const [name, tuple] of Object.entries(lock.packages)) {
-    if (!packageName(name) || name === root.name || !Array.isArray(tuple)) return;
-    if (links.has(name)) {
-      if (tuple.length !== 1 || tuple[0] !== `${name}@workspace:${links.get(name)}`) return;
+  const fixed = new Set<string>();
+  const commands = new Set<string>();
+  const nested = new Map<string, { key: string; parent: string }>();
+  for (const [key, tuple] of Object.entries(lock.packages)) {
+    if (!Array.isArray(tuple)) return;
+    if (links.has(key)) {
+      if (tuple.length !== 1 || tuple[0] !== `${key}@workspace:${links.get(key)}`) return;
       continue;
     }
     const [specifier, registry, metadata, integrity] = tuple;
-    if (tuple.length !== 4 || typeof specifier !== "string" || !specifier.startsWith(name + "@") || registry !== ""
-      || !object(metadata) || !only(metadata, ["dependencies", "optionalDependencies", "peerDependencies"])
+    if (tuple.length !== 4 || typeof specifier !== "string" || registry !== ""
+      || !object(metadata) || !only(metadata, ["dependencies", "optionalDependencies", "peerDependencies", "optionalPeers", "bin", "os", "cpu"])
       || typeof integrity !== "string" || !/^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/.test(integrity)) return;
+    const name = specifier.slice(0, specifier.lastIndexOf("@"));
+    if (!packageName(name) || name === root.name || links.has(name) || !validMetadata(name, metadata, commands)) return;
     const resolved = specifier.slice(name.length + 1);
     const edges = requests(metadata);
     if (!version.test(resolved) || !edges) return;
-    packages.set(name, { tuple, resolved, edges });
+    if (["bin", "optionalPeers", "os", "cpu"].some((field) => field in metadata)) fixed.add(key);
+    if (key !== name) {
+      // Use the full tuple name as the suffix. Both parent and child can be scoped.
+      const parent = key.slice(0, -name.length - 1);
+      if (!key.endsWith("/" + name) || !packageName(parent) || parent === name || nested.has(name) || edges.size) return;
+      nested.set(name, { key, parent });
+      fixed.add(name);
+      fixed.add(key);
+    }
+    packages.set(key, { tuple, resolved, edges });
   }
   for (const name of links.keys()) if (!Object.hasOwn(lock.packages, name)) return;
+  if (commands.size) {
+    for (const manifest of layout.values()) {
+      if ("bin" in manifest && (!packageName(manifest.name) || !registerCommands(manifest.name, manifest.bin, commands))) return;
+    }
+  }
+
+  // One extra leaf version under an explicit registry parent. Reject orphaned or ambiguous
+  // copies. The normal traversal below still has to reach and validate both resolutions.
+  for (const [name, { key, parent }] of nested) {
+    const owner = packages.get(parent);
+    const outer = packages.get(name);
+    const request = owner?.edges.get(name);
+    const metadata = owner?.tuple[2];
+    if (!owner || !outer || !request || !object(metadata) || !object(metadata.dependencies)
+      || !Object.hasOwn(metadata.dependencies, name) || satisfies(request, outer.resolved)) return;
+    owner.edges.delete(name);
+    owner.edges.set(key, request);
+  }
 
   // Every installed entry must be reachable from an importer, with all edges resolved. Links
   // stay local to the source graph. No registry package may silently resolve to a workspace.
@@ -197,7 +259,7 @@ function snapshot({ files, read, prefetch }: Revision) {
     }
   }
   if (reached.size !== packages.size) return;
-  return { packages, direct, importers, layout, format: lock.lockfileVersion, config: lock.configVersion };
+  return { packages, direct, importers, layout, fixed, commands: [...commands], format: lock.lockfileVersion, config: lock.configVersion };
 }
 
 export function bunLockImpact(base: Revision, head: Revision) {
@@ -205,6 +267,8 @@ export function bunLockImpact(base: Revision, head: Revision) {
   const after = snapshot(head);
   if (!before || !after || before.format !== after.format || before.config !== after.config || !isDeepStrictEqual(before.layout, after.layout)
     || !isDeepStrictEqual(before.importers.get("."), after.importers.get("."))) return;
+  // Tuple equality ignores object key order. Don't assume a reordered bin map has the same default.
+  if (!isDeepStrictEqual(before.commands, after.commands)) return;
 
   // Propagate changed (including added/removed) tuples back through both dependency graphs.
   // One pass over reverse edges covers shared dependencies and cycles without recursive descent.
@@ -225,6 +289,17 @@ export function bunLockImpact(base: Revision, head: Revision) {
   for (const [dir, deps] of after.importers) {
     for (const [name, request] of deps) {
       if (before.importers.get(dir)!.get(name) !== request) dependencies.add(name);
+    }
+  }
+  // Keep both sides of each special entry's dependency group unchanged. A changed provider
+  // can affect a peer consumer, and a changed descendant can alter a command without changing
+  // its bin declaration. A workspace request can also change without moving a single tuple.
+  const fixed = new Set([...before.fixed, ...after.fixed]);
+  for (const name of fixed) {
+    if (moved.has(name) || dependencies.has(name)) return;
+    for (const parent of parents.get(name) ?? []) fixed.add(parent);
+    for (const state of [before, after]) {
+      for (const child of state.packages.get(name)!.edges.keys()) fixed.add(child);
     }
   }
   // Each inspected name requires a scan for scripts and tooling. Bound that work as well.
