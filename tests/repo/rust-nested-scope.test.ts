@@ -90,13 +90,72 @@ describe("nested Cargo roots without a root Cargo.toml (#363, #377)", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
-  it("keeps the repository-wide blocker when a Rust file lies outside every nested root", async () => {
-    const root = repo({ ...QM_LIKE, "tools/stray.rs": "fn main() {}\n" });
+  it("confines a stray .rs file next to a nested Cargo root to its own directory (#565)", async () => {
+    const root = repo({
+      ...QM_LIKE,
+      "tools/stray.rs": "fn main() {}\n",
+      "tools/helper.ts": "export const helper = () => 1;\n",
+      "src/uses-tools.ts": "import { helper } from '../tools/helper';\nexport const run = () => helper();\n",
+      "test/uses-tools.test.ts": "import { it } from 'vitest';\nimport { run } from '../src/uses-tools';\nit('works', () => { run(); });\n",
+    });
     try {
-      const { graph, plan } = await planFor(root, "src/swarm.ts");
-      assert.ok((graph.adapterBlockers ?? []).includes("Rust support requires a root Cargo.toml"), JSON.stringify(graph.adapterBlockers));
-      assert.equal(plan.mode, "FULL");
+      const { graph, impact, plan } = await planFor(root, "src/swarm.ts");
+      assert.ok(!(graph.adapterBlockers ?? []).some((item) => /Rust|Cargo/.test(item)), JSON.stringify(graph.adapterBlockers));
+      assert.deepEqual(graph.scopedAdapterBlockers?.find((blocker) => blocker.reason === reason("tools"))?.directories, ["tools"]);
+      assert.ok(!impact.fallbackReasons.some((item) => /Rust|Cargo/.test(item)), JSON.stringify(impact.fallbackReasons));
+      assert.equal(plan.mode, "SELECTIVE", JSON.stringify(impact.fallbackReasons));
+      assert.deepEqual(plan.selectedTests, ["test/swarm.test.ts"]);
+      // Changing the stray file itself stays FULL.
+      const direct = await planFor(root, "tools/stray.rs");
+      assert.ok(direct.impact.fallbackReasons.includes(reason("tools")), JSON.stringify(direct.impact.fallbackReasons));
+      assert.equal(direct.plan.mode, "FULL");
+      // A change reaching the stray file's directory stays FULL.
+      const reached = await planFor(root, "src/uses-tools.ts");
+      assert.ok(reached.impact.fallbackReasons.includes(reason("tools")), JSON.stringify(reached.impact.fallbackReasons));
+      assert.equal(reached.plan.mode, "FULL");
     } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("confines a stray .rs file (such as an email address) when there is no Cargo.toml anywhere (#565)", async (t) => {
+    const root = repo({
+      "pyproject.toml": "[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[tool.pytest.ini_options]\ntestpaths = [\"tests\"]\n",
+      "pkg/__init__.py": "",
+      "pkg/a.py": "def a():\n    return 1\n",
+      "pkg/b.py": "def b():\n    return 2\n",
+      "tests/test_a.py": "from pkg.a import a\n\ndef test_a():\n    assert a() == 1\n",
+      "tests/test_b.py": "from pkg.b import b\n\ndef test_b():\n    assert b() == 2\n",
+      "contributors/emails/name@example.rs": "name@example.rs\n",
+    });
+    try {
+      const { graph, impact, plan } = await planFor(root, "pkg/a.py");
+      if (!(graph.profile.adapters ?? []).some((adapter) => adapter.id === "python")) {
+        t.skip(`Python adapter unavailable here: ${JSON.stringify(graph.adapterBlockers)}`);
+        return;
+      }
+      assert.ok(!(graph.adapterBlockers ?? []).some((item) => /Rust|Cargo/.test(item)), JSON.stringify(graph.adapterBlockers));
+      assert.deepEqual(
+        graph.scopedAdapterBlockers?.find((blocker) => blocker.reason === reason("contributors/emails"))?.directories,
+        ["contributors/emails"],
+      );
+      assert.ok(!impact.fallbackReasons.some((item) => /Rust|Cargo/.test(item)), JSON.stringify(impact.fallbackReasons));
+      assert.equal(plan.mode, "SELECTIVE", JSON.stringify(impact.fallbackReasons));
+      assert.deepEqual(plan.selectedTests, ["tests/test_a.py"]);
+      // Changing the stray file itself stays FULL.
+      const direct = await planFor(root, "contributors/emails/name@example.rs");
+      assert.ok(direct.impact.fallbackReasons.includes(reason("contributors/emails")), JSON.stringify(direct.impact.fallbackReasons));
+      assert.equal(direct.plan.mode, "FULL");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it("keeps the repository-wide blocker for a root-level or .github/ stray .rs file (#565)", async () => {
+    for (const stray of ["stray.rs", ".github/scripts/check.rs"]) {
+      const root = repo({ ...QM_LIKE, [stray]: "fn main() {}\n" });
+      try {
+        const { graph, plan } = await planFor(root, "src/swarm.ts");
+        assert.ok((graph.adapterBlockers ?? []).includes("Rust support requires a root Cargo.toml"), `${stray}: ${JSON.stringify(graph.adapterBlockers)}`);
+        assert.equal(plan.mode, "FULL", stray);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
   });
 
   it("lets a build file that names the crate, and parent Cargo configuration, reach it", async () => {
