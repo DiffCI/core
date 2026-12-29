@@ -7,6 +7,7 @@ import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
 import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
+import { READABLE_COMPONENT } from "./component-scripts.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
@@ -2190,13 +2191,17 @@ export class ImpactAnalyzer {
     // Resolved per change PATH (a rename's old path resolves independently); an unresolvable side
     // degrades to the unknown-file fallback below rather than being silently dropped.
     if (category === "test-fixture" && this.claimFixture(changedPath, graph, affectedTests, evidence)) return;
+    // A component is loaded through imports like a module: the tests that reach it run it (#585). Files that
+    // name it are still resolved below.
+    const component = READABLE_COMPONENT.test(changedPath) && hasNode(graph, changedPath);
+    if (component) this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
     if (category === "unknown" || category === "test-fixture") {
       // A package.json edit limited to dependency requests is covered by dependency selection, like
       // the lockfile above, so finding no reader is not a gap. Tooling that loads a file naming it
       // still is (2026-11-02).
       const specifiersOnly = (changedPath === "package.json" && this.packageJsonSpecifiersOnly) || this.specifiersOnlyManifests.has(changedPath)
         || this.exportsRemaps.get(changedPath)?.dataChanged === false;
-      const options = specifiersOnly ? { allowNoReaders: true, implicitReadersUnresolvable: true } : {};
+      const options = specifiersOnly ? { allowNoReaders: true, implicitReadersUnresolvable: true } : component ? { allowNoReaders: true } : {};
       // A tool configuration we recognise by name gets a reason that says what it controls, whether or
       // not some file happens to reference it: a reader of `.mocharc.json` cannot prove which tests
       // notice a change to the runner's settings, so this is still a full run (issue #142).

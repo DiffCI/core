@@ -389,6 +389,8 @@
     "tests/repo/compiled-projects.test.ts",
     "tests/repo/astro-content.test.ts",
     "tests/repo/component-imports.test.ts",
+    "src/repo/component-scripts.ts",
+    "tests/repo/component-scripts.test.ts",
     "tests/repo/declared-inputs-adapter-tests.test.ts",
     "tests/repo/computed-test-globs.test.ts",
     "tests/repo/script-configs.test.ts",

@@ -11,6 +11,7 @@ import { rustTestInvocation } from "./adapters/rust-invocation.js";
 import { pythonProjectKind } from "./adapters/python.js";
 import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
+import { componentScript, configurationAddsImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
 import { componentMentions, isFrameworkModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
 import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
@@ -716,7 +717,11 @@ function expandAliasCandidates(
   aliases: { pattern: string; substitutions: string[] }[],
   repoPath: string,
 ): string[] {
-  for (const { pattern, substitutions } of aliases) {
+  // As in TypeScript, an exact pattern wins, then the wildcard with the longest prefix, whatever their order.
+  // SvelteKit's generated tsconfig lists `$lib` before `$lib/*`, and `$lib/Card.svelte` became the directory
+  // `src/lib` (#585). An exact pattern still covers paths below it when no wildcard does.
+  const rank = (pattern: string) => pattern === specifier ? Infinity : pattern.endsWith("/*") ? pattern.length : 0;
+  for (const { pattern, substitutions } of [...aliases].sort((left, right) => rank(right.pattern) - rank(left.pattern))) {
     if (pattern.endsWith("/*")) {
       const prefix = pattern.slice(0, -1);
       if (specifier.startsWith(prefix)) {
@@ -1282,9 +1287,33 @@ export async function buildDependencyGraph(
     });
   }
 
-  function recordAssetEdge(importerRel: string, assetRel: string): void {
-    assetPaths.add(assetRel);
-    addEdge(importerRel, assetRel, "asset");
+  function recordAssetEdge(importerRel: string, assetRel: string, ref?: ImportRef): void {
+    if (!assetPaths.has(assetRel)) {
+      assetPaths.add(assetRel);
+      readComponent(assetRel);
+    }
+    // A component runs its own imports, so export-level selection must see the import that loads it (#585).
+    if (ref && READABLE_COMPONENT.test(assetRel)) addEdge(importerRel, assetRel, ref.kind, ref);
+    else addEdge(importerRel, assetRel, "asset");
+  }
+
+  /** Svelte and Astro components whose scripts are resolved like any module's (component-scripts.ts, #585).
+   * One not in here, or with an import that does not resolve, keeps the unread-component blocker (#584). */
+  const readComponents = new Set<string>();
+  const componentConfigs = files.filter((file) => /(?:^|\/)(?:svelte|vite|vitest|astro)(?:\.[\w-]+)?\.config\.[cm]?[jt]s$/.test(file));
+  let importsAdded: boolean | undefined;
+  function readComponent(rel: string): void {
+    if (scope || !READABLE_COMPONENT.test(rel) || isExcludedPath(rel, options.excludeDirs ?? [])) return;
+    try {
+      importsAdded ??= componentConfigs.some((config) => configurationAddsImports(readFileSync(join(repoPath, config), "utf8")));
+      if (importsAdded) return;
+      const script = componentScript(rel, readFileSync(join(repoPath, rel), "utf8"));
+      if (script === undefined) return;
+      const parsed = parsedSourceFile(ts.createSourceFile(join(repoPath, rel), script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS));
+      // The default export is the compiled component, which the script does not show.
+      sourceFiles.push({ ...parsed, refs: parsed.refs.filter((ref) => !GENERATED_TYPES.test(ref.specifier)), opaque: true });
+      readComponents.add(rel);
+    } catch { /* Unreadable: its imports stay unknown. */ }
   }
 
   let fileSet: Set<string> | undefined;
@@ -1491,7 +1520,7 @@ export async function buildDependencyGraph(
 
   for (const sf of sourceFiles) {
     const importerRel = toRelativeInternal(repoPath, sf.fileName);
-    if (!importerRel || !isSourceFileName(sf.fileName)) continue;
+    if (!importerRel || (!isSourceFileName(sf.fileName) && !readComponents.has(importerRel))) continue;
     if (isExcludedPath(importerRel, options.excludeDirs ?? [])) continue;
 
     const importerOptions = optionsFor(sf.fileName);
@@ -1525,7 +1554,7 @@ export async function buildDependencyGraph(
         if (targets) {
           for (const target of targets) {
             if (internalSourcePaths.has(target)) addEdge(importerRel, target, ref.kind, ref);
-            else recordAssetEdge(importerRel, target);
+            else recordAssetEdge(importerRel, target, ref);
           }
           recordReference(targets.some((target) => internalSourcePaths.has(target)) ? "internal-source" : "internal-asset", importerRel, ref);
           continue;
@@ -1603,6 +1632,17 @@ export async function buildDependencyGraph(
         recordReference("unresolved", importerRel, ref);
         continue;
       }
+      // A bundler loads the component a specifier names exactly. TypeScript prefers `Card.svelte.ts` or a
+      // declaration file beside it, which hid the component (#585).
+      if (READABLE_COMPONENT.test(resolvableSpecifier) && (pathAlias || specifierCategory !== "package")) {
+        const component = findAssetCandidate(sf.fileName, resolvableSpecifier, aliases, aliasRoot);
+        const componentRel = component && toRelativeInternal(repoPath, component);
+        if (componentRel && !(!scope && isBuiltOutput(componentRel))) {
+          recordAssetEdge(importerRel, componentRel, ref);
+          recordReference("internal-asset", importerRel, ref);
+          continue;
+        }
+      }
       const resolution = ts.resolveModuleName(
         resolvableSpecifier,
         sf.fileName,
@@ -1637,7 +1677,7 @@ export async function buildDependencyGraph(
           const source = (insidePackage ? workspaceSources.sourceForFile(pkg, resolvedRel!) : undefined) ?? workspaceSources.sourceForSubpath(pkg, subpath);
           const asset = source ? undefined : workspaceSources.assetForSubpath(pkg, subpath);
           if (asset) {
-            recordAssetEdge(importerRel, asset);
+            recordAssetEdge(importerRel, asset, ref);
             recordReference("internal-asset", importerRel, ref);
             continue;
           }
@@ -1699,7 +1739,7 @@ export async function buildDependencyGraph(
             const assetRel = toRelativeInternal(repoPath, assetAbs);
             if (assetRel) {
               if (!scope && !ref.jsonAsset && isBuiltOutput(assetRel) && recordBuiltImport(importerRel, ref, resolvableSpecifier, assetRel)) continue;
-              recordAssetEdge(importerRel, assetRel);
+              recordAssetEdge(importerRel, assetRel, ref);
               recordReference("internal-asset", importerRel, ref);
               continue;
             }
@@ -1712,7 +1752,7 @@ export async function buildDependencyGraph(
             const assetAbs = assetCandidates(sf.fileName, resolvableSpecifier, aliases, aliasRoot)[0];
             const assetRel = assetAbs && toRelativeInternal(repoPath, assetAbs);
             if (assetRel) {
-              recordAssetEdge(importerRel, assetRel);
+              recordAssetEdge(importerRel, assetRel, ref);
               recordReference("internal-asset", importerRel, ref);
               continue;
             }
@@ -1781,7 +1821,7 @@ export async function buildDependencyGraph(
       }
 
       if (targetRel && isAssetFileName(resolved)) {
-        recordAssetEdge(importerRel, targetRel);
+        recordAssetEdge(importerRel, targetRel, ref);
         recordReference("internal-asset", importerRel, ref);
         continue;
       }
@@ -1925,6 +1965,16 @@ export async function buildDependencyGraph(
       return UNREAD_COMPONENT.test(specifier) && !declaresPackage(importerRel, name);
     };
 
+    // A component that was read has its edges in the graph, provided every import resolved to a file or a declared
+    // package (#585). A computed load in it is recorded as in any module.
+    const followed = new Set(readComponents);
+    for (const ref of unresolved) if (!ref.computed) followed.delete(ref.importer);
+    for (const ref of references) {
+      if (ref.resolution !== "external-package" || !followed.has(ref.importer) || FRAMEWORK_MODULE.test(ref.specifier)) continue;
+      const name = ref.specifier.split("/").slice(0, ref.specifier.startsWith("@") ? 2 : 1).join("/");
+      if (!declaresPackage(ref.importer, name) || workspaceSources.packageFor(stripImportQuery(ref.specifier))) followed.delete(ref.importer);
+    }
+
     // Code can name a component in a way the resolution above did not follow (`$lib/Card.svelte`).
     const unfollowedRefs = new Map<string, string[]>();
     for (const ref of references) {
@@ -1944,6 +1994,7 @@ export async function buildDependencyGraph(
     while (queue.length) {
       const path = queue.pop()!;
       for (const target of outgoing.get(path) ?? []) load(target);
+      if (followed.has(path)) continue;
       if (!UNREAD_COMPONENT.test(path)) {
         for (const specifier of unfollowedRefs.get(path) ?? []) {
           const targets = targetsOf(path, specifier);

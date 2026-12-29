@@ -58,15 +58,23 @@ const full = (result: Result) => {
   assert.equal(result.mode, "FULL", JSON.stringify(result));
   assert.ok(result.reasons.some((reason) => reason.startsWith(REASON)), JSON.stringify(result.reasons));
 };
+/** The change is covered: the full suite runs, or every one of `tests` is selected (a component DiffCI read, #585). */
+const covers = (result: Result, tests: string[]) => {
+  if (result.mode === "FULL") return full(result);
+  assert.deepEqual(tests.filter((test) => !result.tests.includes(test)), [], JSON.stringify(result));
+};
+const PRICE_TESTS = [CARD_TEST, "src/lib/price.test.ts"];
 const narrow = (result: Result, tests: string[]) => assert.deepEqual(result, { mode: "SELECTIVE", tests, reasons: [] });
 
 describe("tests that reach a change through an unread component", () => {
   for (const [extension, body] of Object.entries(BODIES)) {
-    it(`falls back for a file a .${extension} component imports, and narrows any other change`, async () => {
+    it(`${extension === "mdx" ? "falls back for" : "selects the test for"} a file a .${extension} component imports, and narrows any other change`, async () => {
       const files = { [`src/lib/Card.${extension}`]: body, [CARD_TEST]: testOf(`./Card.${extension}`) };
       const changed = await plan(files, PRICE);
-      full(changed);
-      assert.ok(changed.reasons[0]!.includes(`src/lib/Card.${extension}`));
+      if (extension === "mdx") {
+        full(changed);
+        assert.ok(changed.reasons[0]!.includes("src/lib/Card.mdx"));
+      } else narrow(changed, PRICE_TESTS);
       narrow(await plan(files, OTHER), [OTHER_TEST]);
     });
   }
@@ -83,17 +91,17 @@ describe("tests that reach a change through an unread component", () => {
 
   it("follows components and code a component imports", async () => {
     const nested = { "src/lib/Card.svelte": svelte("import { inner } from './inner';"), "src/lib/inner.ts": "import Inner from './Inner.svelte'; export const inner = Inner;\n", "src/lib/Inner.svelte": svelte(IMPORT), [CARD_TEST]: testOf("./Card.svelte") };
-    full(await plan(nested, PRICE));
-    full(await plan(nested, "src/lib/inner.ts"));
+    narrow(await plan(nested, PRICE), PRICE_TESTS);
+    narrow(await plan(nested, "src/lib/inner.ts"), [CARD_TEST]);
     narrow(await plan(nested, OTHER), [OTHER_TEST]);
     // What the imported file depends on counts too.
-    full(await plan({ ...nested, "src/lib/rate.ts": "export const rate = 2;\n", [PRICE]: "import { rate } from './rate'; export const price = (n: number) => n * rate;\n" }, "src/lib/rate.ts"));
+    narrow(await plan({ ...nested, "src/lib/rate.ts": "export const rate = 2;\n", [PRICE]: "import { rate } from './rate'; export const price = (n: number) => n * rate;\n" }, "src/lib/rate.ts"), PRICE_TESTS);
   });
 
   it("resolves aliases on both sides of the component", async () => {
     for (const alias of ["$lib/Card.svelte", "@/lib/Card.svelte"]) for (const target of ["$lib/price", "@/lib/price", "./price.js"]) {
       const files = { "src/lib/Card.svelte": svelte(`import { price } from "${target}";`), [CARD_TEST]: testOf(alias) };
-      full(await plan(files, PRICE));
+      covers(await plan(files, PRICE), PRICE_TESTS);
       narrow(await plan(files, OTHER), [OTHER_TEST]);
     }
   });
@@ -110,8 +118,10 @@ describe("tests that reach a change through an unread component", () => {
     const elsewhere = { "tools/run.ts": "export const run = 1;\n", "tools/run.test.ts": "import { it } from 'vitest'; import { run } from './run'; it('r', () => { run; });\n" };
     for (const script of ["import x from './missing';", "const load = (name: string) => import(name);", "const all = import.meta.glob('./*.ts');", "import x from '$parts/x';"]) {
       const files = { ...elsewhere, "src/lib/Card.svelte": svelte(script), [CARD_TEST]: testOf("./Card.svelte") };
-      full(await plan(files, OTHER));
-      narrow(await plan(files, "tools/run.ts"), ["tools/run.test.ts"]);
+      covers(await plan(files, OTHER), [CARD_TEST, OTHER_TEST]);
+      // A computed load in a component that was read selects its tests on every change, as in any module.
+      const outside = await plan(files, "tools/run.ts");
+      narrow(outside, script.includes("import(name)") ? [CARD_TEST, "tools/run.test.ts"] : ["tools/run.test.ts"]);
     }
     // The test names a component through an alias DiffCI cannot see.
     full(await plan({ "src/lib/Card.svelte": BODIES.svelte!, [CARD_TEST]: testOf("$parts/Card.svelte") }, PRICE));
