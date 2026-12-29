@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { globalGateRiskSignals, onPath, plannedChecks, runChecks } from "../../src/client/gate-checks.js";
 import { BASELINE_RERUN_FLOOR_MS, baselineCapReason, baselineRerunLimitMs } from "../../src/client/failure-baseline.js";
 import { selectionInstruction, type AgentSelectionPlan } from "../../src/client/agent-selection.js";
-import { discoverCiConfigChecks, validateChangedUses } from "../../src/client/ci-config-checks.js";
+import { discoverCiConfigChecks, resolveRemoteUses, validateChangedUses } from "../../src/client/ci-config-checks.js";
 
 function repo(pkg: unknown, files: Record<string, string> = {}): string {
   const dir = mkdtempSync(join(tmpdir(), "diffci-gate-"));
@@ -381,4 +381,72 @@ test("a check carried into a working directory runs there in this platform's she
     const missing = runChecks([check("gone", `cd services/gone && node -e "process.exit(0)"`)], { cwd: dir, timeoutMs: 60_000, tailBytes: 0 });
     assert.equal(missing.results[0]?.status, "failed");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+/** Runs `body` with https://github.com/ served from a local folder, through Git's own URL rewriting. */
+function withLocalGitHub(body: (commits: { first: string; tagged: string; tagObject: string; latest: string }) => void): void {
+  const root = mkdtempSync(join(tmpdir(), "diffci-github-"));
+  const action = join(root, "example", "action.git");
+  mkdirSync(action, { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", ...args], { cwd: action, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const commit = (input: string) => {
+    writeFileSync(join(action, "action.yml"), `name: x\ninputs:\n  ${input}:\n    required: false\nruns:\n  using: composite\n  steps: []\n`);
+    git("add", "action.yml");
+    git("commit", "-q", "-m", input);
+    return git("rev-parse", "HEAD");
+  };
+  const overrides: Record<string, string> = {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: `url.file:///${root.replace(/\\/g, "/").replace(/^\//, "")}/.insteadOf`,
+    GIT_CONFIG_VALUE_0: "https://github.com/",
+  };
+  const saved = Object.fromEntries(Object.keys(overrides).map((key) => [key, process.env[key]]));
+  try {
+    git("init", "-q", "-b", "main");
+    // What GitHub allows: fetching any commit by its SHA, and partial fetches.
+    git("config", "uploadpack.allowAnySHA1InWant", "true");
+    git("config", "uploadpack.allowFilter", "true");
+    const first = commit("first");
+    const tagged = commit("tagged");
+    git("tag", "-a", "v1.0.0", "-m", "v1.0.0");
+    const tagObject = git("rev-parse", "v1.0.0");
+    const latest = commit("latest");
+    Object.assign(process.env, overrides);
+    body({ first, tagged, tagObject, latest });
+  } finally {
+    for (const [key, value] of Object.entries(saved)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("resolves an action pinned to a commit that no branch or tag names directly", () => {
+  withLocalGitHub(({ first, tagged, latest }) => {
+    // The branch tip always worked; an annotated tag's commit and an older commit did not (2026-12-29).
+    for (const [sha, input] of [[latest, "latest"], [tagged, "tagged"], [first, "first"]] as const) {
+      assert.deepEqual(resolveRemoteUses("example/action", sha, undefined, [input]), { ok: true, message: `example/action@${sha} and its declared inputs resolve` });
+    }
+  });
+});
+
+test("reads the pinned commit's own inputs, and still resolves tags and branches", () => {
+  withLocalGitHub(({ first, tagObject }) => {
+    const mismatch = resolveRemoteUses("example/action", first, undefined, ["latest"]);
+    assert.equal(mismatch.ok, false);
+    assert.match(mismatch.message, /latest/);
+    assert.equal(resolveRemoteUses("example/action", "v1.0.0", undefined, ["tagged"]).ok, true);
+    assert.equal(resolveRemoteUses("example/action", tagObject, undefined, ["tagged"]).ok, true);
+    assert.equal(resolveRemoteUses("example/action", "main", undefined, ["latest"]).ok, true);
+  });
+});
+
+test("still rejects a commit, a tag and a repository that do not exist", () => {
+  withLocalGitHub(() => {
+    const missing = "1234567890".repeat(4);
+    const commit = resolveRemoteUses("example/action", missing, undefined, []);
+    assert.equal(commit.ok, false);
+    assert.equal(commit.timedOut, undefined);
+    assert.match(commit.message, new RegExp(`example/action@${missing} does not resolve`));
+    assert.match(resolveRemoteUses("example/action", "v9", undefined, []).message, /example\/action@v9 does not resolve/);
+    assert.match(resolveRemoteUses("example/absent", missing, undefined, []).message, /does not resolve/);
+  });
 });
