@@ -78,10 +78,13 @@ function processAlive(pid: number): boolean {
 
 /** How much later than its lock a process must have started to count as another one: clocks get adjusted. */
 const PID_REUSE_MARGIN_MS = 60_000;
+/** PowerShell took over 5 s to start on a busy Windows CI runner (2026-12-29); giving up means waiting for a
+ * stale lock, which costs far more. */
+const START_TIME_LOOKUP_MS = 20_000;
 
 /** When a process started, in epoch milliseconds, or undefined when the system does not say. */
 export function processStartedAt(pid: number): number | undefined {
-  const run = (command: string, args: string[]) => execFileSync(command, args, { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const run = (command: string, args: string[]) => execFileSync(command, args, { encoding: "utf8", timeout: START_TIME_LOOKUP_MS, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
   try {
     if (process.platform === "win32") {
       const started = run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `([DateTimeOffset](Get-Process -Id ${pid} -ErrorAction Stop).StartTime).ToUnixTimeMilliseconds()`]);
