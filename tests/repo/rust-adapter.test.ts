@@ -109,13 +109,20 @@ test("Rust detection is specific and missing root manifest falls back", () => {
     const context = { repoPath: root, files: ["package.json"], profile: analyzeRepository({ repoPath: root }) };
     assert.equal(rustAdapter.detect(context), false);
     assert.equal(rustAdapter.detect({ ...context, files: ["src/lib.rs"] }), true);
-    // A nested Cargo root is confined to its directory (#363); a Rust file outside every root stays global.
+    // A nested Cargo root is confined to its directory (#363); a stray .rs file in a subdirectory is
+    // confined to its own directory (#565), while a root-level or .github/ .rs file stays global.
     const nested = rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml"] });
     assert.deepEqual(nested.blockers, []);
     assert.equal(nested.confinedOnly, true);
     // The manifest is not on disk, so what it reads is unknown: its blocker is repository-wide.
     assert.deepEqual(nested.directoryBlockers?.map(item => item.directory), ["nested", ""]);
-    assert.deepEqual(rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml", "src/lib.rs"] }).blockers, ["Rust support requires a root Cargo.toml"]);
+    const withStray = rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml", "src/lib.rs"] });
+    assert.deepEqual(withStray.blockers, []);
+    assert.equal(withStray.confinedOnly, true);
+    // Neither file is on disk, so what either reads is unknown: both blockers are repository-wide.
+    assert.deepEqual(withStray.directoryBlockers?.map(item => item.directory), ["nested", "", "src", ""]);
+    assert.deepEqual(rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml", "lib.rs"] }).blockers, ["Rust support requires a root Cargo.toml"]);
+    assert.deepEqual(rustAdapter.analyze({ ...context, files: [".github/scripts/check.rs"] }).blockers, ["Rust support requires a root Cargo.toml"]);
     const unavailable = rustAdapter.analyze({ ...context, files: ["Cargo.toml"] });
     assert.ok(unavailable.blockers.some(reason => reason.startsWith("Cargo metadata unavailable")));
   } finally { rmSync(root, { recursive: true, force: true }); }

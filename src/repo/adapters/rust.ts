@@ -2083,77 +2083,116 @@ const CARGO_PARENT_CONFIG = /^(?:(.*)\/)?(?:\.cargo\/config(?:\.toml)?|rust-tool
  *   `cargo build --manifest-path`, a setup.py building a pyo3 extension) and Cargo configuration or a
  *   toolchain file in a parent directory reach it when they change;
  * - code importing a binding package inside the root reaches it through the dependency graph.
- * Undefined when a Rust file lies outside every nested root: the repository-wide blocker stays.
+ * #565: a stray `.rs` file outside every nested Cargo root (even a non-Rust file whose name ends in `.rs`,
+ * such as `contributors/emails/name@example.rs`) is confined to its own directory, as unmodelled files of
+ * other languages are (3125938): a change to that file or reaching its directory falls back, while the rest
+ * of the repository is planned as usual. As for nested Cargo roots, a string literal with a `..` segment in
+ * a stray `.rs` file (such as `include_str!("../src/a.ts")`) widens its scope to the directories it names
+ * outside its own directory (resolved from the file's directory; at or above the repository root makes it
+ * repository-wide). A stray `.rs` file at the repository root or under `.github/` stays repository-wide
+ * (returns undefined, keeping `Rust support requires a root Cargo.toml`), matching root-level and `.github/`
+ * files of other languages.
  * Accepted gap: a binding built into a directory outside the root (a napi `.node` copied elsewhere) whose
  * loader is not a source file there, and that no build file names, is not traced.
  */
-export function nestedCargoScopes(context: Pick<AdapterContext, "repoPath" | "files">): Array<{ directory: string; reason: string; files?: string[] }> | undefined {
-  const manifests = context.files.filter(file => file.endsWith("/Cargo.toml")).map(file => file.slice(0, -"/Cargo.toml".length)).sort();
-  const roots = manifests.filter(directory => !manifests.some(other => other !== directory && directory.startsWith(`${other}/`)));
-  if (!roots.length) return undefined;
-  const rootOf = (file: string) => roots.find(root => file.startsWith(`${root}/`));
-  if (context.files.some(file => file.endsWith(".rs") && !rootOf(file))) return undefined;
-  const escapes = new Map<string, Set<string>>(roots.map(root => [root, new Set<string>()]));
-  const fileSet = new Set(context.files);
-  for (const file of context.files) {
-    const root = rootOf(file);
-    if (!root || !(file.endsWith(".rs") || file.endsWith("/Cargo.toml"))) continue;
-    const directories = escapes.get(root)!;
-    let text: string;
-    try { text = readFileSync(resolve(context.repoPath, file), "utf8"); }
-    catch { directories.add(""); continue; }
-    if (!text.includes("..")) continue;
-    const manifest = manifests.filter(directory => file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0]!;
-    for (const match of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
-      // Path-like tokens of the literal (`cargo:rerun-if-changed=../x` names `../x`) with a `..` segment.
-      for (const token of match[1]!.replace(/\\\\/g, "/").split(/[\s=:;,'()]+/)) {
-        const relativePath = token.replace(/\\/g, "/").replace(/^\/+/, "");
-        if (!/(?:^|\/)\.\.(?:\/|$)/.test(relativePath)) continue;
-        // Relative to the file (`include_str!`) or to the manifest directory (the working directory of
-        // build scripts and tests): both are kept. One above the repository root is dropped when the other
-        // stays inside it; when both leave, so does the crate's blocker (repository-wide).
-        const targets = [...new Set([posix.dirname(file), manifest])].map(base => posix.normalize(posix.join(base, relativePath)).replace(/\/+$/, ""));
-        const inside = targets.filter(target => target !== ".." && !target.startsWith("../"));
-        for (const target of inside.length ? inside : targets) {
-          if (target === "." || target === ".." || target.startsWith("../")) { directories.add(""); continue; }
-          if (target === root || target.startsWith(`${root}/`)) continue;
-          // A glob (a workspace member pattern) covers the directory before its first wildcard segment.
-          const wildcard = target.search(/[*?[{]/);
-          const cut = wildcard < 0 ? target : target.slice(0, wildcard);
-          const directory = wildcard >= 0 ? (cut.includes("/") ? cut.slice(0, cut.lastIndexOf("/")) : "")
-            : fileSet.has(target) ? posix.dirname(target) : target;
-          directories.add(directory === "." ? "" : directory);
-        }
+function collectRustEscapingDirectories(
+  repoPath: string,
+  file: string,
+  bases: string[],
+  ownScope: string,
+  fileSet: Set<string>,
+  directories: Set<string>,
+): void {
+  let text: string;
+  try { text = readFileSync(resolve(repoPath, file), "utf8"); }
+  catch { directories.add(""); return; }
+  if (!text.includes("..")) return;
+  for (const match of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) {
+    // Path-like tokens of the literal (`cargo:rerun-if-changed=../x` names `../x`) with a `..` segment.
+    for (const token of match[1]!.replace(/\\\\/g, "/").split(/[\s=:;,'()]+/)) {
+      const relativePath = token.replace(/\\/g, "/").replace(/^\/+/, "");
+      if (!/(?:^|\/)\.\.(?:\/|$)/.test(relativePath)) continue;
+      // Relative to the file (`include_str!`) or (for nested crates) to the manifest directory (the working
+      // directory of build scripts and tests): both are kept. One above the repository root is dropped when
+      // the other stays inside it; when both leave, so does the blocker (repository-wide).
+      const targets = bases.map(base => posix.normalize(posix.join(base, relativePath)).replace(/\/+$/, ""));
+      const inside = targets.filter(target => target !== ".." && !target.startsWith("../"));
+      for (const target of inside.length ? inside : targets) {
+        if (target === "." || target === ".." || target.startsWith("../")) { directories.add(""); continue; }
+        if (target === ownScope || target.startsWith(`${ownScope}/`)) continue;
+        // A glob (a workspace member pattern) covers the directory before its first wildcard segment.
+        const wildcard = target.search(/[*?[{]/);
+        const cut = wildcard < 0 ? target : target.slice(0, wildcard);
+        const directory = wildcard >= 0 ? (cut.includes("/") ? cut.slice(0, cut.lastIndexOf("/")) : "")
+          : fileSet.has(target) ? posix.dirname(target) : target;
+        directories.add(directory === "." ? "" : directory);
       }
     }
   }
-  const namers = new Map<string, Set<string>>(roots.map(root => [root, new Set<string>()]));
-  const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  for (const file of context.files) {
-    if (rootOf(file)) continue;
-    const config = CARGO_PARENT_CONFIG.exec(file);
-    if (config) {
-      const owner = config[1] ?? "";
-      for (const root of roots) if (owner === "" || root.startsWith(`${owner}/`)) namers.get(root)!.add(file);
-      continue;
+}
+
+export function nestedCargoScopes(context: Pick<AdapterContext, "repoPath" | "files">): Array<{ directory: string; reason: string; files?: string[] }> | undefined {
+  const manifests = context.files.filter(file => file.endsWith("/Cargo.toml")).map(file => file.slice(0, -"/Cargo.toml".length)).sort();
+  const roots = manifests.filter(directory => !manifests.some(other => other !== directory && directory.startsWith(`${other}/`)));
+  const rootOf = (file: string) => roots.find(root => file.startsWith(`${root}/`));
+  const stray = context.files.filter(file => file.endsWith(".rs") && !rootOf(file));
+  if (!roots.length && !stray.length) return undefined;
+  if (stray.some(file => !file.includes("/") || file.startsWith(".github/"))) return undefined;
+  const fileSet = new Set(context.files);
+  const rootScopes: Array<{ directory: string; reason: string; files?: string[] }> = [];
+  if (roots.length) {
+    const escapes = new Map<string, Set<string>>(roots.map(root => [root, new Set<string>()]));
+    for (const file of context.files) {
+      const root = rootOf(file);
+      if (!root || !(file.endsWith(".rs") || file.endsWith("/Cargo.toml"))) continue;
+      const manifest = manifests.filter(directory => file.startsWith(`${directory}/`)).sort((a, b) => b.length - a.length)[0]!;
+      collectRustEscapingDirectories(context.repoPath, file, [...new Set([posix.dirname(file), manifest])], root, fileSet, escapes.get(root)!);
     }
-    if (!CARGO_NAMER_FILE.test(file)) continue;
-    let text: string;
-    // An unreadable build file may name any root.
-    try { text = readFileSync(resolve(context.repoPath, file), "utf8"); } catch { for (const root of roots) namers.get(root)!.add(file); continue; }
-    const directory = posix.dirname(file) === "." ? "" : posix.dirname(file);
+    const namers = new Map<string, Set<string>>(roots.map(root => [root, new Set<string>()]));
+    const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    for (const file of context.files) {
+      if (rootOf(file)) continue;
+      const config = CARGO_PARENT_CONFIG.exec(file);
+      if (config) {
+        const owner = config[1] ?? "";
+        for (const root of roots) if (owner === "" || root.startsWith(`${owner}/`)) namers.get(root)!.add(file);
+        continue;
+      }
+      if (!CARGO_NAMER_FILE.test(file)) continue;
+      let text: string;
+      // An unreadable build file may name any root.
+      try { text = readFileSync(resolve(context.repoPath, file), "utf8"); } catch { for (const root of roots) namers.get(root)!.add(file); continue; }
+      const directory = posix.dirname(file) === "." ? "" : posix.dirname(file);
+      for (const root of roots) {
+        // Either name ends with the root's own directory name.
+        if (!text.includes(posix.basename(root))) continue;
+        const names = new Set([root, directory ? posix.relative(directory, root) : root]);
+        if ([...names].some(name => new RegExp(`(?<![\\w.\\-])(?:\\./)?${escape(name)}(?![\\w.\\-])`).test(text))) namers.get(root)!.add(file);
+      }
+    }
     for (const root of roots) {
-      // Either name ends with the root's own directory name.
-      if (!text.includes(posix.basename(root))) continue;
-      const names = new Set([root, directory ? posix.relative(directory, root) : root]);
-      if ([...names].some(name => new RegExp(`(?<![\\w.\\-])(?:\\./)?${escape(name)}(?![\\w.\\-])`).test(text))) namers.get(root)!.add(file);
+      const reason = `Rust code without a root Cargo.toml is not modelled; a change that reaches ${root} requires full validation`;
+      const files = [...namers.get(root)!].sort();
+      for (const directory of [root, ...[...escapes.get(root)!].sort()]) {
+        rootScopes.push({ directory, reason, ...(files.length ? { files } : {}) });
+      }
     }
   }
-  return roots.flatMap(root => {
-    const reason = `Rust code without a root Cargo.toml is not modelled; a change that reaches ${root} requires full validation`;
-    const files = [...namers.get(root)!].sort();
-    return [root, ...[...escapes.get(root)!].sort()].map(directory => ({ directory, reason, ...(files.length ? { files } : {}) }));
-  });
+  const allStrayDirs = [...new Set(stray.map(file => posix.dirname(file)))].sort();
+  const strayDirs = allStrayDirs.filter(directory => !allStrayDirs.some(other => other !== directory && directory.startsWith(`${other}/`)));
+  const strayEscapes = new Map<string, Set<string>>(strayDirs.map(directory => [directory, new Set<string>()]));
+  for (const file of stray) {
+    const owner = strayDirs.find(directory => file.startsWith(`${directory}/`))!;
+    collectRustEscapingDirectories(context.repoPath, file, [posix.dirname(file)], owner, fileSet, strayEscapes.get(owner)!);
+  }
+  const strayScopes: Array<{ directory: string; reason: string; files?: string[] }> = [];
+  for (const directory of strayDirs) {
+    const reason = `Rust code without a root Cargo.toml is not modelled; a change that reaches ${directory} requires full validation`;
+    for (const scoped of [directory, ...[...strayEscapes.get(directory)!].sort()]) {
+      strayScopes.push({ directory: scoped, reason });
+    }
+  }
+  return [...rootScopes, ...strayScopes];
 }
 
 export const rustAdapter: RepositoryAdapter = {
