@@ -21,7 +21,7 @@ export function inferSelectedCommands(repoPath: string, proposed: readonly strin
   const commands = plan.groups.flatMap((group) => {
     // The trailing arguments that name selected files, as the shell string spells them.
     const paths = group.commandSpec.args
-      .filter((arg) => group.paths.some((path) => path === arg || path.endsWith(`/${arg}`)))
+      .filter((arg) => group.paths.some((path) => path === arg || arg === `--include=${path}` || path.endsWith(`/${arg}`)))
       .map((arg) => commandSpecToString({ executable: "", args: [arg] }).slice(1));
     return batchCommand(commandSpecToString(group.commandSpec), paths);
   });
@@ -307,8 +307,26 @@ function bazelCommand(repoPath: string): FullCommandDecision | undefined {
   return bazelFullCommand((profile as { nativeTestSelection?: { tool: string; evidence: string; fullCommand?: string } }).nativeTestSelection, profile.packageJson.scripts.test);
 }
 
+/**
+ * `npm test` with Karma told to stop after one run (#591). The Karma builder watches unless told not to, even
+ * under `CI=1`, so a full run would only end at the time limit. Only for a script that is one plain `ng test`.
+ */
+function withoutKarmaWatch(repoPath: string, decision: FullCommandDecision): FullCommandDecision {
+  if (!/^(?:npm|pnpm|yarn|bun run) test$/.test(decision.command ?? "")) return decision;
+  try {
+    const script: unknown = JSON.parse(readFileSync(join(repoPath, "package.json"), "utf8")).scripts?.test;
+    if (typeof script !== "string" || !/^(?:npx )?ng test(?: [\w@./:=,-]+)*$/.test(script.trim()) || /--(?:no-)?watch\b/.test(script)) return decision;
+    if (!/"builder"\s*:\s*"[^"]+:karma"/.test(readFileSync(join(repoPath, "angular.json"), "utf8"))) return decision;
+  } catch { return decision; }
+  return { ...decision, command: `${decision.command}${decision.command === "npm test" ? " --" : ""} --watch=false` };
+}
+
 /** Choose the repository's conventional full test command without executing anything. */
 export function inferFullCommand(repoPath: string): FullCommandDecision {
+  return withoutKarmaWatch(repoPath, conventionalFullCommand(repoPath));
+}
+
+function conventionalFullCommand(repoPath: string): FullCommandDecision {
   const bazel = bazelCommand(repoPath);
   if (bazel) return bazel;
   if (existsSync(join(repoPath, "pom.xml"))) {

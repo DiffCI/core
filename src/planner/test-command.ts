@@ -30,6 +30,7 @@ import { matchesGlob, testDiscoveryErrors } from "../repo/test-discovery.js";
 import { compileIgnoreRegexes, isIgnoredPath, isUnderRoots } from "../repo/runner-universe.js";
 import { END_TO_END_FRAMEWORKS, type KnownTestFramework } from "../repo/test-framework.js";
 import type { CommandSpec } from "./types.js";
+import { angularTestCalls } from "../repo/angular-projects.js";
 import { planRustTestCommands } from "./rust-command.js";
 
 export interface SelectiveTestCommandGroup {
@@ -388,6 +389,59 @@ export function workspaceVitestScript(script: string | undefined): { config?: st
 }
 
 /**
+ * `ng test` commands for the selected files that Angular projects own (#591), and the files left for the other
+ * runners; undefined when no selected file belongs to one, or a reason when the selection cannot be repeated.
+ * A repository whose test script runs Jest or Vitest itself keeps that runner, whatever `angular.json` says.
+ */
+function angularGroups(profile: RepositoryProfile, paths: readonly string[]): { groups: SelectiveTestCommandGroup[]; rest: string[] } | string | undefined {
+  const projects = profile.angularTestProjects ?? [];
+  const under = (path: string, directory: string) => directory === "" || path.startsWith(`${directory}/`);
+  const byProject = new Map<(typeof projects)[number], string[]>();
+  const rest: string[] = [];
+  for (const path of paths) {
+    const owner = projects.filter((project) => project.builder && under(path, project.sourceRoot ?? project.workspace))
+      .sort((a, b) => (b.sourceRoot ?? "").length - (a.sourceRoot ?? "").length)[0];
+    if (owner) byProject.set(owner, [...(byProject.get(owner) ?? []), path]);
+    else rest.push(path);
+  }
+  if (!byProject.size) return undefined;
+  const scripts = profile.packageJson.scripts;
+  const calls = angularTestCalls(scripts, new Set(projects.map((project) => project.name)));
+  if (calls && !calls.length && /\b(?:jest|vitest)\b/.test(scripts.test ?? "")) return undefined;
+  if (!calls) return "The test script runs ng test in a way DiffCI cannot repeat for selected files";
+  const prefix = execPrefix(profile.packageManager, "ng");
+  const groups: SelectiveTestCommandGroup[] = [];
+  for (const [project, selected] of [...byProject].sort(([a], [b]) => a.name < b.name ? -1 : 1)) {
+    if (project.workspace) return `The Angular workspace in ${project.workspace} is not at the repository root, where DiffCI runs its commands`;
+    if (!project.includes) return `Angular project ${project.name} runs its tests with ${project.builder}, which DiffCI cannot narrow`;
+    if (!project.sourceRoot || !/^[\w@.-]+$/.test(project.name)) return `Angular project ${project.name} has no source root or name DiffCI can use`;
+    for (const path of selected) {
+      if (PATTERN_CHARACTERS.test(path)) return `ng test reads --include as a pattern and cannot be given ${path} literally`;
+      const local = path.slice(project.sourceRoot.length + 1);
+      // Angular reads these from the source root, and accepts them written from the workspace root.
+      const matches = (glob: string) => matchesGlob(local, glob) || matchesGlob(path, glob);
+      if (project.include && !project.include.some(matches) || project.exclude?.some(matches)) {
+        return `The test target of Angular project ${project.name} may not run ${path}`;
+      }
+    }
+    // Each command of the script that runs this project is repeated, with its own options.
+    const covering = calls.filter((call) => call.project === undefined || call.project === project.name);
+    for (const [index, call] of (covering.length ? covering : [{ options: [] }]).entries()) {
+      groups.push({
+        runnerId: `ng:${project.name}${index ? `:${index}` : ""}`,
+        label: `ng test (${project.name})`,
+        paths: selected,
+        commandSpec: {
+          executable: prefix.executable,
+          args: [...prefix.args, "test", project.name, ...call.options, ...(project.coverage ? [project.coverage] : []), "--watch=false", ...selected.map((path) => `--include=${path}`)],
+        },
+      });
+    }
+  }
+  return { groups, rest };
+}
+
+/**
  * Routes each selected test to the runner configuration that claims it, then emits one command per
  * group. A repository with `vitest.config.ts` and `vitest.e2e.config.ts` gets two commands, because
  * running an e2e suite under the unit config is not the same job - the family distinction that
@@ -652,6 +706,15 @@ export function planSelectiveTestCommands(
   const frameworks = profile.testUniverse?.declaredFrameworks ?? [];
   const configs = profile.testRunnerConfigs ?? [];
   if (configs.some(config => config.runtimeSelectionUnsafe)) return { commands: [], groups: [], unroutedPaths: paths, refusalReason: "Non-isolated or ambiguous Vitest isolation requires full validation" };
+
+  const angular = angularGroups(profile, paths);
+  if (typeof angular === "string") return { commands: [], groups: [], unroutedPaths: paths, refusalReason: angular };
+  if (angular) {
+    const other = planSelectiveTestCommands({ ...profile, angularTestProjects: undefined }, angular.rest);
+    if (other.refusalReason) return other;
+    const groups = [...angular.groups, ...other.groups];
+    return { ...other, commands: groups.map((group) => group.commandSpec), groups };
+  }
 
   // Inline Vitest projects give each file its project's options, so files run per project. The lifted
   // include globs mix every project's, and routing by them sent `apps/server` tests nowhere and package

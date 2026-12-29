@@ -171,6 +171,8 @@ export interface RepositoryProfile {
   /** What this repository declares about how DiffCI should treat it (src/repo/repo-config.ts).
    * Absent means the repository has declared nothing, which is not the same as a default. */
   diffciConfig?: DiffCiRepositoryConfig;
+  /** Projects of the repository's `angular.json` files, whose tests run through `ng test` (#591). */
+  angularTestProjects?: import("./angular-projects.js").AngularTestProject[];
   /** Set when the repository's own tooling already narrows tests: Nx, Turbo, Lerna, moon or Bazel, or a Vitest or Jest
    * script with a change-based flag. The planner then delegates test selection to that tool. */
   nativeTestSelection?: import("./native-selection.js").NativeTestSelection;
