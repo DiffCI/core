@@ -278,6 +278,8 @@ export const CONFIG_PATTERNS = [
   /(?:^|\/)build\.zig$/,
   /(?:^|\/)build\.zig\.zon$/,
   /^\.zigversion$/,
+  // Angular workspace configuration (#592): declares project roots, builders, test targets and setup files.
+  /(?:^|\/)angular\.json$/,
 ];
 
 // Stage 1B fix (2026-08-21, docs/research/2026-08-21-stage1b-*.md): root-caused in Stage 1A's fallback-
