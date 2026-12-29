@@ -20,7 +20,7 @@ import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegist
 import { LOCKFILE } from "./lockfiles.js";
 import { binNames, commandUse, EXECUTABLE_OWNERS, findPackageUse, packageUseMatcher, pnpmHoistsPublicly } from "./package-uses.js";
 import { pnpmInstalledManifests } from "./pnpm-lockfile.js";
-import { runnerSetupFiles, scopedConfigDirectory } from "./runner-setup-files.js";
+import { runnerSetupFiles, scopedConfigDirectory, type SetupOwner } from "./runner-setup-files.js";
 
 const SOURCE_EXTENSIONS = new Set([".ts",".tsx",".js",".jsx",".mjs",".cjs",".mts",".cts",".vue",".go",".java",".kt"]);
 const ASSET_EXTENSIONS = new Set([".css",".scss",".sass",".less",".json",".jsonc",".yml",".yaml",".svg",".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".woff",".woff2",".ttf",".otf",".eot",".wasm",".md",".adoc",".asciidoc",".txt"]);
@@ -205,6 +205,7 @@ function isConfigFile(filePath: string): boolean {
   // A Zig package's build script and manifest (#456): build.zig is code that decides every test step.
   if (base === "build.zig" || base === "build.zig.zon") return true;
   if (/^(?:vite|vue|nuxt)\.config\./.test(base)) return true;
+  if (base === "angular.json") return true;
   if (CONFIG_FILE_NAMES.has(base)) return true;
   // The shared config pattern (git-diff.ts) already counts it, so it must not also be an unknown file (#341).
   if (base === ".dockerignore") return true;
@@ -523,6 +524,7 @@ export class ImpactAnalyzer {
   private repositoryListers: Array<{ test: string; listing: "contents" | "names" }> | undefined;
   private knownTests: string[] | undefined;
   private declaredCovered = new Set<string>();
+  private setupScopedPaths = new Set<string>();
   /** Go test files grouped by their package's directory value (`profile.goTestPackages` keys are test
    * files; go test files always end `_test.go`). Built once per analysis. */
   private goPackageTestFilesByOwner = new Map<string, string[]>();
@@ -995,6 +997,7 @@ export class ImpactAnalyzer {
     this.repositoryListers = undefined;
     this.knownTests = undefined;
     this.declaredCovered = new Set();
+    this.setupScopedPaths = new Set();
     this.runtimeTestSelection = graphResult.runtimeTestSelection === true;
     this.typeTestGlobs = graphResult.typeTestGlobs ?? [];
     this.bindings = graphResult.bindings;
@@ -1058,45 +1061,94 @@ export class ImpactAnalyzer {
       const setupDependencies = new Set((profile.vueSetupPaths ?? []).flatMap(path => [path, ...graph.transitiveDependenciesOf(path)]));
       if (delta.files.some(file => allChangePaths(file).some(path => setupDependencies.has(path)))) fallbackReasons.push("Vue suite configuration or shared setup dependency changed; full validation required");
     }
-    // A file a Jest or Vitest configuration runs around every test, or one it imports, reaches every test
-    // that configuration covers; nothing imports it, so the graph alone selected no tests (issue #139).
-    // A setup file reached only by one package's configuration runs around that package's tests alone, so the
-    // change selects those tests instead of the repository (#438); collected here, selected with the others.
+    // A file a Jest, Vitest or Angular configuration runs around every test, or one it imports, reaches every
+    // test that configuration covers; nothing imports it, so the graph alone selected no tests (issues #139, #592).
+    // A setup file reached only by one package's or Angular project's configuration runs around that directory's
+    // tests alone, so the change selects those tests instead of the repository (#438); collected here, selected with the others.
     const setupScopes = new Map<string, { config: string; path: string }>();
     if (this.readRepositoryFile && this.sortedRepositoryFiles.length > 0) {
       const changedPaths = [...new Set(delta.files.flatMap(allChangePaths))];
       const setup = runnerSetupFiles([...new Set([...this.sortedRepositoryFiles, ...changedPaths])], this.readRepositoryFile);
-      let imported: Map<string, string> | undefined;
-      const importedBySetup = () => imported ??= new Map([...setup.named].flatMap(([file, config]) =>
-        graph.transitiveDependenciesOf(file).map((dependency) => [dependency, config] as const)).reverse());
+      if (changedPaths.length > 0) {
+        for (const detail of setup.errors) {
+          const message = `Angular test configuration could not be read (${detail}); full validation required`;
+          if (fallbackReasons.includes(message)) continue;
+          evidence.push(makeEvidence("CONFIG_GLOBAL", changedPaths[0]!, message));
+          riskSignals.push({ level: "critical", reason: "CONFIG_GLOBAL", message, paths: changedPaths });
+          fallbackReasons.push(message);
+        }
+      }
+      let imported: Map<string, SetupOwner[]> | undefined;
+      const importedBySetup = () => {
+        if (imported) return imported;
+        imported = new Map<string, SetupOwner[]>();
+        for (const [file, fileOwners] of setup.owners) {
+          for (const dependency of graph.transitiveDependenciesOf(file)) {
+            let list = imported.get(dependency);
+            if (!list) { list = []; imported.set(dependency, list); }
+            for (const owner of fileOwners) list.push(owner);
+          }
+        }
+        return imported;
+      };
       // Where an `import type` edge cannot change a test's outcome (runtimeTestSelection), it cannot change
       // what a setup file does either. 2026-12-01 LobeHub replay h75: types-only files that vitest.config.mts's
       // setup reached through type imports put 8 of 19 commits on the full suite (CLI 0.3.31 had narrowed them).
       const runtimeOnly = this.runtimeTestSelection && typeof graph.transitiveRuntimeDependentsOf === "function";
-      const setupReachedAtRuntime = (path: string): string | undefined => {
-        if (setup.runtime.has(path)) return setup.named.get(path);
-        if (!setup.named.has(path) && !importedBySetup().has(path)) return undefined;
-        for (const dependent of graph.transitiveRuntimeDependentsOf!(path)) {
-          if (setup.runtime.has(dependent)) return setup.named.get(dependent);
+      const dedupeOwners = (list: readonly SetupOwner[]): SetupOwner[] => {
+        const seen = new Set<string>();
+        const out: SetupOwner[] = [];
+        for (const owner of list) {
+          const key = `${owner.config}\0${owner.scope ?? ""}\0${owner.scopeFixed ? "1" : "0"}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          out.push(owner);
         }
-        return undefined;
+        return out;
       };
+      const ownersForPath = (path: string): SetupOwner[] => {
+        if (runtimeOnly) {
+          const found: SetupOwner[] = [...(setup.runtimeOwners.get(path) ?? [])];
+          if (setup.owners.has(path) || importedBySetup().has(path)) {
+            for (const dependent of graph.transitiveRuntimeDependentsOf!(path)) {
+              const depOwners = setup.runtimeOwners.get(dependent);
+              if (depOwners) found.push(...depOwners);
+            }
+          }
+          return dedupeOwners(found);
+        }
+        return dedupeOwners([...(setup.owners.get(path) ?? []), ...(importedBySetup().get(path) ?? [])]);
+      };
+      const known = this.knownTestPaths(profile, graph);
       for (const path of changedPaths) {
-        const config = runtimeOnly ? setupReachedAtRuntime(path) : setup.named.get(path) ?? importedBySetup().get(path);
-        const scope = config === undefined ? undefined : scopedConfigDirectory(config, this.sortedRepositoryFiles, this.readRepositoryFile);
-        if (config !== undefined && scope !== undefined) {
-          if (!setupScopes.has(scope)) setupScopes.set(scope, { config, path });
+        const matchedOwners = ownersForPath(path);
+        if (matchedOwners.length > 0) {
+          let allScoped = true;
+          for (const owner of matchedOwners) {
+            const scope = owner.scopeFixed
+              ? owner.scope
+              : scopedConfigDirectory(owner.config, this.sortedRepositoryFiles, this.readRepositoryFile);
+            if (scope !== undefined && known.some((test) => test.startsWith(`${scope}/`))) {
+              if (!setupScopes.has(scope)) setupScopes.set(scope, { config: owner.config, path });
+              continue;
+            }
+            allScoped = false;
+            const message = `Test setup file or a module it imports changed: ${path} (setup from ${owner.config}); full validation required`;
+            if (fallbackReasons.includes(message)) continue;
+            evidence.push(makeEvidence("CONFIG_GLOBAL", path, message));
+            riskSignals.push({ level: "critical", reason: "CONFIG_GLOBAL", message, paths: [path] });
+            fallbackReasons.push(message);
+          }
+          if (allScoped) this.setupScopedPaths.add(path);
           continue;
         }
-        const message = config !== undefined
-          ? `Test setup file or a module it imports changed: ${path} (setup from ${config}); full validation required`
-          : setup.unreadable.length > 0 && isSourceFilePath(path) && !this.isTestFile(path)
-            ? `Test setup files in ${setup.unreadable.join(", ")} could not be read statically, so ${path} may be one; full validation required`
-            : undefined;
-        if (message === undefined || fallbackReasons.includes(message)) continue;
-        evidence.push(makeEvidence("CONFIG_GLOBAL", path, message));
-        riskSignals.push({ level: "critical", reason: "CONFIG_GLOBAL", message, paths: [path] });
-        fallbackReasons.push(message);
+        if (setup.unreadable.length > 0 && isSourceFilePath(path) && !this.isTestFile(path)) {
+          const message = `Test setup files in ${setup.unreadable.join(", ")} could not be read statically, so ${path} may be one; full validation required`;
+          if (fallbackReasons.includes(message)) continue;
+          evidence.push(makeEvidence("CONFIG_GLOBAL", path, message));
+          riskSignals.push({ level: "critical", reason: "CONFIG_GLOBAL", message, paths: [path] });
+          fallbackReasons.push(message);
+        }
       }
     }
     this.rustUnnamedFiles = new Set();
@@ -2165,7 +2217,7 @@ export class ImpactAnalyzer {
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence,
         { allowNoReaders: isAppPublicLlmDocument(changedPath) })
         && subject === undefined) return;
-      if (covered) return;
+      if (covered || this.setupScopedPaths.has(changedPath)) return;
       if (subject === undefined && this.isNamedWorkerConfig(changedPath)) {
         // Wrangler discovers only `wrangler.toml|json|jsonc`; a differently named config is loaded only
         // when a command or test names it, and the readers above found no test that does (#477).
@@ -2247,7 +2299,7 @@ export class ImpactAnalyzer {
     }
     this.coverTestScriptPrograms(changedPath, graph, profile, evidence, riskSignals, fallbackReasons);
     this.processSourceChange(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
-    this.failToolLoadedOrphan(changedPath, changedImpact, graph, affectedTests, evidence, riskSignals, fallbackReasons, covered);
+    this.failToolLoadedOrphan(changedPath, changedImpact, graph, affectedTests, evidence, riskSignals, fallbackReasons, covered || this.setupScopedPaths.has(changedPath));
   }
 
   /**

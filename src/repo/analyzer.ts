@@ -320,6 +320,7 @@ function discoverConfigFiles(repoPath: string, excludeDirs: string[]): string[] 
     "playwright.config.ts",
     "vitest.config.ts",
     "jest.config.js",
+    "angular.json",
     "next-env.d.ts",
     ".gitignore",
     ".env.example",
