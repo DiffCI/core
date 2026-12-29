@@ -1,7 +1,9 @@
 name: Publish Bitbucket pipe image
 # Builds integrations/bitbucket with the CLI version it pins, runs it once, and pushes it as
 # ghcr.io/diffci/bitbucket-pipe:<version>. A version is pushed once: a pinned pipe must never change.
+# release-cli.yml calls it for every release; starting it by hand on main publishes a version that run missed.
 on:
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,7 +13,7 @@ env:
 jobs:
   publish:
     name: Build, run and push the image
-    if: ${{ github.ref == 'refs/heads/main' }}
+    if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/cli-release-v') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:

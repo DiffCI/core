@@ -125,6 +125,23 @@ test("the CircleCI token reaches only the orb's publish step, and no release job
   assert.deepEqual(waiting, []);
 });
 
+test("the Bitbucket token reaches only the pipe's push step, after the image, and no release job waits for it", () => {
+  const { jobs } = parse(readFileSync(new URL("release-cli.yml", directory), "utf8"));
+  assert.deepEqual([jobs["publish-bitbucket-image"].needs, jobs["publish-bitbucket-pipe"].needs], ["release", "publish-bitbucket-image"]);
+  assert.deepEqual(jobs["publish-bitbucket-image"].permissions, { contents: "read", packages: "write" });
+  assert.equal(jobs["publish-bitbucket-image"].secrets, undefined);
+  assert.equal(jobs["publish-bitbucket-pipe"].environment, "cli-release");
+  const holders = Object.entries<Job>(jobs).flatMap(([id, { steps = [] }]) =>
+    steps.filter((step) => JSON.stringify(step).includes("DIFFCI_BITBUCKET_TOKEN }}")).map((step) => `${id}: ${/push --quiet --atomic/.test(step.run ?? "")}`));
+  assert.deepEqual(holders, ["publish-bitbucket-pipe: true"]);
+  const waiting = Object.entries<{ needs?: string | string[] }>(jobs).filter(([, { needs = [] }]) => [needs].flat().some((id) => id.startsWith("publish-bitbucket"))).map(([id]) => id);
+  assert.deepEqual(waiting, ["publish-bitbucket-pipe"]);
+  // The image workflow runs from a release tag or main, never from another branch.
+  const image = parse(readFileSync(new URL("publish-bitbucket-image.yml", directory), "utf8"));
+  assert.ok("workflow_call" in image.on && "workflow_dispatch" in image.on);
+  assert.equal(image.jobs.publish.if, "${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/cli-release-v') }}");
+});
+
 test("the Muse digest workflow reads its commit input only through the environment", () => {
   const workflow = parse(readFileSync(new URL("muse-digest.yml", directory), "utf8"));
   for (const step of workflow.jobs.digest.steps as Step[]) assert.ok(!(step.run ?? "").includes("${{"), "no expression in a run script");

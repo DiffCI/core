@@ -634,6 +634,70 @@ jobs:
           diff --strip-trailing-cr "$file" "$published"
           echo "Published https://circleci.com/developer/orbs/orb/diffci/diffci?version=$version"
 
+  # The Bitbucket pipe is the image plus a public Bitbucket repository whose tag names it, so the image goes first.
+  # As with the orb, nothing waits for these two jobs: a Bitbucket outage or a missing token must not fail a release.
+  publish-bitbucket-image:
+    name: Publish the Bitbucket pipe image
+    needs: release
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-bitbucket-image.yml
+
+  publish-bitbucket-pipe:
+    name: Publish the Bitbucket pipe
+    needs: publish-bitbucket-image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    environment: cli-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Push integrations/bitbucket and tag the pipe version
+        shell: bash
+        env:
+          # A repository access token of bitbucket.org/diffci/diffci that can only write to that repository.
+          BITBUCKET_TOKEN: ${{ secrets.DIFFCI_BITBUCKET_TOKEN }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./packages/diffci-cli/package.json').version")
+          grep -Fxq "image: ghcr.io/diffci/bitbucket-pipe:$version" integrations/bitbucket/pipe.yml
+          remote=https://bitbucket.org/diffci/diffci.git
+          work="$(mktemp -d)"
+          # The pipe's repository holds exactly integrations/bitbucket/ plus the licence, nothing else.
+          mkdir "$work/expected"
+          cp -R integrations/bitbucket/. "$work/expected/"
+          cp LICENSE "$work/expected/LICENSE"
+          git clone --quiet "$remote" "$work/pipe"
+          # Tags are what users pin and never move; a rerun of the same version only checks what is there.
+          if git -C "$work/pipe" rev-parse --verify --quiet "refs/tags/$version" > /dev/null; then
+            echo "Pipe tag $version already exists"
+          elif [ -z "$BITBUCKET_TOKEN" ]; then
+            echo "::warning title=Bitbucket pipe not published::DIFFCI_BITBUCKET_TOKEN is not set in the cli-release environment. The image is published; push integrations/bitbucket and the tag $version to $remote by hand."
+            exit 0
+          else
+            find "$work/pipe" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+            cp -R "$work/expected/." "$work/pipe/"
+            cd "$work/pipe"
+            git config user.name "DiffCI"
+            git config user.email "noreply@github.com"
+            git add --all
+            if ! git diff --cached --quiet; then
+              git commit --quiet -m "DiffCI change impact pipe $version" -m "From DiffCI/core@$RELEASE_COMMIT"
+            fi
+            git tag -a "$version" -m "$version"
+            # Git asks this helper for the token, so it is in no URL, argument or file.
+            git -c credential.helper= -c 'credential.helper=!f() { echo username=x-token-auth; echo "password=$BITBUCKET_TOKEN"; }; f' \
+              push --quiet --atomic origin HEAD:refs/heads/main "refs/tags/$version"
+          fi
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$version" "$remote" "$work/published"
+          diff --recursive --exclude=.git "$work/expected" "$work/published"
+          echo "Published https://bitbucket.org/diffci/diffci/src/$version/"
+
   publish-mcp-registry:
     name: Publish matching MCP Registry listing
     needs: release
