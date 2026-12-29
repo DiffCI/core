@@ -31,7 +31,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 30: `#[path]` modules in a nested Cargo workspace no longer block the repository when they read nothing.
 // 31: a Rust climb from `current_exe()` that stays in the target directory reads no other crate.
 // 32: Django test module discovery and advisory labels (#87).
-export const GRAPH_CACHE_SCHEMA_VERSION = "32";
+// 33: `astro:content` imports have edges to the content config, and results carry contentLoads (#593).
+export const GRAPH_CACHE_SCHEMA_VERSION = "33";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

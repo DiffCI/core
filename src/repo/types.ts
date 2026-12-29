@@ -390,6 +390,10 @@ export interface DependencyGraphResult {
   graph: DependencyGraph;
   profile: RepositoryProfile;
   unresolved: UnresolvedDependency[];
+  /** Directories Astro content collections are read from, with a pattern for the paths below each, and the
+   * file that stands for the read. A deleted or renamed-away content file has no node or edge at HEAD, so
+   * its readers are found here (#593). */
+  contentLoads?: { reader: string; directory: string; regex: string }[];
   references: ResolutionReference[];
   counts: ResolutionCounts;
   externalReferences: number;

@@ -496,6 +496,8 @@ export class ImpactAnalyzer {
   private testPhases = new Set<string>();
   private workersOutsideSuite: boolean | undefined;
   private runtimeTestSelection = false;
+  /** Astro content reads, and the fallback reason of the unread components that use each reader (#593). */
+  private contentLoads: { reader: string; directory: string; matcher: RegExp; componentReason?: string }[] = [];
   private typeTestGlobs: readonly string[] = [];
   /** A file a type-test runner checks: its outcome depends on types, which runtime and export-level selection ignore. */
   private isTypeTest(path: string): boolean {
@@ -999,6 +1001,10 @@ export class ImpactAnalyzer {
     this.declaredCovered = new Set();
     this.setupScopedPaths = new Set();
     this.runtimeTestSelection = graphResult.runtimeTestSelection === true;
+    this.contentLoads = (graphResult.contentLoads ?? []).map(({ reader, directory, regex }) => ({
+      reader, directory, matcher: new RegExp(`^${regex}$`),
+      componentReason: graphResult.scopedAdapterBlockers?.find((blocker) => blocker.dependencies?.some((path) => path === reader || path.startsWith(directory)))?.reason,
+    }));
     this.typeTestGlobs = graphResult.typeTestGlobs ?? [];
     this.bindings = graphResult.bindings;
     this.exportReach = new Map();
@@ -2086,6 +2092,16 @@ export class ImpactAnalyzer {
       this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
       return;
     }
+    // A content file an Astro collection loaded is gone from HEAD, so no edge joins it to its readers.
+    if (!hasNode(graph, changedPath)) {
+      for (const { reader, directory, matcher, componentReason } of this.contentLoads) {
+        if (!changedPath.startsWith(directory) || !matcher.test(changedPath.slice(directory.length))) continue;
+        evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", changedPath, `${reader} loaded ${changedPath} as Astro content`, reader));
+        this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false }, changedPath);
+        if (this.isTestFile(reader)) this.addAffectedTest(changedPath, reader, graph, affectedTests, "DELETED_FILE_LEGACY_DEPENDENTS", evidence);
+        if (componentReason && !fallbackReasons.includes(componentReason)) fallbackReasons.push(componentReason);
+      }
+    }
     // Go's embed metadata is ownership evidence regardless of suffix or documentation naming.
     // Traverse it before generic unknown/docs classification can discard the dependency.
     if (this.goEmbedPaths.has(changedPath)) {
@@ -2903,7 +2919,8 @@ export class ImpactAnalyzer {
     riskSignals: ImpactRiskSignal[],
     fallbackReasons: string[],
   ): void {
-    if (!changedImpacts.some((impact) => impact.category !== "docs")) return;
+    // An `.mdx` post counts as documentation, but a loader whose files are unknown may read it (#593).
+    if (!changedImpacts.length) return;
     const astroConfigs = [...new Set(graphResult.unresolved.filter((ref) => ref.astroContentGlob).map((ref) => ref.importer))].sort();
     for (const importer of astroConfigs) {
       const message = `Astro content glob in ${importer} could not be resolved statically; full validation required`;
@@ -2911,6 +2928,7 @@ export class ImpactAnalyzer {
       riskSignals.push({ level: "critical", reason: "COMPUTED_IMPORT", message, paths: [importer] });
       if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
     }
+    if (!changedImpacts.some((impact) => impact.category !== "docs")) return;
     // Keep the unresolved records rather than deduping directly to importers: ownership must be present
     // and agree on every record before a cached or partially analysed graph may narrow this selection.
     const computedByImporter = new Map<string, UnresolvedDependency[]>();

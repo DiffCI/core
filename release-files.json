@@ -387,6 +387,7 @@
     "tests/repo/analyzer-lockfiles.test.ts",
     "tests/repo/analyzer.test.ts",
     "tests/repo/compiled-projects.test.ts",
+    "tests/repo/astro-content.test.ts",
     "tests/repo/component-imports.test.ts",
     "tests/repo/declared-inputs-adapter-tests.test.ts",
     "tests/repo/computed-test-globs.test.ts",

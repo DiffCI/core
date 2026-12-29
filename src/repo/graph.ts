@@ -13,7 +13,7 @@ import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
 import { componentMentions, isFrameworkModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
-import { extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
+import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
@@ -1303,6 +1303,28 @@ export async function buildDependencyGraph(
     return [...roots];
   }
 
+  // `astro:content` is a virtual module that serves the collections the project's content config declares. No
+  // edge joined it back to that config, so a changed content file reached the config and no test (#593).
+  const astroConfigs = files.filter((file) => ASTRO_CONTENT_CONFIG.test(file) && !isExcludedPath(file, options.excludeDirs ?? []));
+  /** The directory Astro's `src/content` paths and loader paths are relative to. */
+  const astroProjectRoot = (config: string): string => {
+    const source = config.replace(ASTRO_CONTENT_CONFIG, "");
+    return source === "src" ? "" : source.endsWith("/src") ? source.slice(0, -4) : packageScope(config);
+  };
+  const contentLoads: NonNullable<DependencyGraphResult["contentLoads"]> = [];
+  /** Collections without a loader are read from `src/content/`, whether a config declares them or not. */
+  function astroContentFiles(reader: string, directory: string): string[] {
+    contentLoads.push({ reader, directory, regex: ".*" });
+    return files.filter((file) => file.startsWith(directory) && !isSourceFileName(file));
+  }
+  /** What an `astro:content` import of this file may load: its own package's configs, else every config, and
+   * without any config the package's content files themselves. */
+  function astroContentTargets(importerRel: string): string[] {
+    const own = astroConfigs.filter((config) => packageScope(config) === packageScope(importerRel));
+    const configs = own.length ? own : astroConfigs;
+    return configs.length ? configs : astroContentFiles(importerRel, posix.join(packageScope(importerRel), "src/content/"));
+  }
+
   /** Every repository file a bounded computed load can name, or undefined to keep it computed: the
    * base directory does not resolve, nothing matches, or a match is neither analyzed source nor an
    * asset. Alias directories resolve as in findAssetCandidate, and all candidates are unioned. */
@@ -1314,7 +1336,7 @@ export async function buildDependencyGraph(
     for (const pattern of patterns) {
       const base = pattern.base.replace(/\/+$/, "") || ".";
       if (base.startsWith("/") && !pattern.viteRoot) return undefined;
-      const directories = pattern.astroContentBase ? [resolve(repoPath, base)]
+      const directories = pattern.astroContentBase ? [resolve(repoPath, astroProjectRoot(toRelativeInternal(repoPath, importerAbs)!), base)]
         : pattern.viteRoot ? viteRoots(importerAbs).map((root) => join(root, base))
         : base.startsWith(".") ? [resolve(dirname(importerAbs), base)]
         : [...expandAliasCandidates(base, compilerAliases, aliasRoot), ...expandAliasCandidates(base, profile.pathAliases, repoPath)];
@@ -1323,6 +1345,7 @@ export async function buildDependencyGraph(
         const rel = toRelativeInternal(repoPath, directory);
         if (rel === undefined) continue;
         const prefix = rel === "." ? "" : `${rel}/`;
+        if (pattern.astroContentBase && !pattern.negated) contentLoads.push({ reader: toRelativeInternal(repoPath, importerAbs)!, directory: prefix, regex: pattern.regex });
         for (const file of files) {
           if (file.startsWith(prefix) && matcher.test(file.slice(prefix.length))) (pattern.negated ? excluded : included).add(file);
         }
@@ -1330,7 +1353,8 @@ export async function buildDependencyGraph(
     }
     const importerRel = toRelativeInternal(repoPath, importerAbs);
     const targets = [...included].filter((file) => !excluded.has(file) && file !== importerRel).sort();
-    if (!targets.length || targets.some((file) => !internalSourcePaths.has(file) && !isAssetFileName(file))) return undefined;
+    // An Astro loader reads any match as data, `.mdx` and `.mdoc` included.
+    if (!targets.length || !patterns.some((pattern) => pattern.astroContentBase) && targets.some((file) => !internalSourcePaths.has(file) && !isAssetFileName(file))) return undefined;
     return targets;
   }
 
@@ -1487,6 +1511,10 @@ export async function buildDependencyGraph(
       if (!internalSourcePaths.has(target) && infrastructureRole(target) === "code") continue;
       if (followImplementation(join(repoPath, target), target)) addEdge(importerRel, target, "path-literal");
     }
+    // `content/config.ts` is an ordinary name outside Astro, so the file must also import from it.
+    if (astroConfigs.includes(importerRel) && refs.some((ref) => /^astro[:/]/.test(ref.specifier))) {
+      for (const file of astroContentFiles(importerRel, importerRel.replace(/(?:\.config|\/config)\.\w+$/, "/"))) recordAssetEdge(importerRel, file);
+    }
     if (scope && sf.referencedFiles) adapterBlockers.push(`Triple-slash file references in the scoped suite require full validation: ${importerRel}`);
     for (const ref of refs) {
       // Expression text is not a module name. In particular, import(name) must
@@ -1523,6 +1551,14 @@ export async function buildDependencyGraph(
       if (isNodeBuiltin(ref.specifier)) {
         recordReference("platform-builtin", importerRel, ref);
         continue;
+      }
+
+      if (ref.specifier === "astro:content" && ref.kind !== "type-import") {
+        for (const target of astroContentTargets(importerRel)) {
+          // No names: the module serves the config's collections, not its exports.
+          if (!isSourceFileName(target)) recordAssetEdge(importerRel, target);
+          else if (target !== importerRel && followImplementation(join(repoPath, target), target)) addEdge(importerRel, target, ref.kind);
+        }
       }
 
       // TypeScript `paths` aliases are not necessarily shaped like the conventional `@/` or
@@ -1851,6 +1887,7 @@ export async function buildDependencyGraph(
     /** The repository files a specifier names from `importerRel`: components, code or anything else. */
     const targetsOf = (importerRel: string, written: string, isImport = true): string[] => {
       const specifier = stripImportQuery(written);
+      if (specifier === "astro:content") return astroContentTargets(importerRel);
       const importer = join(repoPath, importerRel);
       const importerOptions = optionsFor(importer);
       const compilerAliases = Object.entries(importerOptions.paths ?? {}).map(([pattern, substitutions]) => ({ pattern, substitutions }));
@@ -2163,6 +2200,7 @@ export async function buildDependencyGraph(
     ...(scopedAdapterBlockers.length ? { scopedAdapterBlockers, confidenceWithoutScopedBlockers } : {}),
     profile,
     unresolved,
+    ...(contentLoads.length ? { contentLoads } : {}),
     references,
     counts,
     externalReferences,
