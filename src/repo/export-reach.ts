@@ -92,19 +92,34 @@ export function exportLevelReach(
 }
 
 /**
- * Files certain to be reaching `target`: those with a chain of imports to it in which every importing file
- * has no bindings. `exportLevelReach` takes such a file whole and follows each of its imports, so walking
- * from any of them would find `target` too. Python files never have bindings, and one walk back from the
- * target replaces a walk per test (#566). A file not in the result may still reach it by name.
+ * Files certain to be reaching `target` when a walk starts from them: those with a chain of imports to it in
+ * which `exportLevelReach` takes every importing file whole. It follows each import of a whole file, so
+ * walking from any of them would find `target` too. One walk back from the target replaces a walk per test
+ * (#566): Python files have no bindings, and most packages do not declare `sideEffects: false`, so nearly
+ * every file is taken whole. A file not in the result may still reach the target by name.
  */
 export function wholeModuleReachers(
   target: string,
   bindings: Readonly<Record<string, ModuleBindings>>,
   importersOf: ReadonlyMap<string, readonly string[]>,
+  /** As for `exportLevelReach`. */
+  followTypes = false,
 ): Set<string> {
+  // Mirrors `runBody` and `takeWhole`: whether `importer`, itself taken whole, makes the walk take `file` whole.
+  const takesWhole = (importer: string, file: string): boolean => {
+    const own = bindings[file];
+    if (!own || own.opaque || !own.sideEffectFree) return true;
+    const from = bindings[importer];
+    const imported = from?.imports[file];
+    return imported === undefined || imported === "*" || from!.reexports[file] !== undefined
+      || (followTypes && from!.typeImports?.includes(file) === true);
+  };
   const reaching = new Set<string>([target]);
   for (const file of reaching) {
-    for (const importer of importersOf.get(file) ?? []) if (!bindings[importer]) reaching.add(importer);
+    for (const importer of importersOf.get(file) ?? []) {
+      // The target only has to be reached; a file on the way has to be taken whole to be followed further.
+      if (file === target || takesWhole(importer, file)) reaching.add(importer);
+    }
   }
   return reaching;
 }

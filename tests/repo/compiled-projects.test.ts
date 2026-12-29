@@ -37,11 +37,27 @@ describe("projectRoots", () => {
 
 describe("compiledProjects", () => {
   it("links a test that runs tsc on a named project to every file that project compiles", () => {
-    const projects = compiledProjects({ files: Object.keys(files), read, isTestFile: (p) => p.endsWith(".test.ts"), dependenciesOf: (p) => deps[p] ?? [] });
+    const projects = compiledProjects({ files: Object.keys(files), read, isTestFile: (p) => p.endsWith(".test.ts"), importsOf: (p) => deps[p] ?? [] });
     assert.equal(projects.length, 1);
     assert.equal(projects[0]!.config, "tsconfig.client.json");
     assert.deepEqual(projects[0]!.tests, ["tests/cli.test.ts"]);
     assert.deepEqual([...projects[0]!.files].sort(), ["src/client/cli.ts", "src/client/run.ts", "tsconfig.client.json"]);
+  });
+});
+
+describe("compiledProjects on a large project (#566)", () => {
+  it("reads each file's imports once, however many roots reach it, and follows cycles", () => {
+    const list = ["tsconfig.json", "tests/cli.test.ts", ...Array.from({ length: 50 }, (_, i) => `src/f${i}.ts`), "lib/deep.ts", "lib/deeper.ts"];
+    const asked: string[] = [];
+    const imports = (path: string) => path.startsWith("src/") ? ["src/f0.ts", "lib/deep.ts"] : path === "lib/deep.ts" ? ["lib/deeper.ts"] : path === "lib/deeper.ts" ? ["lib/deep.ts"] : [];
+    const [project] = compiledProjects({
+      files: list,
+      read: (path) => path === "tsconfig.json" ? `{ "include": ["src"] }` : path === "tests/cli.test.ts" ? `spawnSync("npx", ["tsc", "-p", "tsconfig.json"])` : "",
+      isTestFile: (path) => path.endsWith(".test.ts"),
+      importsOf: (path) => { asked.push(path); return imports(path); },
+    });
+    assert.deepEqual([...project!.files].sort(), list.filter((path) => path !== "tests/cli.test.ts").sort());
+    assert.equal(asked.length, new Set(asked).size);
   });
 });
 

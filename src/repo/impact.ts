@@ -855,7 +855,7 @@ export class ImpactAnalyzer {
     const { graph } = graphResult;
     const bindings = this.bindings;
     if (!bindings || bindings[importer]?.computedAtLoad || !bindings[importer]) return loaders;
-    const certain = wholeModuleReachers(importer, bindings, this.runtimeReverse());
+    const certain = wholeModuleReachers(importer, bindings, this.runtimeReverse(), !this.runtimeTestSelection);
     // A specifier only known at run time has type `any`, so type-checking a test (Jest may, in a package that
     // uses it) says nothing about what is loaded: such a test counts only when it can run the load, as any other.
     const typed = refs.some((ref) => ref.generated || ref.reason !== COMPUTED_SPECIFIER_REASON);
@@ -931,7 +931,7 @@ export class ImpactAnalyzer {
     const kept = new Set<string>();
     const droppedTests: string[] = [];
     let reaching = 0;
-    const certain = wholeModuleReachers(path, bindings, this.runtimeReverse());
+    const certain = wholeModuleReachers(path, bindings, this.runtimeReverse(), !this.runtimeTestSelection);
     for (const test of tests) {
       if (!this.isTestFile(test) || this.isTypeTest(test)) { kept.add(test); continue; }
       if (certain.has(test) || this.reachOf(test, bindings).has(path)) { kept.add(test); reaching++; } else droppedTests.push(test);
@@ -2654,7 +2654,7 @@ export class ImpactAnalyzer {
       files: this.sortedRepositoryFiles,
       read: this.readRepositoryFile,
       isTestFile: this.isTestFile,
-      dependenciesOf: (path) => (hasNode(graph, path) ? graph.transitiveDependenciesOf(path) : []),
+      importsOf: (path) => (hasNode(graph, path) ? graph.dependenciesOf(path) : []),
     });
     return this.compiledProjectCache;
   }

@@ -204,20 +204,32 @@ describe("files certain to reach a target without a walk each (#566)", () => {
         for (const target of forward.get(file)!) {
           if (random(2)) own.imports[target] = random(2) ? "*" : [random(2) ? "a" : "b"];
           else own.reexports[target] = { star: random(2) === 0, namespaces: [], pairs: random(2) ? [["b", "a"]] : [] };
+          if (random(4) === 0) (own.typeImports ??= []).push(target);
         }
         bindings[file] = own;
       }
       const importers = new Map<string, string[]>();
       for (const [from, targets] of forward) for (const to of targets) importers.set(to, [...importers.get(to) ?? [], from]);
+      const followTypes = random(2) === 0;
       for (const target of files) {
-        const reaching = wholeModuleReachers(target, bindings, importers);
+        const reaching = wholeModuleReachers(target, bindings, importers, followTypes);
         for (const file of files) {
-          const found = exportLevelReach(file, bindings, (path) => forward.get(path) ?? []).has(target);
+          const found = exportLevelReach(file, bindings, (path) => forward.get(path) ?? [], followTypes).has(target);
           if (reaching.has(file)) { certain++; assert.ok(found, `round ${round}: ${file} -> ${target}`); }
           else if (found) onlyByWalk++;
         }
       }
     }
     assert.ok(certain > 1_000 && onlyByWalk > 100, `${certain} certain, ${onlyByWalk} only by walk`);
+  });
+  it("names every importer when no package declares the side-effect contract, so no test needs a walk", () => {
+    const bindings = {
+      "a.test.ts": mod([], { "barrel.ts": ["x"] }, {}, { sideEffectFree: false }),
+      "barrel.ts": mod([], {}, { "x.ts": fwd(["x"]), "y.ts": star }, { sideEffectFree: false }),
+      "x.ts": mod(["x"], {}, {}, { sideEffectFree: false }),
+      "y.ts": mod(["y"], {}, {}, { sideEffectFree: false }),
+    };
+    const importers = new Map([["barrel.ts", ["a.test.ts"]], ["x.ts", ["barrel.ts"]], ["y.ts", ["barrel.ts"]]]);
+    assert.deepEqual([...wholeModuleReachers("y.ts", bindings, importers)].sort(), ["a.test.ts", "barrel.ts", "y.ts"]);
   });
 });

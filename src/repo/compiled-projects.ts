@@ -30,8 +30,8 @@ export interface CompiledProjectInput {
   files: readonly string[];
   read: (path: string) => string | undefined;
   isTestFile: (path: string) => boolean;
-  /** Every file a root transitively imports, from the dependency graph. */
-  dependenciesOf: (path: string) => readonly string[];
+  /** The files a file imports directly, from the dependency graph. */
+  importsOf: (path: string) => readonly string[];
 }
 
 export interface CompiledProject {
@@ -100,7 +100,8 @@ export function compiledProjects(input: CompiledProjectInput): CompiledProject[]
     const roots = projectRoots(config, input);
     if (!roots) continue;
     const files = new Set<string>(roots);
-    for (const root of roots) for (const dependency of input.dependenciesOf(root)) files.add(dependency);
+    // One walk from all roots: a walk per root covered much of a large project once for each file (#566).
+    for (const file of files) for (const imported of input.importsOf(file)) files.add(imported);
     files.add(config);
     projects.push({ config, tests: tests.sort(), files });
   }
