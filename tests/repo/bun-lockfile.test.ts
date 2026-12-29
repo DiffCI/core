@@ -17,8 +17,8 @@ const manifest = JSON.stringify({ ...app, private: true, scripts });
 const tuple = (name: string, version: string, metadata = {}) => [
   name + "@" + version, "", metadata, "sha512-" + createHash("sha512").update(name + version).digest("base64"),
 ];
-const packages = (leaf = "1.0.0", beta = "1.0.0") => ({
-  alpha: tuple("alpha", "1.0.0", { dependencies: { leaf: "~1.0.0" } }),
+const packages = (leaf = "1.0.0", beta = "1.0.0", leafRange = "~1.0.0") => ({
+  alpha: tuple("alpha", "1.0.0", { dependencies: { leaf: leafRange } }),
   beta: tuple("beta", beta),
   leaf: tuple("leaf", leaf),
 });
@@ -57,6 +57,34 @@ it("Bun follows a transitive bump to its direct importer and separately selects 
   const result = await checkout({ "src/lock.test.js": test('import {readFileSync} from "node:fs"; readFileSync("bun.lock");') }, changed);
   assert.deepEqual(result.impact.fallbackReasons, []);
   assert.deepEqual(result.plan.selectedTests, ["src/alpha.test.js", "src/lock.test.js"]);
+});
+
+for (const request of [">=1.0.0", "^0.9.0 || ^1.0.0"]) {
+  it(`Bun narrows a beta bump with an unchanged alpha request of ${request}`, async () => {
+    const root = { ...app, dependencies: { ...app.dependencies, alpha: request } };
+    const files = (beta: string) => ({
+      "package.json": JSON.stringify({ ...root, private: true, scripts }),
+      "bun.lock": lock(packages("1.0.0", beta), { workspaces: { "": root } }),
+    });
+    const result = await checkout(files("1.0.0"), files("1.1.0"));
+    assert.deepEqual(result.impact.fallbackReasons, []);
+    assert.deepEqual(result.plan.selectedTests, ["src/beta.test.js"]);
+  });
+}
+
+it("Bun checks every alternative on transitive edges in both revisions", () => {
+  const files = (leaf: string, range: string) => ({ ...base, "bun.lock": lock(packages(leaf, "1.0.0", range)) });
+  const range = "^0.0.9||~1.0.0";
+  const before = files("0.0.9", range);
+  assert.deepEqual(impact(files("1.0.2", range), before)?.dependencies, ["alpha"]);
+  for (const invalid of [
+    files("0.0.10", range), files("1.1.0", range), files("1.0.0", ">= 1.0.1"),
+    ...["1.0.0 ||", "|| 1.0.0", "1.0.0 || || 2.0.0", "latest || *", "* || >=01.0.0", "* || ^9007199254740991.0.0",
+      "* || >=1.0.0-rc.1", ">=1.0.0 <2.0.0", "^1.0 || 1.0.0"].map((request) => files("1.0.0", request)),
+  ]) {
+    assert.equal(impact(invalid, before), undefined, invalid["bun.lock"]);
+    assert.equal(impact(before, invalid), undefined, invalid["bun.lock"]);
+  }
 });
 
 it("Bun attributes format 2 registry entries but keeps format migrations global", async () => {
