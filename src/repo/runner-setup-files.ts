@@ -12,6 +12,7 @@
  * extension. A setup key whose value holds no string literal at all (`setupFiles: files`) cannot be
  * read, and then any changed source file might be a setup file, so the caller falls back to the full suite.
  */
+import { scriptConfigs } from "./script-configs.js";
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -195,6 +196,7 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
   // Jest project configurations a runner configuration names join the scan (#480).
   const configs = files.filter((file) => (posix.basename(file) === "package.json" && !file.split("/").includes("node_modules")) || isRunnerConfig(file));
   const projectConfigs = new Set<string>();
+  const vitestBases = new Map<string, string[]>();
   const scanned = new Set<string>();
   for (let index = 0; index < configs.length; index++) {
     const file = configs[index]!;
@@ -207,7 +209,25 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       let parsed: unknown;
       try { parsed = JSON.parse(content); } catch { continue; }
       const scope = isManifest ? (parsed as { jest?: unknown } | null)?.jest : parsed;
-      for (const literals of jsonConfigValues(scope)) record(isManifest ? `${file}#jest` : file, literals);
+      const directory = posix.dirname(file) === "." ? "" : posix.dirname(file);
+      const { bases } = jestLayout(file, `(${JSON.stringify(scope ?? {})})`, directory);
+      for (const literals of jsonConfigValues(scope)) record(isManifest ? `${file}#jest` : file, literals, bases);
+      // A config only a script names (`jest --config test/jest-e2e.json`) has setup files too.
+      const scripts = (isManifest ? (parsed as { scripts?: Record<string, unknown> } | null)?.scripts : undefined) ?? {};
+      for (const runner of ["jest", "vitest"] as const) {
+        for (const path of scriptConfigs(scripts, runner).keys()) {
+          const config = posix.join(directory, path);
+          if (!fileSet.has(config)) continue;
+          // Its name does not show it is configuration, so a change to it, or to a config it extends, counts
+          // like one to a setup file, even when the change is what stops it from naming any test.
+          if (!isRunnerConfig(config) && !named.has(config)) named.set(config, `${file}#scripts`);
+          if (scanned.has(config)) continue;
+          // Vitest resolves setup files against the directory it runs in, Jest against the config's rootDir.
+          if (runner === "jest") projectConfigs.add(config);
+          else vitestBases.set(config, [directory, posix.dirname(config) === "." ? "" : posix.dirname(config)]);
+          configs.push(config);
+        }
+      }
       continue;
     }
     const configDir = posix.dirname(file) === "." ? "" : posix.dirname(file);
@@ -217,7 +237,7 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
     }
     for (const literals of codeConfigValues(file, content)) {
       if (literals === undefined) { if (!unreadable.includes(file)) unreadable.push(file); continue; }
-      record(file, literals, jest?.bases);
+      record(file, literals, jest?.bases ?? vitestBases.get(file));
     }
   }
   // Setup files often sit outside the dependency graph's source roots (`test/setup.ts`), so the modules

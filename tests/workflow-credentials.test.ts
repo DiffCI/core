@@ -84,6 +84,22 @@ test("the release publishes only after one approval and green Core CI, then move
   assert.match(registry.jobs.publish.environment, /workflow_dispatch' && 'mcp-registry-publish' \|\| 'mcp-registry-release'/);
 });
 
+test("DiffCI.com is checked while npm processes the release, without deploy secrets or a way to block the deploy", () => {
+  const { jobs } = parse(readFileSync(new URL("release-cli.yml", directory), "utf8"));
+  const job = jobs["prepare-hosted-mcp"];
+  assert.ok(job.needs.includes("require-green-ci") && !job.needs.includes("publish"));
+  assert.equal(job["continue-on-error"], true);
+  assert.equal(job.environment, undefined);
+  assert.doesNotMatch(JSON.stringify(job), /CLOUDFLARE/);
+  // DiffCI.com is private and this repository's artifacts are public.
+  assert.ok(!job.steps.some((step: Step) => step.uses?.startsWith("actions/upload-artifact@")), "nothing private is uploaded");
+  // The deploy still waits for npm and the registry: registry <- release <- publish.
+  assert.deepEqual(jobs["notify-hosted-mcp"].needs, ["publish-mcp-registry", "prepare-hosted-mcp"]);
+  assert.match(jobs["notify-hosted-mcp"].if, /!cancelled\(\) && needs\.publish-mcp-registry\.result == 'success'/);
+  assert.equal(jobs["publish-mcp-registry"].needs, "release");
+  assert.equal(jobs.release.needs, "publish");
+});
+
 test("the CircleCI token reaches only the orb's publish step, and no release job waits for the orb", () => {
   const workflow = parse(readFileSync(new URL("release-cli.yml", directory), "utf8"));
   const job = workflow.jobs["publish-circleci-orb"];

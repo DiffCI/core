@@ -191,7 +191,7 @@ describe("Jest literal rootDir without projects (#480)", () => {
 
 describe("Jest rootDir shapes that keep the full fallback (#480)", () => {
   const cases: Array<[string, Record<string, string>, RegExp]> = [
-    ["a testRegex that is not a filename suffix", gxFiles({ "jest-unit.config.js": String.raw`module.exports = { rootDir: 'src', testRegex: '(/__tests__/.*|(\\.|/)(test|spec))\\.[jt]sx?$' };` }), /testRegex/],
+    ["a testRegex DiffCI cannot read", gxFiles({ "jest-unit.config.js": String.raw`module.exports = { rootDir: 'src', testRegex: '(a|b)\\1\\.spec\\.ts$' };` }), /testRegex/],
     ["a project path without <rootDir>", gxFiles({ "jest.config.js": `module.exports = { projects: ['./jest-unit.config.js'], rootDir: 'src' };` }), /project \.\/jest-unit\.config\.js/],
     ["a glob project", gxFiles({ "jest.config.js": `module.exports = { projects: ['<rootDir>/../jest-*.config.js'], rootDir: 'src' };` }), /project/],
     ["a missing project file", gxFiles({ "jest.config.js": `module.exports = { projects: ['<rootDir>/../jest-e2e.config.js'], rootDir: 'src' };` }), /could not be read|not a file/],
