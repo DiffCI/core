@@ -199,6 +199,133 @@ it("Berry rejects conflicting checksums for one resolution reached by two reques
   assert.equal(result.plan.mode, "FULL");
 });
 
+// Berry 4.9.2 serializes peer requests separately, keeps both the npm and
+// built-in patch record, and may omit the checksum on optional platform builds.
+function berryMetadata(kind: "peer" | "patch" | "conditions", versions: Versions = {}): Files {
+  const tree = files("Berry", versions);
+  let lock = tree["yarn.lock"];
+  const connect = (deps: string) => {
+    lock = lock.replace('resolution: "beta@npm:1.0.0"\n', 'resolution: "beta@npm:1.0.0"\n  dependencies:\n' + deps);
+  };
+  const npm = (name: string, fields = "") =>
+    '"' + name + '@npm:^1.0.0":\n  version: 1.0.0\n  resolution: "' + name + '@npm:1.0.0"\n' + fields + '  languageName: node\n  linkType: hard\n';
+  if (kind === "peer") {
+    connect('    plugin: "npm:^1.0.0"\n    host: "npm:^1.0.0"\n');
+    lock += npm("plugin", "  peerDependencies:\n    host: ^1.0.0\n") + npm("host");
+  } else if (kind === "patch") {
+    connect('    typescript: "npm:^1.0.0"\n');
+    const fields = "  bin:\n    tsc: ./bin/tsc\n  checksum: 10c0/";
+    lock += npm("typescript", fields + "a".repeat(128) + "\n");
+    lock += npm("typescript", fields + "b".repeat(128) + "\n")
+      .replace("typescript@npm:^1.0.0", "typescript@patch:typescript@npm%3A^1.0.0#optional!builtin<compat/typescript>")
+      .replace("typescript@npm:1.0.0", "typescript@patch:typescript@npm%3A1.0.0#optional!builtin<compat/typescript>::version=1.0.0&hash=5786d5");
+  } else {
+    connect('    native: "npm:^1.0.0"\n  dependenciesMeta:\n    native:\n      optional: true\n');
+    lock += npm("native", "  conditions: os=linux & (cpu=arm64 | cpu=x64) & libc=musl\n");
+  }
+  return { ...tree, "yarn.lock": lock };
+}
+
+for (const kind of ["peer", "patch", "conditions"] as const) {
+  it(`Berry narrows an unrelated bump beside unchanged ${kind} metadata`, async () => {
+    selected(await analyze(berryMetadata(kind), berryMetadata(kind, { alpha: "1.1.0" })), [alphaTest]);
+  });
+}
+
+it("Berry allows an optional platform patch with a checksum only on its npm source", async () => {
+  const fixture = (alpha: string, optional = true) => {
+    const tree = berryMetadata("conditions", { alpha });
+    tree["yarn.lock"] = tree["yarn.lock"].replaceAll("native", "fsevents")
+      .replace("os=linux & (cpu=arm64 | cpu=x64) & libc=musl", "os=darwin")
+      .replace("  conditions:", "  checksum: 10c0/" + "a".repeat(128) + "\n  conditions:")
+      + '"fsevents@patch:fsevents@npm%3A^1.0.0#optional!builtin<compat/fsevents>":\n'
+      + '  version: 1.0.0\n  resolution: "fsevents@patch:fsevents@npm%3A1.0.0#optional!builtin<compat/fsevents>::version=1.0.0&hash=df0bf1"\n'
+      + "  conditions: os=darwin\n  languageName: node\n  linkType: hard\n";
+    if (!optional) tree["yarn.lock"] = tree["yarn.lock"].replace("  dependenciesMeta:\n    fsevents:\n      optional: true\n", "");
+    return tree;
+  };
+  selected(await analyze(fixture("1.0.0"), fixture("1.1.0")), [alphaTest]);
+  assert.equal((await analyze(fixture("1.0.0", false), fixture("1.1.0", false))).plan.mode, "FULL");
+});
+
+it("Berry keeps the peer consumer when only its provider moves", async () => {
+  const before = berryMetadata("peer");
+  const lock = before["yarn.lock"].replace('version: 1.0.0\n  resolution: "host@npm:1.0.0"', 'version: 1.1.0\n  resolution: "host@npm:1.1.0"');
+  const result = await analyze(before, { "yarn.lock": lock });
+  assert.equal(result.plan.mode, "FULL");
+  assert.ok(result.plan.selectedTests.includes(betaTest));
+});
+
+it("Berry rejects conflicting peer declarations for one npm resolution", async () => {
+  const fixture = (alpha: string) => {
+    const tree = berryMetadata("peer", { alpha });
+    // The workspace requests the same plugin as beta, this time without its peer.
+    tree["packages/b/package.json"] = JSON.stringify({ name: "b", dependencies: { beta: "^1.0.0", plugin: "1.0.0" } });
+    tree["yarn.lock"] = tree["yarn.lock"].replace('    beta: "npm:^1.0.0"', '    beta: "npm:^1.0.0"\n    plugin: "npm:1.0.0"')
+      + '"plugin@npm:1.0.0":\n  version: 1.0.0\n  resolution: "plugin@npm:1.0.0"\n  languageName: node\n  linkType: hard\n';
+    return tree;
+  };
+  assert.equal((await analyze(fixture("1.0.0"), fixture("1.1.0"))).plan.mode, "FULL");
+});
+
+it("Berry rejects a wildcard peer with a prerelease provider", async () => {
+  const fixture = (alpha: string) => {
+    const tree = berryMetadata("peer", { alpha });
+    tree["yarn.lock"] = tree["yarn.lock"].replace("host: ^1.0.0", 'host: "*"')
+      .replace('host: "npm:^1.0.0"', 'host: "npm:1.0.0-rc.1"')
+      .replace('host@npm:^1.0.0', 'host@npm:1.0.0-rc.1')
+      .replace('version: 1.0.0\n  resolution: "host@npm:1.0.0"', 'version: 1.0.0-rc.1\n  resolution: "host@npm:1.0.0-rc.1"');
+    return tree;
+  };
+  assert.equal((await analyze(fixture("1.0.0"), fixture("1.1.0"))).plan.mode, "FULL");
+});
+
+it("Berry keeps full validation when a dependency below the peer provider changes", async () => {
+  const fixture = (leaf: string) => {
+    const tree = berryMetadata("peer", { leaf });
+    tree["yarn.lock"] = tree["yarn.lock"].replace('resolution: "host@npm:1.0.0"',
+      'resolution: "host@npm:1.0.0"\n  dependencies:\n    leaf: "npm:^1.0.0"');
+    return tree;
+  };
+  assert.equal((await analyze(fixture("1.0.0"), fixture("1.1.0"))).plan.mode, "FULL");
+});
+
+for (const [kind, label, oldField, newField] of [
+  ["peer", "missing sibling", '    host: "npm:^1.0.0"\n', ""],
+  ["peer", "incompatible peer", "host: ^1.0.0", "host: ^2.0.0"],
+  ["peer", "optional peer", "peerDependencies:", "peerDependenciesMeta:\n    host:\n      optional: true\n  peerDependencies:"],
+  ["patch", "custom patch", "optional!builtin<compat/typescript>", "./local.patch"],
+  ["patch", "unpaired descriptor", "npm%3A^1.0.0", "npm%3A~1.0.0"],
+  ["patch", "malformed bin", "bin:\n    tsc: ./bin/tsc\n  checksum: 10c0/b", "bin: [[tsc, ./bin/tsc]]\n  checksum: 10c0/b"],
+  ["conditions", "unknown platform syntax", "os=linux", "target=linux"],
+  ["conditions", "mixed alternatives", "cpu=x64", "os=win32"],
+  ["conditions", "invalid optional flag", "optional: true", 'optional: "true"'],
+] as const) {
+  it(`Berry rejects ${label} even when unchanged`, async () => {
+    const fixture = (alpha: string) => {
+      const tree = berryMetadata(kind, { alpha });
+      assert.ok(tree["yarn.lock"].includes(oldField));
+      tree["yarn.lock"] = tree["yarn.lock"].replaceAll(oldField, newField);
+      return tree;
+    };
+    assert.equal((await analyze(fixture("1.0.0"), fixture("1.1.0"))).plan.mode, "FULL");
+  });
+}
+
+for (const [kind, label, field, replacement] of [
+  ["peer", "peer request", "host: ^1.0.0", 'host: "*"'],
+  ["patch", "built-in patch locator", "hash=5786d5", "hash=123abc"],
+  ["patch", "patched checksum", "b".repeat(128), "c".repeat(128)],
+  ["conditions", "platform condition", "os=linux", "os=darwin"],
+] as const) {
+  it(`Berry rejects a changed ${label} alongside a normal bump`, async () => {
+    const after = berryMetadata(kind, { alpha: "1.1.0" });
+    assert.ok(after["yarn.lock"].includes(field));
+    after["yarn.lock"] = after["yarn.lock"].replace(field, replacement);
+    assert.equal((await analyze(berryMetadata(kind), after)).plan.mode, "FULL");
+  });
+}
+
 it("Berry accepts a stable grouped workspace link", async () => {
   const before = files("Berry", { local: "workspace:*" });
   selected(await analyze(before, files("Berry", { local: "workspace:*", alpha: "1.1.0" })), [alphaTest]);
