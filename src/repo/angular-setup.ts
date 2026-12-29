@@ -82,7 +82,7 @@ function normalizeUnder(base: string, raw: string): string | undefined {
     return undefined;
   }
   if (/[*?{}[\]]/.test(trimmed)) return undefined;
-  const joined = posix.normalize(posix.join(base || ".", trimmed)).replace(/\/+$/, "");
+  const joined = posix.normalize(posix.join(base || ".", trimmed)).replace(/(?<!\/)\/+$/, "");
   if (joined === ".." || joined.startsWith("../")) return undefined;
   return joined === "." ? "" : joined.replace(/^\.\//, "");
 }
@@ -171,7 +171,7 @@ function isExternalPolyfill(raw: string, topDirs: ReadonlySet<string>, deps: Rea
   if (pkg === "zone.js" || pkg.startsWith("@") || deps.has(pkg)) return true;
   // Single-segment `.js`/`.mjs`/`.cjs` file not in package.json (e.g. `missing-polyfill.js`) is treated as a missing local file.
   if (!trimmed.includes("/") && CODE_EXTENSION.test(trimmed)) return false;
-  return /^[a-z0-9._-]+(?:\/[a-z0-9._@/-]+)*$/i.test(trimmed);
+  return /^[a-z0-9._-]+(?:\/[a-z0-9._@-]+)*$/i.test(trimmed);
 }
 
 /** Whether an unresolved `styles` or `scripts` entry refers to an installed package rather than a missing local file. */
@@ -547,6 +547,7 @@ export function karmaConfigFiles(path: string, content: string): { basePath?: st
       if (key === "basePath") {
         const value = extractString(node.initializer);
         if (value !== undefined) basePath = value;
+        else unreadable = true;
       } else if (KARMA_SETUP_KEYS.has(key)) {
         const init = node.initializer;
         if (ts.isArrayLiteralExpression(init)) {

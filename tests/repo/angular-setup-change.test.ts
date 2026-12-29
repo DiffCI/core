@@ -464,3 +464,145 @@ test("runnerSetupFiles reports unreadable angular.json when file cannot be read 
   assert.deepEqual(result.unreadable, ["angular.json"]);
   assert.ok(result.errors.some((error) => error.includes("angular.json")), result.errors.join("; "));
 });
+
+// --- Review #1: shared stylesheet with per-project stylePreprocessorOptions.includePaths ---
+
+for (const order of [["app-a", "app-b", "app-c"], ["app-b", "app-a", "app-c"]] as const) {
+  test(`shared stylesheet with per-project includePaths selects B and C in order ${order.join(",")} (#592)`, async () => {
+    const projectDefs: Record<string, object> = {
+      "app-a": {
+        root: "projects/app-a",
+        sourceRoot: "projects/app-a/src",
+        architect: {
+          test: {
+            builder: "@angular/build:karma",
+            options: {
+              styles: ["shared/styles.scss"],
+              stylePreprocessorOptions: { includePaths: ["themes/light"] },
+            },
+          },
+        },
+      },
+      "app-b": {
+        root: "projects/app-b",
+        sourceRoot: "projects/app-b/src",
+        architect: {
+          test: {
+            builder: "@angular/build:karma",
+            options: {
+              styles: ["shared/styles.scss"],
+              stylePreprocessorOptions: { includePaths: ["themes/dark"] },
+            },
+          },
+        },
+      },
+      "app-c": {
+        root: "projects/app-c",
+        sourceRoot: "projects/app-c/src",
+        architect: {
+          test: {
+            builder: "@angular/build:karma",
+            options: {},
+          },
+        },
+      },
+    };
+    const orderedProjects = Object.fromEntries(order.map((name) => [name, projectDefs[name]]));
+    const files: Record<string, string> = {
+      "package.json": JSON.stringify({
+        name: "angular-themes",
+        private: true,
+        scripts: { test: "ng test" },
+        devDependencies: { "@angular/build": "^21.2.0", "@angular/cli": "^21.2.0", vitest: "^3.0.0" },
+      }),
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { target: "ES2022", module: "ES2022", moduleResolution: "bundler", strict: true },
+      }),
+      "angular.json": JSON.stringify({ version: 1, projects: orderedProjects }, null, 2),
+      "shared/styles.scss": "@use 'vars';\nbody { background: vars.$bg; }\n",
+      "themes/light/_vars.scss": "$bg: white;\n",
+      "themes/dark/_vars.scss": "$bg: black;\n",
+      "projects/app-a/src/a.spec.ts": "it('a', () => expect(true).toBe(true));\n",
+      "projects/app-b/src/b.spec.ts": "it('b', () => expect(true).toBe(true));\n",
+      "projects/app-c/src/c.scss": "@use '../../../themes/dark/vars';\n.c { background: vars.$bg; }\n",
+      "projects/app-c/src/c.ts": "import './c.scss';\nexport const c = 1;\n",
+      "projects/app-c/src/c.spec.ts": "import { c } from './c';\nit('c', () => expect(c).toBe(1));\n",
+    };
+
+    const plan = await planForChange(files, "themes/dark/_vars.scss", "$bg: #111;\n");
+    assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+    assert.deepEqual([...plan.selectedTests].sort(), ["projects/app-b/src/b.spec.ts", "projects/app-c/src/c.spec.ts"]);
+    assert.deepEqual([...plan.skippedTests].sort(), ["projects/app-a/src/a.spec.ts"]);
+  });
+}
+
+test("configurations with different stylePreprocessorOptions.includePaths both resolve (#592)", async () => {
+  const files = angularProject(
+    singleProjectAngularJson(
+      "@angular/build:karma",
+      { styles: ["src/styles.scss"], stylePreprocessorOptions: { includePaths: ["themes/light"] } },
+      { dark: { stylePreprocessorOptions: { includePaths: ["themes/dark"] } } },
+    ),
+    {
+      "src/styles.scss": "@use 'vars';\nbody { color: vars.$fg; }\n",
+      "themes/light/_vars.scss": "$fg: black;\n",
+      "themes/dark/_vars.scss": "$fg: white;\n",
+    },
+  );
+  assertFullRun(await planForChange(files, "themes/light/_vars.scss", "$fg: #111;\n"), "themes/light/_vars.scss");
+  assertFullRun(await planForChange(files, "themes/dark/_vars.scss", "$fg: #eee;\n"), "themes/dark/_vars.scss");
+});
+
+// --- Review #2: globs in Karma `files` ---
+
+test("globs in Karma files match repository setup files and keep unrelated changes selective (#592)", async () => {
+  const files = angularProject(
+    singleProjectAngularJson("@angular/build:karma", { karmaConfig: "karma.conf.js" }),
+    {
+      "karma.conf.js": "module.exports = function (config) { config.set({ files: ['src/setup/*.js', { pattern: 'src/preload/**/*.js' }] }); };\n",
+      "src/setup/init.js": "const helper = require('./helper');\nglobalThis.__init = helper;\n",
+      "src/setup/helper.js": "module.exports = 1;\n",
+      "src/preload/sub/extra.js": "globalThis.__extra = 1;\n",
+    },
+  );
+  assertFullRun(await planForChange(files, "src/setup/init.js", "globalThis.__init = 2;\n"), "src/setup/init.js");
+  assertFullRun(await planForChange(files, "src/setup/helper.js", "module.exports = 2;\n"), "src/setup/helper.js");
+  assertFullRun(await planForChange(files, "src/preload/sub/extra.js", "globalThis.__extra = 2;\n"), "src/preload/sub/extra.js");
+
+  const selective = await planForChange(files, "src/math.ts", "export const add = (a: number, b: number) => b + a;\n");
+  assert.equal(selective.mode, "SELECTIVE", selective.fallbackReasons.join("; "));
+  assert.deepEqual([...selective.selectedTests], ["src/math.spec.ts"]);
+});
+
+test("multi-project workspace: globs in Karma files scope to that project's tests (#592)", async () => {
+  const files = multiProjectWorkspace({
+    "projects/app-a/karma.conf.js": "module.exports = function (c) { c.set({ files: ['src/setup/*.js'] }); };\n",
+    "projects/app-a/src/setup/preload.js": "globalThis.__a = 1;\n",
+  });
+  const plan = await planForChange(files, "projects/app-a/src/setup/preload.js", "globalThis.__a = 2;\n");
+  assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+  assert.deepEqual([...plan.selectedTests].sort(), ["projects/app-a/src/a.spec.ts", "projects/app-a/src/a2.spec.ts"]);
+  assert.deepEqual([...plan.skippedTests].sort(), ["projects/app-b/src/b.spec.ts", "projects/app-c/src/c.spec.ts"]);
+});
+
+test("unmatched or escaping glob in Karma files plans FULL with a reason (#592)", async () => {
+  for (const pattern of ["src/missing/*.js", "../outside/*.js"]) {
+    const files = angularProject(
+      singleProjectAngularJson("@angular/build:karma", { karmaConfig: "karma.conf.js" }),
+      {
+        "karma.conf.js": `module.exports = function (config) { config.set({ files: ['${pattern}'] }); };\n`,
+      },
+    );
+    const plan = await planForChange(files, "src/math.ts", "export const add = (a: number, b: number) => b + a;\n");
+    assertFullRun(plan, "karma.conf.js");
+    assert.ok(plan.fallbackReasons.some((reason) => reason.includes(pattern)), plan.fallbackReasons.join("; "));
+  }
+});
+
+test("adversarial polyfill specifier does not backtrack (#592)", () => {
+  const pathological = `${"-/".repeat(50)}!`;
+  const angularJson = JSON.stringify(singleProjectAngularJson("@angular/build:karma", { polyfills: [pathological] }));
+  const result = runnerSetupFiles(["angular.json", "src/math.ts"], (path) => path === "angular.json" ? angularJson : undefined);
+  assert.deepEqual(result.unreadable, ["angular.json"]);
+  assert.ok(result.errors.some((error) => error.includes(pathological)), result.errors.join("; "));
+});

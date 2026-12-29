@@ -15,6 +15,7 @@
 import { angularTestSetup, karmaConfigFiles } from "./angular-setup.js";
 import { scriptConfigs } from "./script-configs.js";
 import { isStylesheetPath, readStyleImports, resolveStyleImport } from "./style-imports.js";
+import { matchesGlob } from "./test-discovery.js";
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -194,7 +195,7 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
   const runtime = new Set<string>();
   const runtimeOwners = new Map<string, SetupOwner[]>();
   const runtimeOwnerKeys = new Map<string, Set<string>>();
-  const styleIncludePathsByFile = new Map<string, Set<string>>();
+  const ownerStyleIncludePaths = new Map<string, Set<string>>();
   const unreadable: string[] = [];
   const errors: string[] = [];
   const byStem = new Map<string, string[]>();
@@ -295,13 +296,16 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
   for (const path of angular.unreadable) if (!unreadable.includes(path)) unreadable.push(path);
   for (const error of angular.errors) if (!errors.includes(error)) errors.push(error);
   for (const entry of angular.entries) {
-    addOwner(entry.path, { config: entry.config, scope: entry.scope, scopeFixed: true }, true);
+    const owner: SetupOwner = { config: entry.config, scope: entry.scope, scopeFixed: true };
+    addOwner(entry.path, owner, true);
     if (entry.styleIncludePaths.length > 0) {
-      let set = styleIncludePathsByFile.get(entry.path);
-      if (!set) { set = new Set(); styleIncludePathsByFile.set(entry.path, set); }
+      const key = ownerKey(owner);
+      let set = ownerStyleIncludePaths.get(key);
+      if (!set) { set = new Set(); ownerStyleIncludePaths.set(key, set); }
       for (const dir of entry.styleIncludePaths) set.add(dir);
     }
   }
+  const nonNodeModuleFiles = files.filter((file) => !file.split("/").includes("node_modules"));
   for (const ref of angular.configRefs) {
     const content = read(ref.path);
     if (content === undefined) {
@@ -320,18 +324,71 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
     addOwner(ref.path, configOwner, true);
     if (ref.kind === "karma") {
       const karma = karmaConfigFiles(ref.path, content);
-      if (karma.unreadable) {
+      const failKarma = (detail: string) => {
         if (!unreadable.includes(ref.path)) unreadable.push(ref.path);
-        const detail = `${ref.path} referenced by ${ref.from} has unreadable Karma file settings`;
         if (!errors.includes(detail)) errors.push(detail);
+      };
+      if (karma.unreadable) {
+        failKarma(`${ref.path} referenced by ${ref.from} has unreadable Karma file settings`);
       }
       const karmaBases = [configDir, ...ref.bases];
       if (karma.basePath !== undefined) {
-        const joined = posix.normalize(posix.join(configDir || ".", karma.basePath)).replace(/\/+$/, "");
-        if (joined !== ".." && !joined.startsWith("../")) karmaBases.unshift(joined === "." ? "" : joined.replace(/^\.\//, ""));
+        if (karma.basePath.startsWith("/") || karma.basePath.includes("\\") || /^[A-Za-z]:/.test(karma.basePath)) {
+          failKarma(`${ref.path} referenced by ${ref.from} has unresolvable Karma basePath "${karma.basePath}"`);
+        } else {
+          const joined = posix.normalize(posix.join(configDir || ".", karma.basePath)).replace(/(?<!\/)\/+$/, "");
+          if (joined === ".." || joined.startsWith("../")) {
+            failKarma(`${ref.path} referenced by ${ref.from} has unresolvable Karma basePath "${karma.basePath}"`);
+          } else {
+            karmaBases.unshift(joined === "." ? "" : joined.replace(/^\.\//, ""));
+          }
+        }
       }
-      const literalPaths = karma.literals.filter((literal) => !/[*?{}[\]]/.test(literal));
-      record(nestedOwner, literalPaths, [...new Set(karmaBases)]);
+      const uniqueKarmaBases = [...new Set(karmaBases)];
+      for (const literal of karma.literals) {
+        const raw = literal.trim();
+        if (!raw) {
+          failKarma(`${ref.path} referenced by ${ref.from} has an empty Karma files entry`);
+          continue;
+        }
+        if (/^(?:https?:)?\/\//i.test(raw) || raw.replace(/^\.\//, "").startsWith("node_modules/")) continue;
+        if (raw.startsWith("!") || raw.startsWith("/") || raw.includes("\\") || /^[A-Za-z]:/.test(raw)) {
+          failKarma(`${ref.path} referenced by ${ref.from} has unresolvable Karma files entry "${raw}"`);
+          continue;
+        }
+        if (/[*?{}[\]]/.test(raw)) {
+          let matched = false;
+          for (const base of uniqueKarmaBases) {
+            const joined = posix.normalize(posix.join(base || ".", raw));
+            if (joined === ".." || joined.startsWith("../")) continue;
+            const pattern = joined.replace(/^\.\//, "");
+            const hits = nonNodeModuleFiles.filter((file) => matchesGlob(file, pattern));
+            if (hits.length > 0) {
+              for (const hit of hits) addOwner(hit, nestedOwner, true);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            failKarma(`${ref.path} referenced by ${ref.from} has Karma files pattern "${raw}" matching no repository files`);
+          }
+          continue;
+        }
+        let matched = false;
+        for (const base of uniqueKarmaBases) {
+          for (const candidate of candidatePaths([base], raw)) {
+            const hits = fileSet.has(candidate) ? [candidate] : byStem.get(candidate) ?? [];
+            if (hits.length > 0) {
+              for (const hit of hits) addOwner(hit, nestedOwner, true);
+              matched = true;
+            }
+          }
+          if (matched) break;
+        }
+        if (!matched) {
+          failKarma(`${ref.path} referenced by ${ref.from} has Karma files entry "${raw}" that could not be resolved`);
+        }
+      }
     } else if (ref.path.endsWith(".json")) {
       let parsed: unknown;
       try { parsed = JSON.parse(content); } catch {
@@ -357,18 +414,19 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
     if (content === undefined) continue;
     const nextOwners = [...(owners.get(next) ?? [])];
     const nextRuntimeOwners = [...(runtimeOwners.get(next) ?? [])];
-    const propagate = (target: string, atRuntime: boolean) => {
+    const propagateOwners = (target: string, ownerList: readonly SetupOwner[], runtimeOwnerList: readonly SetupOwner[], atRuntime: boolean) => {
       let changed = false;
-      for (const owner of nextOwners) {
+      for (const owner of ownerList) {
         if (addOwner(target, owner, false)) changed = true;
       }
       if (atRuntime) {
-        for (const owner of nextRuntimeOwners) {
+        for (const owner of runtimeOwnerList) {
           if (addOwner(target, owner, true)) changed = true;
         }
       }
       if (changed) queue.push(target);
     };
+    const propagate = (target: string, atRuntime: boolean) => propagateOwners(target, nextOwners, nextRuntimeOwners, atRuntime);
     if (isStylesheetPath(next)) {
       const styleImports = readStyleImports(content, next);
       if (styleImports.dynamic) {
@@ -376,23 +434,27 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
         const detail = `stylesheet ${next} has a dynamic style import`;
         if (!errors.includes(detail)) errors.push(detail);
       }
-      const includePaths = styleIncludePathsByFile.get(next);
+      const nextRuntimeKeys = new Set(nextRuntimeOwners.map(ownerKey));
       for (const specifier of styleImports.specifiers) {
-        let target = resolveStyleImport(next, specifier, (candidate) => fileSet.has(candidate));
-        if (target === undefined && includePaths) {
+        const relativeTarget = resolveStyleImport(next, specifier, (candidate) => fileSet.has(candidate));
+        if (relativeTarget !== undefined) {
+          propagate(relativeTarget, true);
+          continue;
+        }
+        // Resolve against each owner's own `stylePreprocessorOptions.includePaths` without stopping at the
+        // first match across projects or configurations.
+        for (const owner of nextOwners) {
+          const key = ownerKey(owner);
+          const includePaths = ownerStyleIncludePaths.get(key);
+          if (!includePaths) continue;
+          const isRuntime = nextRuntimeKeys.has(key);
           for (const dir of includePaths) {
             const syntheticImporter = dir ? `${dir}/_index.scss` : "_index.scss";
-            target = resolveStyleImport(syntheticImporter, specifier, (candidate) => fileSet.has(candidate));
-            if (target !== undefined) break;
+            const target = resolveStyleImport(syntheticImporter, specifier, (candidate) => fileSet.has(candidate));
+            if (target !== undefined) {
+              propagateOwners(target, [owner], isRuntime ? [owner] : [], isRuntime);
+            }
           }
-        }
-        if (target !== undefined) {
-          if (includePaths) {
-            let childSet = styleIncludePathsByFile.get(target);
-            if (!childSet) { childSet = new Set(); styleIncludePathsByFile.set(target, childSet); }
-            for (const dir of includePaths) childSet.add(dir);
-          }
-          propagate(target, true);
         }
       }
       continue;
