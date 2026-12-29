@@ -84,6 +84,15 @@ test("the release publishes only after one approval and green Core CI, then move
   assert.match(registry.jobs.publish.environment, /workflow_dispatch' && 'mcp-registry-publish' \|\| 'mcp-registry-release'/);
 });
 
+test("publishing waits until npm serves the tarball itself, not only the version", () => {
+  for (const [file, job] of [["release-cli.yml", "publish"], ["release-vitest.yml", "publish"]] as const) {
+    const { jobs } = parse(readFileSync(new URL(file, directory), "utf8"));
+    const run: string = jobs[job].steps.find((step: { name?: string }) => step.name === "Wait for npm registry propagation").run;
+    assert.match(run, /curl --fail .*"\$url" &&\n\s*\[ "\$integrity" = "sha512-\$\(openssl dgst/, file);
+    assert.equal(run.match(/exit 0/g)?.length, 1, `${file}: the matching download is the only way to finish`);
+  }
+});
+
 test("DiffCI.com is checked while npm processes the release, without deploy secrets or a way to block the deploy", () => {
   const { jobs } = parse(readFileSync(new URL("release-cli.yml", directory), "utf8"));
   const job = jobs["prepare-hosted-mcp"];
