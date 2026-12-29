@@ -119,7 +119,8 @@ test("Rust detection is specific and missing root manifest falls back", () => {
     const withStray = rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml", "src/lib.rs"] });
     assert.deepEqual(withStray.blockers, []);
     assert.equal(withStray.confinedOnly, true);
-    assert.deepEqual(withStray.directoryBlockers?.map(item => item.directory), ["nested", "", "src"]);
+    // Neither file is on disk, so what either reads is unknown: both blockers are repository-wide.
+    assert.deepEqual(withStray.directoryBlockers?.map(item => item.directory), ["nested", "", "src", ""]);
     assert.deepEqual(rustAdapter.analyze({ ...context, files: ["nested/Cargo.toml", "lib.rs"] }).blockers, ["Rust support requires a root Cargo.toml"]);
     assert.deepEqual(rustAdapter.analyze({ ...context, files: [".github/scripts/check.rs"] }).blockers, ["Rust support requires a root Cargo.toml"]);
     const unavailable = rustAdapter.analyze({ ...context, files: ["Cargo.toml"] });

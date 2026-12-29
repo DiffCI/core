@@ -147,6 +147,40 @@ describe("nested Cargo roots without a root Cargo.toml (#363, #377)", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it("widens a stray .rs file's scope when it names a parent-directory path outside its directory (#565)", async () => {
+    const files: Record<string, string> = {
+      "package.json": JSON.stringify({ name: "app", private: true, type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.8", typescript: "5.9.3" } }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "es2022", strict: true }, include: ["src", "lib", "test"] }),
+      "src/a.ts": "export const a = () => 'a';\n",
+      "lib/b.ts": "export const b = () => 'b';\n",
+      "test/gen.test.ts": "import { it } from 'vitest';\nimport { execSync } from 'node:child_process';\nit('runs gen', () => { execSync('rustc tools/gen.rs'); });\n",
+      "test/b.test.ts": "import { it } from 'vitest';\nimport { b } from '../lib/b';\nit('works', () => { b(); });\n",
+      "tools/gen.rs": "const SRC: &str = include_str!(\"../src/a.ts\");\nfn main() { println!(\"{}\", SRC); }\n",
+      "contributors/emails/name@example.rs": "name@example.rs\n",
+    };
+    const root = repo(files);
+    try {
+      const scopes = nestedCargoScopes({ repoPath: root, files: Object.keys(files) })!;
+      const byReason = (dir: string) => scopes.filter((item) => item.reason === reason(dir)).map((item) => item.directory);
+      assert.deepEqual(byReason("tools"), ["tools", "src"]);
+      // A stray file without a `..` path stays confined to its own directory.
+      assert.deepEqual(byReason("contributors/emails"), ["contributors/emails"]);
+      // Changing src/a.ts reaches tools/gen.rs through the widened scope and falls back to FULL.
+      const widened = await planFor(root, "src/a.ts");
+      assert.ok(widened.impact.fallbackReasons.includes(reason("tools")), JSON.stringify(widened.impact.fallbackReasons));
+      assert.equal(widened.plan.mode, "FULL");
+      // Changing an unrelated directory stays SELECTIVE.
+      const unrelated = await planFor(root, "lib/b.ts");
+      assert.ok(!unrelated.impact.fallbackReasons.some((item) => /Rust|Cargo/.test(item)), JSON.stringify(unrelated.impact.fallbackReasons));
+      assert.equal(unrelated.plan.mode, "SELECTIVE", JSON.stringify(unrelated.impact.fallbackReasons));
+      assert.deepEqual(unrelated.plan.selectedTests, ["test/b.test.ts"]);
+      // A path leaving the repository root makes the stray file's blocker repository-wide.
+      const escaping = { ...files, "tools/escape.rs": "const OUT: &str = include_str!(\"../../outside.txt\");\n" };
+      writeFileSync(join(root, "tools/escape.rs"), escaping["tools/escape.rs"]);
+      assert.ok(nestedCargoScopes({ repoPath: root, files: Object.keys(escaping) })!.some((item) => item.reason === reason("tools") && item.directory === ""));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it("keeps the repository-wide blocker for a root-level or .github/ stray .rs file (#565)", async () => {
     for (const stray of ["stray.rs", ".github/scripts/check.rs"]) {
       const root = repo({ ...QM_LIKE, [stray]: "fn main() {}\n" });
