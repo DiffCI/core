@@ -6,7 +6,7 @@ import { parseImportRefs } from "@diffci.com/core/repo/import-refs";
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 
 import {
-  deployTargetDeclarations, discoverDeployTargets, parseWranglerBuild, planDeployTargets, walkEntryImports, wranglerEntry,
+  deployTargetDeclarations, discoverDeployTargets, parseWranglerBuild, planDeployTargets, walkEntryImports, wranglerAssetsDirectory, wranglerEntry,
   type DeployEnvironment, type DeployTargetPlan, type EntryImports,
 } from "./deploy-plan.js";
 
@@ -26,7 +26,8 @@ import {
  *
  * GROUND RULES. Anything not understood builds and deploys: a missing range, graph or analysis, a full-suite
  * fallback (Dockerfiles excepted, as in deploy-plan: their inputs need no graph), an unmodelled closure, an error
- * here. The production path is never skipped, only reused; `skip` needs an explicit preview environment.
+ * here. A fallback only because static files in a Worker's declared assets folder are unknown to the tests still
+ * compares each deploy target's own inputs. The production path is never skipped, only reused; `skip` needs an explicit preview environment.
  */
 
 export type BuildStepDecision = "build" | "reuse";
@@ -119,6 +120,22 @@ export function unanalysedPipeline(files: readonly string[], reason: string, env
   };
 }
 
+const UNKNOWN_FILE = "Unknown changed file: ";
+
+/**
+ * Whether the full suite runs only because of static files in folders Wrangler configs declare as assets. Which
+ * tests read such a file is unknown (#578), but which Worker serves it is not, and a Worker that imports one has
+ * it in its closure. So the deploy targets can still be compared input by input.
+ */
+function onlyDeclaredAssets(reasons: readonly string[], files: readonly string[], readHead: (path: string) => string | undefined): boolean {
+  if (!reasons.length || !reasons.every((reason) => reason.startsWith(UNKNOWN_FILE))) return false;
+  const directories = discoverDeployTargets(files).filter((target) => target.kind === "wrangler").flatMap((target) => {
+    const directory = wranglerAssetsDirectory(target.config, parseWranglerBuild(target.config, readHead(target.config) ?? ""));
+    return directory ? [`${directory}/`] : [];
+  });
+  return reasons.every((reason) => directories.some((directory) => reason.startsWith(directory, UNKNOWN_FILE.length)));
+}
+
 /** Build and deploy decisions for the analysed range. Never throws: an error builds and deploys everything. */
 export async function planPipeline(options: PipelinePlanOptions): Promise<PipelinePlan> {
   const { repoPath, range, graph, result } = options;
@@ -135,11 +152,12 @@ export async function planPipeline(options: PipelinePlanOptions): Promise<Pipeli
     // Without a range the checkout's files still name the targets, each of which then builds and deploys.
     const files = range ? [...head.keys()] : trackedFiles(repoPath);
     const readHead = (path: string) => (range ? showAt(repoPath, range.headSha, path) : undefined);
+    const deployBlanket = blanket && range && graph && result && onlyDeclaredAssets(fallbackReasons, files, readHead) ? undefined : blanket;
     const nodes = new Set(graph?.graph.nodes.map((node) => node.path) ?? []);
     const dependenciesOf = (file: string) => (graph && nodes.has(file) ? graph.graph.transitiveDependenciesOf(file) : undefined);
     // A Worker entry the graph does not hold (nothing imports it) is walked through its own imports.
     const walked = new Map<string, EntryImports>();
-    if (graph && range && !blanket) {
+    if (graph && range && !deployBlanket) {
       let localPackages: Set<string> | undefined;
       for (const target of discoverDeployTargets(files)) {
         if (target.kind !== "wrangler") continue;
@@ -163,7 +181,7 @@ export async function planPipeline(options: PipelinePlanOptions): Promise<Pipeli
       blobAtBase: (path) => base.get(path),
       ...(graph ? { graph: { dependenciesOf, entryImports: (entry: string) => walked.get(entry) } } : {}),
       unresolved,
-      ...(blanket ? { blanket } : {}),
+      ...(deployBlanket ? { blanket: deployBlanket } : {}),
       environment,
       previousKeys: options.previousKeys ?? {},
     });

@@ -302,6 +302,13 @@ export async function walkEntryImports(entry: string, input: EntryWalkInput): Pr
   return { files: [...reached].sort() };
 }
 
+/** The folder of static files a Wrangler config declares, or undefined when it names none or the repository root. */
+export function wranglerAssetsDirectory(config: string, build: WranglerBuild): string | undefined {
+  if (!build.assetsDirectory) return undefined;
+  const directory = resolveFrom(posix.dirname(config) === "." ? "" : posix.dirname(config), build.assetsDirectory).replace(/\/+$/, "");
+  return directory === "" || directory === "." || directory.startsWith("..") ? undefined : directory;
+}
+
 /** Everything a Wrangler target's build reads, or why DiffCI cannot tell. Anything unclear is unmodelled. */
 export function wranglerClosure(input: ClosureInput): Closure {
   const { config, build } = input;
@@ -578,7 +585,10 @@ export function planDeployTargets(input: DeployPlanInput): DeployTargetPlan[] {
     if (closure.unmodelled) return { ...base, ...named, decision: "deploy", reason: `DiffCI cannot say what this build reads: ${closure.unmodelled}`, evidence: [closure.unmodelled] };
 
     const key = buildKey(closure.files, input.blobAtHead);
-    const changed = closure.files.filter((file) => input.blobAtBase(file) !== input.blobAtHead(file));
+    // The closure lists the head's files, so an asset the change deleted is looked up at the base.
+    const assets = wranglerAssetsDirectory(target.config, build);
+    const removed = assets ? (input.base?.files ?? []).filter((file) => file.startsWith(`${assets}/`) && input.blobAtHead(file) === undefined) : [];
+    const changed = [...closure.files.filter((file) => input.blobAtBase(file) !== input.blobAtHead(file)), ...removed];
     const common = { ...base, ...named, build_key: key, input_files: closure.files.length, ...(previous ? { previous_key: previous } : {}) };
     if (previous && previous === key) {
       return { ...common, decision: "reuse", reason: "the build key equals the published key: promote that artifact instead of rebuilding", evidence: changed.slice(0, 5) };

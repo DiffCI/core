@@ -164,3 +164,63 @@ describe("buildSteps", () => {
     assert.deepEqual(pipeline.deploy.targets.map((target) => [target.id, target.decision]), [["Dockerfile", "deploy"]]);
   });
 });
+
+// Since #578 a static file only its folder is named for runs the full suite; that must not deploy every Worker.
+describe("planPipeline on changed static assets", () => {
+  let root = "";
+  let base = "";
+  const run = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd: root, encoding: "utf8" }).trim();
+  const put = (path: string, text: string) => { mkdirSync(dirname(join(root, path)), { recursive: true }); writeFileSync(join(root, path), text, "utf8"); };
+  const closures: Record<string, string[]> = { "api/index.ts": [], "web/index.ts": [], "mail/index.ts": ["web/public/mail.html"] };
+  const assetGraph = {
+    graph: { nodes: Object.keys(closures).map((path) => ({ path })), transitiveDependenciesOf: (file: string) => closures[file] ?? [] }, unresolved: [],
+  } as unknown as DependencyGraphResult;
+  before(() => {
+    root = mkdtempSync(join(tmpdir(), "diffci-pipeline-assets-"));
+    run("init", "-q");
+    run("config", "core.autocrlf", "false");
+    for (const [path, text] of Object.entries({
+      "package.json": JSON.stringify({ name: "app", private: true }), "vite.config.ts": "export default {};\n", "notes.dat": "1\n",
+      "api/wrangler.toml": 'name = "api"\nmain = "index.ts"\n', "api/index.ts": "export default {};\n",
+      "web/wrangler.toml": 'name = "web"\nmain = "index.ts"\n[assets]\ndirectory = "./public/"\n', "web/index.ts": "export default {};\n",
+      "web/public/index.html": "1\n", "web/public/old.html": "1\n", "web/public/mail.html": "1\n", "web/public-notes/a.dat": "1\n",
+      "mail/wrangler.toml": 'name = "mail"\nmain = "index.ts"\n', "mail/index.ts": 'import page from "../web/public/mail.html";\nexport default { page };\n',
+    })) put(path, text);
+    run("add", "-A"); run("commit", "-qm", "base"); base = run("rev-parse", "HEAD");
+  });
+  after(() => rmSync(root, { recursive: true, force: true }));
+
+  const change = async (edits: Record<string, string | null>, reasons = Object.keys(edits).map((path) => `Unknown changed file: ${path}`)) => {
+    run("checkout", "-q", base);
+    for (const [path, text] of Object.entries(edits)) if (text === null) rmSync(join(root, path)); else put(path, text);
+    run("add", "-A"); run("commit", "-qm", "change");
+    return planPipeline({ repoPath: root, range: { baseSha: base, headSha: run("rev-parse", "HEAD") }, graph: assetGraph, result: { mode: "FULL", fallbackReasons: reasons }, environment: "preview" });
+  };
+  const all = { "api/wrangler.toml": "deploy", "mail/wrangler.toml": "deploy", "web/wrangler.toml": "deploy" };
+
+  it("deploys only the Worker that serves the changed file; a Vite build still runs", async () => {
+    const pipeline = await change({ "web/public/index.html": "2\n" });
+    assert.deepEqual(deploys(pipeline), { ...all, "api/wrangler.toml": "skip", "mail/wrangler.toml": "skip" });
+    assert.equal(builds(pipeline)["vite.config.ts"], "build");
+  });
+
+  it("also deploys a Worker that imports a file from another Worker's assets", async () => {
+    assert.deepEqual(deploys(await change({ "web/public/mail.html": "2\n" })), { ...all, "api/wrangler.toml": "skip" });
+  });
+
+  it("deploys the Worker whose asset was added, deleted or renamed", async () => {
+    const web = { ...all, "api/wrangler.toml": "skip", "mail/wrangler.toml": "skip" };
+    assert.deepEqual(deploys(await change({ "web/public/new.html": "1\n" })), web);
+    const deleted = await change({ "web/public/old.html": null });
+    assert.deepEqual(deploys(deleted), web);
+    assert.deepEqual(deleted.deploy.targets.find((target) => target.id === "web/wrangler.toml")!.evidence, ["web/public/old.html"]);
+    assert.deepEqual(deploys(await change({ "web/public/old.html": null, "web/public/moved.html": "1\n" })), web);
+  });
+
+  it("deploys every Worker when anything else is behind the full suite", async () => {
+    assert.deepEqual(deploys(await change({ "web/public/index.html": "2\n", "notes.dat": "2\n" })), all);
+    assert.deepEqual(deploys(await change({ "web/public-notes/a.dat": "2\n" })), all, "a folder that only shares the prefix");
+    assert.deepEqual(deploys(await change({ "web/public/index.html": "2\n" }, ["Unknown changed file: web/public/index.html", "a manifest changed"])), all);
+    assert.deepEqual(deploys(await change({ "web/public/index.html": "2\n" }, [])), all, "no reason given");
+  });
+});
