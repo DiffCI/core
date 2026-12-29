@@ -955,7 +955,7 @@ export async function analyzeGitDelta(
         analysis.changedDependencies = impact.dependencies;
         analysis.dependencyImporters = impact.declared;
         analysis.workspaceTrees = { moved: impact.trees, inspect: impact.trees };
-        // The Bun reader refuses a lockfile that records any executable, so none of these has one.
+        // The Bun reader keeps any change connected to an executable on the full-suite path.
         analysis.movedPackages = Object.fromEntries([...impact.trees, ...impact.dependencies].map((name) => [name, { bins: [] }]));
         narrowed.add(bunLock);
         if (manifests.length) {
