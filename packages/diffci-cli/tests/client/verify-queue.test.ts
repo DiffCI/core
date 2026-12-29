@@ -7,7 +7,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { readOutcomes } from "../../src/client/outcome-log.js";
-import { acquireVerifyLock, verifyLockPath } from "../../src/client/verify-queue.js";
+import { acquireVerifyLock, processStartedAt, verifyLockPath } from "../../src/client/verify-queue.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI = join(ROOT, "src", "client", "cli.ts");
@@ -37,10 +37,10 @@ function repo(): string {
   return dir;
 }
 
-function holdLock(dir: string, pid: number, token = "other"): string {
+function holdLock(dir: string, pid: number, token = "other", startedAt: string = new Date().toISOString()): string {
   const path = verifyLockPath(dir)!;
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ pid, host: hostname(), started_at: new Date().toISOString(), scope: "verify --changed", cwd: dir, token }));
+  writeFileSync(path, JSON.stringify({ pid, host: hostname(), started_at: startedAt, scope: "verify --changed", cwd: dir, token }));
   return path;
 }
 
@@ -96,6 +96,39 @@ describe("acquireVerifyLock", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it("removes a lock whose pid now belongs to a process that started after it", async () => {
+    const dir = repo();
+    try {
+      // This test's own process is alive, but it did not exist two days ago.
+      holdLock(dir, process.pid, "other", new Date(Date.now() - 2 * 86_400_000).toISOString());
+      const messages: string[] = [];
+      const lock = await acquireVerifyLock(dir, { scope: "verify --changed", timeoutMs: 0, log: (m) => messages.push(m) });
+      assert.equal(lock.timed_out, undefined);
+      assert.equal(lock.waited_for, undefined);
+      assert.match(messages[0]!, /removed a stale verify lock left by pid/);
+      lock.release();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps waiting for a live holder, and for a lock whose time cannot be read", async () => {
+    const dir = repo();
+    try {
+      for (const startedAt of [new Date().toISOString(), "unknown"]) {
+        const path = holdLock(dir, process.pid, "other", startedAt);
+        const lock = await acquireVerifyLock(dir, { scope: "verify --changed", timeoutMs: 0 });
+        assert.equal(lock.timed_out, true, startedAt);
+        assert.equal(JSON.parse(readFileSync(path, "utf8")).token, "other");
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("reads when a process started, and nothing for one that does not exist", () => {
+    const expected = Date.now() - process.uptime() * 1000;
+    const started = processStartedAt(process.pid);
+    assert.ok(started !== undefined && Math.abs(started - expected) < 10_000, `${started} vs ${expected}`);
+    assert.equal(processStartedAt(2 ** 30), undefined);
+  });
+
   it("runs in parallel after the queue timeout and leaves the holder's lock alone", async () => {
     const dir = repo();
     try {
@@ -147,7 +180,7 @@ describe("acquireVerifyLock", () => {
 interface Run { done: Promise<{ status: number | null; stdout: string; stderr: string }>; stderr: () => string }
 
 function start(dir: string, extra: string[] = [], mode: string[] = ["--changed"]): Run {
-  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_") && name !== "CI")), DO_NOT_TRACK: "1" };
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && name !== "DIFFCI_QUEUE" && !name.startsWith("GITHUB_") && name !== "CI")), DO_NOT_TRACK: "1" };
   const child = spawn(process.execPath, ["--import", "tsx", CLI, "verify", ...mode, "--repo", dir, "--json", ...extra], { cwd: ROOT, env });
   let stdout = "";
   let stderr = "";
