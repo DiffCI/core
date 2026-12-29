@@ -50,7 +50,7 @@
     "vitest": "^4.1.12 || ^5.0.3"
   },
   "dependencies": {
-    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#41b7843df4efd0daf288adb36dadc3e8b3c2c86b"
+    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#d0629d1ab68d557d766164f8e88dc9ed1b018763"
   },
   "devDependencies": {
     "@types/node": "^22.15.12",

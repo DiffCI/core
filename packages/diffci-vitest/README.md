@@ -56,6 +56,8 @@ The plugin never narrows a run on uncertain evidence:
 
 - **Full plan.** When DiffCI falls back to the full suite, for example after a Vitest config edit, every test
   runs, with the reason printed.
+- **Svelte, Astro and MDX.** DiffCI doesn't read the imports of `.svelte`, `.astro` and `.mdx` files, so a change that
+  tests can reach through one runs everything.
 - **Unknown files.** It drops only the files the plan names as skipped. A test file DiffCI does not know about
   still runs.
 - **Errors.** If the plugin fails, for example outside a Git repository or with a base that doesn't exist, it
@@ -94,6 +96,11 @@ one failed ran again with the plugin:
 No misses in 170 bugs does not mean none are possible: it puts the miss rate for bugs like these below about 2%
 (95% confidence). The honojs/hono run was repeated on the packaged version 0.1.0 with the same result; the vuejs/core
 run used a slightly older build of the engine.
+
+**Known gaps:** these changes can still run no tests. Do a full run after making one.
+
+- Astro: a content file that tests read through `astro:content` ([#593](https://github.com/DiffCI/core/issues/593)).
+- Angular: a test setup file declared only in `angular.json` ([#592](https://github.com/DiffCI/core/issues/592)).
 
 **Not tested this way:** new, deleted or renamed files, configuration, non-TypeScript files a test reads, tests that
 read build output, several changes at once, and browser tests. If the plugin ever skips a test it should have run,
