@@ -4,6 +4,7 @@
 import { posix } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { LOCKFILE } from "./lockfiles.js";
+import { numericVersion, satisfiesRegistryRange } from "./registry-range.js";
 
 type RecordValue = Record<string, unknown>;
 const object = (value: unknown): value is RecordValue => !!value && typeof value === "object" && !Array.isArray(value);
@@ -11,7 +12,6 @@ const only = (value: RecordValue, keys: string[]) => Object.keys(value).every((k
 const fields = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
 const packageName = (name: unknown): name is string => typeof name === "string" && name.length <= 214
   && /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name);
-const version = /^(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})$/;
 
 /** JSON.parse supplies the grammar. Tokenize first to reject duplicate keys (including escapes)
  * and allow comments and one trailing comma only in the lockfile. Never join tokens across trivia. */
@@ -50,19 +50,6 @@ function parse(text: string | undefined, lock = false): RecordValue | undefined 
     const value: unknown = JSON.parse(json);
     return object(value) ? value : undefined;
   } catch { return; }
-}
-
-// A unique key still cannot prove a request that disagrees with its resolution. Accept plain
-// versions, simple caret/tilde ranges and wildcards, without interpreting tags, aliases or URLs.
-function satisfies(request: string, resolved: string): boolean {
-  if (request === "*" || request === resolved) return true;
-  const lower = request.slice(1);
-  if (!/^[~^]/.test(request) || !version.test(lower)) return false;
-  const [major, minor, patch] = lower.split(".").map(Number);
-  const [a, b, c] = resolved.split(".").map(Number);
-  if (a !== major || b < minor || (b === minor && c < patch)) return false;
-  if (request.startsWith("~")) return b === minor;
-  return major > 0 || (b === minor && (minor > 0 || c === patch));
 }
 
 function requests(record: RecordValue): Map<string, string> | undefined {
@@ -137,7 +124,7 @@ function snapshot({ files, read, prefetch }: Revision) {
         "peerDependenciesMeta", "bundleDependencies", "bundledDependencies"].some((key) => key in manifest)
       || (dir !== "." && ("workspaces" in manifest || "packageManager" in manifest))
       || workspace.name !== manifest.name || workspace.version !== (dir === "." ? undefined : manifest.version)
-      || (manifest.version !== undefined && (typeof manifest.version !== "string" || !version.test(manifest.version)))
+      || (manifest.version !== undefined && (typeof manifest.version !== "string" || !numericVersion.test(manifest.version)))
       || (manifest.private !== undefined && typeof manifest.private !== "boolean")
       || (manifest.type !== undefined && manifest.type !== "module" && manifest.type !== "commonjs")
       || (manifest.main !== undefined && typeof manifest.main !== "string")
@@ -172,7 +159,7 @@ function snapshot({ files, read, prefetch }: Revision) {
       || typeof integrity !== "string" || !/^sha512-[A-Za-z0-9+/]{85}[AQgw]==$/.test(integrity)) return;
     const resolved = specifier.slice(name.length + 1);
     const edges = requests(metadata);
-    if (!version.test(resolved) || !edges) return;
+    if (!numericVersion.test(resolved) || !edges) return;
     packages.set(name, { tuple, resolved, edges });
   }
   for (const name of links.keys()) if (!Object.hasOwn(lock.packages, name)) return;
@@ -184,7 +171,7 @@ function snapshot({ files, read, prefetch }: Revision) {
     for (const [name, request] of deps) {
       if (links.has(name) && request === "workspace:*") continue;
       const entry = packages.get(name);
-      if (!entry || !satisfies(request, entry.resolved)) return;
+      if (!entry || !satisfiesRegistryRange(request, entry.resolved, "bun")) return;
       direct.add(name);
     }
   }
@@ -192,7 +179,7 @@ function snapshot({ files, read, prefetch }: Revision) {
   for (const name of reached) {
     for (const [dependency, request] of packages.get(name)!.edges) {
       const entry = packages.get(dependency);
-      if (!entry || !satisfies(request, entry.resolved)) return;
+      if (!entry || !satisfiesRegistryRange(request, entry.resolved, "bun")) return;
       reached.add(dependency);
     }
   }
