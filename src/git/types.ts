@@ -134,6 +134,11 @@ export interface GitDeltaAnalysis {
    * name its package.json declares, workspace links included. ImpactAnalyzer accepts an import of a
    * package only when the importing file's own workspace package or an enclosing one declares it. */
   dependencyImporters?: Record<string, string[]>;
+  /** npm packages below the root with their own package-lock.json whose dependency change was modelled:
+   * the names each one's package.json declares, and the packages installed in its own node_modules whose
+   * tree moved. Their direct dependencies are in changedDependencies. ImpactAnalyzer runs everything for a
+   * nested lockfile that is not listed here and reaches a test. */
+  nestedNpmPackages?: Record<string, { declared: string[]; moved: string[] }>;
   /** The root package.json edit only changed dependency requests that a modeled lockfile change
    * accounts for (2026-11-02). Its dependency effect is in changedDependencies, so ImpactAnalyzer
    * accepts no readers of the file itself. */

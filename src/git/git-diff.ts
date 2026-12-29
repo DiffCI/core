@@ -654,6 +654,58 @@ function likelyReads(changedPaths: readonly string[]): Set<string> {
   return paths;
 }
 
+/**
+ * What a change to a nested npm package's package.json and package-lock.json moved in its own node_modules,
+ * or undefined when it is not modelled: an enclosing package installs for it (npm or pnpm workspaces), a
+ * second lockfile sits beside it, a script or another behavioral field changed, a local dependency changed,
+ * the lockfile does not follow the manifest, or a development dependency moved (the test runner is one).
+ */
+function nestedNpmChange(dir: string, files: readonly ChangedFile[], baseSha: string, headSha: string, commits: CommitFiles) {
+  const manifestPath = `${dir}/package.json`;
+  const lockPath = `${dir}/package-lock.json`;
+  if (files.some((file) => file.changeType !== "modified" && [file.path, file.oldPath].some((path) => path === manifestPath || path === lockPath))) return undefined;
+  const shas = [baseSha, headSha];
+  const enclosing: string[] = [];
+  for (let up = posix.dirname(dir); ; up = posix.dirname(up)) { enclosing.push(up === "." ? "" : `${up}/`); if (up === ".") break; }
+  const others = LOCKFILE_NAMES.filter((name) => name !== "package-lock.json").map((name) => `${dir}/${name}`);
+  commits.prefetch(shas, [manifestPath, lockPath, `${dir}/pnpm-workspace.yaml`, ...others, ...enclosing.flatMap((prefix) => [`${prefix}package.json`, `${prefix}pnpm-workspace.yaml`])]);
+  const record = (sha: string, path: string): Record<string, unknown> | undefined => {
+    try { const value: unknown = JSON.parse(commits.read(sha, path) ?? ""); return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined; } catch { return undefined; }
+  };
+  for (const sha of shas) {
+    if ([`${dir}/pnpm-workspace.yaml`, ...others].some((path) => commits.read(sha, path) !== undefined)) return undefined;
+    for (const prefix of enclosing) {
+      if (commits.read(sha, `${prefix}pnpm-workspace.yaml`) !== undefined) return undefined;
+      if (commits.read(sha, `${prefix}package.json`) !== undefined && record(sha, `${prefix}package.json`)?.workspaces !== undefined) return undefined;
+      if (commits.read(sha, `${prefix}package.json`) !== undefined && !record(sha, `${prefix}package.json`)) return undefined;
+    }
+  }
+  const manifests = shas.map((sha) => record(sha, manifestPath));
+  if (manifests.some((manifest) => !manifest || manifest.workspaces !== undefined)) return undefined;
+  const direct = new Set<string>();
+  const development = new Set<string>();
+  for (const manifest of manifests) {
+    for (const field of DEPENDENCY_FIELDS) {
+      const requests = scriptRecord(manifest![field]);
+      if (!requests) return undefined;
+      for (const [name, request] of Object.entries(requests)) {
+        if (/^(?:workspace|link|file|portal):/.test(request)) return undefined;
+        direct.add(name);
+        if (field === "devDependencies") development.add(name);
+      }
+    }
+  }
+  const [before, after] = shas.map((sha) => commits.read(sha, manifestPath));
+  const change = packageJsonChange(before, after);
+  if (change.kind === "behavioral" || JSON.stringify(parsePackageScripts(before)) !== JSON.stringify(parsePackageScripts(after))) return undefined;
+  const [oldLock, newLock] = shas.map((sha) => commits.read(sha, lockPath));
+  const dependencies = npmLockAffectedDependencies(oldLock, newLock, [...direct]);
+  const moved = npmLockChangedTrees(oldLock, newLock);
+  if (!dependencies || !moved || !change.changedDependencies.every((name) => dependencies.includes(name))) return undefined;
+  if (dependencies.some((name) => development.has(name))) return undefined;
+  return { dir, declared: [...direct].sort(), dependencies, moved, movedPackages: npmMovedPackages(oldLock, newLock, moved), manifestKind: change.kind, specifiersOnly: change.specifiersOnly };
+}
+
 /** Lockfile attribution needs a complete manifest inventory at both revisions. A link or
  * submodule can conceal an additional workspace, so don't infer membership from its path. */
 function workspaceFilesAtSha(sha: string, repoPath: string | undefined): string[] {
@@ -1253,6 +1305,33 @@ export async function analyzeGitDelta(
         analysis.changedDependencies = [...names].sort();
         if (specifiersOnly.includes("package.json")) analysis.packageJsonSpecifiersOnly = true;
         if (specifiersOnly.length > 0) analysis.specifiersOnlyManifests = specifiersOnly.sort();
+      }
+    }
+    // A package below the root with its own package-lock.json installs its own node_modules, so what its
+    // manifest and lockfile change reaches only the code that loads those packages. DiffCI's own releases
+    // bump one pin and the version there, and each ran the full suite (2026-12-29). Narrowed only when no
+    // other install in the same change is involved and no enclosing package installs for it.
+    const nestedDirs = [...new Set(allPaths.filter((path) => /\/(?:package|package-lock)\.json$/.test(path) && !path.split("/").includes("node_modules")).map((path) => posix.dirname(path)))].sort();
+    if (nestedDirs.length > 0 && analysis.changedDependencies === undefined && !analysis.lockfileChanged && !analysis.dependencyManifestChanged) {
+      const nested = nestedDirs.map((dir) => nestedNpmChange(dir, filesWithBinary, baseSha, headSha, commits));
+      const modelled = nested.filter((change) => change !== undefined);
+      if (modelled.length > 0) {
+        analysis.nestedNpmPackages = Object.fromEntries(modelled.map((change) => [change.dir, { declared: change.declared, moved: change.moved }]));
+        analysis.changedDependencies = [...new Set(modelled.flatMap((change) => change.dependencies))].sort();
+        analysis.dependencyImporters = Object.fromEntries(modelled.map((change) => [change.dir, change.declared]));
+        const moved: NonNullable<GitDeltaAnalysis["movedPackages"]> = {};
+        for (const change of modelled) {
+          for (const [name, tree] of Object.entries(change.movedPackages)) {
+            moved[name] = { bins: [...new Set([...(moved[name]?.bins ?? []), ...(tree.bins ?? [])])].sort() };
+          }
+          // A workflow names the lockfile to install from it or to key a cache, which the dependencies cover.
+          referenceResolvedPaths.push(`${change.dir}/package-lock.json`);
+          // Whoever reads the manifest is still selected. An edit limited to requests needs no reader.
+          if (change.manifestKind !== "dependencies") continue;
+          referenceResolvedPaths.push(`${change.dir}/package.json`);
+          if (change.specifiersOnly) analysis.specifiersOnlyManifests = [...(analysis.specifiersOnlyManifests ?? []), `${change.dir}/package.json`].sort();
+        }
+        analysis.movedPackages = moved;
       }
     }
     // 2026-11-03: a workspace package's package.json used to be an unknown file and a full run. One whose

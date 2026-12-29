@@ -61,17 +61,20 @@ jobs:
     # Also when planning failed or was skipped: the test step then runs the full suite.
     if: ${{ !cancelled() }}
     env:
-      # The real Cargo execution fixture (tests/repo/rust-execution.test.ts) builds workspaces; one
-      # Linux job proves it and fails if Cargo is missing, the other matrix entries skip it.
+      # The real Cargo execution fixture (tests/repo/rust-execution.test.ts) builds workspaces; the
+      # Linux Node 24 jobs prove it and fail if Cargo is missing, the other matrix entries skip it.
       DIFFCI_REQUIRE_CARGO: ${{ matrix.os == 'ubuntu-26.04' && matrix.node == 24 && '1' || '0' }}
     # Windows runs the tests about four times slower than Linux (456-500 s against 120 s on 2026-12-18), so
-    # each Windows entry splits them across three runners. The non-test checks run on shard 1 only.
+    # each Windows entry splits them across three runners. Linux always runs every test, so it is split in
+    # two: it was the slowest job left whenever the selection was small. Other checks run on shard 1 only.
     name: check (${{ matrix.os }}, ${{ matrix.node }}${{ matrix.shards > 1 && format(', {0}/{1}', matrix.shard, matrix.shards) || '' }})
     strategy:
       matrix:
         include:
-          - { os: ubuntu-26.04, node: 22, shard: 1, shards: 1 }
-          - { os: ubuntu-26.04, node: 24, shard: 1, shards: 1 }
+          - { os: ubuntu-26.04, node: 22, shard: 1, shards: 2 }
+          - { os: ubuntu-26.04, node: 22, shard: 2, shards: 2 }
+          - { os: ubuntu-26.04, node: 24, shard: 1, shards: 2 }
+          - { os: ubuntu-26.04, node: 24, shard: 2, shards: 2 }
           - { os: windows-latest, node: 22, shard: 1, shards: 3 }
           - { os: windows-latest, node: 22, shard: 2, shards: 3 }
           - { os: windows-latest, node: 22, shard: 3, shards: 3 }

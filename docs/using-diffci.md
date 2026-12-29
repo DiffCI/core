@@ -802,6 +802,8 @@ For `Unknown changed file` and `Deleted source/asset`, `observe --json` also ret
 | `Workspace package manifest changed dependencies, scripts or resolution fields: …; full validation required` | Bump a dependency in `packages/a/package.json` while a lockfile governs it, edit its `scripts`, or change `exports` to a `*` pattern (a `version` bump, a dependency bump in a repository that commits no lockfile, and an `exports` remap between files are narrowed) | No |
 | `… remaps an export to …, which is outside the dependency graph; full validation required` | Point an `exports` subpath at a file DiffCI does not analyse, such as a `.d.ts` outside every tsconfig | No |
 | `Lockfile changed; full validation required` | Regenerate `pnpm-lock.yaml` after changing its `settings` | No |
+| `Nested lockfile changed: …; full validation required` | Update `packages/web/yarn.lock`, or move a development dependency in `packages/api/package-lock.json`, when tests use that package. A change to the runtime dependencies in a nested `package-lock.json` is traced to the code that loads them | No |
+| `…/package-lock.json changed and the package imports undeclared dependencies (…); full validation required` | Update a transitive package in `packages/api/package-lock.json` that `packages/api` imports without listing it | Yes: list it in that `package.json` |
 | `CI workflow definition(s) changed; full validation required` | Change a step in `.github/workflows/ci.yml` that runs `npm test` | No |
 | `Infrastructure definition(s) changed; full validation required` | Edit a `Dockerfile` or `terraform/main.tf` | Yes: declare it in `inputs` |
 | `Database definition(s) changed; full validation required` | Add a file under `migrations/` | Yes: declare it in `inputs` |

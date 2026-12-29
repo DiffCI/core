@@ -1485,6 +1485,10 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
         // the readers of scripts/stylexMigration/legacyFiles.json passed the transitive limit. tsc compiles
         // what a tsconfig lists and runs none of it, and changed code it compiles is a compiled project's.
         if (PATH_LIST_CONFIG.test(base)) continue;
+        // DiffCI's own configuration lists paths to match against changes. Only DiffCI reads it, and it never
+        // opens what is listed (2026-12-29: declaring the release files here made Core's tests, whose code
+        // names diffci.json, readers of every one of them).
+        if (candidate === "diffci.json") continue;
         const content = read(candidate);
         if (content === undefined && input.allowNoReaders && (input.isCodeFile(candidate) || DIRECTING_EXTENSIONS.test(candidate) || isImplicitlyLoadedFile(candidate))) {
           block(`${candidate} could not be read`, target.path);

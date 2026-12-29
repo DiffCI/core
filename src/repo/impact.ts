@@ -472,6 +472,7 @@ export class ImpactAnalyzer {
   private dependencyLockfile: string | undefined;
   private packageJsonSpecifiersOnly = false;
   private specifiersOnlyManifests: ReadonlySet<string> = new Set();
+  private nestedNpmPackages: NonNullable<GitDelta["analysis"]["nestedNpmPackages"]> = {};
   /** Packages no importer requests any more that had no executable (GitDeltaAnalysis.pnpmDroppedWithoutBin, #504). */
   private droppedWithoutBin: ReadonlySet<string> = new Set();
   private exportsRemaps: ReadonlyMap<string, { targets: readonly string[]; dataChanged: boolean }> = new Map();
@@ -587,6 +588,22 @@ export class ImpactAnalyzer {
    * Whether an `exclusive` declaration (repo-config.ts) names `path` and its tests exist, so the declared
    * tests, already selected, stand in for reader resolution (2026-12-11). Records why in the plan.
    */
+  /** A test that is in this directory or depends on code in it. Tests that name the directory to run
+   * something there are found by reference. */
+  private testReachedFrom(dir: string, graph: DependencyGraph): string | undefined {
+    return this.sortedRepositoryFiles.find((path) => path.startsWith(`${dir}/`)
+      && (this.isTestFile(path) || (hasNode(graph, path) && graph.transitiveDependentsOf(path).some((dependent) => this.isTestFile(dependent)))));
+  }
+
+  /** Files that can load what a dependency change moved. A nested npm package installs into its own
+   * node_modules, which Node finds only from files of that directory; one elsewhere needs its path. */
+  private filesLoadingChange(): readonly string[] {
+    const dirs = Object.keys(this.nestedNpmPackages);
+    if (dirs.length === 0) return this.sortedRepositoryFiles;
+    return this.sortedRepositoryFiles.filter((path) => dirs.some((dir) => path.startsWith(`${dir}/`))
+      || ((isSourceFilePath(path) || isImplicitlyLoadedFile(path) || /\.(?:sh|bash|zsh|ps1|cmd|bat)$/i.test(path)) && dirs.some((dir) => (this.readRepositoryFile?.(path) ?? "").includes(dir))));
+  }
+
   private exclusivelyDeclared(path: string, profile: RepositoryProfile, graph: DependencyGraph, evidence?: ImpactEvidence[]): boolean {
     const entries = (profile.diffciConfig?.inputs ?? []).filter((input) => input.exclusive && input.files.some((glob) => matchesTestGlob(path, glob)));
     if (entries.length === 0) return false;
@@ -1013,6 +1030,7 @@ export class ImpactAnalyzer {
     this.dependencyLockfile = delta.analysis.dependencyLockfile;
     this.packageJsonSpecifiersOnly = delta.analysis.packageJsonSpecifiersOnly === true;
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
+    this.nestedNpmPackages = delta.analysis.nestedNpmPackages ?? {};
     this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
     this.pythonAssets = new Set(profile.pythonAssets);
@@ -1482,7 +1500,11 @@ export class ImpactAnalyzer {
     if (!packages || packages.length === 0) return;
     const { graph } = graphResult;
     const yarnCandidates = delta.analysis.dependencyLockfile === "yarn.lock";
-    const changedFile = delta.analysis.dependencyLockfile ?? "package.json";
+    const nestedNpm = Object.entries(delta.analysis.nestedNpmPackages ?? {});
+    // An example or tool package no test reaches: nothing it installs can change a test (its lockfile's
+    // readers are still resolved in processChangedPath).
+    if (nestedNpm.length > 0 && this.repositoryFiles && nestedNpm.every(([dir]) => this.testReachedFrom(dir, graph) === undefined)) return;
+    const changedFile = delta.analysis.dependencyLockfile ?? (nestedNpm.length > 0 ? `${nestedNpm[0]![0]}/package.json` : "package.json");
     const dependencyChange = (name: string) => yarnCandidates
       ? `Dependency ${name} may be affected by the Yarn lockfile change` : `Dependency ${name} changed`;
     const fail = (message: string) => {
@@ -1540,6 +1562,12 @@ export class ImpactAnalyzer {
         .map((ref) => packageRoot(ref.specifier)).filter((name) => !declared.has(name) && (!moved || moved.has(name))))].sort();
       if (undeclared.length) fail(`npm lockfile changed and repository imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
     }
+    for (const [dir, { declared, moved }] of nestedNpm) {
+      // As for the root's lockfile above: a hoisted package the code imports without declaring it.
+      const undeclared = [...new Set(graphResult.references.filter((ref) => ref.resolution === "external-package" && ref.importer.startsWith(`${dir}/`) && isInstalledPackage(ref))
+        .map((ref) => packageRoot(ref.specifier)).filter((name) => !declared.includes(name) && moved.includes(name)))].sort();
+      if (undeclared.length) fail(`${dir}/package-lock.json changed and the package imports undeclared dependencies (${undeclared.join(", ")}); full validation required`);
+    }
     const scripts = profile.packageJson.scripts;
     const closureBodies = [...testScriptClosure(scripts)].map((name) => scripts[name] ?? "");
     // A workspace package's script reaches the suite only when a test command can run it (#504):
@@ -1595,15 +1623,18 @@ export class ImpactAnalyzer {
         return;
       }
     }
-    const workspaceScripts = workspaceTrees ? allScripts : reachable ?? allScripts;
+    // A nested npm package's tests run by its own `npm test`, which the root's test script need not name.
+    const workspaceScripts = workspaceTrees || nestedNpm.length > 0 ? allScripts : reachable ?? allScripts;
     // A transitive package can also reach scripts, tooling or code outside the graph. It need
     // not have a direct importer of its own.
     const inspected = workspaceTrees ? new Set([...packages, ...workspaceTrees.inspect]) : packages;
+    const loaders = this.filesLoadingChange();
+    const loads = new Set(loaders);
     // Packages resolveUnimportedPackage traced through every file naming them or their executables.
     const traced = new Set<string>();
     for (const name of inspected) {
       const importers = [...new Set(graphResult.references
-        .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name)
+        .filter((ref) => ref.resolution === "external-package" && packageRoot(ref.specifier) === name && loads.has(ref.importer))
         .map((ref) => ref.importer))].sort();
       // Code outside the graph (a tsconfig `exclude`, a `.cjs` build script) can import the package as
       // plainly as graph code: spotlight's tsconfig excludes src/electron, whose main/index.ts imports
@@ -1616,7 +1647,7 @@ export class ImpactAnalyzer {
       // A test outside the graph that imports it would only be resolved by reference, never selected, so
       // that case keeps the unimported path.
       const outsideImporters = importers.length === 0
-        ? this.sortedRepositoryFiles.filter((path) => isSourceFilePath(path) && !hasNode(graph, path) && importsIt.test(this.readRepositoryFile!(path) ?? ""))
+        ? loaders.filter((path) => isSourceFilePath(path) && !hasNode(graph, path) && importsIt.test(this.readRepositoryFile!(path) ?? ""))
         : [];
       if (workspaceTrees && !packages.includes(name)) {
         if (outsideImporters.length) fail(`${changedFile} changed and ${outsideImporters[0]} imports undeclared dependency ${name}; full validation required`);
@@ -1640,7 +1671,7 @@ export class ImpactAnalyzer {
       }
       // A tooling config the repository declares selects no tests (a build-only `astro.config.mjs`) is not a
       // way the package reaches them, as for any other file that names it (#504).
-      const toolingReaders = this.sortedRepositoryFiles.filter((path) => isImplicitlyLoadedFile(path) && !isLockfile(path) && compilerConfigNames(path, this.readRepositoryFile!(path) ?? "", quoted));
+      const toolingReaders = loaders.filter((path) => isImplicitlyLoadedFile(path) && !isLockfile(path) && compilerConfigNames(path, this.readRepositoryFile!(path) ?? "", quoted));
       for (const path of toolingReaders) {
         const declared = declaredNoTests(path, profile);
         if (declared) evidence.push(makeEvidence("DECLARED_INPUT", changedFile, `${path} names ${name} but selects no tests: ${declared.because} (diffci.json selectsNoTests)`, path));
@@ -1656,7 +1687,7 @@ export class ImpactAnalyzer {
         this.processSourceChange(importer, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
       }
       // Code outside the graph that loads the package reaches the suite only if something runs it.
-      for (const path of this.sortedRepositoryFiles) {
+      for (const path of loaders) {
         if (!isSourceFilePath(path) || hasNode(graph, path) || !quoted.test(this.readRepositoryFile(path) ?? "")) continue;
         // A file the repository declares affects no tests (selectsNoTests) is not a way the package reaches them
         // (2026-12-16: DentalPresence-style release scripts kept every CLI version pin bump at the full suite).
@@ -1748,7 +1779,7 @@ export class ImpactAnalyzer {
     // A config names a package it registers as a plain string (a preset, a plugin). Direct dependencies were checked by the caller.
     const transitive = [...matcher.names].filter((name) => !direct.includes(name));
     const quoted = transitive.length > 0 ? new RegExp(`["'\`](${transitive.map((name) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})(?:/[^"'\`]*)?["'\`]`) : undefined;
-    for (const path of this.sortedRepositoryFiles) {
+    for (const path of this.filesLoadingChange()) {
       const source = isSourceFilePath(path);
       const shell = /\.(?:sh|bash|zsh|ps1|cmd|bat)$/i.test(path);
       const tooling = isImplicitlyLoadedFile(path) && posix.basename(path) !== "package.json" && !path.startsWith(".github/");
@@ -1773,6 +1804,8 @@ export class ImpactAnalyzer {
         continue;
       }
       if (hasNode(graph, path)) this.processSourceChange(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+      // Code of a nested npm package counts as changed itself, which is what an edit to it would select.
+      if (hasNode(graph, path) && Object.keys(this.nestedNpmPackages).length > 0) continue;
       // Whoever runs or reads the file without importing it is reached by reference; no reader means no test.
       if (!this.resolveByReference(path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true })) {
         return fail(`${changedFile} changed and what runs a file using an affected package could not be resolved (${path} ${how}); full validation required`);
@@ -2055,6 +2088,21 @@ export class ImpactAnalyzer {
       // data, no reader is acceptable here because the package-manager effect was modeled already.
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true, implicitReadersUnresolvable: true })) return;
       const message = `Lockfile readers could not be resolved: ${changedPath}; full validation required`;
+      riskSignals.push({ level: "critical", reason: "LOCKFILE_GLOBAL", message, paths: [changedPath] });
+      if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
+      return;
+    }
+    // A lockfile below the root decides what the packages of its directory load. Unless the change was
+    // modelled (nestedNpmPackages, nestedNpmChange), any test that reaches code there can behave differently.
+    // Before 2026-12-29 such a change selected no tests and required nothing.
+    const modelled = posix.basename(changedPath) === "package-lock.json" && Object.hasOwn(this.nestedNpmPackages, posix.dirname(changedPath));
+    if ((category === "config" || modelled) && changedPath.includes("/") && isLockfile(changedPath) && !changedPath.split("/").includes("node_modules")) {
+      const dir = posix.dirname(changedPath);
+      const reached = modelled ? undefined : this.testReachedFrom(dir, graph);
+      if (reached === undefined && this.exclusivelyDeclared(changedPath, profile, graph, evidence)) return;
+      if (reached === undefined && this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true })) return;
+      const message = `Nested lockfile changed: ${changedPath}; full validation required`;
+      evidence.push(makeEvidence("LOCKFILE_GLOBAL", changedPath, reached === undefined ? message : `${message} (it installs what ${reached} loads)`));
       riskSignals.push({ level: "critical", reason: "LOCKFILE_GLOBAL", message, paths: [changedPath] });
       if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
       return;
