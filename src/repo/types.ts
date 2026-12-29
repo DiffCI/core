@@ -339,7 +339,7 @@ export interface GraphPerformanceMetrics {
  * when a changed file, or a file reachable from one, lies inside one of those directories. */
 export interface ScopedAdapterBlocker {
   reason: string;
-  /** Repository-relative package directories, never the repository root. */
+  /** Repository-relative package directories, never the repository root. Empty when only `dependencies` decide. */
   directories: string[];
   /** "dependents": only a changed file, or a file depending on one, inside the directories decides the
    * delta; files the changed files depend on do not. For scripts in a Cargo-only repository (#415,
@@ -349,6 +349,9 @@ export interface ScopedAdapterBlocker {
   /** Files outside the directories whose own change reaches the blocker: a build file naming a nested Cargo
    * root, or Cargo configuration in a parent directory (#363). Only a changed path is compared. */
   files?: string[];
+  /** Files that components DiffCI does not read may load (#584). A change to one of them, or to a file one of
+   * them depends on, reaches the blocker. */
+  dependencies?: string[];
 }
 
 /**
