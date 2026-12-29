@@ -1043,6 +1043,17 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 | `Gradle …: evaluationDependsOn requires full validation` | `evaluationDependsOn(":core")` | No |
 | `Gradle …: JVM sources outside src/{main,test}/{java,kotlin} require full validation` | Groovy sources without the `groovy` plugin, Scala sources, a `src/integrationTest/java` root, or Java in a directory settings doesn't include. Confined to the project and the projects connected to it, except in the root project | Move the files under a default source set |
 
+### Elixir
+
+_In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir adapter detects a single Mix project (`mix.exs`) and finds its ExUnit test files (`test/**/*_test.exs`), but isn't registered yet, so Elixir repositories don't use it today. These are the reasons it will report. Elixir and Mix are never executed._
+
+| Reason | Example change | Narrow |
+| --- | --- | --- |
+| `Elixir analysis found no mix.exs` | A repository without a `mix.exs` outside `deps/`, `_build/`, or `.elixir_ls/` | No |
+| `Elixir Mix project outside the repository root (…) is not yet supported; full validation required` | A Mix project in a subdirectory such as `backend/mix.exs` beside a JavaScript app | Not yet: only a root `mix.exs` is handled |
+| `Elixir Mix project contains no test/**/*_test.exs test files; full validation required` | A root `mix.exs` with no `test/**/*_test.exs` files | Add ExUnit tests under `test/` |
+| `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until module dependency linking and `mix test` commands land | Not yet: later steps of #590 link dependencies |
+
 ### Python
 
 DiffCI recognises a Python project by a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`, or, when the root has no pytest configuration, a subdirectory that has one (such as `api/pytest.ini` beside a TypeScript app). A test under such a directory follows that directory's pytest settings, as pytest does when it is given the test's path. Parsing uses the `python3` on PATH, so an interpreter older than the project's `requires-python` can fail on newer syntax (`Python file could not be parsed`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
