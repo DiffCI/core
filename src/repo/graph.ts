@@ -743,7 +743,9 @@ function aliasTargetExists(specifier: string, packageName: string, aliases: { pa
     if (star < 0 ? name !== pattern : name.length < prefix.length + suffix.length || !name.startsWith(prefix) || !name.endsWith(suffix)) continue;
     const matched = name.slice(prefix.length, name.length - suffix.length);
     for (const substitution of substitutions) {
-      const target = resolve(root, substitution.replace("*", () => matched));
+      // TypeScript allows one `*` in a target, and fills in the first.
+      const at = substitution.indexOf("*");
+      const target = resolve(root, at < 0 ? substitution : substitution.slice(0, at) + matched + substitution.slice(at + 1));
       if (["", ...SOURCE_EXTENSIONS, ".vue"].some((extension) => existsSync(target + extension))) return true;
     }
   }

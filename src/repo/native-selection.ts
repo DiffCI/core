@@ -63,8 +63,11 @@ function moonWorkflowRunsTests(command: string): boolean {
   return false;
 }
 
-/** `bazel test` or `bazel coverage`, through bazelisk or a checked-in wrapper, after any startup options. */
-const BAZEL_TEST = /(?:^|[\s(/])bazel(?:isk|w)?(?:\.exe)?\s+(?:--?[\w-]+(?:=\S+)?\s+)*(?:test|coverage)(?=$|\s)/;
+/** `bazel test` or `bazel coverage`, through bazelisk or a checked-in wrapper, after any startup options. `-[\w-]+`
+ * covers `--name` too: a separate optional dash would make each option match two ways (CodeQL js/redos). */
+const BAZEL_TEST = /(?:^|[\s(/])bazel(?:isk|w)?(?:\.exe)?\s+(?:-[\w-]+(?:=\S+)?\s+)*(?:test|coverage)(?=$|\s)/;
+/** Whether a command segment runs `bazel test` or `bazel coverage`. */
+export const bazelTestCommand = (segment: string): boolean => BAZEL_TEST.test(segment);
 const NPM_PLACEHOLDER = /no test specified/;
 
 const shellSegments = (text: string): string[] => text.replace(/\\\r?\n/g, " ").split(/&&|\|\||;|\||\r?\n/).map((segment) => segment.trim()).filter((segment) => segment !== "" && !segment.startsWith("#"));
@@ -74,7 +77,7 @@ function bazelTestUse(text: string, scripts: Readonly<Record<string, string>>, s
   let bazel: string | undefined;
   let other = false;
   for (const segment of shellSegments(text)) {
-    if (BAZEL_TEST.test(segment)) { bazel ??= segment; continue; }
+    if (bazelTestCommand(segment)) { bazel ??= segment; continue; }
     // Installing a runner runs nothing, and make, just and bazel itself run tests only when asked to.
     if (/\b(?:install|add)\b/.test(segment)) continue;
     const named = segment.replace(/\b(?:make|just)\b(?!.*\btest)/g, " ").replace(/\bbazel(?:isk|w)?\b/g, " ");
@@ -138,7 +141,7 @@ function detectBazel(input: NativeSelectionInput): NativeTestSelection | undefin
     // An example or a nested module with its own workspace says nothing about the root's tests.
     if (!use.bazel || (directory !== undefined && !/^\.?\/?$/.test(directory)) || /(?:^|[\s;&(])(?:cd|pushd)\s/.test(command)) continue;
     found ??= `workflow ${workflow}: ${use.bazel.slice(0, 120)}`;
-    for (const segment of shellSegments(command)) if (BAZEL_TEST.test(segment)) commands.add(segment);
+    for (const segment of shellSegments(command)) if (bazelTestCommand(segment)) commands.add(segment);
   }
   const task = found ? undefined : bazelCiTestTask(input.bazelCiConfig);
   if (task !== undefined) found = `.bazelci/presubmit.yml: test_targets of ${task}`;

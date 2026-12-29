@@ -247,6 +247,9 @@ test("the comment says how to narrow an unknown changed file", () => {
   const full = report({}, { mode: "FULL", fallbackReasons: ["Unknown changed file: examples/pin.yml"] });
   const body = formatComment(full, { marker: "<!-- m -->" });
   assert.match(body, /To narrow: if a test should cover this file/);
+  // The hint is not in a table, so a `|` is shown as diffci.json needs it, without a backslash.
+  const piped = formatComment(report({}, { mode: "FULL", fallbackReasons: ["Unknown changed file: data/a|b.txt"] }), { marker: "<!-- m -->" });
+  assert.ok(piped.includes(`"files": ["data/a|b.txt"]`), piped);
   assert.match(body, /"files": \["examples\/pin\.yml"\]/);
   assert.doesNotMatch(formatComment(report({}, { mode: "FULL", fallbackReasons: ["Lockfile changed"] }), { marker: "<!-- m -->" }), /To narrow/);
 });

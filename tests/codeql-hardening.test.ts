@@ -9,6 +9,7 @@ import { expressionReferences } from "../src/ci-inference/resolve.js";
 import { discoverGateChecks } from "../src/planner/pipeline-steps.js";
 import { nodeTestGlobForPath } from "../src/planner/test-command.js";
 import { contentNamesPath, widenCharacterClasses } from "../src/repo/file-references.js";
+import { bazelTestCommand } from "../src/repo/native-selection.js";
 import { workflowMayRunTests } from "../src/repo/workflow-test-steps.js";
 
 /** Fails if `run` takes longer than a budget no linear scan of these inputs comes near. */
@@ -70,6 +71,17 @@ describe("CodeQL hardening", () => {
     fast(() => workflowMayRunTests(workflow));
     assert.equal(workflowMayRunTests("jobs:\n  a:\n    runs-on: x\n    steps:\n      - run: node --import tsx --test\n"), true);
     fast(() => discoverGateChecks({ check: `tsx${flags}x`, test: `node${flags}x` }));
+  });
+
+  it("reads Bazel startup options without exponential backtracking", () => {
+    for (const command of ["bazel test //...", "bazelisk --batch --output_base=/tmp/x -x coverage //a", "./bazelw -- test //...", "tools/bazel.exe test"]) {
+      assert.equal(bazelTestCommand(command), true, command);
+    }
+    for (const command of ["bazel build //...", "bazel - test", "bazel --batch=  test-x", "bazel testing", "notbazel test"]) {
+      assert.equal(bazelTestCommand(command), false, command);
+    }
+    assert.equal(fast(() => bazelTestCommand(`bazel${" --a".repeat(26)} x`)), false);
+    fast(() => bazelTestCommand(`bazel -${"-- -".repeat(50_000)}`));
   });
 
   it("counts a directory name after whitespace, not after the letter s", () => {
