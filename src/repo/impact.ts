@@ -2430,6 +2430,15 @@ export class ImpactAnalyzer {
     if (this.repositoryFiles?.has(removedPath)) return false;
     const key = moduleKey(removedPath);
     const names = new Set([posix.basename(removedPath), posix.basename(removedPath.replace(/\.[^./]+$/, "")), posix.basename(key)]);
+    // A removed platform file that was its module's only file (`size.native.js` for `./size`) leaves every
+    // import of the plain name unresolved, exactly as deleting a lone `size.js` does, and nothing selected
+    // those importers (#597). While a platform sibling survives (`only/index.web.js`) the loop below selects
+    // that file's readers instead, which is narrower than the full suite the name would ask for.
+    const platformKey = platformModuleKey(removedPath);
+    const sibling = this.repositoryFiles
+      ? [...this.repositoryFiles].some((file) => file !== removedPath && platformModuleKey(file) === platformKey)
+      : false;
+    if (!sibling) names.add(posix.basename(platformKey));
     // Conservative: any unresolved import whose last segment could name the file blocks, wherever it is.
     const importer = this.unresolved.find((ref) => !ref.computed && names.has(posix.basename(ref.specifier.split(/[?#]/)[0]!)));
     if (importer) {
@@ -2441,7 +2450,6 @@ export class ImpactAnalyzer {
     if (!this.resolveByReference(removedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true, removed: true })) return false;
     // A removed platform file's module survives in its other platform files, which is what the runner now
     // loads, so their readers are the tests that loaded the removed one (#597).
-    const platformKey = platformModuleKey(removedPath);
     for (const node of graph.nodes) {
       if (node.path === removedPath || (moduleKey(node.path) !== key && platformModuleKey(node.path) !== platformKey)) continue;
       evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", removedPath, `${node.path} may now resolve imports of the removed ${removedPath}`, node.path));

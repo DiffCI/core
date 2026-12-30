@@ -111,6 +111,9 @@ function isAssetFileName(fileName: string): boolean {
  * `index.js`). Jest and Metro try them for every module, so a change to one of them reaches the importer
  * that names the module without the suffix (#597). */
 const PLATFORM_SUFFIXES = ["android", "ios", "macos", "native", "web", "windows"];
+/** A file named for a platform suffix and a source extension, and the module it is a variant of:
+ * `src/size.native.js` is `src/size`. Compiled once, never per import (#597). */
+const PLATFORM_VARIANT_FILE = new RegExp(`^(.*)\\.(?:${PLATFORM_SUFFIXES.join("|")})(\\.[^./]+)$`);
 
 function isNodeBuiltin(specifier: string): boolean {
   return isBuiltin(specifier);
@@ -1514,19 +1517,23 @@ export async function buildDependencyGraph(
     return undefined;
   }
 
-  let filesByDirectory: Map<string, string[]> | undefined;
-  /** The analyzed files directly inside a repository directory. */
-  function directoryFiles(directory: string): string[] {
-    if (!filesByDirectory) {
-      filesByDirectory = new Map();
+  /** Every analyzed file that is a platform variant, by the module it is a variant of: `src/size.native.js`
+   * under `src/size`, `src/only/index.ios.js` under `src/only/index`. One pass over the file list, because
+   * compiling two regular expressions and scanning a directory for every import made the graph 1.5 to 2 times
+   * slower on a 3,000-file project (#597). */
+  let platformFilesByModule: Map<string, string[]> | undefined;
+  function platformFiles(module: string): string[] {
+    if (!platformFilesByModule) {
+      platformFilesByModule = new Map();
       for (const file of files) {
-        const at = posix.dirname(file);
-        const siblings = filesByDirectory.get(at);
-        if (siblings) siblings.push(file);
-        else filesByDirectory.set(at, [file]);
+        const match = PLATFORM_VARIANT_FILE.exec(file);
+        if (!match || !SOURCE_EXTENSIONS.has(match[2]!)) continue;
+        const variants = platformFilesByModule.get(match[1]!);
+        if (variants) variants.push(file);
+        else platformFilesByModule.set(match[1]!, [file]);
       }
     }
-    return filesByDirectory.get(directory) ?? [];
+    return platformFilesByModule.get(module) ?? [];
   }
 
   /** The platform files a runner may load for a module instead of, or beside, its plain file: `size.native.js`
@@ -1536,15 +1543,14 @@ export async function buildDependencyGraph(
   function platformVariants(rel: string): string[] {
     const extension = extname(rel);
     const stem = SOURCE_EXTENSIONS.has(extension.toLowerCase()) ? rel.slice(0, rel.length - extension.length) : rel;
-    const extensions = [...SOURCE_EXTENSIONS].map((value) => value.replace(".", "\\.")).join("|");
-    const variants: string[] = [];
-    for (const [directory, name] of [[posix.dirname(stem), posix.basename(stem)], [stem, "index"]] as const) {
-      const variant = new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.(?:${PLATFORM_SUFFIXES.join("|")})(?:${extensions})$`);
-      for (const file of directoryFiles(directory === "." ? "" : directory)) {
-        if (file !== rel && variant.test(posix.basename(file)) && !variants.includes(file)) variants.push(file);
-      }
-    }
-    return variants;
+    // A hand-written declaration beside the platform files (`size.d.ts` with `size.native.js`) is what
+    // TypeScript resolves the import to, and the runner loads the platform file (#597).
+    const named = /\.d\.[mc]?ts$/.test(rel) ? stem.slice(0, -2) : stem;
+    // The module is the file's path without its extension, and the repository root is no special case:
+    // `App.native.js` is filed under `App`, the same key `App.js` looks up.
+    const variants = new Set([...platformFiles(named), ...platformFiles(`${named}/index`)]);
+    variants.delete(rel);
+    return [...variants];
   }
 
   /** Adds an edge to every platform variant of `rel`, and reports whether the module has one. */
@@ -1743,6 +1749,9 @@ export async function buildDependencyGraph(
           // references only some packages): parse it like any other followed implementation.
           if (source && (internalSourcePaths.has(source) || (!/\.d\.[mc]?ts$/.test(source) && followImplementation(join(repoPath, source), source)))) {
             addEdge(importerRel, source, ref.kind, ref);
+            // The package's entry file can have platform siblings too (`src/index.native.ts` beside the
+            // `src/index.ts` its manifest exports), and the runner loads one of those instead (#597).
+            addPlatformVariantEdges(importerRel, source, ref);
             recordReference("internal-source", importerRel, ref);
             continue;
           }
