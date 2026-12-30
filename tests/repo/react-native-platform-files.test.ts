@@ -48,10 +48,40 @@ const fixture: Record<string, string> = {
   // An unrelated test that no platform file reaches.
   "src/other.js": "export const other = () => 1;\n",
   "src/other.test.js": "import { other } from './other';\ntest('other', () => expect(other()).toBe(1));\n",
+  // A hand-written declaration beside the platform files, which is what TypeScript resolves the import to.
+  "src/declared.d.ts": "export declare const declared: () => number;\n",
+  "src/declared.native.js": "export const declared = () => 1;\n",
+  "src/declared.web.js": "export const declared = () => 2;\n",
+  "src/useDeclared.js": "import { declared } from './declared';\nexport const useDeclared = () => declared();\n",
+  "src/declared.test.js": "import { useDeclared } from './useDeclared';\ntest('declared', () => expect(useDeclared()).toBe(1));\n",
+  // Platform files in the repository root, which the directory map holds under ".".
+  "App.js": "export const App = () => 1;\n",
+  "App.native.js": "export const App = () => 1;\n",
+  "useApp.js": "import { App } from './App';\nexport const useApp = () => App();\n",
+  "app.test.js": "import { useApp } from './useApp';\ntest('app', () => expect(useApp()).toBe(1));\n",
+  // A module whose only file is a platform file, beside a plain module to compare a deletion against.
+  "src/lone.native.js": "export const lone = () => 1;\n",
+  "src/useLone.js": "import { lone } from './lone';\nexport const useLone = () => lone();\n",
+  "src/lone.test.js": "import { useLone } from './useLone';\ntest('lone', () => expect(useLone()).toBe(1));\n",
+  "src/plainlone.js": "export const plainlone = () => 1;\n",
+  "src/usePlainLone.js": "import { plainlone } from './plainlone';\nexport const usePlainLone = () => plainlone();\n",
+  "src/plainlone.test.js": "import { usePlainLone } from './usePlainLone';\ntest('plainlone', () => expect(usePlainLone()).toBe(1));\n",
+};
+
+/** A workspace whose package entry file has a platform sibling beside it (#597). */
+const workspace: Record<string, string> = {
+  "package.json": JSON.stringify({ name: "rn-workspace", private: true, type: "module", workspaces: ["packages/*"], scripts: { test: "jest" }, devDependencies: { jest: "30.0.0" } }),
+  "jest.config.js": JEST_CONFIG,
+  "packages/ui/package.json": JSON.stringify({ name: "@a/ui", version: "1.0.0", type: "module", exports: { ".": "./src/index.ts" } }),
+  "packages/ui/src/index.ts": "export const ui = () => 1;\n",
+  "packages/ui/src/index.native.ts": "export const ui = () => 2;\n",
+  "packages/app/package.json": JSON.stringify({ name: "@a/app", private: true, type: "module", dependencies: { "@a/ui": "workspace:*" }, scripts: { test: "jest" } }),
+  "packages/app/src/useUi.ts": "import { ui } from '@a/ui';\nexport const useUi = () => ui();\n",
+  "packages/app/src/ui.test.ts": "import { useUi } from './useUi';\ntest('ui', () => expect(useUi()).toBe(1));\n",
 };
 
 /** Commits the fixture, then a change to it (null deletes a path), and plans the delta like analyzeCheckout. */
-async function plan(head: Record<string, string | null>) {
+async function plan(head: Record<string, string | null>, base: Record<string, string> = fixture) {
   const dir = join(tmpdir(), `diffci-platform-${randomUUID()}`);
   const write = (entries: Record<string, string | null>) => {
     for (const [path, content] of Object.entries(entries)) {
@@ -63,7 +93,7 @@ async function plan(head: Record<string, string | null>) {
   try {
     mkdirSync(dir, { recursive: true });
     initGitRepository(dir, { autocrlf: "false" });
-    write(fixture);
+    write(base);
     const baseSha = commitAll(dir, "base");
     write(head);
     const headSha = commitAll(dir, "head");
@@ -115,4 +145,26 @@ test("a deleted platform file still runs the tests that loaded it", async () => 
 test("a test file is not a platform variant of the module it tests", async () => {
   const result = await plan({ "src/size.test.js": "import { useSize } from './useSize';\ntest('size', () => expect(useSize()).toBe(2));\n" });
   assert.deepEqual(result, { tests: ["src/size.test.js"], fallback: [] });
+});
+
+test("a change to a platform file beside a declaration file selects the tests that load it", async () => {
+  const result = await plan({ "src/declared.native.js": "export const declared = () => 3;\n" });
+  assert.deepEqual(result, { tests: ["src/declared.test.js"], fallback: [] });
+});
+
+test("a change to a workspace package's platform entry file selects the importing package's tests", async () => {
+  const result = await plan({ "packages/ui/src/index.native.ts": "export const ui = () => 3;\n" }, workspace);
+  assert.deepEqual(result, { tests: ["packages/app/src/ui.test.ts"], fallback: [] });
+});
+
+test("deleting the only platform file for a module falls back exactly as deleting a lone plain file does", async () => {
+  const platform = await plan({ "src/lone.native.js": null });
+  const plain = await plan({ "src/plainlone.js": null });
+  assert.deepEqual(platform.tests, plain.tests);
+  assert.ok(platform.fallback.length > 0, "deleting the only platform file must fall back, not select nothing");
+});
+
+test("a change to a platform file in the repository root selects the tests that load it", async () => {
+  const result = await plan({ "App.native.js": "export const App = () => 2;\n" });
+  assert.deepEqual(result, { tests: ["app.test.js"], fallback: [] });
 });
