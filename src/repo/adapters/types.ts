@@ -45,6 +45,8 @@ export interface AdapterContribution {
   rustFeatureCoverage?: { deficits: Record<string, string[]>; units: Array<{ crates: string[]; covers: string[] }> };
   /** Zig test roots to the commands that run their test compilation (adapters/zig.ts). */
   zigTestTargets?: Record<string, Array<{ package: string; step?: string; file?: string }>>;
+  /** Blood files with tests to the package directory `blood test` runs, "" for the root (adapters/blood.ts). */
+  bloodTestTargets?: Record<string, string>;
   executionEnv?: Record<string, string>;
   /** Gradle: whether the repository commits the wrapper script `gradlew` at its root. */
   gradleWrapper?: boolean;

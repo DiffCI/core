@@ -115,6 +115,10 @@ export interface RepositoryProfile {
   zigSources?: string[];
   zigAssets?: string[];
   zigTestTargets?: Record<string, Array<{ package: string; step?: string; file?: string }>>;
+  /** Blood sources and manifests the Blood adapter modelled (adapters/blood.ts), and the package directory
+   * that runs each file with tests. Any other changed path falls back. */
+  bloodSources?: string[];
+  bloodTestTargets?: Record<string, string>;
   /** Nested modules excluded by an explicit root-module execution scope. Changes here force full CI. */
   goExcludedModuleRoots?: string[];
   vueScope?: { packageRoot: string; testConfig: string };

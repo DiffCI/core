@@ -278,6 +278,11 @@ export const CONFIG_PATTERNS = [
   /(?:^|\/)build\.zig$/,
   /(?:^|\/)build\.zig\.zon$/,
   /^\.zigversion$/,
+  // Blood: package.blood and workspace.blood declare the packages, their dependencies and the compiler
+  // version; package.lock pins fetched packages.
+  /(?:^|\/)package\.blood$/,
+  /^workspace\.blood$/,
+  /^package\.lock$/,
 ];
 
 // Stage 1B fix (2026-08-21, docs/research/2026-08-21-stage1b-*.md): root-caused in Stage 1A's fallback-

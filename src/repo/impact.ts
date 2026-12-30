@@ -204,6 +204,8 @@ function isConfigFile(filePath: string): boolean {
   if (["go.mod", "go.sum", "go.work", "go.work.sum"].includes(base)) return true;
   // A Zig package's build script and manifest (#456): build.zig is code that decides every test step.
   if (base === "build.zig" || base === "build.zig.zon") return true;
+  // Blood manifests declare every package, dependency and the compiler version; package.lock pins fetched packages.
+  if (base === "package.blood" || filePath === "workspace.blood" || filePath === "package.lock") return true;
   if (/^(?:vite|vue|nuxt)\.config\./.test(base)) return true;
   if (CONFIG_FILE_NAMES.has(base)) return true;
   // The shared config pattern (git-diff.ts) already counts it, so it must not also be an unknown file (#341).
@@ -1034,7 +1036,7 @@ export class ImpactAnalyzer {
     this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
     this.pythonAssets = new Set(profile.pythonAssets);
-    const adapterSources = new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? []), ...(profile.zigSources ?? [])]);
+    const adapterSources = new Set([...(profile.pythonSources ?? []), ...(profile.rustSources ?? []), ...(profile.zigSources ?? []), ...(profile.bloodSources ?? [])]);
     const changedImpacts: ChangedImpact[] = delta.files.map((file) => ({
       file,
       category: this.pythonAssets.has(file.path) && nodeByPath(graph, file.path)?.isAsset
@@ -1153,6 +1155,14 @@ export class ImpactAnalyzer {
       const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
         .filter(path => !modeledPaths.has(path) && !this.layout.isDocumentationPath(path) && !isAgentConfigurationPath(path));
       if (unmodeledPaths.length) fallbackReasons.push(`Zig runtime inputs outside the build.zig module graph require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
+    }
+    if (profile.adapters?.some(adapter => adapter.id === "blood")) {
+      // A Blood test can open any file at run time (`std.sys.Fs`), and a package can compile C beside its
+      // Blood sources. Only the sources of the workspace's packages are modelled.
+      const modeledPaths = new Set(profile.bloodSources ?? []);
+      const unmodeledPaths = [...new Set(delta.files.flatMap(allChangePaths))]
+        .filter(path => !modeledPaths.has(path) && !this.layout.isDocumentationPath(path) && !isAgentConfigurationPath(path));
+      if (unmodeledPaths.length) fallbackReasons.push(`Blood runtime inputs outside the workspace's package sources require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
     }
     const hasGoAdapter = profile.adapters?.some(adapter => adapter.id === "go");
     this.goEmbedPaths = new Set(hasGoAdapter ? profile.goDependencyPaths?.embeds : []);
@@ -2029,6 +2039,11 @@ export class ImpactAnalyzer {
       if (this.isTestFile(changedPath)) this.addAffectedTest(changedPath, changedPath, graph, affectedTests, "DIRECT_CHANGE", evidence);
       return;
     }
+    if (profile.bloodSources?.includes(changedPath)) {
+      this.processSourceChange(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
+      if (this.isTestFile(changedPath)) this.addAffectedTest(changedPath, changedPath, graph, affectedTests, "DIRECT_CHANGE", evidence);
+      return;
+    }
     // A file a Zig module embeds or imports as data (`@embedFile`, a `.zon` import), whatever its suffix.
     if (profile.zigAssets?.includes(changedPath)) {
       this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
@@ -2480,7 +2495,7 @@ export class ImpactAnalyzer {
     const scripts = profile.packageJson.scripts;
     // A .py file the Python adapter modelled is code like a .js file: pytest runs a test that reads the
     // changed file without anything naming the test, so it must not be followed as a script.
-    const pythonSources = new Set([...(profile.pythonSources ?? []), ...(profile.zigSources ?? [])]);
+    const pythonSources = new Set([...(profile.pythonSources ?? []), ...(profile.zigSources ?? []), ...(profile.bloodSources ?? [])]);
     const resolution = resolveFileReferences(changedPath, {
       files: this.sortedRepositoryFiles,
       read: this.readRepositoryFile,
