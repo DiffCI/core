@@ -5,12 +5,12 @@
  * side by side (2026-12-23): add a case to the file of its topic, and keep the files about the same length.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
-import { commitAll, initGitRepository } from "../git-fixture.js";
+import { createRepository } from "../git-fixture.js";
 
 export const TESTS = ["src/math.test.js", "src/text.test.js"];
 
@@ -32,15 +32,8 @@ export function jestProject(toolFile: string, toolContent: string): Record<strin
 export async function planForChanges(files: Record<string, string>, changes: Record<string, string>) {
   const root = mkdtempSync(join(tmpdir(), "diffci-tool-config-"));
   try {
-    initGitRepository(root);
-    for (const [path, content] of Object.entries(files)) {
-      mkdirSync(dirname(join(root, path)), { recursive: true });
-      writeFileSync(join(root, path), content);
-    }
-    const base = commitAll(root, "base");
-    for (const [path, content] of Object.entries(changes)) writeFileSync(join(root, path), content);
-    const head = commitAll(root, "change files");
-    return (await analyzeCheckout({ repoPath: root, base, head })).plan;
+    const [base, head] = createRepository(root, files, changes);
+    return (await analyzeCheckout({ repoPath: root, base: base!, head: head! })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

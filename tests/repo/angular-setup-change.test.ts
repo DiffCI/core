@@ -5,13 +5,13 @@
  * Vitest or Jest config (issue #592). Changing one used to produce a SELECTIVE plan with zero tests.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { test } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { runnerSetupFiles } from "../../src/repo/runner-setup-files.js";
-import { commitAll, initGitRepository } from "../git-fixture.js";
+import { createRepository } from "../git-fixture.js";
 
 const TESTS = ["src/math.spec.ts", "src/text.spec.ts"];
 
@@ -59,16 +59,8 @@ function singleProjectAngularJson(builder: string, options: object, configuratio
 async function planForChange(files: Record<string, string>, changedPath: string, changedContent: string) {
   const root = mkdtempSync(join(tmpdir(), "diffci-angular-setup-"));
   try {
-    initGitRepository(root, { autocrlf: "false" });
-    for (const [path, content] of Object.entries(files)) {
-      mkdirSync(dirname(join(root, path)), { recursive: true });
-      writeFileSync(join(root, path), content);
-    }
-    const base = commitAll(root, "base");
-    mkdirSync(dirname(join(root, changedPath)), { recursive: true });
-    writeFileSync(join(root, changedPath), changedContent);
-    const head = commitAll(root, "change");
-    return (await analyzeCheckout({ repoPath: root, base, head })).plan;
+    const [base, head] = createRepository(root, files, { [changedPath]: changedContent });
+    return (await analyzeCheckout({ repoPath: root, base: base!, head: head! })).plan;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

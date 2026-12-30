@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 /** Berry eligibility and selection through committed synthetic repositories. */
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { it } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
 import { analyzeGitDelta } from "../../src/git/git-diff.js";
+import { createRepository } from "../git-fixture.js";
 import { berryLockAffectedDependencies, berryNodeModulesConfig, berryRuntimeConfig } from "../../src/repo/yarn-berry-lockfile.js";
 
 const manifest = JSON.stringify({ name: "fixture", private: true, type: "module", packageManager: "yarn@4.9.2", scripts: { test: "node --test" }, dependencies: { app: "^1.0.0" } });
@@ -21,15 +21,11 @@ const write = (dir: string, files: Files) => {
     mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, value);
   }
 };
-const git = (dir: string, ...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
-const commit = (dir: string) => { git(dir, "add", "."); git(dir, "commit", "-qm", "fixture"); return git(dir, "rev-parse", "HEAD"); };
 async function fixture(initial: Files, changes: Files, check: (result: Awaited<ReturnType<typeof analyzeCheckout>>, dir: string, base: string, head: string) => void | Promise<void>) {
   const dir = mkdtempSync(join(tmpdir(), "diffci-berry-"));
   try {
-    git(dir, "init", "-q"); git(dir, "config", "user.name", "Fixture"); git(dir, "config", "user.email", "fixture@example.invalid"); git(dir, "config", "commit.gpgsign", "false"); git(dir, "config", "core.autocrlf", "false");
-    write(dir, { "package.json": manifest, "yarn.lock": lock(), ".yarnrc.yml": "nodeLinker: node-modules\n", ".gitignore": "node_modules/\n", "src/app.test.js": 'import test from "node:test"; import "app"; test("app", () => {});\n', "src/unrelated.test.js": 'import test from "node:test"; test("unrelated", () => {});\n', ...initial });
-    const base = commit(dir); write(dir, changes); const head = commit(dir);
-    await check(await analyzeCheckout({ repoPath: dir, base, head }), dir, base, head);
+    const [base, head] = createRepository(dir, { "package.json": manifest, "yarn.lock": lock(), ".yarnrc.yml": "nodeLinker: node-modules\n", ".gitignore": "node_modules/\n", "src/app.test.js": 'import test from "node:test"; import "app"; test("app", () => {});\n', "src/unrelated.test.js": 'import test from "node:test"; test("unrelated", () => {});\n', ...initial }, changes);
+    await check(await analyzeCheckout({ repoPath: dir, base: base!, head: head! }), dir, base!, head!);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 

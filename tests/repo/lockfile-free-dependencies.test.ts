@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 import { strict as assert } from "node:assert";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { analyzeGitDelta } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
@@ -11,7 +11,7 @@ import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { LOCKFILE_NAMES } from "../../src/repo/lockfiles.js";
 import type { ImpactResult } from "../../src/repo/impact-types.js";
-import { commitAll, initGitRepository } from "../git-fixture.js";
+import { createRepository } from "../git-fixture.js";
 
 const manifest = (dependencies: Record<string, string>, scripts: Record<string, string> = { test: "vitest run" }) =>
   `${JSON.stringify({ name: "@x/a", version: "1.0.0", scripts, dependencies }, null, 2)}\n`;
@@ -29,20 +29,9 @@ const base: Record<string, string> = {
 /** Commits `start`, then `head` over it, and analyses the delta like analyzeCheckout. */
 async function analyzeChange(head: Record<string, string>, start: Record<string, string> = base): Promise<ImpactResult> {
   const dir = join(tmpdir(), `diffci-nolock-${randomUUID()}`);
-  const write = (entries: Record<string, string>) => {
-    for (const [path, content] of Object.entries(entries)) {
-      mkdirSync(dirname(join(dir, path)), { recursive: true });
-      writeFileSync(join(dir, path), content);
-    }
-  };
   try {
-    mkdirSync(dir, { recursive: true });
-    initGitRepository(dir, { autocrlf: "false" });
-    write(start);
-    const baseSha = commitAll(dir, "base");
-    write(head);
-    const headSha = commitAll(dir, "head");
-    const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
+    const [baseSha, headSha] = createRepository(dir, start, head);
+    const delta = await analyzeGitDelta({ repoPath: dir, baseSha: baseSha!, headSha: headSha! });
     assert.ok(delta.success);
     const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
     return new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(dir) });

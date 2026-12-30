@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MIT
 /** Synthetic text lockfiles shaped like oven-sh/bun's bun-v1.2.22 bun.lock. No install or scripts. */
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { it } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
+import { createRepository } from "../git-fixture.js";
 import { bunLockImpact } from "../../src/repo/bun-lockfile.js";
 
 type Files = Record<string, string>;
@@ -32,22 +32,10 @@ const test = (body: string) => 'import test from "node:test";\n' + body + '\ntes
 
 async function checkout(before: Files, changes: Files) {
   const repoPath = mkdtempSync(join(tmpdir(), "diffci-bun-"));
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoPath, encoding: "utf8" }).trim();
-  function commit(files: Files) {
-    for (const [path, value] of Object.entries(files)) {
-      mkdirSync(dirname(join(repoPath, path)), { recursive: true });
-      writeFileSync(join(repoPath, path), value);
-    }
-    git("add", ".");
-    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false", "commit", "-qm", "fixture");
-    return git("rev-parse", "HEAD");
-  }
   try {
-    git("init", "-q");
-    const start = commit({ ...base, "src/alpha.js": 'import "alpha";', "src/alpha.test.js": test('import "./alpha.js";'),
-      "src/beta.test.js": test('import "beta";'), "src/other.test.js": test(""), ...before });
-    const head = commit(changes);
-    return await analyzeCheckout({ repoPath, base: start, head });
+    const [start, head] = createRepository(repoPath, { ...base, "src/alpha.js": 'import "alpha";', "src/alpha.test.js": test('import "./alpha.js";'),
+      "src/beta.test.js": test('import "beta";'), "src/other.test.js": test(""), ...before }, changes);
+    return await analyzeCheckout({ repoPath, base: start!, head: head! });
   } finally { rmSync(repoPath, { recursive: true, force: true }); }
 }
 

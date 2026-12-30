@@ -344,6 +344,7 @@
     "tests/ci-inference/lockfile-facts.test.ts",
     "tests/ci-inference/matrix.test.ts",
     "tests/git-fixture.ts",
+    "tests/git-fixture.test.ts",
     "tests/git/commit-files.test.ts",
     "tests/git/ci-config-paths.test.ts",
     "tests/git/git-diff.analysis.test.ts",

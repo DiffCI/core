@@ -4,7 +4,6 @@
  * narrows like a module; one with anything uncertain keeps the #584 rule: a change it may load runs the full suite.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -17,6 +16,7 @@ import { createTaskRegistry } from "../../src/planner/task-registry.js";
 import { componentScript, configurationAddsImports } from "../../src/repo/component-scripts.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { createRepository } from "../git-fixture.js";
 
 const test = (module: string) => `import { expect, test } from "vitest";\nimport * as subject from "${module}";\ntest("it", () => expect(subject).toBeDefined());\n`;
 
@@ -49,14 +49,9 @@ async function planChanges(files: Record<string, string>, ...changed: string[]) 
 /** The plan for a commit in a real repository, as `diffci` makes it. */
 async function planCommit(files: Record<string, string>, change: Record<string, string>) {
   const root = mkdtempSync(join(tmpdir(), "diffci-components-"));
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], { cwd: root, encoding: "utf8" }).trim();
-  const commit = (message: string) => { git("add", "-A"); git("commit", "-qm", message); return git("rev-parse", "HEAD"); };
   try {
-    writeAll(root, files);
-    git("init", "-q");
-    const base = commit("base");
-    writeAll(root, change);
-    const { plan } = await analyzeCheckout({ repoPath: root, base, head: commit("change") });
+    const [base, head] = createRepository(root, files, change);
+    const { plan } = await analyzeCheckout({ repoPath: root, base: base!, head: head! });
     return { mode: plan.mode, tests: [...plan.selectedTests].sort(), reasons: plan.fallbackReasons };
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
