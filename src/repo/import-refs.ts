@@ -47,10 +47,76 @@ export interface ImportRef {
 }
 
 /** Test-runner calls whose literal first argument names a module the test depends on. */
-const MOCK_MODULE_CALLS = new Set([
-  "vi.mock", "vi.doMock", "vi.unmock", "vi.doUnmock", "vi.importActual", "vi.importMock",
-  "jest.mock", "jest.doMock", "jest.unmock", "jest.dontMock", "jest.requireActual", "jest.requireMock", "jest.createMockFromModule",
-]);
+const VI_MOCK_CALLS = new Set(["mock", "doMock", "unmock", "doUnmock", "importActual", "importMock"]);
+const JEST_MOCK_CALLS = new Set(["mock", "doMock", "unmock", "dontMock", "requireActual", "requireMock", "createMockFromModule"]);
+
+const LAST_TOKEN = ts.SyntaxKind.LastToken;
+const STRING_LITERAL = ts.SyntaxKind.StringLiteral;
+const NO_SUBSTITUTION_TEMPLATE_LITERAL = ts.SyntaxKind.NoSubstitutionTemplateLiteral;
+const IDENTIFIER = ts.SyntaxKind.Identifier;
+const IMPORT_KEYWORD = ts.SyntaxKind.ImportKeyword;
+const IMPORT_DECLARATION = ts.SyntaxKind.ImportDeclaration;
+const IMPORT_EQUALS_DECLARATION = ts.SyntaxKind.ImportEqualsDeclaration;
+const EXPORT_DECLARATION = ts.SyntaxKind.ExportDeclaration;
+const EXTERNAL_MODULE_REFERENCE = ts.SyntaxKind.ExternalModuleReference;
+const CALL_EXPRESSION = ts.SyntaxKind.CallExpression;
+const PROPERTY_ACCESS_EXPRESSION = ts.SyntaxKind.PropertyAccessExpression;
+const PARENTHESIZED_EXPRESSION = ts.SyntaxKind.ParenthesizedExpression;
+const META_PROPERTY = ts.SyntaxKind.MetaProperty;
+const BLOCK = ts.SyntaxKind.Block;
+const SOURCE_FILE = ts.SyntaxKind.SourceFile;
+const MODULE_BLOCK = ts.SyntaxKind.ModuleBlock;
+const FUNCTION_DECLARATION = ts.SyntaxKind.FunctionDeclaration;
+const VARIABLE_STATEMENT = ts.SyntaxKind.VariableStatement;
+
+const FLAG_TYPE_NODE = 1;
+const FLAG_FUNCTION_LIKE = 2;
+const FLAG_STATEMENT_SCOPE = 4;
+const FLAG_IMPORT_EXPORT_CALL = 8;
+const FLAG_PROP_ACCESS = 16;
+
+// Precomputed SyntaxKind flags built from TypeScript's own predicates so the fused AST walk
+// dispatches with one table lookup per node instead of repeated ts.is* calls.
+const KIND_FLAGS = (() => {
+  const table = new Uint8Array(ts.SyntaxKind.Count);
+  for (let kind = 0; kind < table.length; kind++) {
+    const stub = { kind } as ts.Node;
+    let flags = 0;
+    if (ts.isTypeNode(stub)) flags |= FLAG_TYPE_NODE;
+    if (ts.isFunctionLike(stub)) flags |= FLAG_FUNCTION_LIKE;
+    table[kind] = flags;
+  }
+  table[BLOCK] |= FLAG_STATEMENT_SCOPE;
+  table[SOURCE_FILE] |= FLAG_STATEMENT_SCOPE;
+  table[MODULE_BLOCK] |= FLAG_STATEMENT_SCOPE;
+  table[IMPORT_DECLARATION] |= FLAG_IMPORT_EXPORT_CALL;
+  table[IMPORT_EQUALS_DECLARATION] |= FLAG_IMPORT_EXPORT_CALL;
+  table[EXPORT_DECLARATION] |= FLAG_IMPORT_EXPORT_CALL;
+  table[EXTERNAL_MODULE_REFERENCE] |= FLAG_IMPORT_EXPORT_CALL;
+  table[CALL_EXPRESSION] |= FLAG_IMPORT_EXPORT_CALL;
+  table[PROPERTY_ACCESS_EXPRESSION] |= FLAG_PROP_ACCESS;
+  return table;
+})();
+
+// Necessary lexical guard: an Identifier with text "require" or "exports" must appear either
+// as a whole word or via a Unicode escape (`\u...`) in the source text.
+const MAY_CONTAIN_REQUIRE = /\brequire\b|\\u/;
+const MAY_CONTAIN_EXPORTS = /\bexports\b|\\u/;
+
+function isMockModuleCall(expression: ts.Expression): boolean {
+  if (expression.kind !== PROPERTY_ACCESS_EXPRESSION) return false;
+  const access = expression as ts.PropertyAccessExpression;
+  if (access.expression.kind !== IDENTIFIER) return false;
+  const receiver = (access.expression as ts.Identifier).text;
+  return (receiver === "vi" && VI_MOCK_CALLS.has(access.name.text))
+    || (receiver === "jest" && JEST_MOCK_CALLS.has(access.name.text));
+}
+
+function isCommonJsExportsAccess(node: ts.PropertyAccessExpression): boolean {
+  if (node.expression.kind !== IDENTIFIER) return false;
+  const receiver = (node.expression as ts.Identifier).text;
+  return receiver === "exports" || (receiver === "module" && node.name.text === "exports");
+}
 
 function allInlineType(elements: readonly (ts.ImportSpecifier | ts.ExportSpecifier)[]): boolean {
   return elements.length > 0 && elements.every((element) => element.isTypeOnly);
@@ -76,6 +142,7 @@ function singleConstBindings(sourceFile: ts.SourceFile): Map<string, ts.Expressi
   };
   // Source files parsed by the Program have no parent pointers, so `const` is read from the list.
   const visit = (node: ts.Node) => {
+    if (node.kind <= LAST_TOKEN) return;
     if (ts.isVariableDeclarationList(node)) {
       const isConst = (node.flags & ts.NodeFlags.Const) !== 0;
       for (const declaration of node.declarations) {
@@ -90,7 +157,7 @@ function singleConstBindings(sourceFile: ts.SourceFile): Map<string, ts.Expressi
     ts.forEachChild(node, visit);
   };
   visit(sourceFile);
-  for (const name of [...consts.keys()]) if (counts.get(name) !== 1) consts.delete(name);
+  for (const name of consts.keys()) if (counts.get(name) !== 1) consts.delete(name);
   return consts;
 }
 
@@ -215,8 +282,11 @@ function globPattern(glob: string): NonNullable<ImportRef["patterns"]>[number] |
 }
 
 function isImportMetaGlob(expression: ts.Expression): boolean {
-  return ts.isPropertyAccessExpression(expression) && /^glob(?:Eager)?$/.test(expression.name.text)
-    && ts.isMetaProperty(expression.expression) && expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
+  if (expression.kind !== PROPERTY_ACCESS_EXPRESSION) return false;
+  const access = expression as ts.PropertyAccessExpression;
+  if (access.expression.kind !== META_PROPERTY || (access.expression as ts.MetaProperty).keywordToken !== IMPORT_KEYWORD) return false;
+  const name = access.name.text;
+  return name === "glob" || name === "globEager";
 }
 
 /** Where Astro looks for the content config, under `src/` or the directory a project's `srcDir` names. */
@@ -309,15 +379,37 @@ function astroContentFilePatterns(argument: ts.Expression, consts: ReadonlyMap<s
  * `require` initialised from `createRequire(...)` is the loader and is not a shadow. Scopes are
  * tracked during the walk: source files parsed by the Program have no parent pointers.
  */
-function scopeShadowsRequire(scope: ts.Node): boolean {
-  const declares = (name: ts.BindingName | ts.Identifier | undefined) => !!name && ts.isIdentifier(name) && name.text === "require";
-  const loaderInitializer = (init: ts.Expression | undefined) =>
-    !!init && ts.isCallExpression(init) && ts.isIdentifier(init.expression) && init.expression.text === "createRequire";
-  const statementShadows = (statement: ts.Statement) =>
-    (ts.isFunctionDeclaration(statement) && declares(statement.name)) ||
-    (ts.isVariableStatement(statement) && statement.declarationList.declarations.some((d) => declares(d.name) && !loaderInitializer(d.initializer)));
-  if ((ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isModuleBlock(scope)) && scope.statements.some(statementShadows)) return true;
-  return ts.isFunctionLike(scope) && scope.parameters.some((p) => declares(p.name));
+function isRequireIdentifier(name: ts.BindingName | ts.Identifier | undefined): boolean {
+  return name !== undefined && name.kind === IDENTIFIER && (name as ts.Identifier).text === "require";
+}
+
+function isCreateRequireCall(init: ts.Expression | undefined): boolean {
+  return init !== undefined && init.kind === CALL_EXPRESSION
+    && (init as ts.CallExpression).expression.kind === IDENTIFIER
+    && ((init as ts.CallExpression).expression as ts.Identifier).text === "createRequire";
+}
+
+function statementsShadowRequire(statements: ts.NodeArray<ts.Statement>): boolean {
+  for (let i = 0; i < statements.length; i++) {
+    const statement = statements[i]!;
+    if (statement.kind === FUNCTION_DECLARATION) {
+      if (isRequireIdentifier((statement as ts.FunctionDeclaration).name)) return true;
+    } else if (statement.kind === VARIABLE_STATEMENT) {
+      const declarations = (statement as ts.VariableStatement).declarationList.declarations;
+      for (let j = 0; j < declarations.length; j++) {
+        const declaration = declarations[j]!;
+        if (isRequireIdentifier(declaration.name) && !isCreateRequireCall(declaration.initializer)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function parametersShadowRequire(parameters: ts.NodeArray<ts.ParameterDeclaration>): boolean {
+  for (let i = 0; i < parameters.length; i++) {
+    if (isRequireIdentifier(parameters[i]!.name)) return true;
+  }
+  return false;
 }
 
 
@@ -332,6 +424,7 @@ function nameAssignments(sourceFile: ts.SourceFile): Map<string, ts.Expression[]
     else found.set(name, [expression]);
   };
   const walk = (node: ts.Node) => {
+    if (node.kind <= LAST_TOKEN) return;
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) add(node.name.text, node.initializer);
     else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isIdentifier(node.left)) add(node.left.text, node.right);
     ts.forEachChild(node, walk);
@@ -407,114 +500,7 @@ function envOrBarePackage(expression: ts.Expression, assignments: Map<string, ts
 }
 
 export function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
-  const refs: ImportRef[] = [];
-  let assignments: Map<string, ts.Expression[]> | undefined;
-  const astroLoaders = astroContentLoaderBindings(sourceFile);
-  let shadowDepth = 0;
-  let consts: Map<string, ts.Expression> | undefined;
-
-  // A function body runs when called, not when the module loads; an immediately invoked one runs at load.
-  // Program source files have no parent pointers, so a call marks the function it invokes on the way down.
-  let functionDepth = 0;
-  const invokedAtOnce = new Set<ts.Node>();
-  function visit(node: ts.Node) {
-    const shadows = scopeShadowsRequire(node);
-    if (shadows) shadowDepth++;
-    if (ts.isCallExpression(node)) {
-      let callee: ts.Expression = node.expression;
-      while (ts.isParenthesizedExpression(callee)) callee = callee.expression;
-      if (ts.isFunctionLike(callee)) invokedAtOnce.add(callee);
-    }
-    const body = ts.isFunctionLike(node) && !invokedAtOnce.has(node);
-    if (body) functionDepth++;
-    if (ts.isImportDeclaration(node)) {
-      const specifier = node.moduleSpecifier;
-      if (ts.isStringLiteral(specifier)) {
-        const clause = node.importClause;
-        const isTypeOnly = clause?.isTypeOnly ?? false;
-        const kind: DependencyEdgeKind = isTypeOnly ? "type-import" : "import";
-        const inlineTypeOnly = !isTypeOnly && !!clause && !clause.name && !!clause.namedBindings
-          && ts.isNamedImports(clause.namedBindings) && allInlineType(clause.namedBindings.elements);
-        const bindings = clause && !(clause.namedBindings && ts.isNamespaceImport(clause.namedBindings))
-          ? [...(clause.name ? ["default"] : []), ...(clause.namedBindings && ts.isNamedImports(clause.namedBindings)
-            ? clause.namedBindings.elements.filter((el) => !el.isTypeOnly).map((el) => (el.propertyName ?? el.name).text) : [])]
-          : undefined;
-        refs.push({ specifier: specifier.text, kind, dynamic: false, ...(jsonImportAttribute(node) ? { jsonAsset: true } : {}), ...(inlineTypeOnly ? { inlineTypeOnly } : {}), ...(bindings ? { names: bindings } : {}) });
-      }
-    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
-      const specifier = node.moduleReference.expression;
-      if (specifier && ts.isStringLiteral(specifier)) {
-        refs.push({ specifier: specifier.text, kind: node.isTypeOnly ? "type-import" : "require", dynamic: false });
-      }
-    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      const specifier = node.moduleSpecifier;
-      if (ts.isStringLiteral(specifier)) {
-        const kind: DependencyEdgeKind = node.isTypeOnly ? "type-import" : "re-export";
-        const inlineTypeOnly = !node.isTypeOnly && !!node.exportClause && ts.isNamedExports(node.exportClause) && allInlineType(node.exportClause.elements);
-        const clause = node.exportClause;
-        const reexport = !clause ? { star: true }
-          : ts.isNamespaceExport(clause) ? { namespace: clause.name.text }
-          : { pairs: clause.elements.filter((el) => !el.isTypeOnly).map((el): [string, string] => [el.name.text, (el.propertyName ?? el.name).text]) };
-        refs.push({ specifier: specifier.text, kind, dynamic: false, ...(inlineTypeOnly ? { inlineTypeOnly } : {}), reexport });
-      }
-    } else if (ts.isCallExpression(node)) {
-      const firstArg = node.arguments[0];
-      const isImport = node.expression.kind === ts.SyntaxKind.ImportKeyword;
-      const isRequire = ts.isIdentifier(node.expression) && node.expression.text === "require" && shadowDepth === 0;
-      if ((isImport || isRequire) && firstArg) {
-        const syntaxLiteral = ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg);
-        const folded = foldedSpecifier(specifierParts(firstArg, consts ??= singleConstBindings(sourceFile)));
-        const literal = "literal" in folded;
-        const patterns = "patterns" in folded ? folded.patterns : undefined;
-        refs.push({
-          specifier: syntaxLiteral ? firstArg.text : literal ? folded.literal : firstArg.getText(sourceFile).slice(0, 200),
-          kind: isImport ? "dynamic-import" : "require",
-          dynamic: isImport || !syntaxLiteral,
-          computed: !literal,
-          ...(patterns ? { patterns } : {}),
-          ...(!literal && functionDepth === 0 ? { atLoad: true } : {}),
-          ...(!literal && !patterns && jsonPathExpression(firstArg, assignments ??= nameAssignments(sourceFile)) ? { jsonOnly: true } : {}),
-          ...(!literal && !patterns && envOrBarePackage(firstArg, assignments ??= nameAssignments(sourceFile)) ? { bareDefault: true } : {}),
-        });
-      } else if (firstArg && ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
-        && MOCK_MODULE_CALLS.has(`${node.expression.expression.text}.${node.expression.name.text}`)
-        && (ts.isStringLiteral(firstArg) || ts.isNoSubstitutionTemplateLiteral(firstArg))) {
-        refs.push({ specifier: firstArg.text, kind: "import", dynamic: false, mock: true });
-      } else if (isImportMetaGlob(node.expression) && firstArg) {
-        // Vite expands these at build time; without them a file loaded only through a glob had no edge.
-        const items = ts.isArrayLiteralExpression(firstArg) ? [...firstArg.elements] : [firstArg];
-        const globs = items.map((item) => ts.isStringLiteral(item) || ts.isNoSubstitutionTemplateLiteral(item) ? item.text : undefined);
-        const patterns = globs.every((glob) => glob !== undefined) ? globs.map((glob) => globPattern(glob!)) : [];
-        refs.push({
-          specifier: firstArg.getText(sourceFile).slice(0, 200),
-          kind: "dynamic-import",
-          dynamic: true,
-          computed: true,
-          ...(patterns.length && patterns.every(Boolean) ? { patterns: patterns as NonNullable<ImportRef["patterns"]> } : {}),
-          ...(functionDepth === 0 ? { atLoad: true } : {}),
-        });
-      } else if (firstArg && ts.isIdentifier(node.expression) && astroLoaders.has(node.expression.text)) {
-        const loader = astroLoaders.get(node.expression.text)!;
-        const patterns = (loader === "file" ? astroContentFilePatterns : astroContentGlobPatterns)(firstArg, consts ??= singleConstBindings(sourceFile));
-        refs.push({
-          specifier: `astro/loaders ${loader}(${firstArg.getText(sourceFile).slice(0, 160)})`,
-          kind: "dynamic-import",
-          dynamic: true,
-          computed: true,
-          astroContentGlob: true,
-          ...(patterns ? { patterns } : {}),
-          ...(functionDepth === 0 ? { atLoad: true } : {}),
-        });
-      }
-    }
-
-    ts.forEachChild(node, visit);
-    if (body) functionDepth--;
-    if (shadows) shadowDepth--;
-  }
-
-  visit(sourceFile);
-  return refs;
+  return extractFromSourceFile(sourceFile).refs;
 }
 
 /** A `with { type: "json" }` import is an asset dependency even if a build task has not generated it yet. */
@@ -525,15 +511,17 @@ function jsonImportAttribute(node: ts.ImportDeclaration): boolean {
   }) === true;
 }
 
-/**
- * Runtime names a module defines itself, for export-level selection. `opaque` when they cannot be listed
- * (CommonJS `module.exports`/`exports.x`, `export =`, destructured `export const { a } = ...`): an import of
- * such a module always counts as the whole module.
- */
-export function exportedLocals(sourceFile: ts.SourceFile): { locals: string[]; opaque: boolean } {
+function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
+  if (!ts.canHaveModifiers(node)) return false;
+  const modifiers = ts.getModifiers(node);
+  if (!modifiers) return false;
+  for (let i = 0; i < modifiers.length; i++) if (modifiers[i]!.kind === kind) return true;
+  return false;
+}
+
+function collectTopLevelExports(sourceFile: ts.SourceFile): { locals: Set<string>; opaque: boolean } {
   const locals = new Set<string>();
   let opaque = false;
-  const has = (node: ts.Node, kind: ts.SyntaxKind) => ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((m) => m.kind === kind);
   for (const st of sourceFile.statements) {
     if (ts.isExportDeclaration(st)) {
       if (!st.moduleSpecifier && !st.isTypeOnly && st.exportClause && ts.isNamedExports(st.exportClause)) {
@@ -542,9 +530,9 @@ export function exportedLocals(sourceFile: ts.SourceFile): { locals: string[]; o
     } else if (ts.isExportAssignment(st)) {
       locals.add("default");
       if (st.isExportEquals) opaque = true;
-    } else if (has(st, ts.SyntaxKind.ExportKeyword)) {
+    } else if (hasModifier(st, ts.SyntaxKind.ExportKeyword)) {
       if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) continue;
-      if (has(st, ts.SyntaxKind.DefaultKeyword)) locals.add("default");
+      if (hasModifier(st, ts.SyntaxKind.DefaultKeyword)) locals.add("default");
       else if (ts.isVariableStatement(st)) {
         for (const d of st.declarationList.declarations) {
           if (ts.isIdentifier(d.name)) locals.add(d.name.text);
@@ -555,13 +543,28 @@ export function exportedLocals(sourceFile: ts.SourceFile): { locals: string[]; o
       } else opaque = true;
     }
   }
-  const visit = (node: ts.Node): void => {
-    if (opaque) return;
-    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression)
-      && (node.expression.text === "exports" || (node.expression.text === "module" && node.name.text === "exports"))) opaque = true;
-    else ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  return { locals, opaque };
+}
+
+/**
+ * Runtime names a module defines itself, for export-level selection. `opaque` when they cannot be listed
+ * (CommonJS `module.exports`/`exports.x`, `export =`, destructured `export const { a } = ...`): an import of
+ * such a module always counts as the whole module.
+ */
+export function exportedLocals(sourceFile: ts.SourceFile): { locals: string[]; opaque: boolean } {
+  const { locals, opaque: initialOpaque } = collectTopLevelExports(sourceFile);
+  let opaque = initialOpaque;
+  if (!opaque && MAY_CONTAIN_EXPORTS.test(sourceFile.text)) {
+    const visit = (node: ts.Node): void => {
+      if (opaque || node.kind <= LAST_TOKEN) return;
+      if (node.kind === PROPERTY_ACCESS_EXPRESSION && isCommonJsExportsAccess(node as ts.PropertyAccessExpression)) {
+        opaque = true;
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sourceFile);
+  }
   return { locals: [...locals].sort(), opaque };
 }
 
@@ -575,25 +578,7 @@ const PATH_LITERAL = /^(?:\.{1,2}\/[^\s:*?"<>|]+|(?:[\w@.-]+\/)*[\w@.-]+\.[cm]?[
  * `import()`s it; the string is the only trace of that dependency. Type positions are skipped.
  */
 export function extractPathLiterals(sourceFile: ts.SourceFile): string[] {
-  const found = new Set<string>();
-  const specifiers = new Set<ts.Node>();
-  const visit = (node: ts.Node): void => {
-    if (ts.isTypeNode(node)) return;
-    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) specifiers.add(node.moduleSpecifier);
-    if (ts.isExternalModuleReference(node)) specifiers.add(node.expression);
-    if (ts.isCallExpression(node) && node.arguments[0]) {
-      const e = node.expression;
-      const loads = e.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(e) && e.text === "require")
-        || (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && MOCK_MODULE_CALLS.has(`${e.expression.text}.${e.name.text}`));
-      if (loads) specifiers.add(node.arguments[0]);
-    }
-    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && !specifiers.has(node) && node.text.length < 300 && PATH_LITERAL.test(node.text)) {
-      found.add(node.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(sourceFile);
-  return [...found];
+  return extractFromSourceFile(sourceFile).pathLiterals;
 }
 
 /** The options TypeScript's Program hands its host for one root file. Parsing with the same options
@@ -616,10 +601,215 @@ export interface ExtractedImports {
   pathLiterals: string[];
 }
 
-/** Extracts what the graph needs from one parsed file. */
+/** Extracts imports, exported locals/CommonJS opaqueness, and path literals in a single AST pass. */
 export function extractFromSourceFile(sourceFile: ts.SourceFile): ExtractedImports {
-  const { locals, opaque } = exportedLocals(sourceFile);
-  return { refs: extractImportRefs(sourceFile), referencedFiles: sourceFile.referencedFiles.length, locals, opaque, pathLiterals: extractPathLiterals(sourceFile) };
+  const { locals, opaque: initialOpaque } = collectTopLevelExports(sourceFile);
+  let opaque = initialOpaque;
+  const refs: ImportRef[] = [];
+  const pathLiterals = new Set<string>();
+
+  const astroLoaders = astroContentLoaderBindings(sourceFile);
+  const hasAstroLoaders = astroLoaders.size > 0;
+  const mayContainRequire = MAY_CONTAIN_REQUIRE.test(sourceFile.text);
+  let activeMask = FLAG_TYPE_NODE | FLAG_FUNCTION_LIKE | FLAG_IMPORT_EXPORT_CALL;
+  if (mayContainRequire) activeMask |= FLAG_STATEMENT_SCOPE;
+  if (!opaque && MAY_CONTAIN_EXPORTS.test(sourceFile.text)) activeMask |= FLAG_PROP_ACCESS;
+
+  let assignments: Map<string, ts.Expression[]> | undefined;
+  let consts: Map<string, ts.Expression> | undefined;
+  let shadowDepth = 0;
+  let typeDepth = 0;
+
+  // A function body runs when called, not when the module loads; an immediately invoked one runs at load.
+  // Program source files have no parent pointers, so a call marks the function it invokes on the way down.
+  let functionDepth = 0;
+  let invokedAtOnce: Set<ts.Node> | undefined;
+  // Direct module-specifier / mock-target literal of the current parent node, excluded from pathLiterals.
+  let skipLiteral: ts.Node | undefined;
+
+  function visit(node: ts.Node): void {
+    const kind = node.kind;
+    if (kind <= LAST_TOKEN) {
+      if (typeDepth === 0 && (kind === STRING_LITERAL || kind === NO_SUBSTITUTION_TEMPLATE_LITERAL) && node !== skipLiteral) {
+        const text = (node as ts.StringLiteralLike).text;
+        if (text.length >= 3 && text.length < 300 && text.includes(".") && PATH_LITERAL.test(text)) pathLiterals.add(text);
+      }
+      return;
+    }
+
+    const flags = (KIND_FLAGS[kind] ?? 0) & activeMask;
+    if (flags === 0) {
+      ts.forEachChild(node, visit);
+      return;
+    }
+
+    let shadows = false;
+    if (mayContainRequire) {
+      if (flags & FLAG_STATEMENT_SCOPE) {
+        shadows = statementsShadowRequire((node as ts.Block | ts.SourceFile | ts.ModuleBlock).statements);
+      } else if (flags & FLAG_FUNCTION_LIKE) {
+        shadows = parametersShadowRequire((node as ts.SignatureDeclaration).parameters);
+      }
+      if (shadows) shadowDepth++;
+    }
+
+    const isType = (flags & FLAG_TYPE_NODE) !== 0;
+    if (isType) typeDepth++;
+
+    const isFunction = (flags & FLAG_FUNCTION_LIKE) !== 0;
+    const body = isFunction && !(invokedAtOnce !== undefined && invokedAtOnce.has(node));
+    if (body) functionDepth++;
+
+    let prevSkip: ts.Node | undefined;
+    let changedSkip = false;
+
+    if (flags & FLAG_PROP_ACCESS) {
+      if (isCommonJsExportsAccess(node as ts.PropertyAccessExpression)) {
+        opaque = true;
+        activeMask &= ~FLAG_PROP_ACCESS;
+      }
+    } else if (flags & FLAG_IMPORT_EXPORT_CALL) {
+      if (kind === CALL_EXPRESSION) {
+        const call = node as ts.CallExpression;
+        let callee: ts.Expression = call.expression;
+        while (callee.kind === PARENTHESIZED_EXPRESSION) callee = (callee as ts.ParenthesizedExpression).expression;
+        if ((KIND_FLAGS[callee.kind] ?? 0) & FLAG_FUNCTION_LIKE) (invokedAtOnce ??= new Set()).add(callee);
+
+        const firstArg = call.arguments[0];
+        if (firstArg) {
+          const expr = call.expression;
+          const isImport = expr.kind === IMPORT_KEYWORD;
+          const isRequireCall = expr.kind === IDENTIFIER && (expr as ts.Identifier).text === "require";
+          const isRequire = isRequireCall && shadowDepth === 0;
+          const isMock = !isImport && !isRequireCall && isMockModuleCall(expr);
+          const syntaxLiteral = firstArg.kind === STRING_LITERAL || firstArg.kind === NO_SUBSTITUTION_TEMPLATE_LITERAL;
+          if (syntaxLiteral && (isImport || isRequireCall || isMock)) {
+            prevSkip = skipLiteral;
+            skipLiteral = firstArg;
+            changedSkip = true;
+          }
+          if (isImport || isRequire) {
+            if (syntaxLiteral) {
+              refs.push({
+                specifier: (firstArg as ts.StringLiteralLike).text,
+                kind: isImport ? "dynamic-import" : "require",
+                dynamic: isImport,
+                computed: false,
+              });
+            } else {
+              const folded = foldedSpecifier(specifierParts(firstArg, consts ??= singleConstBindings(sourceFile)));
+              const literal = "literal" in folded;
+              const patterns = "patterns" in folded ? folded.patterns : undefined;
+              refs.push({
+                specifier: literal ? folded.literal : firstArg.getText(sourceFile).slice(0, 200),
+                kind: isImport ? "dynamic-import" : "require",
+                dynamic: true,
+                computed: !literal,
+                ...(patterns ? { patterns } : {}),
+                ...(!literal && functionDepth === 0 ? { atLoad: true } : {}),
+                ...(!literal && !patterns && jsonPathExpression(firstArg, assignments ??= nameAssignments(sourceFile)) ? { jsonOnly: true } : {}),
+                ...(!literal && !patterns && envOrBarePackage(firstArg, assignments ??= nameAssignments(sourceFile)) ? { bareDefault: true } : {}),
+              });
+            }
+          } else if (isMock && syntaxLiteral) {
+            refs.push({ specifier: (firstArg as ts.StringLiteralLike).text, kind: "import", dynamic: false, mock: true });
+          } else if (isImportMetaGlob(expr)) {
+            // Vite expands these at build time; without them a file loaded only through a glob had no edge.
+            const items = ts.isArrayLiteralExpression(firstArg) ? [...firstArg.elements] : [firstArg];
+            const globs = items.map((item) => ts.isStringLiteral(item) || ts.isNoSubstitutionTemplateLiteral(item) ? item.text : undefined);
+            const patterns = globs.every((glob) => glob !== undefined) ? globs.map((glob) => globPattern(glob!)) : [];
+            refs.push({
+              specifier: firstArg.getText(sourceFile).slice(0, 200),
+              kind: "dynamic-import",
+              dynamic: true,
+              computed: true,
+              ...(patterns.length && patterns.every(Boolean) ? { patterns: patterns as NonNullable<ImportRef["patterns"]> } : {}),
+              ...(functionDepth === 0 ? { atLoad: true } : {}),
+            });
+          } else if (hasAstroLoaders && expr.kind === IDENTIFIER && astroLoaders.has((expr as ts.Identifier).text)) {
+            const loader = astroLoaders.get((expr as ts.Identifier).text)!;
+            const patterns = (loader === "file" ? astroContentFilePatterns : astroContentGlobPatterns)(firstArg, consts ??= singleConstBindings(sourceFile));
+            refs.push({
+              specifier: `astro/loaders ${loader}(${firstArg.getText(sourceFile).slice(0, 160)})`,
+              kind: "dynamic-import",
+              dynamic: true,
+              computed: true,
+              astroContentGlob: true,
+              ...(patterns ? { patterns } : {}),
+              ...(functionDepth === 0 ? { atLoad: true } : {}),
+            });
+          }
+        }
+      } else if (kind === IMPORT_DECLARATION) {
+        const decl = node as ts.ImportDeclaration;
+        const specifier = decl.moduleSpecifier;
+        if (specifier.kind === STRING_LITERAL) {
+          prevSkip = skipLiteral;
+          skipLiteral = specifier;
+          changedSkip = true;
+          const clause = decl.importClause;
+          const isTypeOnly = clause?.isTypeOnly ?? false;
+          const edgeKind: DependencyEdgeKind = isTypeOnly ? "type-import" : "import";
+          const inlineTypeOnly = !isTypeOnly && !!clause && !clause.name && !!clause.namedBindings
+            && ts.isNamedImports(clause.namedBindings) && allInlineType(clause.namedBindings.elements);
+          const bindings = clause && !(clause.namedBindings && ts.isNamespaceImport(clause.namedBindings))
+            ? [...(clause.name ? ["default"] : []), ...(clause.namedBindings && ts.isNamedImports(clause.namedBindings)
+              ? clause.namedBindings.elements.filter((el) => !el.isTypeOnly).map((el) => (el.propertyName ?? el.name).text) : [])]
+            : undefined;
+          refs.push({ specifier: (specifier as ts.StringLiteral).text, kind: edgeKind, dynamic: false, ...(jsonImportAttribute(decl) ? { jsonAsset: true } : {}), ...(inlineTypeOnly ? { inlineTypeOnly } : {}), ...(bindings ? { names: bindings } : {}) });
+        } else if (specifier.kind === NO_SUBSTITUTION_TEMPLATE_LITERAL) {
+          prevSkip = skipLiteral;
+          skipLiteral = specifier;
+          changedSkip = true;
+        }
+      } else if (kind === EXPORT_DECLARATION) {
+        const decl = node as ts.ExportDeclaration;
+        const specifier = decl.moduleSpecifier;
+        if (specifier) {
+          if (specifier.kind === STRING_LITERAL) {
+            prevSkip = skipLiteral;
+            skipLiteral = specifier;
+            changedSkip = true;
+            const edgeKind: DependencyEdgeKind = decl.isTypeOnly ? "type-import" : "re-export";
+            const inlineTypeOnly = !decl.isTypeOnly && !!decl.exportClause && ts.isNamedExports(decl.exportClause) && allInlineType(decl.exportClause.elements);
+            const clause = decl.exportClause;
+            const reexport = !clause ? { star: true }
+              : ts.isNamespaceExport(clause) ? { namespace: clause.name.text }
+              : { pairs: clause.elements.filter((el) => !el.isTypeOnly).map((el): [string, string] => [el.name.text, (el.propertyName ?? el.name).text]) };
+            refs.push({ specifier: (specifier as ts.StringLiteral).text, kind: edgeKind, dynamic: false, ...(inlineTypeOnly ? { inlineTypeOnly } : {}), reexport });
+          } else if (specifier.kind === NO_SUBSTITUTION_TEMPLATE_LITERAL) {
+            prevSkip = skipLiteral;
+            skipLiteral = specifier;
+            changedSkip = true;
+          }
+        }
+      } else if (kind === IMPORT_EQUALS_DECLARATION) {
+        const decl = node as ts.ImportEqualsDeclaration;
+        if (decl.moduleReference.kind === EXTERNAL_MODULE_REFERENCE) {
+          const specifier = (decl.moduleReference as ts.ExternalModuleReference).expression;
+          if (specifier && specifier.kind === STRING_LITERAL) {
+            refs.push({ specifier: (specifier as ts.StringLiteral).text, kind: decl.isTypeOnly ? "type-import" : "require", dynamic: false });
+          }
+        }
+      } else if (kind === EXTERNAL_MODULE_REFERENCE) {
+        const expr = (node as ts.ExternalModuleReference).expression;
+        if (expr && (expr.kind === STRING_LITERAL || expr.kind === NO_SUBSTITUTION_TEMPLATE_LITERAL)) {
+          prevSkip = skipLiteral;
+          skipLiteral = expr;
+          changedSkip = true;
+        }
+      }
+    }
+
+    ts.forEachChild(node, visit);
+    if (changedSkip) skipLiteral = prevSkip;
+    if (body) functionDepth--;
+    if (isType) typeDepth--;
+    if (shadows) shadowDepth--;
+  }
+
+  visit(sourceFile);
+  return { refs, referencedFiles: sourceFile.referencedFiles.length, locals: [...locals].sort(), opaque, pathLiterals: [...pathLiterals] };
 }
 
 /** Parses `text` as the Program would (no parent pointers, script kind from the file name) and extracts
