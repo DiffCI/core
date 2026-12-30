@@ -1047,13 +1047,14 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 
 ### Elixir
 
-_In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir adapter detects a single Mix project (`mix.exs`) and finds its ExUnit test files (`test/**/*_test.exs`), but isn't registered yet, so Elixir repositories don't use it today. These are the reasons it will report. Elixir and Mix are never executed._
+_In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir adapter detects a single Mix project (`mix.exs`), finds its ExUnit test files (`test/**/*_test.exs`), and maps `defmodule` declarations (including nested and test modules), but isn't registered yet, so Elixir repositories don't use it today. These are the reasons it will report. Elixir and Mix are never executed._
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
 | `Elixir analysis found no mix.exs` | A repository without a `mix.exs` outside `deps/`, `_build/`, or `.elixir_ls/` | No |
 | `Elixir Mix project outside the repository root (…) is not yet supported; full validation required` | A Mix project in a subdirectory such as `backend/mix.exs` beside a JavaScript app | Not yet: only a root `mix.exs` is handled |
 | `Elixir Mix project contains no test/**/*_test.exs test files; full validation required` | A root `mix.exs` with no `test/**/*_test.exs` files | Add ExUnit tests under `test/` |
+| `Elixir …: dynamic or unreadable defmodule name requires full validation` | `defmodule unquote(name) do` | Use a literal module name |
 | `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until module dependency linking and `mix test` commands land | Not yet: later steps of #590 link dependencies |
 
 ### Python
