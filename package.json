@@ -54,8 +54,8 @@
     "yaml": "^2.9.0"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "fast-check": "4.11.0",
-    "tsx": "^4.23.15"
+    "tsx": "^4.23.16"
   }
 }
