@@ -66,6 +66,8 @@ export interface GitDeltaAnalysis {
   configChanged: boolean;
   dependencyManifestChanged: boolean;
   lockfileChanged: boolean;
+  /** First rejected field in the root package.json during Yarn attribution. Diagnostic only. */
+  unsupportedYarnRootField?: string;
   workflowChanged: boolean;
   /** Test commands extracted from changed, fully-understood GitHub Actions jobs. Their workflow files
    * have been removed from the generic global-risk signals, but these job commands still have to run. */
