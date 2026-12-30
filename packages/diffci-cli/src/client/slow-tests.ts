@@ -160,11 +160,6 @@ export interface SlowTestsReport {
 
 export interface SlowTestsRun { report?: SlowTestsReport; path?: string; execution: CommandMeasurement; error?: string }
 
-/** Vitest 4.1 and later prints no passing file, so no duration, when it detects a coding agent (std-env reads
- * these, an empty value as unset). This run needs every file's duration. */
-const SHOW_ALL_FILES = Object.fromEntries(["AI_AGENT", "CLAUDECODE", "CLAUDE_CODE", "REPL_ID", "GEMINI_CLI", "CODEX_SANDBOX", "CODEX_THREAD_ID", "OPENCODE",
-  "AUGMENT_AGENT", "GOOSE_PROVIDER", "JUNIE_DATA", "JUNIE_SHIM_PATH", "COPILOT_AGENT", "COPILOT_CLI", "CURSOR_AGENT"].map((name) => [name, ""]));
-
 const TEST_NAME = /(^|\/)__tests__\/|[._-](test|spec)\.[cm]?[jt]sx?$/;
 
 export function runSlowTests(repoPath: string, command: string, options: { timeoutMs: number; nodeOptions?: string }): SlowTestsRun {
@@ -176,7 +171,7 @@ export function runSlowTests(repoPath: string, command: string, options: { timeo
   const required = `--require "${probe.split(sep).join("/")}"`;
   const trace = traceNodeTestFiles(repoPath, nodeOptions?.trim() ? `${nodeOptions} ${required}` : required);
   try {
-    const execution = measureCommand(command, { cwd: repoPath, timeoutMs: options.timeoutMs, tailBytes: 4000, env: { ...SHOW_ALL_FILES, ...trace.env, DIFFCI_SPAWN_LOG: log } });
+    const execution = measureCommand(command, { cwd: repoPath, timeoutMs: options.timeoutMs, tailBytes: 4000, env: { ...trace.env, DIFFCI_SPAWN_LOG: log } });
     let records: SpawnRecord[] = [];
     try { records = readFileSync(log, "utf8").split("\n").filter(Boolean).flatMap((line) => { try { return [JSON.parse(line) as SpawnRecord]; } catch { return []; } }); } catch {}
     const results = mergeTestFileResults(execution.testResults, trace.results());

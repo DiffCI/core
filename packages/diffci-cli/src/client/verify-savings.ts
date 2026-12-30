@@ -472,6 +472,18 @@ child.on("error", () => { clearTimeout(timer); process.exitCode = 1; });
 child.on("close", (code) => { clearTimeout(timer); process.exitCode = code ?? 1; });
 `;
 
+/**
+ * Labels coding agents put on their shells. Vitest 4.1 and later prints no passing test file when it sees one, so a
+ * verify run by an agent recorded no per-file results or durations (2026-12-30). CI sets none of them, so tests
+ * run without them too. CODEX_SANDBOX and REPL_ID stay: they describe the environment, and tests may depend on them.
+ */
+const AGENT_LABELS = new Set(["AI_AGENT", "CLAUDECODE", "CLAUDE_CODE", "CODEX_THREAD_ID", "CURSOR_AGENT", "GEMINI_CLI", "OPENCODE", "AUGMENT_AGENT",
+  "GOOSE_PROVIDER", "JUNIE_DATA", "JUNIE_SHIM_PATH", "COPILOT_AGENT", "COPILOT_CLI"]);
+
+function withoutAgentLabels(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !AGENT_LABELS.has(name)));
+}
+
 function withoutTestRunnerContext(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const { NODE_TEST_CONTEXT: _context, ...rest } = env;
   return rest;
@@ -490,7 +502,7 @@ export function measureCommand(command: string, options: Pick<VerifySavingsOptio
   const launch = windows ? windowsLaunch(command, options.cwd) : { command };
   const shellArgv = windows ? ["/d", "/s", "/c", launch.command] : ["-c", command];
   const env: NodeJS.ProcessEnv = {
-    ...withoutTestRunnerContext(process.env),
+    ...withoutAgentLabels(withoutTestRunnerContext(process.env)),
     ...options.env,
     CI: "1",
     FORCE_COLOR: "0",
