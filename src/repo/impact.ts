@@ -245,6 +245,14 @@ function classifyNextEntryPoint(filePath: string, layout: RepositoryLayout): Ent
 function allChangePaths(file: ChangedFile): string[] { return file.oldPath ? [file.path, file.oldPath] : [file.path]; }
 /** The module an extensionless import of `path` names: `a/x.ts` -> `a/x`, `a/x/index.ts` -> `a/x`. */
 function moduleKey(path: string): string { const stem = path.replace(/\.[^./]+$/, ""); return posix.basename(stem) === "index" ? posix.dirname(stem) : stem; }
+/** The platform suffixes a React Native project resolves an import through (#597). */
+const PLATFORM_SUFFIXES = ["android", "ios", "macos", "native", "web", "windows"];
+/** `moduleKey` without a platform suffix: `a/index.native.ts` and `a/index.web.ts` are one module, as are
+ * `a/size.native.ts` and `a/size.ts`. */
+function platformModuleKey(path: string): string {
+  const platform = new RegExp(`\\.(?:${PLATFORM_SUFFIXES.join("|")})(\\.[^./]+)$`);
+  return moduleKey(path.replace(platform, "$1"));
+}
 function nodeByPath(graph: DependencyGraph, path: string): DependencyGraphNode | undefined { return graph.nodes.find((n) => n.path === path); }
 function hasNode(graph: DependencyGraph, path: string): boolean { return nodeByPath(graph, path) !== undefined; }
 function isEntryPoint(profile: RepositoryProfile, path: string): EntryPoint | undefined { return profile.entryPoints.find((e) => e.path === path); }
@@ -2431,8 +2439,11 @@ export class ImpactAnalyzer {
       return false;
     }
     if (!this.resolveByReference(removedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true, removed: true })) return false;
+    // A removed platform file's module survives in its other platform files, which is what the runner now
+    // loads, so their readers are the tests that loaded the removed one (#597).
+    const platformKey = platformModuleKey(removedPath);
     for (const node of graph.nodes) {
-      if (node.path === removedPath || moduleKey(node.path) !== key) continue;
+      if (node.path === removedPath || (moduleKey(node.path) !== key && platformModuleKey(node.path) !== platformKey)) continue;
       evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", removedPath, `${node.path} may now resolve imports of the removed ${removedPath}`, node.path));
       this.processSourceChange(node.path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
     }
