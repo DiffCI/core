@@ -21,7 +21,7 @@ export interface ImportRef {
    * or `import.meta.glob("./x/*.json")`. `base` is the literal directory prefix (a specifier ending in
    * "/"); `regex` matches paths relative to it. Unresolvable patterns keep the load computed. */
   patterns?: { base: string; regex: string; negated: boolean; viteRoot?: boolean; astroContentBase?: boolean }[];
-  /** A `glob({ pattern, base })` loader imported from `astro/loaders` in an Astro content config. */
+  /** A `glob({ pattern, base })` or `file(path)` loader imported from `astro/loaders` in an Astro content config. */
   astroContentGlob?: boolean;
   /** `import { type A, type B }` or `export { type A } from`: every specifier is inline `type`, so the
    * statement is erased unless the importer's tsconfig preserves imports (see `keepsTypeOnlyImports`). */
@@ -219,20 +219,20 @@ function isImportMetaGlob(expression: ts.Expression): boolean {
     && ts.isMetaProperty(expression.expression) && expression.expression.keywordToken === ts.SyntaxKind.ImportKeyword;
 }
 
-function isAstroContentConfig(fileName: string): boolean {
-  return /(?:^|\/)src\/content(?:\.config|\/config)\.[cm]?[jt]sx?$/.test(toPosix(fileName));
-}
+/** Where Astro looks for the content config, under `src/` or the directory a project's `srcDir` names. */
+export const ASTRO_CONTENT_CONFIG = /(?:^|\/)content(?:\.config|\/config)\.[cm]?[jt]s$/;
 
-/** Local bindings that are definitely the `glob` loader, rather than an unrelated helper named `glob`. */
-function astroContentGlobBindings(sourceFile: ts.SourceFile): Set<string> {
-  if (!isAstroContentConfig(sourceFile.fileName)) return new Set();
-  const bindings = new Set<string>();
+/** Local bindings that are definitely a loader from `astro/loaders`, rather than an unrelated helper of that name. */
+function astroContentLoaderBindings(sourceFile: ts.SourceFile): Map<string, "glob" | "file"> {
+  const bindings = new Map<string, "glob" | "file">();
+  if (!ASTRO_CONTENT_CONFIG.test(toPosix(sourceFile.fileName))) return bindings;
   for (const statement of sourceFile.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || statement.moduleSpecifier.text !== "astro/loaders") continue;
     const clause = statement.importClause;
     if (!clause || clause.isTypeOnly || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings)) continue;
     for (const element of clause.namedBindings.elements) {
-      if (!element.isTypeOnly && (element.propertyName ?? element.name).text === "glob") bindings.add(element.name.text);
+      const loader = (element.propertyName ?? element.name).text;
+      if (!element.isTypeOnly && (loader === "glob" || loader === "file")) bindings.set(element.name.text, loader);
     }
   }
   return bindings;
@@ -294,6 +294,13 @@ function astroContentGlobPatterns(
   return patterns.length ? patterns : undefined;
 }
 
+/** The one root-relative file Astro's `file(path)` loader reads. */
+function astroContentFilePatterns(argument: ts.Expression, consts: ReadonlyMap<string, ts.Expression>): NonNullable<ImportRef["patterns"]> | undefined {
+  const path = staticString(argument, consts)?.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!path || isAbsolute(path) || path.startsWith("/")) return undefined;
+  const cut = path.lastIndexOf("/") + 1;
+  return [{ base: path.slice(0, cut), regex: escapeRegex(path.slice(cut)), negated: false, astroContentBase: true }];
+}
 
 /**
  * Whether `require` at this call names a local binding rather than the module loader, as in an
@@ -402,7 +409,7 @@ function envOrBarePackage(expression: ts.Expression, assignments: Map<string, ts
 export function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
   const refs: ImportRef[] = [];
   let assignments: Map<string, ts.Expression[]> | undefined;
-  const astroGlobBindings = astroContentGlobBindings(sourceFile);
+  const astroLoaders = astroContentLoaderBindings(sourceFile);
   let shadowDepth = 0;
   let consts: Map<string, ts.Expression> | undefined;
 
@@ -486,10 +493,11 @@ export function extractImportRefs(sourceFile: ts.SourceFile): ImportRef[] {
           ...(patterns.length && patterns.every(Boolean) ? { patterns: patterns as NonNullable<ImportRef["patterns"]> } : {}),
           ...(functionDepth === 0 ? { atLoad: true } : {}),
         });
-      } else if (firstArg && ts.isIdentifier(node.expression) && astroGlobBindings.has(node.expression.text)) {
-        const patterns = astroContentGlobPatterns(firstArg, consts ??= singleConstBindings(sourceFile));
+      } else if (firstArg && ts.isIdentifier(node.expression) && astroLoaders.has(node.expression.text)) {
+        const loader = astroLoaders.get(node.expression.text)!;
+        const patterns = (loader === "file" ? astroContentFilePatterns : astroContentGlobPatterns)(firstArg, consts ??= singleConstBindings(sourceFile));
         refs.push({
-          specifier: `astro/loaders glob(${firstArg.getText(sourceFile).slice(0, 160)})`,
+          specifier: `astro/loaders ${loader}(${firstArg.getText(sourceFile).slice(0, 160)})`,
           kind: "dynamic-import",
           dynamic: true,
           computed: true,

@@ -242,14 +242,14 @@ export function resolveRemoteUses(repository: string, ref: string, path: string 
   const remaining = () => Math.max(0, Math.min(20_000, timeoutMs - (Date.now() - started)));
   const run = (args: string[]) => spawnSync("git", args, { encoding: "utf8", windowsHide: true, timeout: Math.max(1, remaining()), maxBuffer: 4 * 1024 * 1024 });
   const url = `https://github.com/${repository}.git`;
-  const listed = /^[a-f0-9]{40}$/i.test(ref)
-    ? run(["ls-remote", "--refs", url])
-    : run(["ls-remote", "--exit-code", "--refs", url, ref]);
-  if (commandTimedOut(listed)) return { ok: false, timedOut: true, message: `${repository}@${ref} was not resolved before the verification time limit` };
-  const listedRef = listed.status === 0 && (/[a-f0-9]{40}/i.test(ref)
-    ? new RegExp(`^${ref}\\s`, "mi").test(listed.stdout ?? "")
-    : Boolean(listed.stdout?.trim()));
-  if (!listedRef) return { ok: false, message: `${repository}@${ref} does not resolve (${commandDetail(listed)})` };
+  // A listing names only branch tips and tags, so it cannot tell whether a commit exists: a pin to an older
+  // commit, or to one behind an annotated tag, is missing from it. For a full SHA the fetch below decides.
+  const pinned = /^[a-f0-9]{40}$/i.test(ref);
+  if (!pinned) {
+    const listed = run(["ls-remote", "--exit-code", "--refs", url, ref]);
+    if (commandTimedOut(listed)) return { ok: false, timedOut: true, message: `${repository}@${ref} was not resolved before the verification time limit` };
+    if (listed.status !== 0 || !listed.stdout?.trim()) return { ok: false, message: `${repository}@${ref} does not resolve (${commandDetail(listed)})` };
+  }
 
   const temporary = mkdtempSync(join(tmpdir(), "diffci-ci-uses-"));
   try {
@@ -258,7 +258,7 @@ export function resolveRemoteUses(repository: string, ref: string, path: string 
     if (initialized.status !== 0) return { ok: false, message: `${repository}@${ref} could not be prepared (${commandDetail(initialized)})` };
     const fetched = run(["-C", temporary, "fetch", "--depth=1", "--filter=blob:limit=262144", url, ref]);
     if (commandTimedOut(fetched)) return { ok: false, timedOut: true, message: `${repository}@${ref} was not fetched before the verification time limit` };
-    if (fetched.status !== 0) return { ok: false, message: `${repository}@${ref} could not be fetched (${commandDetail(fetched)})` };
+    if (fetched.status !== 0) return { ok: false, message: `${repository}@${ref} ${pinned ? "does not resolve" : "could not be fetched"} (${commandDetail(fetched)})` };
     // A reusable workflow names its YAML file directly; a composite action names a directory whose
     // manifest is action.yml/action.yaml.
     const candidates = path

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 /** pnpm-lock.yaml attribution: snapshot closures, peer contexts, workspace importers and fail-closed cases. */
 import { strict as assert } from "node:assert";
-import { execSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -13,7 +12,7 @@ import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmLockImporters, pnpmDroppedWithoutBin, pnpmWorkspaceLockImpact } from "../../src/repo/pnpm-lockfile.js";
-import { commitAll, initGitRepository } from "../git-fixture.js";
+import { commitAll, createRepository, headCommit } from "../git-fixture.js";
 
 type Versions = Record<string, string>;
 const integrity = (key: string) => ({ resolution: { integrity: `sha512-${key}` } });
@@ -157,7 +156,7 @@ describe("pnpm dependency bumps end to end", () => {
     "tests/manifest.test.js": `import { readFileSync } from "node:fs";\nimport test from "node:test";\ntest("m", () => readFileSync("package.json", "utf8"));\n`,
   };
   async function analyze(dir: string, change: Record<string, string>) {
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = headCommit(dir);
     write(dir, change);
     const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
@@ -169,9 +168,7 @@ describe("pnpm dependency bumps end to end", () => {
     const dir = join(tmpdir(), `diffci-pnpm-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      initGitRepository(dir, { autocrlf: "false" });
-      write(dir, { ...files, ...extra });
-      execSync("git add -A && git commit --quiet -m base", { cwd: dir });
+      createRepository(dir, { ...files, ...extra });
       await body(dir);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
@@ -355,7 +352,7 @@ describe("pnpm workspace dependency bumps end to end", () => {
     "pnpm-lock.yaml": workspaceLock({ b: "1.1.0" }, (importers) => { importers["packages/lib"]!.dependencies!.b = { specifier: "^1.1.0", version: "1.1.0" }; }),
   };
   async function analyze(dir: string, change: Record<string, string>) {
-    const baseSha = execSync("git rev-parse HEAD", { cwd: dir, encoding: "utf8" }).trim();
+    const baseSha = headCommit(dir);
     write(dir, change);
     const headSha = commitAll(dir, "head");
     const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
@@ -367,9 +364,7 @@ describe("pnpm workspace dependency bumps end to end", () => {
     const dir = join(tmpdir(), `diffci-pnpm-ws-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
     try {
-      initGitRepository(dir, { autocrlf: "false" });
-      write(dir, { ...files, ...extra });
-      execSync("git add -A && git commit --quiet -m base", { cwd: dir });
+      createRepository(dir, { ...files, ...extra });
       await body(dir);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   }
@@ -579,9 +574,6 @@ describe("pnpm.overrides edits (#350)", () => {
   });
 
   describe("end to end", () => {
-    function write(dir: string, files: Record<string, string>) {
-      for (const [path, content] of Object.entries(files)) { mkdirSync(dirname(join(dir, path)), { recursive: true }); writeFileSync(join(dir, path), content); }
-    }
     const manifest = (fields: Record<string, unknown> = {}) => JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test" },
       dependencies: { a: "^1.0.0", b: "^1.0.0", c: "^1.0.0" }, ...fields }, null, 2);
     const files = {
@@ -594,12 +586,8 @@ describe("pnpm.overrides edits (#350)", () => {
       const dir = join(tmpdir(), `diffci-pnpm-overrides-${randomUUID()}`);
       mkdirSync(dir, { recursive: true });
       try {
-        initGitRepository(dir, { autocrlf: "false" });
-        write(dir, files);
-        const baseSha = commitAll(dir, "base");
-        write(dir, change);
-        const headSha = commitAll(dir, "head");
-        const delta = await analyzeGitDelta({ repoPath: dir, baseSha, headSha });
+        const [baseSha, headSha] = createRepository(dir, files, change);
+        const delta = await analyzeGitDelta({ repoPath: dir, baseSha: baseSha!, headSha: headSha! });
         assert.ok(delta.success);
         const graph = await buildDependencyGraph({ repoPath: dir, excludeDirs: ["node_modules", ".git"] });
         return { delta: delta.delta, impact: new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(dir) }) };

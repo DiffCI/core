@@ -118,6 +118,29 @@ function crlfCheckouts(repoPath: string, baseTreeSha: string, indexEnvironment: 
 }
 
 /**
+ * Untracked `node_modules` symlinks staged in the temporary index (2026-12-29). They are installed
+ * dependencies, never part of a change.
+ *
+ * WHY. The usual ignore rule, `node_modules/`, matches directories only, and to Git a symlink is not one.
+ * DiffCI links the checkout's node_modules into its temporary worktrees, so on Linux and macOS the link
+ * was captured as a new file: `verify --staged` and `--paths` always ended blocked ("did not reproduce the
+ * verified files"), and a commit range could not be verified in one (core#502: Claude's GitHub Action
+ * stopped on a correct change). Windows links are junctions, which Git reads as directories.
+ *
+ * A link that HEAD or the user's own index holds is a real change and stays in the snapshot.
+ */
+function untrackedModuleLinks(repoPath: string, baseTreeSha: string, indexEnvironment: NodeJS.ProcessEnv): string[] {
+  const added = requireGit(repoPath, ["diff-index", "--cached", "--no-renames", "--diff-filter=A", "-z", baseTreeSha, "--", ":(glob)**/node_modules"], "could not compare the working tree with HEAD", indexEnvironment)
+    .split("\0").filter(Boolean);
+  const links: string[] = [];
+  // Raw format: ":<old mode> <new mode> <old sha> <new sha> A", then the path.
+  for (let i = 0; i + 1 < added.length; i += 2) if (added[i]!.split(" ")[1] === "120000") links.push(added[i + 1]!);
+  if (links.length === 0) return [];
+  const staged = new Set(requireGit(repoPath, ["--literal-pathspecs", "ls-files", "-z", "--", ...links], "could not inspect the repository index").split("\0").filter(Boolean));
+  return links.filter((path) => !staged.has(path));
+}
+
+/**
  * Materialize the current worktree as a Git tree without changing the user's index or checkout.
  *
  * A temporary index begins at HEAD and stages the working tree into that isolated index. Git therefore
@@ -169,6 +192,8 @@ function captureTree(repoPathInput: string, scope: { kind: "working-tree" } | Ve
       requireGit(repoPath, ["read-tree", baseSha], "could not initialize the verification snapshot", indexEnvironment);
       if (scope.kind === "working-tree") {
         requireGit(repoPath, ["add", "-A", "--", "."], "could not capture the working tree", indexEnvironment);
+        const links = untrackedModuleLinks(repoPath, baseTreeSha, indexEnvironment);
+        if (links.length > 0) requireGit(repoPath, ["update-index", "--force-remove", "-z", "--stdin"], "could not leave linked dependencies out of the snapshot", indexEnvironment, `${links.join("\0")}\0`);
       } else {
         if (scope.paths.length === 0) throw new Error("--paths needs at least one path");
         requireGit(repoPath, ["--literal-pathspecs", "add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"], "could not capture the given paths", indexEnvironment, `${scope.paths.join("\0")}\0`);

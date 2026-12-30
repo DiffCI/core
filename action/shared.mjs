@@ -5,8 +5,9 @@
 const UNKNOWN_FILE_PREFIX = "Unknown changed file: ";
 const USING_DIFFCI = "https://github.com/DiffCI/core/blob/main/docs/using-diffci.md";
 
+/** Inline code outside a table, where a backslash or a `|` is shown as written. */
 function code(text) {
-  return `\`${String(text).replace(/`/g, "'").replace(/\|/g, "\\|")}\``;
+  return `\`${String(text).replace(/`/g, "'")}\``;
 }
 
 /**

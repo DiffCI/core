@@ -12,6 +12,10 @@
  * extension. A setup key whose value holds no string literal at all (`setupFiles: files`) cannot be
  * read, and then any changed source file might be a setup file, so the caller falls back to the full suite.
  */
+import { angularTestSetup, karmaConfigFiles } from "./angular-setup.js";
+import { scriptConfigs } from "./script-configs.js";
+import { isStylesheetPath, readStyleImports, resolveStyleImport } from "./style-imports.js";
+import { matchesGlob } from "./test-discovery.js";
 import { posix } from "node:path";
 import ts from "typescript";
 
@@ -24,14 +28,28 @@ const SETUP_KEYS = new Set([
 const RUNNER_CONFIG = /^(?:jest\.config|vitest\.config|vite\.config|vitest\.workspace|vitest\.projects)\.(?:[cm]?[jt]s|json)$/;
 const CODE_EXTENSION = /\.(?:[cm]?[jt]sx?)$/;
 
+export interface SetupOwner {
+  readonly config: string;
+  /** Project/package directory when setup is scoped to it; `undefined` means repository-wide (or defer to `scopedConfigDirectory`). */
+  readonly scope?: string;
+  /** True when `scope` was decided here (e.g. from `angular.json`), so `undefined` means FULL without re-checking `scopedConfigDirectory`. */
+  readonly scopeFixed?: boolean;
+}
+
 export interface RunnerSetupFiles {
   /** Repo-relative setup file -> the configuration that names it. */
   readonly named: ReadonlyMap<string, string>;
+  /** Repo-relative setup file -> every configuration/project owner that reaches it. */
+  readonly owners: ReadonlyMap<string, readonly SetupOwner[]>;
   /** Configurations with a setup key DiffCI could not read. */
   readonly unreadable: readonly string[];
+  /** Specific setup configuration errors (e.g. unreadable `angular.json` or unresolvable Angular paths). */
+  readonly errors: readonly string[];
   /** The files in `named` a configuration names or a setup file reaches through a runtime import. The rest
    * are reached only through `import type`/`export type`, which a type-stripping runner erases. */
   readonly runtime: ReadonlySet<string>;
+  /** Runtime-reachable owners per file. */
+  readonly runtimeOwners: ReadonlyMap<string, readonly SetupOwner[]>;
 }
 
 const RELATIVE_IMPORT = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'](\.{1,2}\/[^"']+)["']/g;
@@ -172,7 +190,14 @@ function jestLayout(path: string, content: string, configDir: string): { bases: 
 export function runnerSetupFiles(files: readonly string[], read: (path: string) => string | undefined): RunnerSetupFiles {
   const fileSet = new Set(files);
   const named = new Map<string, string>();
+  const owners = new Map<string, SetupOwner[]>();
+  const ownerKeys = new Map<string, Set<string>>();
+  const runtime = new Set<string>();
+  const runtimeOwners = new Map<string, SetupOwner[]>();
+  const runtimeOwnerKeys = new Map<string, Set<string>>();
+  const ownerStyleIncludePaths = new Map<string, Set<string>>();
   const unreadable: string[] = [];
+  const errors: string[] = [];
   const byStem = new Map<string, string[]>();
   for (const file of files) {
     if (!CODE_EXTENSION.test(file)) continue;
@@ -183,18 +208,45 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       byStem.set(dir, [...(byStem.get(dir) ?? []), file]);
     }
   }
-  const record = (config: string, literals: string[], bases?: readonly string[]) => {
-    const configDir = posix.dirname(config) === "." ? "" : posix.dirname(config);
+  const ownerKey = (owner: SetupOwner) => `${owner.config}\0${owner.scope ?? ""}\0${owner.scopeFixed ? "1" : "0"}`;
+  const addOwner = (file: string, owner: SetupOwner, atRuntime: boolean): boolean => {
+    let changed = false;
+    const key = ownerKey(owner);
+    let keys = ownerKeys.get(file);
+    if (!keys) { keys = new Set(); ownerKeys.set(file, keys); }
+    if (!keys.has(key)) {
+      keys.add(key);
+      const list = owners.get(file);
+      if (list) list.push(owner); else owners.set(file, [owner]);
+      if (!named.has(file)) named.set(file, owner.config);
+      changed = true;
+    }
+    if (atRuntime) {
+      runtime.add(file);
+      let rKeys = runtimeOwnerKeys.get(file);
+      if (!rKeys) { rKeys = new Set(); runtimeOwnerKeys.set(file, rKeys); }
+      if (!rKeys.has(key)) {
+        rKeys.add(key);
+        const list = runtimeOwners.get(file);
+        if (list) list.push(owner); else runtimeOwners.set(file, [owner]);
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  const record = (owner: SetupOwner, literals: string[], bases?: readonly string[]) => {
+    const configDir = posix.dirname(owner.config) === "." ? "" : posix.dirname(owner.config);
     for (const literal of literals) {
       for (const candidate of candidatePaths(bases ?? [configDir], literal)) {
         const matches = fileSet.has(candidate) ? [candidate] : byStem.get(candidate) ?? [];
-        for (const match of matches) if (!named.has(match)) named.set(match, config);
+        for (const match of matches) addOwner(match, owner, true);
       }
     }
   };
   // Jest project configurations a runner configuration names join the scan (#480).
   const configs = files.filter((file) => (posix.basename(file) === "package.json" && !file.split("/").includes("node_modules")) || isRunnerConfig(file));
   const projectConfigs = new Set<string>();
+  const vitestBases = new Map<string, string[]>();
   const scanned = new Set<string>();
   for (let index = 0; index < configs.length; index++) {
     const file = configs[index]!;
@@ -207,7 +259,25 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       let parsed: unknown;
       try { parsed = JSON.parse(content); } catch { continue; }
       const scope = isManifest ? (parsed as { jest?: unknown } | null)?.jest : parsed;
-      for (const literals of jsonConfigValues(scope)) record(isManifest ? `${file}#jest` : file, literals);
+      const directory = posix.dirname(file) === "." ? "" : posix.dirname(file);
+      const { bases } = jestLayout(file, `(${JSON.stringify(scope ?? {})})`, directory);
+      for (const literals of jsonConfigValues(scope)) record({ config: isManifest ? `${file}#jest` : file }, literals, bases);
+      // A config only a script names (`jest --config test/jest-e2e.json`) has setup files too.
+      const scripts = (isManifest ? (parsed as { scripts?: Record<string, unknown> } | null)?.scripts : undefined) ?? {};
+      for (const runner of ["jest", "vitest"] as const) {
+        for (const path of scriptConfigs(scripts, runner).keys()) {
+          const config = posix.join(directory, path);
+          if (!fileSet.has(config)) continue;
+          // Its name does not show it is configuration, so a change to it, or to a config it extends, counts
+          // like one to a setup file, even when the change is what stops it from naming any test.
+          if (!isRunnerConfig(config)) addOwner(config, { config: `${file}#scripts` }, true);
+          if (scanned.has(config)) continue;
+          // Vitest resolves setup files against the directory it runs in, Jest against the config's rootDir.
+          if (runner === "jest") projectConfigs.add(config);
+          else vitestBases.set(config, [directory, posix.dirname(config) === "." ? "" : posix.dirname(config)]);
+          configs.push(config);
+        }
+      }
       continue;
     }
     const configDir = posix.dirname(file) === "." ? "" : posix.dirname(file);
@@ -217,34 +287,186 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
     }
     for (const literals of codeConfigValues(file, content)) {
       if (literals === undefined) { if (!unreadable.includes(file)) unreadable.push(file); continue; }
-      record(file, literals, jest?.bases);
+      record({ config: file }, literals, jest?.bases ?? vitestBases.get(file));
     }
   }
+
+  // Angular CLI projects declare test setup files and runner/Karma configs in `angular.json` (#592).
+  const angular = angularTestSetup(files, read);
+  for (const path of angular.unreadable) if (!unreadable.includes(path)) unreadable.push(path);
+  for (const error of angular.errors) if (!errors.includes(error)) errors.push(error);
+  for (const entry of angular.entries) {
+    const owner: SetupOwner = { config: entry.config, scope: entry.scope, scopeFixed: true };
+    addOwner(entry.path, owner, true);
+    if (entry.styleIncludePaths.length > 0) {
+      const key = ownerKey(owner);
+      let set = ownerStyleIncludePaths.get(key);
+      if (!set) { set = new Set(); ownerStyleIncludePaths.set(key, set); }
+      for (const dir of entry.styleIncludePaths) set.add(dir);
+    }
+  }
+  const nonNodeModuleFiles = files.filter((file) => !file.split("/").includes("node_modules"));
+  for (const ref of angular.configRefs) {
+    const content = read(ref.path);
+    if (content === undefined) {
+      if (!unreadable.includes(ref.path)) unreadable.push(ref.path);
+      const detail = `${ref.path} referenced by ${ref.from} could not be read`;
+      if (!errors.includes(detail)) errors.push(detail);
+      continue;
+    }
+    const configDir = posix.dirname(ref.path) === "." ? "" : posix.dirname(ref.path);
+    const effectiveScope = ref.scope !== undefined && ref.kind === "runner"
+      && (ref.path.endsWith(".json") || configWidensScope(ref.path, files, read))
+      ? undefined
+      : ref.scope;
+    const configOwner: SetupOwner = { config: ref.from, scope: effectiveScope, scopeFixed: true };
+    const nestedOwner: SetupOwner = { config: ref.path, scope: effectiveScope, scopeFixed: true };
+    addOwner(ref.path, configOwner, true);
+    if (ref.kind === "karma") {
+      const karma = karmaConfigFiles(ref.path, content);
+      const failKarma = (detail: string) => {
+        if (!unreadable.includes(ref.path)) unreadable.push(ref.path);
+        if (!errors.includes(detail)) errors.push(detail);
+      };
+      if (karma.unreadable) {
+        failKarma(`${ref.path} referenced by ${ref.from} has unreadable Karma file settings`);
+      }
+      const karmaBases = [configDir, ...ref.bases];
+      if (karma.basePath !== undefined) {
+        if (karma.basePath.startsWith("/") || karma.basePath.includes("\\") || /^[A-Za-z]:/.test(karma.basePath)) {
+          failKarma(`${ref.path} referenced by ${ref.from} has unresolvable Karma basePath "${karma.basePath}"`);
+        } else {
+          const joined = posix.normalize(posix.join(configDir || ".", karma.basePath)).replace(/(?<!\/)\/+$/, "");
+          if (joined === ".." || joined.startsWith("../")) {
+            failKarma(`${ref.path} referenced by ${ref.from} has unresolvable Karma basePath "${karma.basePath}"`);
+          } else {
+            karmaBases.unshift(joined === "." ? "" : joined.replace(/^\.\//, ""));
+          }
+        }
+      }
+      const uniqueKarmaBases = [...new Set(karmaBases)];
+      for (const literal of karma.literals) {
+        const raw = literal.trim();
+        if (!raw) {
+          failKarma(`${ref.path} referenced by ${ref.from} has an empty Karma files entry`);
+          continue;
+        }
+        if (/^(?:https?:)?\/\//i.test(raw) || raw.replace(/^\.\//, "").startsWith("node_modules/")) continue;
+        if (raw.startsWith("!") || raw.startsWith("/") || raw.includes("\\") || /^[A-Za-z]:/.test(raw)) {
+          failKarma(`${ref.path} referenced by ${ref.from} has unresolvable Karma files entry "${raw}"`);
+          continue;
+        }
+        if (/[*?{}[\]]/.test(raw)) {
+          let matched = false;
+          for (const base of uniqueKarmaBases) {
+            const joined = posix.normalize(posix.join(base || ".", raw));
+            if (joined === ".." || joined.startsWith("../")) continue;
+            const pattern = joined.replace(/^\.\//, "");
+            const hits = nonNodeModuleFiles.filter((file) => matchesGlob(file, pattern));
+            if (hits.length > 0) {
+              for (const hit of hits) addOwner(hit, nestedOwner, true);
+              matched = true;
+              break;
+            }
+          }
+          if (!matched) {
+            failKarma(`${ref.path} referenced by ${ref.from} has Karma files pattern "${raw}" matching no repository files`);
+          }
+          continue;
+        }
+        let matched = false;
+        for (const base of uniqueKarmaBases) {
+          for (const candidate of candidatePaths([base], raw)) {
+            const hits = fileSet.has(candidate) ? [candidate] : byStem.get(candidate) ?? [];
+            if (hits.length > 0) {
+              for (const hit of hits) addOwner(hit, nestedOwner, true);
+              matched = true;
+            }
+          }
+          if (matched) break;
+        }
+        if (!matched) {
+          failKarma(`${ref.path} referenced by ${ref.from} has Karma files entry "${raw}" that could not be resolved`);
+        }
+      }
+    } else if (ref.path.endsWith(".json")) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(content); } catch {
+        if (!unreadable.includes(ref.path)) unreadable.push(ref.path);
+        const detail = `${ref.path} referenced by ${ref.from} could not be parsed`;
+        if (!errors.includes(detail)) errors.push(detail);
+        continue;
+      }
+      for (const literals of jsonConfigValues(parsed)) record(nestedOwner, literals, [...new Set([...ref.bases, configDir])]);
+    } else {
+      for (const literals of codeConfigValues(ref.path, content)) {
+        if (literals === undefined) { if (!unreadable.includes(ref.path)) unreadable.push(ref.path); continue; }
+        record(nestedOwner, literals, [...new Set([...ref.bases, configDir])]);
+      }
+    }
+  }
+
   // Setup files often sit outside the dependency graph's source roots (`test/setup.ts`), so the modules
-  // they import are followed here too: relative specifiers only, resolved like the graph resolves them.
-  const runtime = new Set(named.keys());
-  const queue = [...named.keys()];
+  // and stylesheets they import are followed here too: relative specifiers only, resolved like the graph resolves them.
+  const queue = [...owners.keys()];
   for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
     const content = read(next);
     if (content === undefined) continue;
+    const nextOwners = [...(owners.get(next) ?? [])];
+    const nextRuntimeOwners = [...(runtimeOwners.get(next) ?? [])];
+    const propagateOwners = (target: string, ownerList: readonly SetupOwner[], runtimeOwnerList: readonly SetupOwner[], atRuntime: boolean) => {
+      let changed = false;
+      for (const owner of ownerList) {
+        if (addOwner(target, owner, false)) changed = true;
+      }
+      if (atRuntime) {
+        for (const owner of runtimeOwnerList) {
+          if (addOwner(target, owner, true)) changed = true;
+        }
+      }
+      if (changed) queue.push(target);
+    };
+    const propagate = (target: string, atRuntime: boolean) => propagateOwners(target, nextOwners, nextRuntimeOwners, atRuntime);
+    if (isStylesheetPath(next)) {
+      const styleImports = readStyleImports(content, next);
+      if (styleImports.dynamic) {
+        if (!unreadable.includes(next)) unreadable.push(next);
+        const detail = `stylesheet ${next} has a dynamic style import`;
+        if (!errors.includes(detail)) errors.push(detail);
+      }
+      const nextRuntimeKeys = new Set(nextRuntimeOwners.map(ownerKey));
+      for (const specifier of styleImports.specifiers) {
+        const relativeTarget = resolveStyleImport(next, specifier, (candidate) => fileSet.has(candidate));
+        if (relativeTarget !== undefined) {
+          propagate(relativeTarget, true);
+          continue;
+        }
+        // Resolve against each owner's own `stylePreprocessorOptions.includePaths` without stopping at the
+        // first match across projects or configurations.
+        for (const owner of nextOwners) {
+          const key = ownerKey(owner);
+          const includePaths = ownerStyleIncludePaths.get(key);
+          if (!includePaths) continue;
+          const isRuntime = nextRuntimeKeys.has(key);
+          for (const dir of includePaths) {
+            const syntheticImporter = dir ? `${dir}/_index.scss` : "_index.scss";
+            const target = resolveStyleImport(syntheticImporter, specifier, (candidate) => fileSet.has(candidate));
+            if (target !== undefined) {
+              propagateOwners(target, [owner], isRuntime ? [owner] : [], isRuntime);
+            }
+          }
+        }
+      }
+      continue;
+    }
     for (const [specifier, atRuntime] of relativeImports(content)) {
       const target = posix.normalize(posix.join(posix.dirname(next), specifier));
       const stem = target.replace(/\.[cm]?js$/, "");
       const resolved = fileSet.has(target) ? [target] : byStem.get(stem) ?? [];
-      for (const file of resolved) {
-        const promoted = atRuntime && runtime.has(next) && !runtime.has(file);
-        if (promoted) runtime.add(file);
-        if (named.has(file)) {
-          // Reached first through types only: walk it again now that its own imports run.
-          if (promoted) queue.push(file);
-          continue;
-        }
-        named.set(file, named.get(next)!);
-        queue.push(file);
-      }
+      for (const file of resolved) propagate(file, atRuntime);
     }
   }
-  return { named, unreadable: unreadable.sort(), runtime };
+  return { named, owners, unreadable: unreadable.sort(), errors, runtime, runtimeOwners };
 }
 
 /** Keys that can send a configuration's tests outside its own directory, or fan one file out to several suites. */
@@ -293,17 +515,8 @@ function widensScope(path: string, content: string): boolean {
 }
 const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/g;
 
-/**
- * The package directory whose tests a code runner configuration governs, when that is certain: a Vitest or
- * Jest configuration below the repository root that never names `include`, `dir`, `root`, `projects` and the
- * like, directly or through the relative modules it imports, runs the tests under its own directory and
- * nothing else. `undefined` when any of that is unknown, so the caller keeps its repository-wide fallback
- * (2026-12-16, #438: one package's setup file reached `packages/core`, and every core change ran every test).
- */
-export function scopedConfigDirectory(config: string, files: readonly string[], read: (path: string) => string | undefined): string | undefined {
-  if (!isRunnerConfig(config) || config.endsWith(".json")) return undefined;
-  const directory = posix.dirname(config);
-  if (directory === "." || directory === "") return undefined;
+/** Whether a code runner configuration (or any module it imports) widens test scope or cannot be read. */
+function configWidensScope(config: string, files: readonly string[], read: (path: string) => string | undefined): boolean {
   const fileSet = new Set(files);
   const seen = new Set<string>();
   const queue = [config];
@@ -324,8 +537,8 @@ export function scopedConfigDirectory(config: string, files: readonly string[], 
     if (seen.has(next)) continue;
     seen.add(next);
     const content = read(next);
-    if (content === undefined) return undefined;
-    if (widensScope(next, content)) return undefined;
+    if (content === undefined) return true;
+    if (widensScope(next, content)) return true;
     for (const match of content.matchAll(IMPORT_SPECIFIER)) {
       const specifier = match[1]!;
       if (!specifier.startsWith(".")) {
@@ -334,18 +547,32 @@ export function scopedConfigDirectory(config: string, files: readonly string[], 
         const parts = specifier.split("/");
         const name = specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!;
         const owner = workspaceManifests().get(name);
-        if (owner === undefined) return undefined;
+        if (owner === undefined) return true;
         const entry = workspaceEntry(owner.path, owner.manifest, `.${specifier.slice(name.length)}`, fileSet);
-        if (entry === undefined) return undefined;
+        if (entry === undefined) return true;
         queue.push(entry);
         continue;
       }
       const target = posix.normalize(posix.join(posix.dirname(next), specifier));
       const stem = target.replace(/\.[cm]?[jt]s$/, "");
       const resolved = [target, ...["ts", "mts", "cts", "js", "mjs", "cjs"].map((extension) => `${stem}.${extension}`), ...["ts", "js"].map((extension) => `${stem}/index.${extension}`)].find((candidate) => fileSet.has(candidate));
-      if (resolved === undefined) return undefined;
+      if (resolved === undefined) return true;
       queue.push(resolved);
     }
   }
-  return directory;
+  return false;
+}
+
+/**
+ * The package directory whose tests a code runner configuration governs, when that is certain: a Vitest or
+ * Jest configuration below the repository root that never names `include`, `dir`, `root`, `projects` and the
+ * like, directly or through the relative modules it imports, runs the tests under its own directory and
+ * nothing else. `undefined` when any of that is unknown, so the caller keeps its repository-wide fallback
+ * (2026-12-16, #438: one package's setup file reached `packages/core`, and every core change ran every test).
+ */
+export function scopedConfigDirectory(config: string, files: readonly string[], read: (path: string) => string | undefined): string | undefined {
+  if (!isRunnerConfig(config) || config.endsWith(".json")) return undefined;
+  const directory = posix.dirname(config);
+  if (directory === "." || directory === "") return undefined;
+  return configWidensScope(config, files, read) ? undefined : directory;
 }

@@ -65,6 +65,12 @@ A selected run can cost more than the full suite, for example when it selects sl
 
 The log also orders the selection. Selected test files that failed in earlier runs (recent failures count more) and tests the change itself edited run first, so a failure shows up sooner. Ordering never drops a test, and it applies only when the selected command ends in the selected file paths; `--no-rank` keeps the selection's own order. `--fail-fast` runs those likely failures as a first batch and stops there if one fails, reporting how much of the selection did not run. `diffci outcomes --curve` replays the failing runs in the log, ranking each one only by the runs before it, and shows how much of the test time passes before the first failure, ranked against path order. With fewer than ten failing runs, read it as an early signal.
 
+## Why the tests are slow
+
+Tests that start other programs, such as `git`, `npm` or your own command line, often spend more time starting them than testing. `diffci slow-tests` runs your full test command once and reports the slowest files, how much of their time went to programs they started, and which programs. It points out setup that several files start separately, and names a helper file that already does it when there is one.
+
+It works with `node:test`, Vitest and Jest, for programs started through Node's `child_process`. It changes no files. The report goes to `.git/diffci/slow-tests.json`, holds only the program and its subcommand (`git commit`, not the rest of the command line), and never leaves the machine. Timing the programs means wrapping `child_process` for that run, so `verify` never does it: a passing receipt always comes from an unmodified run. When a local `verify` takes a minute or more, it names the slowest files and this command, unless you ran it in the last 30 days.
+
 ## Tests the dependency graph cannot see
 
 Some tests reach a file without importing it: a fixture read by name, a directory listed, a module loaded through a framework or a computed path. `diffci coverage` runs your full test command once, with every `node --test` process under a probe and V8 coverage, and keeps, per test file, the files it loaded or read and the directories it listed in `.git/diffci/coverage-map.json`. It never leaves the machine. Rerun it when tests change; an old map only adds tests, it never drops one.
@@ -796,8 +802,9 @@ For `Unknown changed file` and `Deleted source/asset`, `observe --json` also ret
 | Reason | Example change | Narrow |
 | --- | --- | --- |
 | `Configuration file(s) changed; full validation required` | Edit `vitest.config.ts`, `vitest.workspace.ts`, `babel.config.js`, `.babelrc`, `compose.yaml`, `docker-compose.yml`, or a package's `packages/web/jest.config.js` | No |
-| `Test setup file or a module it imports changed: … (setup from …); full validation required` | Edit a file a Jest or Vitest configuration lists in `setupFiles`, `setupFilesAfterEnv`, `globalSetup`, `globalTeardown`, `testEnvironment` or a similar key, or a module that file imports | No |
+| `Test setup file or a module it imports changed: … (setup from …); full validation required` | Edit a file a Jest, Vitest or Angular (`angular.json`) configuration lists in `setupFiles`, `setupFilesAfterEnv`, `globalSetup`, `globalTeardown`, `testEnvironment`, `providersFile`, `polyfills`, `main`, `styles`, `runnerConfig`, `karmaConfig` or a similar key, or a module or stylesheet that file imports | No |
 | `Test setup files in … could not be read statically, so … may be one; full validation required` | Edit any source file while a runner configuration builds a setup value without a string literal (`setupFiles: files`) | Fix: list setup files as string literals |
+| `Angular test configuration could not be read (…); full validation required` | Edit any file while `angular.json` cannot be read or parsed, or a project's `test` target names a local setup or runner config path that cannot be resolved | Fix the unreadable `angular.json` or unresolved path |
 | `Dependency manifest changed; full validation required` | Add `peerDependencies` or `engines` to `package.json` | No |
 | `Workspace package manifest changed dependencies, scripts or resolution fields: …; full validation required` | Bump a dependency in `packages/a/package.json` while a lockfile governs it, edit its `scripts`, or change `exports` to a `*` pattern (a `version` bump, a dependency bump in a repository that commits no lockfile, and an `exports` remap between files are narrowed) | No |
 | `… remaps an export to …, which is outside the dependency graph; full validation required` | Point an `exports` subpath at a file DiffCI does not analyse, such as a `.d.ts` outside every tsconfig | No |
@@ -849,7 +856,8 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `Dependency graph integrity problem: …; full validation required` | A graph construction consistency check fails | No |
 | `Unresolved import … from … is reached by the change; full validation required` | Change code that reaches `src/loader.ts`, where `import "./generated"` cannot resolve | Fix: correct or generate the imported path, or make the dependency statically resolvable |
 | `Computed module load in … is outside the dependency graph; full validation required` | `import(\`./locales/${lang}.js\`)` in a changed file's importer | No |
-| `Astro content glob in … could not be resolved statically; full validation required` | Call an Astro content loader `glob()` with a non-literal pattern or directory | No |
+| `Astro content glob in … could not be resolved statically; full validation required` | Call an Astro content loader (`glob()` or `file()`) with a non-literal pattern or path | No |
+| `Tests load components whose imports DiffCI does not read: …; full validation required` | Change `src/lib/price.ts`, which `Card.svelte` imports, while a test imports `Card.svelte` and DiffCI cannot read all of it, such as an import in its markup (also `.astro`, and any `.mdx`) | No |
 | `Repository declares … but no test files were discovered; full validation required` | `jest` is a dependency but every test lives under a directory DiffCI does not search | No |
 | `Workspace package … declares … but no test files were discovered in it; full validation required` | Change code that reaches a workspace package whose own `test` script runs Vitest or Jest from a config DiffCI does not read, such as a `vite.config.ts` with `include: ['./**/test.ts']` | Fix: give the package a `vitest.config.*` with literal `include` globs, or name its tests `*.test.*` |
 | `Changed test selection invariant violated: … directly changed test(s) not selected (…)` | Edit a test file DiffCI could not attach to the suite (an internal error) | No |
@@ -865,7 +873,7 @@ _The named `Tool configuration changed` reasons, including the Mocha fallback, w
 | `Multiple runner configurations require completely understood test includes; full validation required` | Keep a config whose test suite is built dynamically (for example `defineConfig(() => …)`) beside another runner config | No. Vitest's documented implicit `include`, `configDefaults.exclude`, and same-file literal constants are understood. |
 | `Jest testMatch is not a list of literal globs; full validation required` | Build Jest's `testMatch` from a spread, a call, a condition or a value only known at run time | No. A template such as `` `tests/**/*.${ext}` `` is understood when `ext` is a top-level `const` string in the same file. |
 | `Jest testRegex is not a pattern DiffCI can read; full validation required` | Build Jest's `testRegex` at run time, or use a back-reference, `<rootDir>` or an absolute path in it | No. Strings, arrays of strings and top-level `const` strings are understood, in a config file and in `package.json`. |
-| `Vitest test.include is not a list of literal globs; full validation required` | The same, in Vitest's `test.include` | No. Spreading `configDefaults.include` and top-level `const` strings are understood. |
+| `Vitest test.include is not a list of literal globs; full validation required` | The same, in Vitest's `test.include`, or a `test.dir` only known at run time | No. Spreading `configDefaults.include` and top-level `const` strings are understood. |
 | `Unmodeled languages alongside an adapter require full validation` | Add Python files to a Go repository. When every such file sits inside nested package directories or a top-level dot-directory such as `.agents/`, only changes that reach those directories fall back | No |
 | `Workspace package … is imported by … file(s) but DiffCI cannot map the import to the package's source files; point the package's types entry at a tsconfig outDir or declarationDir with a rootDir, or at source` | A workspace member imports another workspace package by name, and that package's `types` entry (or its export's `types` condition) points at build output that no `tsconfig*.json` in the package root maps back to source with `outDir`/`declarationDir` and `rootDir`, or points only at JavaScript. Installing or building does not help: built declarations are not source | Fix: give the package a tsconfig with `rootDir` and the output directory its `types` entry uses (as Sentry's `tsconfig.types.json` does), or point the entry at source |
 | `Mixed Go/JavaScript repositories require explicit cross-language dependencies; full validation required` | A repository with both `go.mod` and `package.json` tests | Declare the links: list every way Go and JavaScript reach each other in `inputs` and state it with `"go": { "crossLanguage": { "because": "…" } }` (see [Go beside JavaScript](#go-beside-javascript-or-typescript)) |
@@ -1042,6 +1050,17 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 | `Gradle …: dependency on a project settings does not include requires full validation` | `implementation(project(":missing"))` or an accessor such as `projects.missing` that matches no included project | Include the project in settings, or fix the path |
 | `Gradle …: evaluationDependsOn requires full validation` | `evaluationDependsOn(":core")` | No |
 | `Gradle …: JVM sources outside src/{main,test}/{java,kotlin} require full validation` | Groovy sources without the `groovy` plugin, Scala sources, a `src/integrationTest/java` root, or Java in a directory settings doesn't include. Confined to the project and the projects connected to it, except in the root project | Move the files under a default source set |
+
+### Elixir
+
+_In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir adapter detects a single Mix project (`mix.exs`) and finds its ExUnit test files (`test/**/*_test.exs`), but isn't registered yet, so Elixir repositories don't use it today. These are the reasons it will report. Elixir and Mix are never executed._
+
+| Reason | Example change | Narrow |
+| --- | --- | --- |
+| `Elixir analysis found no mix.exs` | A repository without a `mix.exs` outside `deps/`, `_build/`, or `.elixir_ls/` | No |
+| `Elixir Mix project outside the repository root (…) is not yet supported; full validation required` | A Mix project in a subdirectory such as `backend/mix.exs` beside a JavaScript app | Not yet: only a root `mix.exs` is handled |
+| `Elixir Mix project contains no test/**/*_test.exs test files; full validation required` | A root `mix.exs` with no `test/**/*_test.exs` files | Add ExUnit tests under `test/` |
+| `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until module dependency linking and `mix test` commands land | Not yet: later steps of #590 link dependencies |
 
 ### Python
 
@@ -1255,6 +1274,12 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `No framework claims the remaining selected tests` | Tests that no config includes, and no framework to fall back to | Run the full suite |
 | `Selected tests are outside the default runner configuration` | A selected file that the default config excludes or doesn't include | Run the full suite. Check the config's `include` and `exclude` |
 | `The runner reads test paths as patterns and cannot be given … literally` | A test path with glob or regex characters, such as `[id].test.ts`, for a runner that reads paths as patterns | Run the full suite |
+| `The test script runs ng test in a way DiffCI cannot repeat for selected files` | An Angular `test` script with a quoted value, an environment assignment or its own `--include` (`cross-env TZ=UTC ng test`) | Run the full suite, or make the script a plain `ng test` with its options |
+| `Angular project … runs its tests with …, which DiffCI cannot narrow` | A `test` target in `angular.json` with a builder other than Angular's Vitest or Karma builder (`@angular-builders/jest:run`) | Run the full suite |
+| `The Angular workspace in … is not at the repository root, where DiffCI runs its commands` | `web/angular.json` | Run the full suite |
+| `Angular project … has no source root or name DiffCI can use` | A project in `angular.json` without `sourceRoot` | Run the full suite, or add `sourceRoot` |
+| `The test target of Angular project … may not run …` | A selected test that the target's `include` or `exclude` leaves out | Run the full suite |
+| `ng test reads --include as a pattern and cannot be given … literally` | An Angular test path with glob characters, such as `[id].spec.ts` | Run the full suite, or rename the file |
 | `Mixed Rust selective execution requires separate CI jobs` | A change selects Rust test targets and tests in another language together | Run the full suite, or run each language's tests in its own CI job |
 | `Rust tests require verified plain cargo test invocation evidence` | CI runs `cargo nextest` with a profile, filterset, partition or archive, a wrapper script or `cargo test` with flags, or no workflow or `package.json` shows how tests run | Run the full suite. See [Rust adapter safety](#rust-adapter-safety) for the steps DiffCI can reproduce |
 | `Rust test wrappers, scripts and Cargo options require full validation` | A `package.json` script such as `cargo test --all-features` or a `pretest` step around `cargo test` | Run the full suite, or make the `test` script a plain `cargo test` |

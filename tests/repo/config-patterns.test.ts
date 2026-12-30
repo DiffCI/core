@@ -64,6 +64,7 @@ const EXAMPLES = [
   "pkg/csv/package.blood",
   "workspace.blood",
   "package.lock",
+  "angular.json",
 ];
 
 test("every CONFIG_PATTERNS entry has one real file name in the table", () => {

@@ -23,6 +23,8 @@ import { measureCommand, tail as tailBytes, type CommandMeasurement } from "./ve
  */
 export const COMMAND_LINE_LIMIT = process.platform === "win32" ? 6000 : 100_000;
 
+const INCLUDE = "--include=";
+
 /**
  * The runner prefix and the selected paths `command` ends with, one token each, or undefined when it does
  * not end in exactly selected paths. Every rewrite here (batching, reordering, splitting) needs this shape.
@@ -33,6 +35,8 @@ function selectedTail(command: string, paths: readonly string[]): { prefix: stri
   // A `node --test` path with brackets arrives quoted and class-escaped: "src/app/@([[])id@([]])/x.test.ts"
   // (Core before 2026-11-02 emitted the bare class, "src/app/[[]id[]]/x.test.ts").
   const pathOf = (token: string) => {
+    // `ng test` takes each file as its own `--include=<path>` (#591).
+    if (token.startsWith(INCLUDE)) token = token.slice(INCLUDE.length);
     if (selected.has(token)) return token;
     const decoded = (commandArguments(token)[0] ?? "").replace(/@\(\[(.)\]\)|\[(.)\]/g, (_, wrapped?: string, bare?: string) => wrapped ?? bare ?? "");
     return selected.has(decoded) ? decoded : undefined;
@@ -87,7 +91,9 @@ export function subsetCommand(command: string, paths: readonly string[], keep: R
  * exactly the selected paths or an extra path would need quoting, so it cannot be extended safely.
  */
 export function appendToCommand(command: string, paths: readonly string[], extra: readonly string[]): string | undefined {
-  if (!selectedTail(command, paths) || !extra.every((path) => /^[\w./@+-]+$/.test(path))) return undefined;
+  const tail = selectedTail(command, paths);
+  // One `ng test` command runs one Angular project, and an extra file may belong to another.
+  if (!tail || tail.tokens.some((entry) => entry.token.startsWith(INCLUDE)) || !extra.every((path) => /^[\w./@+-]+$/.test(path))) return undefined;
   return `${command} ${extra.join(" ")}`;
 }
 

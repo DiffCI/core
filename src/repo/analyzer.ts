@@ -18,6 +18,7 @@ import { defaultExcludesFor, defaultIncludesFor, detectDeclaredFrameworks } from
 import { readRepositoryConfig } from "./repo-config.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { LOCKFILE_NAMES } from "./lockfiles.js";
+import { angularTestProjects } from "./angular-projects.js";
 import { detectNativeTestSelection } from "./native-selection.js";
 import { workflowRunSteps } from "./workflow-test-steps.js";
 
@@ -320,6 +321,7 @@ function discoverConfigFiles(repoPath: string, excludeDirs: string[]): string[] 
     "playwright.config.ts",
     "vitest.config.ts",
     "jest.config.js",
+    "angular.json",
     "next-env.d.ts",
     ".gitignore",
     ".env.example",
@@ -539,6 +541,8 @@ export function analyzeRepository(
     : diffciConfig.testSelection === "repository" ? detectedNative ?? { tool: "repository" as const, evidence: "diffci.json testSelection" }
     : detectedNative;
 
+  const angularProjects = angularTestProjects(configFiles, (path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
+
   return {
     ...(workspaceTestPackages.length ? { workspaceTestPackages } : {}),
     ...(nativeTestSelection ? { nativeTestSelection } : {}),
@@ -566,6 +570,7 @@ export function analyzeRepository(
     testRoots: [...testDiscovery.roots],
     testRunnerConfigs: testDiscovery.configs,
     diffciConfig,
+    ...(angularProjects.length ? { angularTestProjects: angularProjects } : {}),
     testUniverse: {
       declaredFrameworks: declaredFrameworks.frameworks,
       frameworkEvidence: declaredFrameworks.evidence,

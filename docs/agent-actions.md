@@ -66,6 +66,67 @@ how often DiffCI is right.
 The check is `neutral` whenever DiffCI can't narrow or verify the change, and GitHub counts a neutral required check
 as passing, so DiffCI never blocks a merge on its own uncertainty. Keep your full test job required.
 
+## With the Claude Code Action
+
+Comment `@claude <task>` on an issue, and Claude makes the change, checks it with DiffCI, and opens a pull request. The DiffCI job above then checks that pull request separately.
+
+1. Install the [Claude GitHub App](https://github.com/apps/claude) on the repository.
+2. Add one repository secret: `ANTHROPIC_API_KEY`, or `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` to use a Claude subscription.
+3. Run `npx @diffci.com/diffci@latest init --install --merge-gate-workflow` and commit the files it writes. They include the instructions, the stop hook and the DiffCI job.
+4. Add `.github/workflows/claude.yml`:
+
+```yaml
+name: Claude
+on:
+  issue_comment:
+    types: [created]
+  issues:
+    types: [opened]
+jobs:
+  claude:
+    if: contains(github.event.comment.body || github.event.issue.body, '@claude')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      # Claude and DiffCI run your repository's own tests, so install dependencies first.
+      - run: npm ci
+      - uses: anthropics/claude-code-action@v1.0.298
+        with:
+          # Set one of these two secrets; the other stays empty.
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          claude_args: |
+            --allowedTools "Edit,Read,Write,Bash(npm test:*),Bash(npm run diffci:verify:*),Bash(npm run diffci:verify:staged:*),Bash(gh pr create:*)"
+```
+
+The Action is pinned by tag here because DiffCI 0.3.107 can't look up a commit SHA unless a branch or tag points directly at it, and its pre-push hook would block the push. The [security advice below](#security) to pin commit SHAs still applies to the other actions.
+
+Ask for the pull request in the task, for example "then open a pull request yourself with `gh pr create`". By default the Action pushes a branch and leaves a link for you to open it.
+
+What happened in our tests, on [a small public repository](https://github.com/adityankale190895/diffci-agent-gate-test) on 2026-12-29:
+
+| Question | Result |
+|---|---|
+| Was the pull request held for approval? | No. The Claude app opened it, and the DiffCI job started without approval |
+| Which agent did the check name? | `claude` (trailer and branch) |
+| Did Claude run DiffCI without the task asking? | Yes, on the staged change before committing, in all three ordinary tasks. The instructions `init` writes ask for it |
+| Did the stop hook work? | Yes. When Claude tried to finish with an uncommitted change that broke a test, the hook named the test and sent it back, three times at most |
+| Did the MCP server load? | It connected. Claude used the command line instead |
+
+The stop hook checks uncommitted changes only. When Claude has already committed its work, the hook has nothing to check, and the DiffCI job on the pull request is what catches a failure.
+
+Use DiffCI 0.3.107 or later. In earlier versions `verify --staged` could block a correct change on Linux when `.gitignore` said `node_modules/`; our first test run stopped there without opening a pull request.
+
+Tested with Claude Code Action v1.0.298, Claude Code 2.1.345, Claude Sonnet 5.5 and DiffCI 0.3.107 (the stop hook and MCP server on 0.3.106). These runs show that the setup works, not how often Claude calls DiffCI or how often DiffCI is right.
+
 ## Direct pushes to main
 
 Not every change goes through a pull request. An agent or a person with push rights can push straight to `main`, and
@@ -99,7 +160,9 @@ blocked the merge. Approving the run made it complete normally. The repository's
 "first-time contributors". If your agent opens pull requests this way, either have someone approve each run, or have
 the agent open them with its own app or a dedicated token. The same hold was seen on a private repository: pull
 requests opened by a bot with the built-in token, days earlier, were still waiting at `action_required` for every
-workflow, with no checks posted. A pull request opened as the agent's own app or with a dedicated token was not tested.
+workflow, with no checks posted. A pull request opened by the Claude GitHub App on a public repository with the same approval policy was not held
+([test](#with-the-claude-code-action)). Other agents' apps, a dedicated token, and an app on a private repository
+were not tested.
 
 ## Security
 
@@ -118,8 +181,9 @@ code.
 
 ## What has and hasn't been tested
 
-The job above was run on a public test repository with simulated agent pull requests (branch name and commit
-trailer), on DiffCI 0.3.100. It has not been run behind the agents' own GitHub Actions. Setting an agent to call
-DiffCI from inside its own run is described in [Install DiffCI in coding agents](agent-installation.md), and the
-same caveat applies: that path depends on the agent following its instructions and on its sandbox allowing the
-command.
+The job was first run on a public test repository with simulated agent pull requests (branch name and commit
+trailer), on DiffCI 0.3.100. It has since been run behind the [Claude Code Action](#with-the-claude-code-action). It
+has not been run behind the Codex or Gemini CLI Actions
+([#502](https://github.com/DiffCI/core/issues/502)). Setting an agent to call DiffCI from inside its own run is
+described in [Install DiffCI in coding agents](agent-installation.md). That path depends on the agent following its
+instructions and on its sandbox allowing the command.

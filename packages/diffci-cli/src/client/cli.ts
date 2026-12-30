@@ -31,6 +31,7 @@
  *   verify-workflow    check that a DiffCI job in this repository's workflows cannot affect other jobs
  *   enforce-misses     after a full run on main, find failures enforce mode would have skipped
  *   coverage           build a test coverage map
+ *   slow-tests         report which programs make the tests slow, and where they are started
  *   outcomes           summarize previous verification outcomes
  *   version            print the observer version
  *
@@ -91,6 +92,7 @@ import { runRedBuildsCommand } from "./red-builds.js";
 import { runCompanionScanCommand } from "./companion-scan.js";
 import { runGpuGateCommand } from "./gpu-gate.js";
 import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
+import { formatSlowTests, runSlowTests, slowTestsHint, slowTestsPath } from "./slow-tests.js";
 import { confidenceCurve, formatConfidenceCurve } from "./test-ranking.js";
 import { parseShard, readTimings, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
 import { analyzePlanIsolated, planAnalysisFailure } from "./plan-analysis.js";
@@ -956,6 +958,11 @@ async function runVerifyCommand(flags: Record<string, string | boolean>, env: No
       console.log(formatVerificationSummary(report));
       if (reportPath) console.log(`  receipt: ${reportPath}`);
     }
+    // On stderr, so --json stays clean and an agent calling the MCP tool still sees it.
+    if (flags.quiet !== true && !(Boolean(env.CI) && env.CI !== "false")) {
+      const slow = slowTestsHint(report.execution, slowTestsPath(repoPath));
+      if (slow) console.error(slow);
+    }
     const avoided = report.cost ? formatAvoidedComputeMarkdown(report.cost) : undefined;
     if (avoided && env.GITHUB_STEP_SUMMARY) {
       try { writeFileSync(env.GITHUB_STEP_SUMMARY, avoided, { flag: "a" }); } catch { /* the summary is a convenience */ }
@@ -1166,6 +1173,18 @@ function runCoverageCommand(flags: Record<string, string | boolean>, env: NodeJS
   const run = buildCoverageMap(repoPath, command, { timeoutMs: numberFlag(flags, "timeout-ms") ?? 60 * 60 * 1000 });
   console.log(flags.json === true ? JSON.stringify({ ...(run.path ? { path: run.path } : {}), ...(run.error ? { error: run.error } : {}), exit_code: run.execution.exitCode, ...(run.map ? { tests: Object.keys(run.map.tests).length } : {}) }, null, 2) : formatCoverageRun(run));
   return run.map ? 0 : 1;
+}
+
+function runSlowTestsCommand(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): number {
+  const repoPath = resolve(stringFlag(flags, "repo") ?? env.GITHUB_WORKSPACE ?? process.cwd());
+  const command = stringFlag(flags, "command") ?? inferFullCommand(repoPath).command;
+  if (!command) {
+    console.error(`diffci slow-tests: no full test command could be inferred for ${repoPath}; pass --command`);
+    return 2;
+  }
+  const run = runSlowTests(repoPath, command, { timeoutMs: numberFlag(flags, "timeout-ms") ?? 60 * 60 * 1000 });
+  console.log(flags.json === true ? JSON.stringify(run.report ?? { error: run.error, exit_code: run.execution.exitCode }, null, 2) : formatSlowTests(run));
+  return run.report ? 0 : 1;
 }
 
 function runOutcomesCommand(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): number {
@@ -2046,6 +2065,7 @@ Usage:
                         [--head <sha>] [--rerun-junit <file>] [--open-issue]
   diffci outcomes [--repo <path>] [--curve | --timings] [--json]
   diffci coverage [--repo <path>] [--command <cmd>] [--timeout-ms <ms>] [--json]
+  diffci slow-tests [--repo <path>] [--command <cmd>] [--timeout-ms <ms>] [--json]
   diffci version
 
 init writes AGENTS.md, CLAUDE.md, Cursor rules, Copilot instructions, and diffci.config.json. It also
@@ -2149,6 +2169,9 @@ SKIP or RUN line per test. Off unless --experimental-receipt-skip or DIFFCI_RECE
 coverage runs the full node:test suite once under a probe and V8 coverage and keeps, per test file, the files
 it loaded, read or listed in .git/diffci/coverage-map.json. verify then also runs tests that map connects to a
 changed file when the dependency graph did not select them; it only ever adds tests (--no-coverage ignores it).
+slow-tests runs the full test command once, timing every program the tests start (git, npm, node), and reports
+the slowest files, how much of their time those programs take, and setup that several files repeat. It works
+with node:test, Vitest and Jest, records no arguments beyond the subcommand, and sends nothing.
 watch verifies the uncommitted changes after each save, as verify --changed would, and prints one line per
 pass and the full summary on a failure; tests only unless --checks.
 outcomes summarises that log: results, selected and full runs, top full-run reasons, agents, and possible
@@ -2344,6 +2367,9 @@ async function main(): Promise<void> {
       return;
     case "coverage":
       process.exitCode = runCoverageCommand(flags, env);
+      return;
+    case "slow-tests":
+      process.exitCode = runSlowTestsCommand(flags, env);
       return;
     case "outcomes":
       process.exitCode = runOutcomesCommand(flags, env);

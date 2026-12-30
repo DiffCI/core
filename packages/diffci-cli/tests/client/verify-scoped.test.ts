@@ -37,7 +37,7 @@ test('${name}', () => { ${assertion} });
 `;
 }
 
-function fixture(): { root: string; dir: string } {
+function fixture(ignore = "node_modules\n"): { root: string; dir: string } {
   const root = mkdtempSync(join(tmpdir(), "diffci-verify-scoped-"));
   const dir = join(root, "work");
   mkdirSync(dir);
@@ -45,7 +45,7 @@ function fixture(): { root: string; dir: string } {
   git(dir, "config", "user.email", "test@diffci.local");
   git(dir, "config", "user.name", "Test");
   git(dir, "config", "core.autocrlf", "false");
-  write(dir, ".gitignore", "node_modules\n");
+  write(dir, ".gitignore", ignore);
   write(dir, "package.json", JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test" } }));
   write(dir, "tsconfig.json", JSON.stringify({ compilerOptions: { target: "ES2022", module: "NodeNext", moduleResolution: "NodeNext", allowJs: true }, include: ["src", "test"] }));
   write(dir, "src/alpha.js", "export const alpha = () => 1;\n");
@@ -353,6 +353,34 @@ describe("verify --staged and --paths in a checkout shared by two sessions", () 
       const run = verify(dir, ["--staged"]);
       assert.equal(run.status, 0, run.stdout + run.stderr);
       assert.ok(existsSync(join(dir, "node_modules/marker/KEEP")), "the real dependencies are kept");
+      assert.equal(worktreeCount(dir), 1);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // The usual rule, with the slash, does not ignore a symlink: outside Windows every one of these was blocked (core#502).
+  it("passes with linked dependencies when .gitignore says node_modules/", () => {
+    const { root, dir } = fixture("node_modules/\n");
+    try {
+      write(dir, "node_modules/marker/index.js", "export const marker = 7;\n");
+      write(dir, "src/alpha.js", "import { marker } from 'marker';\nexport const alpha = () => marker;\n");
+      write(dir, "test/alpha.test.js", testFile("alpha", "import { alpha } from '../src/alpha.js';", "assert.equal(alpha(), 7);"));
+      const files = ["src/alpha.js", "test/alpha.test.js"];
+      git(dir, "add", "--", ...files);
+      for (const args of [["--staged", "--no-reuse"], ["--no-reuse", "--paths", ...files]]) {
+        const run = verify(dir, args);
+        assert.equal(run.status, 0, run.stdout + run.stderr);
+        assert.equal(run.report.changed_files, 2);
+        assert.equal(run.report.selection, "selected");
+      }
+      // A commit range in a checkout with other uncommitted work runs in a temporary worktree too.
+      git(dir, "commit", "--quiet", "-m", "alpha");
+      sessionB(dir);
+      const range = verify(dir, ["--no-reuse", "--base", "HEAD^", "--head", "HEAD"]);
+      assert.equal(range.status, 0, range.stdout + range.stderr);
+      assert.match(range.report.reason, /clean temporary worktree/);
+      assert.ok(existsSync(join(dir, "node_modules/marker/index.js")), "the real dependencies are kept");
       assert.equal(worktreeCount(dir), 1);
     } finally {
       rmSync(root, { recursive: true, force: true });

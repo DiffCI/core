@@ -4,13 +4,13 @@
  * by name, or read its installed files. `alpha` depends on `leaf`, and only `leaf` moves in the lockfile.
  */
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
+import { createRepository } from "../git-fixture.js";
 import { pnpmMovedPackages } from "../../src/repo/pnpm-lockfile.js";
 import { berryMovedPackages } from "../../src/repo/yarn-berry-lockfile.js";
 import { findPackageUse, packageUseMatcher } from "../../src/repo/package-uses.js";
@@ -85,21 +85,11 @@ const plain = `import test from "node:test";\ntest("t", () => {});\n`;
 async function bump(manager: string, files: Files, options: { bin?: boolean; manifest?: object } = {}) {
   const { path, lock, extra } = managers[manager]!;
   const repoPath = mkdtempSync(join(tmpdir(), "diffci-564-"));
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoPath, encoding: "utf8" }).trim();
-  const commit = (values: Files) => {
-    for (const [file, content] of Object.entries(values)) { mkdirSync(dirname(join(repoPath, file)), { recursive: true }); writeFileSync(join(repoPath, file), content); }
-    git("add", "-A");
-    git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "-c", "commit.gpgsign=false", "commit", "-qm", "c");
-    return git("rev-parse", "HEAD");
-  };
   try {
-    git("init", "-q");
-    git("config", "core.autocrlf", "false");
-    const base = commit({ "package.json": manifest(options.manifest), [path]: lock("1.0.0", options.bin ?? false), ...extra,
+    const [base, head] = createRepository(repoPath, { "package.json": manifest(options.manifest), [path]: lock("1.0.0", options.bin ?? false), ...extra,
       "src/alpha.test.js": `import test from "node:test";\nimport alpha from "alpha";\ntest("a", () => alpha);\n`,
-      "src/beta.test.js": `import test from "node:test";\nimport beta from "beta";\ntest("b", () => beta);\n`, "src/other.test.js": plain, ...files });
-    const head = commit({ [path]: lock("1.0.1", options.bin ?? false) });
-    const { plan } = await analyzeCheckout({ repoPath, base, head });
+      "src/beta.test.js": `import test from "node:test";\nimport beta from "beta";\ntest("b", () => beta);\n`, "src/other.test.js": plain, ...files }, { [path]: lock("1.0.1", options.bin ?? false) });
+    const { plan } = await analyzeCheckout({ repoPath, base: base!, head: head! });
     return { mode: plan.mode, tests: plan.mode === "FULL" ? undefined : plan.selectedTests.map((t: string | { path: string }) => typeof t === "string" ? t : t.path).sort(), reasons: plan.fallbackReasons };
   } finally { rmSync(repoPath, { recursive: true, force: true }); }
 }

@@ -70,3 +70,19 @@ it("a command that finishes in time keeps its exit code and output under the Win
   assert.equal(failed.exitCode, 3);
   assert.equal(failed.timedOut, false);
 });
+
+it("runs commands without the labels agents set, which make Vitest hide passing files", () => {
+  const dir = mkdtempSync(join(tmpdir(), "diffci-agent-labels-"));
+  const names = ["AI_AGENT", "CLAUDECODE", "CODEX_SANDBOX"];
+  const before = names.map((name) => process.env[name]);
+  try {
+    for (const name of names) process.env[name] = "1";
+    writeFileSync(join(dir, "env.cjs"), `console.log(${JSON.stringify(names)}.filter((name) => name in process.env).join());\n`);
+    const result = measureCommand("node env.cjs", { cwd: dir, timeoutMs: 30_000, tailBytes: 2_000 });
+    assert.equal(result.exitCode, 0, result.stderrTail);
+    assert.equal(result.stdoutTail.trim(), "CODEX_SANDBOX", "the sandbox marker describes the environment and stays");
+  } finally {
+    names.forEach((name, index) => { if (before[index] === undefined) delete process.env[name]; else process.env[name] = before[index]; });
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -177,3 +177,76 @@ describe("Bitbucket pipe: script", { skip: bash ? false : "set DIFFCI_TEST_BASH 
     } finally { context.done(); }
   });
 });
+
+// The release job's own script, with bitbucket.org served from a local bare repository through Git's URL rewriting.
+describe("Bitbucket pipe: release", { skip: bash ? false : "set DIFFCI_TEST_BASH to Git Bash to run on Windows" }, () => {
+  const { jobs } = YAML.parse(readFileSync(".github/workflows/release-cli.yml", "utf8")) as { jobs: Record<string, { steps: Array<{ run?: string }> }> };
+  const script = jobs["publish-bitbucket-pipe"]!.steps.find((step) => step.run?.includes("bitbucket.org/diffci/diffci.git"))!.run!;
+
+  function setup() {
+    const temp = mkdtempSync(join(tmpdir(), "diffci-pipe-release-"));
+    const remote = join(temp, "remote", "diffci", "diffci.git");
+    const git = (cwd: string, ...args: string[]) => {
+      const result = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", ...args], { cwd, encoding: "utf8" });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout.trim();
+    };
+    mkdirSync(remote, { recursive: true });
+    git(remote, "init", "-q", "--bare", "-b", "main");
+    const seed = join(temp, "seed");
+    git(temp, "clone", "-q", remote, seed);
+    for (const file of ["pipe.yml", "removed-since.txt"]) writeFileSync(join(seed, file), "old\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-q", "-m", "old");
+    git(seed, "tag", "-a", "0.0.1", "-m", "0.0.1");
+    git(seed, "push", "-q", "origin", "HEAD:main", "0.0.1");
+    const run = (token: string) => spawnSync(bash!, ["-c", script], {
+      encoding: "utf8",
+      env: {
+        ...process.env, BITBUCKET_TOKEN: token, RELEASE_COMMIT: "abc123", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_COUNT: "2",
+        GIT_CONFIG_KEY_0: `url.${pathToFileURL(join(temp, "remote")).href}/.insteadOf`, GIT_CONFIG_VALUE_0: "https://bitbucket.org/",
+        GIT_CONFIG_KEY_1: "core.autocrlf", GIT_CONFIG_VALUE_1: "false",
+      },
+    });
+    return { remote, git: (...args: string[]) => git(remote, ...args), run, done: () => rmSync(temp, { recursive: true, force: true }) };
+  }
+
+  it("pushes exactly the pipe's files and the version tag, and a rerun changes nothing", () => {
+    const context = setup();
+    try {
+      const first = context.run("secret-token");
+      assert.equal(first.status, 0, first.stderr);
+      assert.deepEqual(context.git("ls-tree", "-r", "--name-only", version).split("\n").sort(), ["Dockerfile", "LICENSE", "README.md", "pipe.sh", "pipe.yml"]);
+      assert.equal(context.git("rev-parse", `${version}^{commit}`), context.git("rev-parse", "main"));
+      assert.equal(context.git("rev-list", "--count", "main"), "2");
+      assert.match(context.git("log", "-1", "--format=%an %s %b", "main"), new RegExp(`^DiffCI DiffCI change impact pipe ${version.replaceAll(".", "\\.")} From DiffCI/core@abc123`));
+      assert.ok(!`${first.stdout}${first.stderr}`.includes("secret-token"));
+      const refs = context.git("show-ref");
+      const again = context.run("secret-token");
+      assert.equal(again.status, 0, again.stderr);
+      assert.match(again.stdout, /already exists/);
+      assert.equal(context.git("show-ref"), refs);
+    } finally { context.done(); }
+  });
+
+  it("without the token warns, pushes nothing and does not fail", () => {
+    const context = setup();
+    try {
+      const refs = context.git("show-ref");
+      const result = context.run("");
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /::warning title=Bitbucket pipe not published::/);
+      assert.equal(context.git("show-ref"), refs);
+    } finally { context.done(); }
+  });
+
+  it("fails when a published version differs from the release, and leaves it alone", () => {
+    const context = setup();
+    try {
+      context.git("tag", version, "main");
+      const refs = context.git("show-ref");
+      assert.notEqual(context.run("secret-token").status, 0);
+      assert.equal(context.git("show-ref"), refs);
+    } finally { context.done(); }
+  });
+});

@@ -173,7 +173,9 @@ export function unstartedNodeTests(expected: readonly string[], started: readonl
 }
 
 /** The test count node:test's summary reports, or the test-file total vitest or jest reports. */
-export function runnerTestCount(output: string): number | undefined {
+export function runnerTestCount(colored: string): number | undefined {
+  // `ng test` colours its output even with FORCE_COLOR=0, and a coloured summary read as no count (#591).
+  const output = colored.replace(/\x1b\[[0-9;]*m/g, "");
   const node = [...output.matchAll(/^(?:ℹ|#) tests (\d+)\s*$/gm)];
   if (node.length) return node.reduce((sum, match) => sum + Number(match[1]), 0);
   const vitest = [...output.matchAll(/^\s*Test Files\s+.*\((\d+)\)\s*$/gm)];

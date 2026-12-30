@@ -11,12 +11,15 @@ import { rustTestInvocation } from "./adapters/rust-invocation.js";
 import { pythonProjectKind } from "./adapters/python.js";
 import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
+import { componentScript, configurationAddsImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
+import { componentMentions, isFrameworkModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
-import { extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
+import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
 import { infrastructureRole } from "./file-references.js";
 import { runnerSetupFiles } from "./runner-setup-files.js";
+import { scriptConfigs } from "./script-configs.js";
 import { maySpawnNode, spawnedEntries } from "./spawned-entries.js";
 import { WorkspaceSources } from "./workspace-sources.js";
 import { gitIgnoreMatcher } from "./gitignore.js";
@@ -714,7 +717,11 @@ function expandAliasCandidates(
   aliases: { pattern: string; substitutions: string[] }[],
   repoPath: string,
 ): string[] {
-  for (const { pattern, substitutions } of aliases) {
+  // As in TypeScript, an exact pattern wins, then the wildcard with the longest prefix, whatever their order.
+  // SvelteKit's generated tsconfig lists `$lib` before `$lib/*`, and `$lib/Card.svelte` became the directory
+  // `src/lib` (#585). An exact pattern still covers paths below it when no wildcard does.
+  const rank = (pattern: string) => pattern === specifier ? Infinity : pattern.endsWith("/*") ? pattern.length : 0;
+  for (const { pattern, substitutions } of [...aliases].sort((left, right) => rank(right.pattern) - rank(left.pattern))) {
     if (pattern.endsWith("/*")) {
       const prefix = pattern.slice(0, -1);
       if (specifier.startsWith(prefix)) {
@@ -741,7 +748,9 @@ function aliasTargetExists(specifier: string, packageName: string, aliases: { pa
     if (star < 0 ? name !== pattern : name.length < prefix.length + suffix.length || !name.startsWith(prefix) || !name.endsWith(suffix)) continue;
     const matched = name.slice(prefix.length, name.length - suffix.length);
     for (const substitution of substitutions) {
-      const target = resolve(root, substitution.replace("*", () => matched));
+      // TypeScript allows one `*` in a target, and fills in the first.
+      const at = substitution.indexOf("*");
+      const target = resolve(root, at < 0 ? substitution : substitution.slice(0, at) + matched + substitution.slice(at + 1));
       if (["", ...SOURCE_EXTENSIONS, ".vue"].some((extension) => existsSync(target + extension))) return true;
     }
   }
@@ -862,6 +871,8 @@ export async function buildDependencyGraph(
   const dependentsOnly = new Set<string>();
   // Files outside a blocker's directories whose change reaches it (see ScopedAdapterBlocker.files).
   const blockerFiles = new Map<string, Set<string>>();
+  // Files an unread component may load (see ScopedAdapterBlocker.dependencies).
+  const blockerDependencies = new Map<string, Set<string>>();
   const addScope = (reason: string, directory: string) => {
     if (scope) return;
     let scopes = blockerScopes.get(reason);
@@ -1281,9 +1292,33 @@ export async function buildDependencyGraph(
     });
   }
 
-  function recordAssetEdge(importerRel: string, assetRel: string): void {
-    assetPaths.add(assetRel);
-    addEdge(importerRel, assetRel, "asset");
+  function recordAssetEdge(importerRel: string, assetRel: string, ref?: ImportRef): void {
+    if (!assetPaths.has(assetRel)) {
+      assetPaths.add(assetRel);
+      readComponent(assetRel);
+    }
+    // A component runs its own imports, so export-level selection must see the import that loads it (#585).
+    if (ref && READABLE_COMPONENT.test(assetRel)) addEdge(importerRel, assetRel, ref.kind, ref);
+    else addEdge(importerRel, assetRel, "asset");
+  }
+
+  /** Svelte and Astro components whose scripts are resolved like any module's (component-scripts.ts, #585).
+   * One not in here, or with an import that does not resolve, keeps the unread-component blocker (#584). */
+  const readComponents = new Set<string>();
+  const componentConfigs = files.filter((file) => /(?:^|\/)(?:svelte|vite|vitest|astro)(?:\.[\w-]+)?\.config\.[cm]?[jt]s$/.test(file));
+  let importsAdded: boolean | undefined;
+  function readComponent(rel: string): void {
+    if (scope || !READABLE_COMPONENT.test(rel) || isExcludedPath(rel, options.excludeDirs ?? [])) return;
+    try {
+      importsAdded ??= componentConfigs.some((config) => configurationAddsImports(readFileSync(join(repoPath, config), "utf8")));
+      if (importsAdded) return;
+      const script = componentScript(rel, readFileSync(join(repoPath, rel), "utf8"));
+      if (script === undefined) return;
+      const parsed = parsedSourceFile(ts.createSourceFile(join(repoPath, rel), script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS));
+      // The default export is the compiled component, which the script does not show.
+      sourceFiles.push({ ...parsed, refs: parsed.refs.filter((ref) => !GENERATED_TYPES.test(ref.specifier)), opaque: true });
+      readComponents.add(rel);
+    } catch { /* Unreadable: its imports stay unknown. */ }
   }
 
   let fileSet: Set<string> | undefined;
@@ -1302,6 +1337,28 @@ export async function buildDependencyGraph(
     return [...roots];
   }
 
+  // `astro:content` is a virtual module that serves the collections the project's content config declares. No
+  // edge joined it back to that config, so a changed content file reached the config and no test (#593).
+  const astroConfigs = files.filter((file) => ASTRO_CONTENT_CONFIG.test(file) && !isExcludedPath(file, options.excludeDirs ?? []));
+  /** The directory Astro's `src/content` paths and loader paths are relative to. */
+  const astroProjectRoot = (config: string): string => {
+    const source = config.replace(ASTRO_CONTENT_CONFIG, "");
+    return source === "src" ? "" : source.endsWith("/src") ? source.slice(0, -4) : packageScope(config);
+  };
+  const contentLoads: NonNullable<DependencyGraphResult["contentLoads"]> = [];
+  /** Collections without a loader are read from `src/content/`, whether a config declares them or not. */
+  function astroContentFiles(reader: string, directory: string): string[] {
+    contentLoads.push({ reader, directory, regex: ".*" });
+    return files.filter((file) => file.startsWith(directory) && !isSourceFileName(file));
+  }
+  /** What an `astro:content` import of this file may load: its own package's configs, else every config, and
+   * without any config the package's content files themselves. */
+  function astroContentTargets(importerRel: string): string[] {
+    const own = astroConfigs.filter((config) => packageScope(config) === packageScope(importerRel));
+    const configs = own.length ? own : astroConfigs;
+    return configs.length ? configs : astroContentFiles(importerRel, posix.join(packageScope(importerRel), "src/content/"));
+  }
+
   /** Every repository file a bounded computed load can name, or undefined to keep it computed: the
    * base directory does not resolve, nothing matches, or a match is neither analyzed source nor an
    * asset. Alias directories resolve as in findAssetCandidate, and all candidates are unioned. */
@@ -1313,7 +1370,7 @@ export async function buildDependencyGraph(
     for (const pattern of patterns) {
       const base = pattern.base.replace(/\/+$/, "") || ".";
       if (base.startsWith("/") && !pattern.viteRoot) return undefined;
-      const directories = pattern.astroContentBase ? [resolve(repoPath, base)]
+      const directories = pattern.astroContentBase ? [resolve(repoPath, astroProjectRoot(toRelativeInternal(repoPath, importerAbs)!), base)]
         : pattern.viteRoot ? viteRoots(importerAbs).map((root) => join(root, base))
         : base.startsWith(".") ? [resolve(dirname(importerAbs), base)]
         : [...expandAliasCandidates(base, compilerAliases, aliasRoot), ...expandAliasCandidates(base, profile.pathAliases, repoPath)];
@@ -1322,6 +1379,7 @@ export async function buildDependencyGraph(
         const rel = toRelativeInternal(repoPath, directory);
         if (rel === undefined) continue;
         const prefix = rel === "." ? "" : `${rel}/`;
+        if (pattern.astroContentBase && !pattern.negated) contentLoads.push({ reader: toRelativeInternal(repoPath, importerAbs)!, directory: prefix, regex: pattern.regex });
         for (const file of files) {
           if (file.startsWith(prefix) && matcher.test(file.slice(prefix.length))) (pattern.negated ? excluded : included).add(file);
         }
@@ -1329,7 +1387,8 @@ export async function buildDependencyGraph(
     }
     const importerRel = toRelativeInternal(repoPath, importerAbs);
     const targets = [...included].filter((file) => !excluded.has(file) && file !== importerRel).sort();
-    if (!targets.length || targets.some((file) => !internalSourcePaths.has(file) && !isAssetFileName(file))) return undefined;
+    // An Astro loader reads any match as data, `.mdx` and `.mdoc` included.
+    if (!targets.length || !patterns.some((pattern) => pattern.astroContentBase) && targets.some((file) => !internalSourcePaths.has(file) && !isAssetFileName(file))) return undefined;
     return targets;
   }
 
@@ -1466,7 +1525,7 @@ export async function buildDependencyGraph(
 
   for (const sf of sourceFiles) {
     const importerRel = toRelativeInternal(repoPath, sf.fileName);
-    if (!importerRel || !isSourceFileName(sf.fileName)) continue;
+    if (!importerRel || (!isSourceFileName(sf.fileName) && !readComponents.has(importerRel))) continue;
     if (isExcludedPath(importerRel, options.excludeDirs ?? [])) continue;
 
     const importerOptions = optionsFor(sf.fileName);
@@ -1486,6 +1545,10 @@ export async function buildDependencyGraph(
       if (!internalSourcePaths.has(target) && infrastructureRole(target) === "code") continue;
       if (followImplementation(join(repoPath, target), target)) addEdge(importerRel, target, "path-literal");
     }
+    // `content/config.ts` is an ordinary name outside Astro, so the file must also import from it.
+    if (astroConfigs.includes(importerRel) && refs.some((ref) => /^astro[:/]/.test(ref.specifier))) {
+      for (const file of astroContentFiles(importerRel, importerRel.replace(/(?:\.config|\/config)\.\w+$/, "/"))) recordAssetEdge(importerRel, file);
+    }
     if (scope && sf.referencedFiles) adapterBlockers.push(`Triple-slash file references in the scoped suite require full validation: ${importerRel}`);
     for (const ref of refs) {
       // Expression text is not a module name. In particular, import(name) must
@@ -1496,7 +1559,7 @@ export async function buildDependencyGraph(
         if (targets) {
           for (const target of targets) {
             if (internalSourcePaths.has(target)) addEdge(importerRel, target, ref.kind, ref);
-            else recordAssetEdge(importerRel, target);
+            else recordAssetEdge(importerRel, target, ref);
           }
           recordReference(targets.some((target) => internalSourcePaths.has(target)) ? "internal-source" : "internal-asset", importerRel, ref);
           continue;
@@ -1522,6 +1585,14 @@ export async function buildDependencyGraph(
       if (isNodeBuiltin(ref.specifier)) {
         recordReference("platform-builtin", importerRel, ref);
         continue;
+      }
+
+      if (ref.specifier === "astro:content" && ref.kind !== "type-import") {
+        for (const target of astroContentTargets(importerRel)) {
+          // No names: the module serves the config's collections, not its exports.
+          if (!isSourceFileName(target)) recordAssetEdge(importerRel, target);
+          else if (target !== importerRel && followImplementation(join(repoPath, target), target)) addEdge(importerRel, target, ref.kind);
+        }
       }
 
       // TypeScript `paths` aliases are not necessarily shaped like the conventional `@/` or
@@ -1566,6 +1637,17 @@ export async function buildDependencyGraph(
         recordReference("unresolved", importerRel, ref);
         continue;
       }
+      // A bundler loads the component a specifier names exactly. TypeScript prefers `Card.svelte.ts` or a
+      // declaration file beside it, which hid the component (#585).
+      if (READABLE_COMPONENT.test(resolvableSpecifier) && (pathAlias || specifierCategory !== "package")) {
+        const component = findAssetCandidate(sf.fileName, resolvableSpecifier, aliases, aliasRoot);
+        const componentRel = component && toRelativeInternal(repoPath, component);
+        if (componentRel && !(!scope && isBuiltOutput(componentRel))) {
+          recordAssetEdge(importerRel, componentRel, ref);
+          recordReference("internal-asset", importerRel, ref);
+          continue;
+        }
+      }
       const resolution = ts.resolveModuleName(
         resolvableSpecifier,
         sf.fileName,
@@ -1600,7 +1682,7 @@ export async function buildDependencyGraph(
           const source = (insidePackage ? workspaceSources.sourceForFile(pkg, resolvedRel!) : undefined) ?? workspaceSources.sourceForSubpath(pkg, subpath);
           const asset = source ? undefined : workspaceSources.assetForSubpath(pkg, subpath);
           if (asset) {
-            recordAssetEdge(importerRel, asset);
+            recordAssetEdge(importerRel, asset, ref);
             recordReference("internal-asset", importerRel, ref);
             continue;
           }
@@ -1662,7 +1744,7 @@ export async function buildDependencyGraph(
             const assetRel = toRelativeInternal(repoPath, assetAbs);
             if (assetRel) {
               if (!scope && !ref.jsonAsset && isBuiltOutput(assetRel) && recordBuiltImport(importerRel, ref, resolvableSpecifier, assetRel)) continue;
-              recordAssetEdge(importerRel, assetRel);
+              recordAssetEdge(importerRel, assetRel, ref);
               recordReference("internal-asset", importerRel, ref);
               continue;
             }
@@ -1675,7 +1757,7 @@ export async function buildDependencyGraph(
             const assetAbs = assetCandidates(sf.fileName, resolvableSpecifier, aliases, aliasRoot)[0];
             const assetRel = assetAbs && toRelativeInternal(repoPath, assetAbs);
             if (assetRel) {
-              recordAssetEdge(importerRel, assetRel);
+              recordAssetEdge(importerRel, assetRel, ref);
               recordReference("internal-asset", importerRel, ref);
               continue;
             }
@@ -1744,7 +1826,7 @@ export async function buildDependencyGraph(
       }
 
       if (targetRel && isAssetFileName(resolved)) {
-        recordAssetEdge(importerRel, targetRel);
+        recordAssetEdge(importerRel, targetRel, ref);
         recordReference("internal-asset", importerRel, ref);
         continue;
       }
@@ -1831,6 +1913,145 @@ export async function buildDependencyGraph(
     return loaded;
   };
 
+  // A test's edge to a `.svelte`, `.astro` or `.mdx` file ends there, so a test that reached a change only
+  // through such a component was left out of a SELECTIVE plan with no reason (#584). What the components tests
+  // load may use is followed here, through further components and through code. A change that reaches one of
+  // those files falls back; any other change still narrows. When something a component loads cannot be followed,
+  // the blocker also covers its directory, like the unmodeled files above. Reading the imports is #585.
+  // Only a JavaScript or TypeScript test can load one: a Go repository's `docs/guide.mdx` is documentation.
+  if (profile.testFilePaths.some(isSourceFileName) && files.some((file) => UNREAD_COMPONENT.test(file))) {
+    const known = new Set(files);
+    const outgoing = new Map<string, string[]>();
+    for (const edge of edges) (outgoing.get(edge.from) ?? outgoing.set(edge.from, []).get(edge.from)!).push(edge.to);
+    // The inventory answers what a disk lookup would, without one per guess and component.
+    const inventoryCode = (base: string): string | undefined => {
+      const stem = base.replace(/\.[cm]?jsx?$/, "");
+      const extensions = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"];
+      return [...extensions.map((extension) => stem + extension), ...extensions.map((extension) => `${base}/index${extension}`)].find((path) => known.has(path));
+    };
+    /** The repository files a specifier names from `importerRel`: components, code or anything else. */
+    const targetsOf = (importerRel: string, written: string, isImport = true): string[] => {
+      const specifier = stripImportQuery(written);
+      if (specifier === "astro:content") return astroContentTargets(importerRel);
+      const importer = join(repoPath, importerRel);
+      const importerOptions = optionsFor(importer);
+      const compilerAliases = Object.entries(importerOptions.paths ?? {}).map(([pattern, substitutions]) => ({ pattern, substitutions }));
+      const aliases = compilerAliases.length ? compilerAliases : profile.pathAliases;
+      const aliasRoot = compilerAliases.length
+        ? importerOptions.baseUrl ?? (importerOptions as { pathsBasePath?: string }).pathsBasePath ?? dirname(importer)
+        : profile.tsconfig?.baseUrl ? resolve(repoPath, profile.tsconfig.baseUrl) : repoPath;
+      const bases = [
+        ...assetCandidates(importer, specifier, aliases, aliasRoot).map((path) => toRelativeInternal(repoPath, path)),
+        svelteKitLibPath(specifier, packageScope(importerRel)),
+        // A path without a leading `./` in markup or a stylesheet is relative to the component.
+        ...(classifySpecifier(specifier) === "package" ? [posix.normalize(posix.join(posix.dirname(importerRel), specifier))] : []),
+      ];
+      const found = new Set<string>();
+      for (const base of bases) {
+        const target = base === undefined || known.has(base) ? base : inventoryCode(base);
+        if (target) found.add(target);
+      }
+      if (found.size) return [...found];
+      const workspace = workspaceSources.size ? workspaceSources.packageFor(specifier) : undefined;
+      const source = workspace && (workspaceSources.sourceForSubpath(workspace.pkg, workspace.subpath) ?? workspaceSources.assetForSubpath(workspace.pkg, workspace.subpath));
+      if (source) return [source];
+      if (!isImport) return [];
+      const module = ts.resolveModuleName(specifier, importer, importerOptions, resolutionHost, moduleResolutionCache).resolvedModule?.resolvedFileName;
+      const rel = module ? physicalRelative(module) : undefined;
+      return rel && !rel.split("/").includes("node_modules") ? [rel] : [];
+    };
+    /** Whether an import that names no repository file may still load one, rather than an installed package. */
+    const hidden = (importerRel: string, written: string): boolean => {
+      const specifier = stripImportQuery(written);
+      if (isFrameworkModule(specifier) || isNodeBuiltin(specifier)) return false;
+      if (classifySpecifier(specifier) !== "package" || specifier.startsWith("$")) return true;
+      if (workspaceSources.size && workspaceSources.packageFor(specifier)) return true;
+      const name = specifier.split("/").slice(0, specifier.startsWith("@") ? 2 : 1).join("/");
+      return UNREAD_COMPONENT.test(specifier) && !declaresPackage(importerRel, name);
+    };
+
+    // A component that was read has its edges in the graph, provided every import resolved to a file or a declared
+    // package (#585). A computed load in it is recorded as in any module.
+    const followed = new Set(readComponents);
+    for (const ref of unresolved) if (!ref.computed) followed.delete(ref.importer);
+    for (const ref of references) {
+      if (ref.resolution !== "external-package" || !followed.has(ref.importer) || FRAMEWORK_MODULE.test(ref.specifier)) continue;
+      const name = ref.specifier.split("/").slice(0, ref.specifier.startsWith("@") ? 2 : 1).join("/");
+      if (!declaresPackage(ref.importer, name) || workspaceSources.packageFor(stripImportQuery(ref.specifier))) followed.delete(ref.importer);
+    }
+
+    // Code can name a component in a way the resolution above did not follow (`$lib/Card.svelte`).
+    const unfollowedRefs = new Map<string, string[]>();
+    for (const ref of references) {
+      if (ref.resolution === "internal-asset" || ref.resolution === "internal-source" || !UNREAD_COMPONENT.test(stripImportQuery(ref.specifier))) continue;
+      (unfollowedRefs.get(ref.importer) ?? unfollowedRefs.set(ref.importer, []).get(ref.importer)!).push(ref.specifier);
+    }
+    const byDirectory = new Map<string, { components: Set<string>; dependencies: Set<string>; complete: boolean }>();
+    const entryFor = (path: string) => {
+      const directory = vueScope(path);
+      return byDirectory.get(directory) ?? byDirectory.set(directory, { components: new Set(), dependencies: new Set(), complete: true }).get(directory)!;
+    };
+    // Unknown when a test or setup file was not parsed: then all code counts as loaded. A component nothing
+    // imports still does not, or every page of an `.mdx` documentation site would.
+    const queue = [...filesTestsLoad() ?? internalSourcePaths];
+    const seen = new Set<string>(queue);
+    const load = (path: string) => { if (!seen.has(path)) { seen.add(path); queue.push(path); } };
+    while (queue.length) {
+      const path = queue.pop()!;
+      for (const target of outgoing.get(path) ?? []) load(target);
+      if (followed.has(path)) continue;
+      if (!UNREAD_COMPONENT.test(path)) {
+        for (const specifier of unfollowedRefs.get(path) ?? []) {
+          const targets = targetsOf(path, specifier);
+          for (const target of targets) {
+            load(target);
+            // No edge joins the test to this component, so a change to the component needs the blocker too.
+            entryFor(target).components.add(target);
+            entryFor(target).dependencies.add(target);
+          }
+          if (!targets.length && hidden(path, specifier)) {
+            const entry = entryFor(path);
+            entry.components.add(`${specifier} from ${path}`);
+            entry.complete = false;
+          }
+        }
+        continue;
+      }
+      const targets = new Set<string>();
+      let complete = true;
+      try {
+        const mentions = componentMentions(readFileSync(join(repoPath, path), "utf8"), path);
+        complete = !mentions.computed;
+        for (const specifier of mentions.imports) {
+          const found = targetsOf(path, specifier);
+          if (!found.length && hidden(path, specifier)) complete = false;
+          for (const target of found) targets.add(target);
+        }
+        for (const mentioned of mentions.paths) for (const target of targetsOf(path, mentioned, false)) targets.add(target);
+      } catch { complete = false; }
+      targets.delete(path);
+      for (const target of targets) {
+        load(target);
+        // Code outside the analysed inventory has imports of its own that no edge records.
+        if (isSourceFileName(target) && !target.endsWith(".d.ts") && !internalSourcePaths.has(target)) complete = false;
+      }
+      // An `.mdx` file is classified as documentation, but this one is code a test loads.
+      if (path.endsWith(".mdx")) targets.add(path);
+      if (complete && !targets.size) continue;
+      const entry = entryFor(path);
+      entry.components.add(path);
+      if (!complete) entry.complete = false;
+      for (const target of targets) entry.dependencies.add(target);
+    }
+    for (const [directory, { components, dependencies, complete }] of [...byDirectory].sort(([a], [b]) => a < b ? -1 : 1)) {
+      const list = [...components].sort();
+      const reason = `Tests load components whose imports DiffCI does not read: ${list.slice(0, 3).join(", ")}${list.length > 3 ? ` and ${list.length - 3} more` : ""}; full validation required`;
+      adapterBlockers.push(reason);
+      if (!complete) addScope(reason, directory);
+      if (!scope) blockerDependencies.set(reason, dependencies);
+    }
+  }
+
   // Only a verified scoped suite can establish that a component is not executed.
   // Every test and setup/config root must actually have been parsed, not merely
   // added as a leaf test node. Unknown reachable components still block the suite.
@@ -1893,7 +2114,7 @@ export async function buildDependencyGraph(
   filesParsed = sourceFiles.length;
   if (scope && unresolved.length) adapterBlockers.push("Unresolved dependencies in the declared Vue suite require full validation");
   if (scope && edges.some(edge => outsideScope(edge.from) || outsideScope(edge.to))) adapterBlockers.push("Vue asset or macro dependency crosses the declared package boundary");
-  const scopedAdapterBlockers = scopeAdapterBlockers(adapterBlockers, blockerScopes, dependentsOnly, blockerFiles);
+  const scopedAdapterBlockers = scopeAdapterBlockers(adapterBlockers, blockerScopes, dependentsOnly, blockerFiles, blockerDependencies);
   // A type-only import of a subpath the package neither exports nor contains resolves nowhere, installed or not
   // (payloadcms/payload's stale `import type { ... } from 'payload/types'`): it hides no edge a change can reach.
   const namesNothing = (ref: ResolutionReference) => {
@@ -2035,6 +2256,7 @@ export async function buildDependencyGraph(
     ...(scopedAdapterBlockers.length ? { scopedAdapterBlockers, confidenceWithoutScopedBlockers } : {}),
     profile,
     unresolved,
+    ...(contentLoads.length ? { contentLoads } : {}),
     references,
     counts,
     externalReferences,
@@ -2257,6 +2479,11 @@ function runtimeTestSelectionEligible(repoPath: string, files: readonly string[]
       // off runtime selection for all of payloadcms/payload's Vitest tests).
       const scripts = Object.values(manifest.scripts ?? {});
       if (scripts.some((script) => typeof script !== "string" || /--typecheck/.test(script))) return false;
+      // A Vitest config only a script names can turn type checking on too.
+      for (const named of scriptConfigs(manifest.scripts ?? {}, "vitest").keys()) {
+        const text = read(posix.join(posix.dirname(file), named));
+        if (text !== undefined && vitestTypecheckMayCheckRegularTests(named, text)) return false;
+      }
       if (atRoot && (packages.some((name) => ["jest", "ts-jest"].includes(name)) || scripts.some((script) => /(?:^|[\s&;|(])jest(?:\s|$)/.test(String(script))))) return false;
     }
   }
@@ -2488,7 +2715,8 @@ export function explainUnsafeConfidenceForDelta(result: DependencyGraphResult, c
  * depends on them, lies inside one of the blocker's package directories. A missing edge starts at a file
  * inside that directory, so this is stricter than the per-importer narrowing of unresolved imports. A
  * blocker with `reach: "dependents"` ignores the files the changed files depend on. A changed file listed
- * in the blocker's `files` (a build file naming a nested Cargo root) reaches it too. */
+ * in the blocker's `files` (a build file naming a nested Cargo root) reaches it too, and so does a change
+ * to one of its `dependencies` or to anything they depend on. */
 export function relevantScopedAdapterBlockers(result: DependencyGraphResult, changedFiles: string[]): ScopedAdapterBlocker[] {
   const blockers = result.scopedAdapterBlockers ?? [];
   if (!blockers.length) return [];
@@ -2506,7 +2734,8 @@ export function relevantScopedAdapterBlockers(result: DependencyGraphResult, cha
   };
   const reached = directoriesOf(touched), reachedByDependents = directoriesOf(dependents);
   return blockers.filter((blocker) => blocker.directories.some((directory) => (blocker.reach === "dependents" ? reachedByDependents : reached).has(directory))
-    || (blocker.files ?? []).some((file) => changedFiles.includes(file)));
+    || (blocker.files ?? []).some((file) => changedFiles.includes(file))
+    || (blocker.dependencies ?? []).some((file) => dependents.has(file)));
 }
 
 /** The `reason` of the unresolved record a spawned Node entry point DiffCI cannot resolve becomes (#363). */
@@ -2665,17 +2894,18 @@ function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (
  * tsconfig extends generated `.nuxt/`/`.svelte-kit/` files; they made every change in its SDK packages fall
  * back to full validation, although no package imports them). A blocker with any unconfined file, or with
  * no recorded files, stays global. */
-function scopeAdapterBlockers(adapterBlockers: string[], scopes: Map<string, Set<string>>, dependentsOnly: ReadonlySet<string>, reachingFiles: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ScopedAdapterBlocker[] {
+function scopeAdapterBlockers(adapterBlockers: string[], scopes: Map<string, Set<string>>, dependentsOnly: ReadonlySet<string>, reachingFiles: ReadonlyMap<string, ReadonlySet<string>> = new Map(), dependencies: ReadonlyMap<string, ReadonlySet<string>> = new Map()): ScopedAdapterBlocker[] {
   const scoped = new Map<string, Set<string>>();
   for (const reason of new Set(adapterBlockers)) {
-    const directories = scopes.get(reason);
-    if (!directories?.size || directories.has("")) continue;
+    const directories = scopes.get(reason) ?? new Set<string>();
+    if ((!directories.size && !dependencies.has(reason)) || directories.has("")) continue;
     scoped.set(reason, directories);
   }
   for (let i = adapterBlockers.length - 1; i >= 0; i--) if (scoped.has(adapterBlockers[i]!)) adapterBlockers.splice(i, 1);
   return [...scoped].map(([reason, directories]) => {
     const files = [...reachingFiles.get(reason) ?? []].sort();
-    return { reason, directories: [...directories].sort(), ...(dependentsOnly.has(reason) ? { reach: "dependents" as const } : {}), ...(files.length ? { files } : {}) };
+    const loaded = [...dependencies.get(reason) ?? []].sort();
+    return { reason, directories: [...directories].sort(), ...(dependentsOnly.has(reason) ? { reach: "dependents" as const } : {}), ...(files.length ? { files } : {}), ...(loaded.length ? { dependencies: loaded } : {}) };
   });
 }
 

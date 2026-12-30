@@ -31,8 +31,10 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 30: `#[path]` modules in a nested Cargo workspace no longer block the repository when they read nothing.
 // 31: a Rust climb from `current_exe()` that stays in the target directory reads no other crate.
 // 32: Django test module discovery and advisory labels (#87).
-// 33: Blood adapter: package-level sources and tests; bloodSources, bloodTestTargets.
-export const GRAPH_CACHE_SCHEMA_VERSION = "33";
+// 33: `astro:content` imports have edges to the content config, and results carry contentLoads (#593).
+// 34: Svelte and Astro script imports are edges, and only components DiffCI does not read add scoped blockers (#585).
+// 35: Blood adapter: package-level sources and tests; bloodSources, bloodTestTargets.
+export const GRAPH_CACHE_SCHEMA_VERSION = "35";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

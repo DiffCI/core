@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 /** Synthetic Yarn workspace layouts, including Berry 4 grouped workspace descriptors. */
 import { strict as assert } from "node:assert";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { it } from "node:test";
 import { analyzeCheckout } from "../../src/analyze.js";
+import { createRepository } from "../git-fixture.js";
 
 type Files = Record<string, string>;
 type Yarn = "Classic" | "Berry";
@@ -73,31 +73,16 @@ function files(yarn: Yarn, versions: Versions = {}): Files {
 
 async function analyze(before: Files, after: Files, extra: Files = {}) {
   const dir = mkdtempSync(join(tmpdir(), "diffci-yarn-workspaces-"));
-  const git = (...args: string[]) => execFileSync("git", args, { cwd: dir, encoding: "utf8" }).trim();
-  const commit = (files: Files) => {
-    for (const [path, content] of Object.entries(files)) {
-      mkdirSync(dirname(join(dir, path)), { recursive: true });
-      writeFileSync(join(dir, path), content);
-    }
-    git("add", ".");
-    git("commit", "-qm", "fixture");
-    return git("rev-parse", "HEAD");
-  };
   try {
-    git("init", "-q");
-    git("config", "user.name", "Fixture");
-    git("config", "user.email", "fixture@example.invalid");
-    git("config", "commit.gpgsign", "false");
-    git("config", "core.autocrlf", "false");
-    const base = commit({
+    const [base, head] = createRepository(dir, {
       ".github/workflows/checks.yml": "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node --test\n",
       "packages/a/src/use.js": 'module.exports = require("alpha");\n',
       [alphaTest]: 'require("./use.js");\n',
       [betaTest]: 'require("beta");\n',
       "src/plain.test.js": 'require("node:test")("independent", () => {});\n',
       ...before, ...extra,
-    });
-    return await analyzeCheckout({ repoPath: dir, base, head: commit(after) });
+    }, after);
+    return await analyzeCheckout({ repoPath: dir, base: base!, head: head! });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 

@@ -175,6 +175,8 @@ export interface RepositoryProfile {
   /** What this repository declares about how DiffCI should treat it (src/repo/repo-config.ts).
    * Absent means the repository has declared nothing, which is not the same as a default. */
   diffciConfig?: DiffCiRepositoryConfig;
+  /** Projects of the repository's `angular.json` files, whose tests run through `ng test` (#591). */
+  angularTestProjects?: import("./angular-projects.js").AngularTestProject[];
   /** Set when the repository's own tooling already narrows tests: Nx, Turbo, Lerna, moon or Bazel, or a Vitest or Jest
    * script with a change-based flag. The planner then delegates test selection to that tool. */
   nativeTestSelection?: import("./native-selection.js").NativeTestSelection;
@@ -343,7 +345,7 @@ export interface GraphPerformanceMetrics {
  * when a changed file, or a file reachable from one, lies inside one of those directories. */
 export interface ScopedAdapterBlocker {
   reason: string;
-  /** Repository-relative package directories, never the repository root. */
+  /** Repository-relative package directories, never the repository root. Empty when only `dependencies` decide. */
   directories: string[];
   /** "dependents": only a changed file, or a file depending on one, inside the directories decides the
    * delta; files the changed files depend on do not. For scripts in a Cargo-only repository (#415,
@@ -353,6 +355,9 @@ export interface ScopedAdapterBlocker {
   /** Files outside the directories whose own change reaches the blocker: a build file naming a nested Cargo
    * root, or Cargo configuration in a parent directory (#363). Only a changed path is compared. */
   files?: string[];
+  /** Files that components DiffCI does not read may load (#584). A change to one of them, or to a file one of
+   * them depends on, reaches the blocker. */
+  dependencies?: string[];
 }
 
 /**
@@ -391,6 +396,10 @@ export interface DependencyGraphResult {
   graph: DependencyGraph;
   profile: RepositoryProfile;
   unresolved: UnresolvedDependency[];
+  /** Directories Astro content collections are read from, with a pattern for the paths below each, and the
+   * file that stands for the read. A deleted or renamed-away content file has no node or edge at HEAD, so
+   * its readers are found here (#593). */
+  contentLoads?: { reader: string; directory: string; regex: string }[];
   references: ResolutionReference[];
   counts: ResolutionCounts;
   externalReferences: number;
