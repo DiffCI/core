@@ -65,6 +65,12 @@ A selected run can cost more than the full suite, for example when it selects sl
 
 The log also orders the selection. Selected test files that failed in earlier runs (recent failures count more) and tests the change itself edited run first, so a failure shows up sooner. Ordering never drops a test, and it applies only when the selected command ends in the selected file paths; `--no-rank` keeps the selection's own order. `--fail-fast` runs those likely failures as a first batch and stops there if one fails, reporting how much of the selection did not run. `diffci outcomes --curve` replays the failing runs in the log, ranking each one only by the runs before it, and shows how much of the test time passes before the first failure, ranked against path order. With fewer than ten failing runs, read it as an early signal.
 
+## Why the tests are slow
+
+Tests that start other programs, such as `git`, `npm` or your own command line, often spend more time starting them than testing. `diffci slow-tests` runs your full test command once and reports the slowest files, how much of their time went to programs they started, and which programs. It points out setup that several files start separately, and names a helper file that already does it when there is one.
+
+It works with `node:test`, Vitest and Jest, for programs started through Node's `child_process`. It changes no files. The report goes to `.git/diffci/slow-tests.json`, holds only the program and its subcommand (`git commit`, not the rest of the command line), and never leaves the machine. Timing the programs means wrapping `child_process` for that run, so `verify` never does it: a passing receipt always comes from an unmodified run. When a local `verify` takes a minute or more, it names the slowest files and this command, unless you ran it in the last 30 days.
+
 ## Tests the dependency graph cannot see
 
 Some tests reach a file without importing it: a fixture read by name, a directory listed, a module loaded through a framework or a computed path. `diffci coverage` runs your full test command once, with every `node --test` process under a probe and V8 coverage, and keeps, per test file, the files it loaded or read and the directories it listed in `.git/diffci/coverage-map.json`. It never leaves the machine. Rerun it when tests change; an old map only adds tests, it never drops one.

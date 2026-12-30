@@ -645,6 +645,8 @@
     "tests/scripts/check-reuse-replay.test.ts",
     "packages/diffci-cli/src/client/coverage-map.ts",
     "packages/diffci-cli/tests/client/coverage-map.test.ts",
+    "packages/diffci-cli/src/client/slow-tests.ts",
+    "packages/diffci-cli/tests/client/slow-tests.test.ts",
     "packages/diffci-cli/src/client/agent-stop.ts",
     "packages/diffci-cli/tests/client/agent-stop.test.ts",
     "packages/diffci-cli/tests/client/angular-ng-test.test.ts",

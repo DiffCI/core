@@ -33,6 +33,7 @@ const COMMANDS = [
   "gate",
   "enforce-misses",
   "coverage",
+  "slow-tests",
   "outcomes",
   "version",
 ];
