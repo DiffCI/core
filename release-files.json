@@ -490,6 +490,7 @@
     "tsconfig.check.json",
     "tsconfig.json",
     "packages/diffci-cli/scripts/run-tests.mjs",
+    "packages/diffci-cli/tests/shard-timings.json",
     "packages/diffci-cli/src/client/enforce-misses-collect.ts",
     "packages/diffci-cli/src/client/enforce-misses.ts",
     "packages/diffci-cli/src/client/enforce-policy.ts",
