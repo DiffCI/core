@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput, testReachableWorkspaceScripts } from "../../src/repo/file-references.js";
+import fc from "fast-check";
+import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, repositoryListing, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput, testReachableWorkspaceScripts } from "../../src/repo/file-references.js";
 import { classifyWorkflowChange, workflowFeedsTests, workflowJobTestCommands, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
 import { analyzeGitDelta, packageJsonChangeKind } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
@@ -923,5 +924,54 @@ describe("testReachableWorkspaceScripts (#504)", () => {
   it("adds a script or task the root's test closure names, and gives up on a runner given a variable", () => {
     assert.deepEqual(testReachableWorkspaceScripts([site, app], ["turbo run lint"]), ["vitest run", "eslint ."]);
     assert.equal(testReachableWorkspaceScripts([site, app], ["pnpm -r run $TASK"]), undefined);
+  });
+  it("matches script names with regex metacharacters and repeated substring occurrences at exact boundaries", () => {
+    const closure = testScriptClosure({
+      test: 'npm run "test:unit+e2e" && echo rebuild-all && (npm run build.v1) && CMD=check[0]',
+      "test:unit+e2e": "vitest run",
+      "build.v1": "tsc",
+      "check[0]": "node check.mjs",
+      build: "echo should-not-match-rebuild-all-or-build.v1",
+      "test:unit": "echo should-not-match-prefix-of-test:unit+e2e",
+      "a$b^c": "echo unused",
+    });
+    assert.deepEqual([...closure].sort(), ["build.v1", "check[0]", "test", "test:unit+e2e"]);
+
+    // Later occurrence at a real boundary still matches after an earlier non-boundary substring hit.
+    const secondHit = testScriptClosure({
+      test: "echo rebuild && npm run build",
+      build: "tsc",
+    });
+    assert.deepEqual([...secondHit].sort(), ["build", "test"]);
+
+    // Property-based equivalence against the exact RegExp token-boundary definition.
+    const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const tokenChar = fc.constantFrom("a", "b", " ", "\t", "\n", '"', "'", "=", "&", "|", ";", "(", ")", ":", ".", "+", "$", "^", "[", "]", "*");
+    const tokenStr = fc.array(tokenChar, { minLength: 0, maxLength: 16 }).map((chars) => chars.join(""));
+    fc.assert(fc.property(tokenStr, tokenStr, (body, candidate) => {
+      if (candidate === "test" || candidate === "pretest" || candidate === "posttest") return;
+      const actual = testScriptClosure({ test: body, [candidate]: "echo ok" }).has(candidate);
+      const expected = new RegExp(`(?:^|[\\s"'=&|;(])${escapeRx(candidate)}(?=$|[\\s"'&|;)])`).test(body);
+      assert.equal(actual, expected);
+    }), { numRuns: 300 });
+  });
+});
+
+describe("directory-segment and git-command boundary matching", () => {
+  it("matches directory segments containing regex metacharacters and multiline boundaries", () => {
+    const target = "app/routes/_auth+/index.ts";
+    const pattern = referencePattern(referenceTokens(target, { ancestors: false }));
+    assert.equal(contentNamesPath('const f = "index.ts";\nconst d = "_auth+";\n', "src/other.ts", target, pattern, false), true);
+    assert.equal(contentNamesPath('const f = "index.ts";\nconst d = "_auth++";\n', "src/other.ts", target, pattern, false), false);
+    assert.equal(contentNamesPath('const f = "index.ts";\nconst d = "x_auth+";\n', "src/other.ts", target, pattern, false), false);
+    assert.equal(contentNamesPath('const f = "index.ts";\nconst d = "routes";\n', "src/other.ts", target, pattern, false), true);
+    assert.equal(contentNamesPath('const f = "index.ts";\nconst g = "index.ts";\n', "src/other.ts", target, pattern, false), false);
+  });
+  it("detects git grep and git ls-files commands in repositoryListing", () => {
+    assert.equal(repositoryListing('execSync("git grep foo");', "tests/check.test.ts"), "contents");
+    assert.equal(repositoryListing('execSync("git -C repo ls-files");', "tests/check.test.ts"), "names");
+    assert.equal(repositoryListing('execSync("git ls-files");', "tests/check.test.ts"), "names");
+    assert.equal(repositoryListing('execFileSync("git", ["ls-files"]); readFileSync("a");', "tests/check.test.ts"), "contents");
+    assert.equal(repositoryListing('execSync("git ls-files-extra");', "tests/check.test.ts"), undefined);
   });
 });

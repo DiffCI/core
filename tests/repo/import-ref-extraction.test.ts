@@ -3,7 +3,14 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import ts from "typescript";
 import { buildDependencyGraph, graphToJson } from "../../src/repo/graph.js";
+import {
+  exportedLocals,
+  extractFromSourceFile,
+  extractImportRefs,
+  extractPathLiterals,
+} from "../../src/repo/import-refs.js";
 
 // Every syntax extractImportRefs treats specially, so the worker and cache paths are compared on all of it.
 const FILES: Record<string, string> = {
@@ -82,4 +89,86 @@ test("a cache directory inside the repository is not used", async () => {
     assert.equal(result.performance.importExtraction?.cacheMisses, 0);
     assert.equal(result.performance.importExtraction?.cacheHits, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+function parseFile(fileName: string, text: string): ts.SourceFile {
+  return ts.createSourceFile(fileName, text, { languageVersion: ts.ScriptTarget.ES2022 });
+}
+
+test("extractFromSourceFile handles require shadowing, createRequire, and Unicode escapes", () => {
+  const source = [
+    'import { createRequire } from "node:module";',
+    'const loader = require("./top.ts");',
+    'function shadowedParam(require: (id: string) => unknown) { return require("./param-shadow.ts"); }',
+    'function shadowedLocal() {',
+    '  const require = (id: string) => id;',
+    '  return require("./local-shadow.ts");',
+    '}',
+    'function shadowedFn() {',
+    '  function require(id: string) { return id; }',
+    '  return require("./fn-shadow.ts");',
+    '}',
+    'function realCreateRequire() {',
+    '  const require = createRequire(import.meta.url);',
+    '  return require("./from-create-require.ts");',
+    '}',
+    'const after = require("./after.ts");',
+    'const escaped = r\\u0065quire("./unicode-require.ts");',
+    'export { loader, shadowedParam, shadowedLocal, shadowedFn, realCreateRequire, after, escaped };',
+  ].join("\n");
+  const sf = parseFile("sample.ts", source);
+  const extracted = extractFromSourceFile(sf);
+  const requireSpecs = extracted.refs.filter((ref) => ref.kind === "require").map((ref) => ref.specifier);
+  assert.deepEqual(requireSpecs, ["./top.ts", "./from-create-require.ts", "./after.ts", "./unicode-require.ts"]);
+  // Even shadowed require() calls exclude their direct literal argument from pathLiterals.
+  assert.deepEqual(extracted.pathLiterals, []);
+  assert.equal(extracted.opaque, false);
+  assert.deepEqual(extracted.refs, extractImportRefs(sf));
+  assert.deepEqual({ locals: extracted.locals, opaque: extracted.opaque }, exportedLocals(sf));
+  assert.deepEqual(extracted.pathLiterals, extractPathLiterals(sf));
+});
+
+test("extractFromSourceFile preserves CommonJS opaqueness, const folding, IIFE atLoad, and type-node boundaries", () => {
+  const cjsUnicode = parseFile("cjs.js", 'const v = 1; module.e\\u0078ports = v;\n');
+  assert.equal(extractFromSourceFile(cjsUnicode).opaque, true);
+  assert.equal(exportedLocals(cjsUnicode).opaque, true);
+
+  const nonCjs = parseFile("esm.ts", 'export const required = 1; export const myexports = 2;\n');
+  assert.equal(extractFromSourceFile(nonCjs).opaque, false);
+  assert.deepEqual(extractFromSourceFile(nonCjs).locals, ["myexports", "required"]);
+
+  const mixed = parseFile("mixed.ts", [
+    'const base = "./mod" + ".ts";',
+    'const shadowed = "./a.ts";',
+    'export const loadFolded = () => import(base);',
+    'export function loadShadowed(shadowed: string) { return import(shadowed); }',
+    'export const eager = (() => import(globalThis.name))();',
+    'export const litWithQuery = () => import("./direct.ts?raw");',
+    'type Ignored = "./type-only.ts";',
+    'class Derived extends require("./base-class.ts") {}',
+    'type ComputedKey = { [require("./computed-key.ts")]: "./type-val.ts" };',
+    'vi.mock("./mocked.ts", () => { const cfg = "./nested-path.ts"; vi.mock("./inner-mock.ts"); return cfg; });',
+    'import eq = require("./import-equals.ts");',
+    'export { Derived, eq }; export type { Ignored, ComputedKey };',
+  ].join("\n"));
+  const out = extractFromSourceFile(mixed);
+  // Plain non-specifier path strings (`./mod`, `./a.ts`, `./nested-path.ts`) are kept;
+  // type-position strings and direct import/require/mock specifiers are excluded.
+  assert.deepEqual(out.pathLiterals, ["./mod", "./a.ts", "./nested-path.ts"]);
+  const folded = out.refs.find((ref) => ref.specifier === "./mod.ts");
+  assert.equal(folded?.computed, false);
+  const shadowedRef = out.refs.find((ref) => ref.specifier === "shadowed");
+  assert.equal(shadowedRef?.computed, true);
+  assert.equal(shadowedRef?.atLoad, undefined);
+  const eagerRef = out.refs.find((ref) => ref.specifier === "globalThis.name");
+  assert.equal(eagerRef?.computed, true);
+  assert.equal(eagerRef?.atLoad, true);
+  const queryRef = out.refs.find((ref) => ref.specifier === "./direct.ts?raw");
+  assert.equal(queryRef?.computed, false);
+  assert.equal(queryRef?.dynamic, true);
+  assert.ok(out.refs.some((ref) => ref.specifier === "./base-class.ts" && ref.kind === "require"));
+  assert.ok(out.refs.some((ref) => ref.specifier === "./computed-key.ts" && ref.kind === "require"));
+  assert.ok(out.refs.some((ref) => ref.specifier === "./mocked.ts" && ref.mock === true));
+  assert.ok(out.refs.some((ref) => ref.specifier === "./inner-mock.ts" && ref.mock === true));
+  assert.ok(out.refs.some((ref) => ref.specifier === "./import-equals.ts" && ref.kind === "require"));
 });
