@@ -11,25 +11,51 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
 import { analyzeCheckout } from "../../src/analyze.js";
+import type { GitDelta } from "../../src/git/types.js";
+import { DefaultCIPlanner } from "../../src/planner/planner.js";
+import { createTaskRegistry } from "../../src/planner/task-registry.js";
 import { componentScript, configurationAddsImports } from "../../src/repo/component-scripts.js";
+import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { ImpactAnalyzer } from "../../src/repo/impact.js";
 
 const test = (module: string) => `import { expect, test } from "vitest";\nimport * as subject from "${module}";\ntest("it", () => expect(subject).toBeDefined());\n`;
 
-async function planChange(files: Record<string, string>, change: Record<string, string>) {
+const writeAll = (root: string, entries: Record<string, string>) => {
+  for (const [path, content] of Object.entries(entries)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+};
+
+/** One plan per changed file, from a single graph and without Git: many times faster than `planCommit`. */
+async function planChanges(files: Record<string, string>, ...changed: string[]) {
+  const root = mkdtempSync(join(tmpdir(), "diffci-components-"));
+  try {
+    writeAll(root, files);
+    const graph = await buildDependencyGraph({ repoPath: root });
+    return changed.map((path) => {
+      const delta: GitDelta = {
+        baseSha: "base", headSha: "head", files: [{ path, changeType: "modified" }], directories: [],
+        summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+        analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+      };
+      const impact = new ImpactAnalyzer().analyze(delta, graph, graph.profile, { repositoryFiles: new Set(Object.keys(files)), readRepositoryFile: (file) => files[file] });
+      const plan = new DefaultCIPlanner(createTaskRegistry([])).plan({ delta, impact, profile: graph.profile });
+      return { mode: plan.mode, tests: [...plan.selectedTests].sort(), reasons: impact.fallbackReasons };
+    });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+/** The plan for a commit in a real repository, as `diffci` makes it. */
+async function planCommit(files: Record<string, string>, change: Record<string, string>) {
   const root = mkdtempSync(join(tmpdir(), "diffci-components-"));
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.autocrlf=false", ...args], { cwd: root, encoding: "utf8" }).trim();
-  const write = (entries: Record<string, string>) => {
-    for (const [path, content] of Object.entries(entries)) {
-      mkdirSync(dirname(join(root, path)), { recursive: true });
-      writeFileSync(join(root, path), content);
-    }
-  };
   const commit = (message: string) => { git("add", "-A"); git("commit", "-qm", message); return git("rev-parse", "HEAD"); };
   try {
-    write(files);
+    writeAll(root, files);
     git("init", "-q");
     const base = commit("base");
-    write(change);
+    writeAll(root, change);
     const { plan } = await analyzeCheckout({ repoPath: root, base, head: commit("change") });
     return { mode: plan.mode, tests: [...plan.selectedTests].sort(), reasons: plan.fallbackReasons };
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -42,10 +68,10 @@ const shop = (extra: Record<string, string>): Record<string, string> => ({
   "src/other.test.ts": test("./other"),
   ...extra,
 });
-const PRICE = { "src/price.ts": "export const price = 2;\n" }, OTHER = { "src/other.ts": "export const other = 2;\n" };
+const PRICE = "src/price.ts", OTHER = "src/other.ts";
 const svelte = (script: string, rest = "<p>hi</p>") => `<script lang="ts">\n${script}\n</script>\n${rest}\n`;
 
-describe("Svelte and Astro imports narrow a plan (#585)", { concurrency: 4 }, () => {
+describe("Svelte and Astro imports narrow a plan (#585)", () => {
   const readable: Record<string, Record<string, string>> = {
     "a Svelte instance script": { "src/Card.svelte": svelte('import clsx from "clsx";\nimport { price } from "./price";') },
     "a Svelte module script beside an instance script": { "src/Card.svelte": `<script module>\n  import { price } from "./price";\n</script>\n<script>\n  let a = 1;\n</script>\n{a}\n` },
@@ -62,20 +88,27 @@ describe("Svelte and Astro imports narrow a plan (#585)", { concurrency: 4 }, ()
     it(name, async () => {
       const card = Object.keys(files).some((path) => path === "src/Card.astro") ? "./Card.astro" : "./Card.svelte";
       const repo = shop({ ...files, "src/Card.test.ts": test(card) });
-      const [hit, miss] = await Promise.all([planChange(repo, PRICE), planChange(repo, OTHER)]);
-      assert.deepEqual([hit.mode, hit.tests], ["SELECTIVE", ["src/Card.test.ts"]], JSON.stringify(hit));
-      assert.deepEqual([miss.mode, miss.tests], ["SELECTIVE", ["src/other.test.ts"]], JSON.stringify(miss));
+      const [hit, miss] = await planChanges(repo, PRICE, OTHER);
+      assert.deepEqual(hit, { mode: "SELECTIVE", tests: ["src/Card.test.ts"], reasons: [] });
+      assert.deepEqual(miss, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] });
+    });
+  }
+
+  for (const [name, card] of [["a Svelte instance script", "./Card.svelte"], ["Astro frontmatter", "./Card.astro"]] as const) {
+    it(`plans a real commit: ${name}`, async () => {
+      const result = await planCommit(shop({ ...readable[name], "src/Card.test.ts": test(card) }), { [PRICE]: "export const price = 2;\n" });
+      assert.deepEqual([result.mode, result.tests], ["SELECTIVE", ["src/Card.test.ts"]], JSON.stringify(result));
     });
   }
 
   it("selects the tests that reach a changed component through another one", async () => {
     const files = shop({ "src/Card.svelte": svelte('import Inner from "./Inner.svelte";', "<Inner />"), "src/Inner.svelte": "<p>a</p>\n", "src/Card.test.ts": test("./Card.svelte") });
-    const inner = await planChange(files, { "src/Inner.svelte": "<p>b</p>\n" });
-    assert.deepEqual([inner.mode, inner.tests], ["SELECTIVE", ["src/Card.test.ts"]], JSON.stringify(inner));
+    const [inner] = await planChanges(files, "src/Inner.svelte");
+    assert.deepEqual(inner, { mode: "SELECTIVE", tests: ["src/Card.test.ts"], reasons: [] });
   });
 });
 
-describe("a change an uncertain component may load is never narrowed away (#585)", { concurrency: 4 }, () => {
+describe("a change an uncertain component may load is never narrowed away (#585)", () => {
   const uncertain: Record<string, Record<string, string>> = {
     "an alias nothing declares": { "src/Card.svelte": svelte('import { other } from "$shared/other";') },
     "a missing file": { "src/Card.svelte": svelte('import { gone } from "./generated";') },
@@ -89,8 +122,8 @@ describe("a change an uncertain component may load is never narrowed away (#585)
   for (const [name, files] of Object.entries(uncertain)) {
     it(name, async () => {
       const card = files["src/Card.astro"] ? "./Card.astro" : "./Card.svelte";
-      const result = await planChange(shop({ ...files, "src/Card.test.ts": test(card) }), OTHER);
-      assert.ok(result.mode === "FULL" || result.tests.includes("src/Card.test.ts"), JSON.stringify(result));
+      const [result] = await planChanges(shop({ ...files, "src/Card.test.ts": test(card) }), OTHER);
+      assert.ok(result!.mode === "FULL" || result!.tests.includes("src/Card.test.ts"), JSON.stringify(result));
     });
   }
 });
