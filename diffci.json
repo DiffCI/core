@@ -59,10 +59,5 @@
   "selectsNoTests": [
     { "files": ["packages/diffci-cli/scripts/check-package-boundary.mjs", "packages/diffci-cli/scripts/package-smoke.mjs", "scripts/audit-boundary.mjs"], "because": "Core CI runs them itself on every push, whatever DiffCI selects; no test runs or reads them" },
     { "files": ["examples/github-actions-core-plan.yml", "examples/github-actions-fast-check.yml", "examples/github-actions-observer.yml"], "because": "documentation examples; read by no test or script" }
-  ],
-  "receipts": {
-    "signers": [{ "principal": "core-maintainer-pc", "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIVW6UtYI4cIH6MDBH9Pe0dirdudYzPkmd/5QLjs1W3" }],
-    "maxAgeHours": 24,
-    "skippable": ["tests/**/*.test.ts"]
-  }
+  ]
 }

@@ -2,7 +2,7 @@
 
 Status: measured (2026-12-18). Core clears the issue's bar of about 10% of CI test time, and
 DiffCI.com does not. Build #471 to #473 behind a flag that is off by default. Core is the first
-user. Nothing is implemented yet.
+user. #471 to #473 are built and stay experimental. Core's trial ended on 2026-12-30 (see below).
 
 ## Question
 
@@ -141,19 +141,34 @@ replay. If DiffCI.com still covers well under 10% of its CI test time, leave the
 Rerun the replay on Core after a month with the flag on to compare the realised saving with this
 estimate.
 
-## Trial on Core (wired 2026-12-23)
+## Trial on Core (2026-12-24 to 2026-12-30, ended early)
 
-One Core CI entry, `check (windows-latest, 26)`, skips the tests a trusted receipt covers. It was the Node 24
-entry; it moved to Node 26 because the maintainer's machine runs 26 and a receipt matches only its own Node
-major. The policy and one signer were added to `diffci.json` on 2026-12-24, so receipts count from the next push.
+One Core CI entry, `check (windows-latest, 26)`, skipped the tests that a receipt from one trusted signer covered.
+Linux ran every test on every push, and the Windows Node 22 entry ran the affected tests as before.
 
-- **Safety net.** The Linux entries run every test on every push, so a test skipped wrongly fails the same push.
-  The Windows Node 22 entry runs the affected tests as before.
-- **Kept in step by hand.** CI plans with the latest published CLI. The pre-push hook pins a version, so it must
-  be reinstalled after each release, or receipts are refused for a different DiffCI version.
-- **Readout: about 2027-01-23.** Per push to `main`: whether the receipt was used, why not when it was not, the
-  tests skipped, and the test-step time of the Node 26 entry against the Node 22 entry. Count skipped tests that
-  failed on Linux. #474 stays deferred until this is read.
+The readout was planned for 2027-01-23. The trial ended on 2026-12-30 because the maintainer removed Core's pre-push
+hook, which made the receipts. That day one push waited about 27 minutes for the hook on a laptop running on battery,
+and Core CI then took about 6 minutes. These are the 62 completed pushes to `main` from 2026-12-24 to 2026-12-29.
+
+| What happened to the receipt | Pushes |
+|---|---|
+| Used | 14 |
+| None for the pushed tree | 20 |
+| Refused: made with another DiffCI version | 15 |
+| Full suite required, so nothing could be skipped | 13 |
+
+- **Safety.** The 14 pushes skipped 800 test-file runs. All 62 CI runs ended green, so no skipped test failed on Linux.
+- **Saving.** On those 14 pushes the Node 26 entry spent 25 s in its test step, against 74 min for Node 22. That is
+  about 15% of their CI job time and under 3% across all 62 pushes. Node 26 took about 0.9 times as long as Node 22 on
+  the pushes that skipped nothing, so the real saving is slightly lower.
+- **Waiting time.** The Node 26 entry runs beside the Node 22 one, which still ran the same tests, so the trial could
+  not show CI finishing sooner.
+- **Upkeep.** All 15 refused receipts were made with DiffCI 0.3.105 while CI ran 0.3.106 or 0.3.107. Why the signing
+  side stayed behind was not investigated.
+
+**Outcome.** Skipping on a receipt was safe in this small sample, but it needs a local pass first, and only 14 of
+62 pushes had a usable one. Core no longer uses it. `experimental-receipt-skip` stays available and off by default. This trial gives
+no reason to build #474 (keyless signing).
 
 ## Limits
 
