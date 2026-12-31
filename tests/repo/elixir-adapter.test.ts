@@ -320,4 +320,58 @@ describe("Elixir defmodule mapping (#590 step 2)", () => {
     assert.deepEqual(parsed.blockers, []);
     assert.deepEqual(parsed.modules, ["Tiny", "After"]);
   });
+
+  test("prefixes modules nested in a parenthesized do: body, and only those", () => {
+    const parsed = parseElixirModules(
+      "lib/inline.ex",
+      [
+        "defmodule O, do: (defmodule I, do: nil)",
+        "defmodule P,",
+        "  do: (",
+        "    defmodule Q do",
+        "      def f(x), do: (x)",
+        "    end",
+        "    defmodule R, do: (defmodule S, do: nil)",
+        "    defmodule T, do: nil",
+        "  )",
+        "defmodule After do",
+        "  defmodule Inner, do: (nil)",
+        "  defmodule Last do",
+        "  end",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, [
+      "O", "O.I", "P", "P.Q", "P.R", "P.R.S", "P.T", "After", "After.Inner", "After.Last",
+    ]);
+  });
+
+  test("records a blocker for a module nested in an unparenthesized do:", () => {
+    const parsed = parseElixirModules("lib/bare.ex", "defmodule O, do: defmodule I, do: nil\n");
+    assert.deepEqual(parsed.blockers, [
+      "Elixir lib/bare.ex: defmodule nested in an unparenthesized do: requires full validation",
+    ]);
+  });
+
+  test("counts an end followed directly by !=", () => {
+    const parsed = parseElixirModules(
+      "lib/operator.ex",
+      [
+        "defmodule A do",
+        "  def q(x) do",
+        "    if x do 1 else 2 end!= 3",
+        "  end",
+        "  defmodule Inner do",
+        "  end",
+        "end",
+        "defmodule B do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["A", "A.Inner", "B"]);
+  });
 });

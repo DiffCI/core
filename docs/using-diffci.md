@@ -1062,6 +1062,7 @@ _In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir ada
 | `Elixir Mix project outside the repository root (…) is not yet supported; full validation required` | A Mix project in a subdirectory such as `backend/mix.exs` beside a JavaScript app | Not yet: only a root `mix.exs` is handled |
 | `Elixir Mix project contains no test/**/*_test.exs test files; full validation required` | A root `mix.exs` with no `test/**/*_test.exs` files | Add ExUnit tests under `test/` |
 | `Elixir …: dynamic or unreadable defmodule name requires full validation` | `defmodule unquote(name) do` | Use a literal module name |
+| `Elixir …: defmodule nested in an unparenthesized do: requires full validation` | `defmodule Outer, do: defmodule Inner, do: nil` | Put the body in parentheses, or use a `do … end` block |
 | `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until module dependency linking and `mix test` commands land | Not yet: later steps of #590 link dependencies |
 
 ### Python

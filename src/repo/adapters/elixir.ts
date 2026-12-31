@@ -157,6 +157,16 @@ function currentPrefix(stack: ReadonlyArray<string | null>): string {
   return stack.filter((entry): entry is string => entry !== null).join(".");
 }
 
+/** Index just past the `)` matching the `(` at `open`, or the end of the text when it never closes. */
+function closingParen(text: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")" && --depth === 0) return i + 1;
+  }
+  return text.length;
+}
+
 function readDefmoduleHeader(text: string, start: number): { rawName: string; opensBlock: boolean; nextIndex: number } {
   let i = start;
   while (i < text.length && /\s/.test(text[i]!)) i++;
@@ -205,6 +215,8 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
   const modules: string[] = [];
   const blockers: string[] = [];
   const stack: Array<string | null> = [];
+  /** Open `defmodule X, do: (...)` bodies: where each one ends, and the stack depth to restore there. */
+  const inlineBodies: Array<{ end: number; depth: number }> = [];
   const token = /\b(defmodule|do|fn|end)\b/g;
 
   let match: RegExpExecArray | null;
@@ -214,7 +226,13 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
     const afterIndex = match.index + word.length;
     const next = text[afterIndex] ?? "";
 
-    if (prev === "." || prev === ":" || next === ":" || next === "?" || next === "!") continue;
+    if (prev === "." || prev === ":" || next === ":" || next === "?") continue;
+    // `do!` is a name, but `end!= x` is `end` followed by the `!=` operator.
+    if (next === "!" && text[afterIndex + 1] !== "=") continue;
+
+    while (inlineBodies.length && inlineBodies[inlineBodies.length - 1]!.end <= match.index) {
+      stack.length = Math.min(stack.length, inlineBodies.pop()!.depth);
+    }
 
     if (word === "defmodule") {
       const header = readDefmoduleHeader(text, afterIndex);
@@ -226,6 +244,16 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
       } else {
         blockers.push(`Elixir ${file}: dynamic or unreadable defmodule name requires full validation`);
         if (header.opensBlock) stack.push(null);
+      }
+      if (!header.opensBlock) {
+        let body = header.nextIndex;
+        while (body < text.length && /\s/.test(text[body]!)) body++;
+        if (text[body] === "(") {
+          inlineBodies.push({ end: closingParen(text, body), depth: stack.length });
+          stack.push(STATIC_MODULE_NAME.test(header.rawName) ? header.rawName : null);
+        } else if (/^defmodule\b/.test(text.slice(body, body + 10))) {
+          blockers.push(`Elixir ${file}: defmodule nested in an unparenthesized do: requires full validation`);
+        }
       }
       token.lastIndex = header.nextIndex;
       continue;
