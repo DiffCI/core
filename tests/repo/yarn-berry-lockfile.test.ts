@@ -36,6 +36,46 @@ it("Berry attributes a transitive bump through a grouped key's second descriptor
   });
 });
 
+it("Berry names the root peerDependencies field and still runs both tests", async () => {
+  const root = { ...JSON.parse(manifest), peerDependencies: { canvas: "^2.0.0" } };
+  await fixture({ "package.json": JSON.stringify(root) }, { "yarn.lock": lock("1.0.1") }, ({ plan, impact }) => {
+    const reason = "Lockfile changed; full validation required: yarn.lock (unsupported root manifest field: peerDependencies)";
+    assert.equal(plan.mode, "FULL");
+    assert.deepEqual(plan.selectedTests, ["src/app.test.js", "src/unrelated.test.js"]);
+    assert.deepEqual(plan.fallbackReasons, ["Configuration file(s) changed; full validation required: yarn.lock", reason]);
+    assert.equal(impact.riskSignals.find((signal) => signal.reason === "LOCKFILE_GLOBAL")?.message, reason);
+  });
+});
+
+for (const [field, value] of [
+  ["name", 42],
+  ["dependenciesMeta", {}],
+  ["peerDependenciesMeta", { canvas: { optional: true } }],
+  ["scripts", { test: "node --test", build: "echo YARN_NODE_LINKER" }],
+  ["packageManager", "yarn@1.22.19"],
+  ["optionalDependencies", []],
+] as const) {
+  it(`Berry names an unsupported root ${field} value`, async () => {
+    const root = { ...JSON.parse(manifest), [field]: value };
+    await fixture({ "package.json": JSON.stringify(root) }, { "yarn.lock": lock("1.0.1") }, ({ plan }) => {
+      assert.equal(plan.mode, "FULL");
+      assert.ok(plan.fallbackReasons.includes(`Lockfile changed; full validation required: yarn.lock (unsupported root manifest field: ${field})`));
+    });
+  });
+}
+
+it("Berry names the first rejected field in validation order only for a supported linker", async () => {
+  const root = { ...JSON.parse(manifest), peerDependencies: { canvas: "^2.0.0" }, resolutions: { shared: "1.0.0" } };
+  for (const linker of ["node-modules", "pnp"]) {
+    const files = { "package.json": JSON.stringify(root), ".yarnrc.yml": `nodeLinker: ${linker}\n` };
+    await fixture(files, { "yarn.lock": lock("1.0.1") }, ({ plan }) => {
+      const detail = linker === "node-modules" ? " (unsupported root manifest field: resolutions)" : "";
+      assert.equal(plan.mode, "FULL");
+      assert.ok(plan.fallbackReasons.includes(`Lockfile changed; full validation required: yarn.lock${detail}`));
+    });
+  }
+});
+
 it("Berry attributes a direct npm resolution bump", async () => {
   const direct = (v: string) => `__metadata:\n  version: 8\n` + entry("app@npm:^1.0.0", "app", v);
   await fixture({ "yarn.lock": direct("1.0.0") }, { "yarn.lock": direct("1.0.1") }, (result) => {

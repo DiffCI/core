@@ -1510,8 +1510,11 @@ export class ImpactAnalyzer {
           paths = paths.filter((path) => !this.declaredCovered.has(path));
           if (paths.length === 0) continue;
         }
-        const message = paths.length === 0 ? rule.message
+        let message = paths.length === 0 ? rule.message
           : `${rule.message}: ${paths.slice(0, 5).join(", ")}${paths.length > 5 ? ` (+${paths.length - 5} more)` : ""}`;
+        if (rule.signal === "lockfile" && paths.includes("yarn.lock") && delta.analysis.unsupportedYarnRootField) {
+          message += ` (unsupported root manifest field: ${delta.analysis.unsupportedYarnRootField})`;
+        }
         riskSignals.push({ level: "critical", reason: rule.reason, message, ...(paths.length ? { paths: [...paths] } : {}) });
         if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
       }
