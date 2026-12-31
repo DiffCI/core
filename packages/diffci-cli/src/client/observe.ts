@@ -50,6 +50,7 @@ import {
   type SelectionReason,
 } from "./report.js";
 import { auditWorkflows } from "./workflow-guard.js";
+import { parseCacheDirectory } from "./parse-cache.js";
 import { deriveSharedGraphCacheKey, fromPortableGraph } from "./shared-graph-cache.js";
 import type { AnalysisWorkerInput, AnalysisWorkerMessage } from "./analysis-worker.js";
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
@@ -443,9 +444,11 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     if (cachedGraph) {
       graphResult = cachedGraph;
     } else {
+      const parseCacheDir = parseCacheDirectory(repoPath, options.env);
       const built = await buildGraphIsolated({
         repoPath,
         excludeDirs: EXCLUDE_DIRS,
+        ...(parseCacheDir ? { parseCacheDir } : {}),
         ...(options.vueAnalysisCacheDir ? { vueAnalysisCacheDir: options.vueAnalysisCacheDir, cacheVersion: `${options.version}:${options.engineSha ?? ""}` } : {}),
       }, { timeoutMs: options.analysisTimeoutMs, heapLimitMb: options.analysisHeapLimitMb });
       if (!built.ok) {

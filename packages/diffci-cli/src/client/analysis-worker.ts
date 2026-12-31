@@ -6,6 +6,7 @@ import { parentPort, workerData } from "node:worker_threads";
 
 import { buildDependencyGraph } from "@diffci.com/core/repo/graph";
 
+import { PARSE_CACHE_VERSION, pruneParseCache } from "./parse-cache.js";
 import { toPortableGraph } from "./shared-graph-cache.js";
 
 export interface AnalysisWorkerInput {
@@ -13,6 +14,8 @@ export interface AnalysisWorkerInput {
   excludeDirs: readonly string[];
   vueAnalysisCacheDir?: string;
   cacheVersion?: string;
+  /** Parsed imports kept between runs (parse-cache.ts); absent parses every file. */
+  parseCacheDir?: string;
 }
 
 export type AnalysisWorkerMessage =
@@ -26,10 +29,12 @@ const input = workerData as AnalysisWorkerInput;
 async function main(): Promise<void> {
   try {
     port?.postMessage({ type: "stage", stage: "graph" } satisfies AnalysisWorkerMessage);
+    if (input.parseCacheDir) pruneParseCache(input.parseCacheDir);
     const graph = await buildDependencyGraph({
       repoPath: input.repoPath,
       excludeDirs: [...input.excludeDirs],
       ...(input.vueAnalysisCacheDir ? { vueAnalysisCache: { directory: input.vueAnalysisCacheDir, version: input.cacheVersion ?? "unknown" } } : {}),
+      ...(input.parseCacheDir ? { importRefCache: { directory: input.parseCacheDir, version: PARSE_CACHE_VERSION } } : {}),
     });
     port?.postMessage({ type: "result", graph: toPortableGraph(graph, input.repoPath) } satisfies AnalysisWorkerMessage);
   } catch (error) {

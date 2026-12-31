@@ -87,6 +87,10 @@ These send nothing to DiffCI and are separate from usage counting.
   version and the upgrade command (`npx @diffci.com/diffci@latest <command>` or `npm i -g @diffci.com/diffci@latest`).
   The check time and the latest version are saved in `~/.diffci/update-check.json`, next to `telemetry.json`. A failed
   or slow lookup prints nothing and never changes a run's outcome; it waits a day before trying again.
+- **Parse cache:** outside CI, runs that analyse a repository keep each file's parsed imports (module names, path-like
+  strings and exported names, not the source) in `~/.diffci/cache`, so unchanged files are not parsed again. It stays on
+  the machine, is not used for a checkout under the system temporary directory, and a file not written for 30 days is
+  removed. `DIFFCI_PARSE_CACHE=0` turns it off; deleting the folder is always safe.
 - **Feedback links:** interactive `check` and `observe` runs print feedback links to stderr at most weekly, and the
   first passing interactive `verify` prints one star link, once.
 - **FULL result:** when a `plan`, `check` or `observe` runs the full suite, it prints at most weekly

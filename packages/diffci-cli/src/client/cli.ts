@@ -2201,6 +2201,8 @@ either way. Plain http is refused; the token is never printed.
 directory outside the checkout. --shared-graph-cache (or DIFFCI_SHARED_GRAPH_CACHE=1) also shares them via
 DiffCI Cloud (Team/Business) using the api-url and api-token; DIFFCI_GRAPH_CACHE_SECRET encrypts them
 client-side. Graphs hold paths and import edges, never file contents; a cache failure only means a local build.
+Outside CI, each file's parsed imports are kept in ~/.diffci/cache so unchanged files are not parsed again;
+DIFFCI_PARSE_CACHE=0 turns that off.
 Usage counting is on: plan, check, observe, verify and gate send command, outcome, version, surface, CI or local,
 activity, a random local installation ID and the repository name (host/owner/repo from GITHUB_REPOSITORY,
 GitLab CI or the origin remote). diffci telemetry --mode count-only drops the name and the ID; --mode repo
