@@ -111,6 +111,51 @@ describe("Dart adapter (#588 step 1)", () => {
     });
   });
 
+  test("keeps lib and test files under a directory named build", () => {
+    const files = {
+      "pubspec.yaml": PUBSPEC,
+      "lib/app.dart": "void main() {}\n",
+      "lib/src/build/x.dart": "int x = 1;\n",
+      "test/app_test.dart": "void main() {}\n",
+      "test/build/foo_test.dart": "void main() {}\n",
+      "build/generated/app.g.dart": "// generated\n",
+    };
+
+    withFixture(files, context => {
+      const result = dartAdapter.analyze(context);
+      assert.deepEqual(result.testFiles, ["test/app_test.dart", "test/build/foo_test.dart"]);
+      assert.deepEqual(result.sourcePaths, [
+        "lib/app.dart",
+        "lib/src/build/x.dart",
+        "test/app_test.dart",
+        "test/build/foo_test.dart",
+      ]);
+    });
+  });
+
+  test("records a blocker for a nested package and still analyzes the root package", () => {
+    const files = {
+      "pubspec.yaml": PUBSPEC,
+      "lib/app.dart": "void main() {}\n",
+      "test/app_test.dart": "void main() {}\n",
+      "example/pubspec.yaml": PUBSPEC,
+      "example/lib/main.dart": "void main() {}\n",
+      "example/test/widget_test.dart": "void main() {}\n",
+    };
+
+    withFixture(files, context => {
+      const result = dartAdapter.analyze(context);
+      assert.deepEqual(result.testFiles, ["test/app_test.dart"]);
+      assert.deepEqual(result.sourcePaths, ["lib/app.dart", "test/app_test.dart"]);
+      assert.ok(
+        result.blockers.some(
+          blocker => blocker.includes("example/pubspec.yaml") && /below the repository root/i.test(blocker),
+        ),
+        result.blockers.join("; "),
+      );
+    });
+  });
+
   test("does not detect unrelated repositories or pubspec.yaml inside ignored directories", () => {
     withFixture(
       {
