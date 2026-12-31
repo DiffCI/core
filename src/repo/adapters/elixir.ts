@@ -39,31 +39,110 @@ function blank(text: string): string {
   return text.replace(/[^\n]/g, " ");
 }
 
-/** Replaces `#` comments, strings, charlists, and triple-quoted heredocs with spaces, keeping line breaks. */
+const SIGIL_CLOSE: Record<string, string> = {
+  "(": ")",
+  "[": "]",
+  "{": "}",
+  "<": ">",
+  "/": "/",
+  "|": "|",
+  "\"": "\"",
+  "'": "'",
+};
+
+function scanQuoted(source: string, start: number, close: string, interpolate: boolean): number {
+  let j = start;
+  while (j < source.length) {
+    if (source.startsWith(close, j)) return j + close.length;
+    if (source[j] === "\\") {
+      j += 2;
+      continue;
+    }
+    if (interpolate && source[j] === "#" && source[j + 1] === "{") {
+      j = scanInterpolation(source, j + 2);
+      continue;
+    }
+    j++;
+  }
+  return source.length;
+}
+
+function scanSigilEnd(source: string, start: number): number | undefined {
+  const rest = source.slice(start + 1);
+  const nameMatch = /^(?:[a-z]|[A-Z][A-Z0-9_]*)/.exec(rest);
+  if (!nameMatch) return undefined;
+  const sigilName = nameMatch[0];
+  const delimStart = start + 1 + sigilName.length;
+  const first = source[delimStart];
+  if (!first) return undefined;
+
+  let open: string;
+  let close: string;
+  if ((first === "\"" || first === "'") && source.startsWith(first.repeat(3), delimStart)) {
+    open = first.repeat(3);
+    close = open;
+  } else if (first in SIGIL_CLOSE) {
+    open = first;
+    close = SIGIL_CLOSE[first]!;
+  } else {
+    return undefined;
+  }
+
+  const interpolate = sigilName.length === 1 && sigilName >= "a" && sigilName <= "z";
+  return scanQuoted(source, delimStart + open.length, close, interpolate);
+}
+
+function scanNonCodeToken(source: string, i: number): number | undefined {
+  const char = source[i]!;
+  if (char === "#") {
+    const end = source.indexOf("\n", i);
+    return end === -1 ? source.length : end;
+  }
+  if (char === "?") {
+    const prev = i > 0 ? source[i - 1]! : "";
+    if (!/[A-Za-z0-9_]/.test(prev) && i + 1 < source.length) {
+      return Math.min(source.length, i + (source[i + 1] === "\\" ? 3 : 2));
+    }
+    return undefined;
+  }
+  if (char === "~") {
+    return scanSigilEnd(source, i);
+  }
+  if (char === "\"" || char === "'") {
+    const quote = source.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
+    return scanQuoted(source, i + quote.length, quote, true);
+  }
+  return undefined;
+}
+
+function scanInterpolation(source: string, start: number): number {
+  let j = start;
+  let depth = 1;
+  while (j < source.length) {
+    const stop = scanNonCodeToken(source, j);
+    if (stop !== undefined) {
+      j = stop;
+      continue;
+    }
+    if (source[j] === "{") depth++;
+    else if (source[j] === "}" && --depth === 0) return j + 1;
+    j++;
+  }
+  return source.length;
+}
+
+/** Replaces `#` comments, char literals, sigils, strings, charlists, and heredocs with spaces, keeping line breaks. */
 export function stripElixirNonCode(source: string): string {
   let out = "";
   let i = 0;
   while (i < source.length) {
-    const char = source[i]!;
-    if (char === "#") {
-      const end = source.indexOf("\n", i);
-      const stop = end === -1 ? source.length : end;
+    const stop = scanNonCodeToken(source, i);
+    if (stop !== undefined) {
       out += blank(source.slice(i, stop));
       i = stop;
       continue;
     }
-    if (char === "\"" || char === "'") {
-      const quote = source.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
-      let j = i + quote.length;
-      while (j < source.length && !source.startsWith(quote, j)) {
-        j += source[j] === "\\" ? 2 : 1;
-      }
-      const stop = Math.min(source.length, j + quote.length);
-      out += blank(source.slice(i, stop));
-      i = stop;
-      continue;
-    }
-    out += char;
+    out += source[i]!;
     i++;
   }
   return out;
@@ -105,10 +184,11 @@ function readDefmoduleHeader(text: string, start: number): { rawName: string; op
   while (rest < text.length && (text[rest] === " " || text[rest] === "\t")) rest++;
 
   if (text[rest] === ",") {
-    const lineEnd = text.indexOf("\n", rest);
-    const tail = text.slice(rest, lineEnd === -1 ? text.length : lineEnd);
-    if (/\bdo\s*:/.test(tail)) {
-      return { rawName, opensBlock: false, nextIndex: lineEnd === -1 ? text.length : lineEnd };
+    let afterComma = rest + 1;
+    while (afterComma < text.length && /\s/.test(text[afterComma]!)) afterComma++;
+    const doMatch = /^do\s*:/.exec(text.slice(afterComma));
+    if (doMatch) {
+      return { rawName, opensBlock: false, nextIndex: afterComma + doMatch[0].length };
     }
   }
 
@@ -134,7 +214,7 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
     const afterIndex = match.index + word.length;
     const next = text[afterIndex] ?? "";
 
-    if (prev === "." || next === ":") continue;
+    if (prev === "." || prev === ":" || next === ":" || next === "?" || next === "!") continue;
 
     if (word === "defmodule") {
       const header = readDefmoduleHeader(text, afterIndex);

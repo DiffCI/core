@@ -256,4 +256,68 @@ describe("Elixir defmodule mapping (#590 step 2)", () => {
       result.blockers.join("; "),
     );
   });
+
+  test("handles character literals, sigils, and nested quotes in interpolation", () => {
+    const parsed = parseElixirModules(
+      "lib/syntax.ex",
+      [
+        "defmodule A do",
+        "  def quote_char, do: ?\"",
+        "  def hash_char do ?# end",
+        "  def q(s), do: s =~ ~r/\"/",
+        "  def s, do: ~s(it's)",
+        "  def h, do: ~r/#/",
+        "  def w, do: ~w(if do)",
+        "  def interp(f), do: \"#{f(\"do\")}\"",
+        "  def charlist_interp(f), do: '#{f('do')}'",
+        "  defmodule Inner do",
+        "  end",
+        "end",
+        "defmodule B do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["A", "A.Inner", "B"]);
+  });
+
+  test("ignores atoms (:do, :end) and suffixed names (end?, do!) when tracking nesting", () => {
+    const parsed = parseElixirModules(
+      "lib/atoms.ex",
+      [
+        "defmodule A do",
+        "  def check(o) do",
+        "    _ = Keyword.get(o, :end)",
+        "    _ = Keyword.get(o, :do)",
+        "    _ = end?(o)",
+        "    _ = do!(o)",
+        "  end",
+        "  defmodule Inner do",
+        "  end",
+        "end",
+        "defmodule B do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["A", "A.Inner", "B"]);
+  });
+
+  test("treats multiline defmodule with do: on the next line as single-line", () => {
+    const parsed = parseElixirModules(
+      "lib/multiline.ex",
+      [
+        "defmodule Tiny,",
+        "  do: :ok",
+        "",
+        "defmodule After do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["Tiny", "After"]);
+  });
 });
