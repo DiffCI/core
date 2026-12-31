@@ -6,6 +6,8 @@
  * is external. A supported negation re-includes a path even below an excluded directory, which Git
  * would not do; that only ever reports a generated file as not ignored, which keeps it fail-closed.
  */
+import { posix } from "node:path";
+import ts from "typescript";
 
 interface IgnoreRules { rules: Array<{ pattern: RegExp; negated: boolean }>; unknownNegation: boolean }
 
@@ -80,4 +82,74 @@ export function gitIgnoreMatcher(read: (path: string) => string | undefined): (p
     }
     return ignored;
   };
+}
+
+const TEST_TITLE_CALL = /(?:^|\.)(?:test|it|describe|suite)(?:\.(?:only|skip|todo|concurrent))?$/;
+/** A call that may compare the object it is given with files on disk. */
+const ASSERTION = /assert|expect|should|equal|match|compare|check|verify|diff|snapshot/i;
+const PATTERN_ASSERTION = /(?:^|\.)(?:match|doesNotMatch|throws|rejects|toMatch|toThrow)$/;
+const WRITER = /(?:^|\.)(?:write|append)\w*$/i;
+const PATH_JOIN = /(?:^|\.)(?:join|resolve)$/;
+
+/** A plain path literal that names some other directory's `.gitignore`, wherever it is joined to. */
+function namesAnotherGitignore(text: string, target: string): boolean {
+  if (!/^[\w@./-]+\/\.gitignore$/.test(text)) return false;
+  const named = posix.normalize(text).replace(/^(?:\.{0,2}\/)+/, "");
+  return target !== named && !target.endsWith(`/${named}`);
+}
+
+/** Whether this literal is one of the forms that cannot make the test read `target`. */
+function harmlessMention(node: ts.Node, target: string, source: ts.SourceFile): boolean {
+  if (ts.isStringLiteralLike(node) && namesAnotherGitignore(node.text, target)) return true;
+  // A key of an object handed to a helper describes a fixture's files: `commit({ ".gitignore": "dist/\n" })`.
+  // Inside an assertion the same object could be compared with the real file.
+  if (ts.isStringLiteral(node) && ts.isPropertyAssignment(node.parent) && node.parent.name === node) {
+    let passed = false;
+    for (let up: ts.Node = node.parent; up.parent; up = up.parent) {
+      if (ts.isFunctionLike(up) || ts.isStatement(up)) break;
+      if (!ts.isCallExpression(up.parent) || up.parent.expression === up) continue;
+      if (ASSERTION.test(up.parent.expression.getText(source))) return false;
+      passed = true;
+    }
+    return passed;
+  }
+  let argument: ts.Node = node;
+  // `write(join(dir, ".gitignore"), text)`: the joined path is the argument.
+  if (ts.isStringLiteralLike(node)) {
+    while (ts.isCallExpression(argument.parent) && argument.parent.expression !== argument && PATH_JOIN.test(argument.parent.expression.getText(source))) argument = argument.parent;
+  }
+  const call = argument.parent;
+  if (!ts.isCallExpression(call)) return false;
+  const index = call.arguments.indexOf(argument as ts.Expression);
+  if (index < 0) return false;
+  const callee = call.expression.getText(source);
+  if (ts.isRegularExpressionLiteral(node)) return PATTERN_ASSERTION.test(callee);
+  if (!ts.isStringLiteralLike(node)) return false;
+  // The title of a test, not a path it opens.
+  if (argument === node && index === 0 && TEST_TITLE_CALL.test(callee)) {
+    return call.arguments.some((value) => ts.isArrowFunction(value) || ts.isFunctionExpression(value));
+  }
+  // The path a file is written to, with its content after it. Writing does not observe the old content.
+  return posix.basename(node.text) === ".gitignore" && WRITER.test(callee) && index < call.arguments.length - 1;
+}
+
+/**
+ * Whether a test file could read the `.gitignore` at `target`. Many tests only mention the name: they write
+ * one into a temporary fixture, or say it in a title or a comment, and an edit to the repository's own file
+ * cannot change them. Only those recognised forms are dismissed; any other mention, and any mention in a
+ * language this does not parse, counts as a read.
+ */
+export function mayReadGitignore(testPath: string, content: string, target: string): boolean {
+  if (!content.includes(".gitignore")) return false;
+  if (!/\.[cm]?[jt]sx?$/i.test(testPath)) return true;
+  const source = ts.createSourceFile(testPath, content, ts.ScriptTarget.Latest, true);
+  const visit = (node: ts.Node): boolean => {
+    if (ts.isStringLiteralLike(node) || ts.isRegularExpressionLiteral(node) || ts.isTemplateHead(node)
+      || ts.isTemplateMiddleOrTemplateTail(node) || ts.isJsxText(node)) {
+      const names = node.text.includes(".gitignore") || node.getText(source).includes(".gitignore");
+      return names && !harmlessMention(node, target, source);
+    }
+    return ts.forEachChild(node, (child) => visit(child) || undefined) ?? false;
+  };
+  return visit(source);
 }
