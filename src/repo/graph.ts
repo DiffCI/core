@@ -1040,6 +1040,11 @@ export async function buildDependencyGraph(
     profile.zigAssets = [...new Set(zigContribution.assetPaths)].sort();
     profile.zigTestTargets = { ...zigContribution.zigTestTargets };
   }
+  const bloodContribution = contributions.find((item) => item.id === "blood");
+  if (bloodContribution) {
+    profile.bloodSources = [...new Set(bloodContribution.sourcePaths)].sort();
+    profile.bloodTestTargets = { ...bloodContribution.bloodTestTargets };
+  }
   const pythonContribution = contributions.find((item) => item.id === "python");
   if (pythonContribution) {
     profile.pythonSources = [...new Set(pythonContribution.sourcePaths)].sort();
@@ -1056,7 +1061,7 @@ export async function buildDependencyGraph(
   profile.testFilePaths = [...new Set([...profile.testFilePaths, ...adapterTests])].sort();
   if (profile.testUniverse) {
     profile.testUniverse.discoveredTestFiles = profile.testFilePaths.length;
-    const runners: Record<string, string> = { go: "go test", maven: "Maven", gradle: "Gradle", python: "pytest", rust: "cargo test", zig: "zig build" };
+    const runners: Record<string, string> = { go: "go test", maven: "Maven", gradle: "Gradle", python: "pytest", rust: "cargo test", zig: "zig build", blood: "blood test" };
     const adapterRunners = contributions.flatMap((item) => {
       if (item.djangoProjectDirectories) return profile.pythonTests?.length ? ["Django", "pytest"] : ["Django"];
       return runners[item.id] ? [runners[item.id]!] : [];
@@ -2364,7 +2369,8 @@ export function classifyRepositoryProject(repoPath: string): { capable: boolean;
   if (python === "Django") return { capable: true, reason: "Django project (full validation required)" };
   if (python === "pytest") return { capable: true, reason: "Python project tested with pytest (file-level import analysis)" };
   if (files.includes("build.zig")) return { capable: true, reason: "Zig package (module-level analysis of build.zig)" };
-  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Gradle build, Python project, Cargo workspace or root Zig package found" };
+  if (files.includes("workspace.blood") || files.includes("package.blood")) return { capable: true, reason: "Blood workspace or package (package-level analysis)" };
+  return { capable: false, reason: "No TypeScript project, Vue components, root Go module or workspace, Maven reactor, Gradle build, Python project, Cargo workspace, root Zig package or root Blood package found" };
 }
 
 export interface TypeScriptProjectCapability {

@@ -61,6 +61,9 @@ const EXAMPLES = [
   "native/build.zig",
   "build.zig.zon",
   ".zigversion",
+  "pkg/csv/package.blood",
+  "workspace.blood",
+  "package.lock",
   "angular.json",
 ];
 

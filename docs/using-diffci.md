@@ -1217,6 +1217,25 @@ A Zig package with `build.zig` at the repository root is read statically; DiffCI
 | `Zig packages without a root build.zig are not modelled; a change that reaches one requires full validation` | A repository in another language with a Zig package in a subdirectory, such as `native/build.zig`. Each top-most package is confined to its directory: a change that reaches it falls back, and other changes are planned as if the repository had no Zig. |
 | `Zig package outside the root build's local dependencies is not modelled; a change that reaches it requires full validation` | A `build.zig` below the root package that is not one of its `.path` dependencies, such as an example. A change that reaches its directory falls back. |
 
+### Blood
+
+Support for [Blood](https://github.com/anomalyco/blood) is experimental: the language is pre-alpha and changes often. DiffCI reads a root `workspace.blood` or `package.blood` statically and never runs `blood`. The selection unit is a package. Blood has no import statements, so a change to a source file selects the tests of the package that owns it and of every package that depends on it through `deps`, directly or not. `test_deps` count for the tests of the package that declares them only, and a change to a test file (`*_tests.blood`, `*_test.blood`, `*_spec.blood`, `tests.blood`, `tests/`) stays in its package. Both `test "…"` and `prop "…"` count as tests, and sources can use either extension the compiler accepts, `.blood` or `.🩸`. The selected packages run in one command, `blood test pkg/csv/ apps/report/`; a selected root package runs a bare `blood test`.
+
+**Pin the compiler.** Compilers before 0.0.26 accept a reference to a package the manifest doesn't declare, so the manifests don't show every dependency. DiffCI selects only when the root manifest pins 0.0.26 or newer: run `blood toolchain use X.Y.Z`, which writes `toolchain: "X.Y.Z"`. If CI sets `BLOOD_TOOLCHAIN` to an older version, DiffCI can't see it.
+
+A change to any `package.blood`, the root `workspace.blood` or `package.lock` is a configuration change and runs the full suite.
+
+| Reason | Meaning / next step |
+| --- | --- |
+| `Blood … must pin compiler … or newer (found …), because older ones accept references to undeclared packages; full validation required` | The root manifest has no `toolchain`, or one older than 0.0.26. Pin 0.0.26 or newer with `blood toolchain use X.Y.Z`. |
+| `Blood … could not be read: …; full validation required` | A manifest has syntax or a value DiffCI doesn't read, a member without a `package.blood`, or a `src` outside its package. The detail after the colon names it. Retain the full suite. |
+| `Blood …: dependency … names no package in the workspace; full validation required`<br>`Blood package name … is declared by … and …; full validation required`<br>`Blood analysis found no sources in the workspace's packages; full validation required` | The package graph is incomplete. Retain the full suite. |
+| `Blood runtime inputs outside the workspace's package sources require full validation: …` | A changed file that no package compiles (data, C sources, an `unloaded` file, a deleted source) and that isn't documentation. A Blood test can open any file at run time. |
+| `Mixed Blood/language repositories require explicit cross-language dependencies; full validation required` | A root Blood workspace beside JavaScript, TypeScript, Python, Go, Rust, Java, C# or Zig code. |
+| `Blood packages without a root workspace.blood or package.blood are not modelled; a change that reaches one requires full validation`<br>`Blood package outside the root workspace is not modelled; a change that reaches it requires full validation` | A Blood package in a repository of another language, or one the workspace doesn't list, such as an example. A change that reaches its directory falls back; other changes are planned without it. |
+
+A test that opens a `.blood` source of another package is followed when it names the path in a plain string. A path computed at run time isn't seen.
+
 ### No runnable command
 
 Sometimes DiffCI selects tests but can't write a command that runs only those tests. Then `check` prints `no command: <reason>`, the job summary prints `No runnable command: <reason>`, and Core's plan reports `commandSynthesis.status: "UNAVAILABLE"` with the reason. The selection is still reported. Run the repository's full test command for that change. `…` stands for a path.
@@ -1241,6 +1260,8 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `Go test files require verified build tag set metadata` | A selected test has no recorded tag set under declared `go.tags`, as in a profile cached before the declaration | Run the full suite, or re-analyse |
 | `Go package target lies outside its owning module` | The recorded package target disagrees with the selected test's module | Run the full suite |
 | `Zig test roots require a statically read build.zig step` | A selected `.zig` test root with no step recorded by the Zig adapter | Run the full suite |
+| `Blood test files require verified package metadata` | A selected `.blood` test file with no package recorded by the Blood adapter | Run the full suite |
+| `Invalid Blood package directory` | A recorded package directory that starts with `-` or contains `..` | Run the full suite |
 | `Invalid Zig test target` | A recorded Zig step, package or file that starts with `-` or contains `..` | Run the full suite |
 | `Maven test files require verified reactor module metadata` | A selected `.java`/`.kt` test with no reactor module | Run the full suite |
 | `Mixed Maven/JavaScript selective execution requires separate CI jobs` | Selected Java tests and JavaScript tests in one change | Run each toolchain's tests in its own job, or run the full suite |

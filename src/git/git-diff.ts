@@ -278,6 +278,11 @@ export const CONFIG_PATTERNS = [
   /(?:^|\/)build\.zig$/,
   /(?:^|\/)build\.zig\.zon$/,
   /^\.zigversion$/,
+  // Blood: package.blood and workspace.blood declare the packages, their dependencies and the compiler
+  // version; package.lock pins fetched packages.
+  /(?:^|\/)package\.blood$/,
+  /^workspace\.blood$/,
+  /^package\.lock$/,
   // Angular workspace configuration (#592): declares project roots, builders, test targets and setup files.
   /(?:^|\/)angular\.json$/,
 ];

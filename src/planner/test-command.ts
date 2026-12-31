@@ -30,6 +30,7 @@ import { matchesGlob, testDiscoveryErrors } from "../repo/test-discovery.js";
 import { compileIgnoreRegexes, isIgnoredPath, isUnderRoots } from "../repo/runner-universe.js";
 import { END_TO_END_FRAMEWORKS, type KnownTestFramework } from "../repo/test-framework.js";
 import type { CommandSpec } from "./types.js";
+import { isBloodSourcePath } from "../repo/adapters/blood.js";
 import { angularTestCalls } from "../repo/angular-projects.js";
 import { planRustTestCommands } from "./rust-command.js";
 
@@ -614,6 +615,23 @@ export function planSelectiveTestCommands(
     const groups: SelectiveTestCommandGroup[] = [...byCommand.values()].sort((a, b) => a.runnerId.localeCompare(b.runnerId))
       .map(({ spec, runnerId, label, paths }) => ({ runnerId, label, paths, commandSpec: spec }));
     return { commands: [...otherPlan.commands, ...groups.map((group) => group.commandSpec)], groups: [...otherPlan.groups, ...groups], unroutedPaths: [] };
+  }
+  // Blood: `blood test <dir>/` runs every test of the package (adapters/blood.ts), one command for all of them.
+  const bloodPaths = selectedPaths.filter(isBloodSourcePath).sort();
+  if (bloodPaths.length) {
+    const targets = profile.bloodTestTargets ?? {};
+    const unclaimed = bloodPaths.filter((path) => !Object.hasOwn(targets, path));
+    if (unclaimed.length) return { commands: [], groups: [], unroutedPaths: unclaimed, refusalReason: "Blood test files require verified package metadata" };
+    const directories = [...new Set(bloodPaths.map((path) => targets[path]!))].sort();
+    if (directories.some((dir) => dir.startsWith("-") || /[\\\r\n]/.test(dir) || dir.split("/").includes(".."))) {
+      return { commands: [], groups: [], unroutedPaths: bloodPaths, refusalReason: "Invalid Blood package directory" };
+    }
+    const otherPlan = planSelectiveTestCommands(profile, selectedPaths.filter((path) => !isBloodSourcePath(path)));
+    if (otherPlan.refusalReason) return otherPlan;
+    // The root package owns no directory of its own: a bare `blood test` runs it with every member.
+    const commandSpec: CommandSpec = { executable: "blood", args: ["test", ...(directories.includes("") ? [] : directories.map((dir) => `${dir}/`))] };
+    const group: SelectiveTestCommandGroup = { runnerId: "blood", label: "Blood package tests", paths: bloodPaths, commandSpec };
+    return { commands: [...otherPlan.commands, commandSpec], groups: [...otherPlan.groups, group], unroutedPaths: [] };
   }
   const goPaths = selectedPaths.filter((path) => path.endsWith(".go"));
   if (goPaths.length) {

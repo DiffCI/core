@@ -4,7 +4,7 @@ The initial extraction includes these engine directories:
 
 - `src/git`: change analysis and repository inventory.
 - `src/repo`: discovery, dependency graph and impact/safety analysis.
-- `src/repo/adapters`: supported Vue component, root Go module and simple in-repository Go workspace, Maven module, Python (pytest), experimentally, Cargo workspace (crate-level Rust) and Gradle multi-project build (project-level Java/Kotlin) analysis, and root Zig packages read statically from literal `build.zig` statements (module- and step-level). Incomplete adapter evidence forces conservative fallback.
+- `src/repo/adapters`: supported Vue component, root Go module and simple in-repository Go workspace, Maven module, Python (pytest), experimentally, Cargo workspace (crate-level Rust) and Gradle multi-project build (project-level Java/Kotlin) analysis, and root Zig packages read statically from literal `build.zig` statements (module- and step-level), and, experimentally, root Blood workspaces and packages (package-level). Incomplete adapter evidence forces conservative fallback.
 - `src/planner`: task registry, test command synthesis and advisory planning.
 - `src/ci-inference`: local evidence and GitHub Actions graph inference.
 - `src/cache`: local graph cache.
@@ -16,7 +16,7 @@ The following are outside this release: authentication, billing, organizations, 
 
 ## Limitations
 
-The engine is oriented toward JavaScript/TypeScript, supported Vue components, root Go modules and simple in-repository Go workspaces, Maven modules, Python projects tested with pytest, Cargo workspaces (experimental), Gradle multi-project builds (experimental), root Zig packages with a statically readable `build.zig`, and static GitHub Actions analysis. Dynamic imports/configuration, external actions, conditional behavior and other languages can exceed its coverage. Full-run fallback is conservative but is not a correctness guarantee. Selection and command availability are distinct; a selective plan with `commandSynthesis.status = UNAVAILABLE` cannot be executed as a subset. A task's command text may be a descriptive workflow label rather than a shell command.
+The engine is oriented toward JavaScript/TypeScript, supported Vue components, root Go modules and simple in-repository Go workspaces, Maven modules, Python projects tested with pytest, Cargo workspaces (experimental), Gradle multi-project builds (experimental), root Zig packages with a statically readable `build.zig`, Blood workspaces (experimental), and static GitHub Actions analysis. Dynamic imports/configuration, external actions, conditional behavior and other languages can exceed its coverage. Full-run fallback is conservative but is not a correctness guarantee. Selection and command availability are distinct; a selective plan with `commandSynthesis.status = UNAVAILABLE` cannot be executed as a subset. A task's command text may be a descriptive workflow label rather than a shell command.
 
 For a root [text `bun.lock`](https://bun.com/docs/pm/lockfile) in format 1 or [format 2](https://bun.com/blog/bun-v1.4), DiffCI follows changed package entries back to the direct dependencies that reach them. For example, when only `alpha` depends on `leaf`, a new resolution for `leaf` selects tests importing `alpha` and tests reading the lockfile. If code also imports `leaf` without declaring it, the change requires full validation. A bump to an independent package leaves that undeclared import alone.
 
