@@ -1054,7 +1054,7 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 
 ### Elixir
 
-_In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir adapter detects a single Mix project (`mix.exs`), finds its ExUnit test files (`test/**/*_test.exs`), and maps `defmodule` declarations (including nested and test modules), but isn't registered yet, so Elixir repositories don't use it today. These are the reasons it will report. Elixir and Mix are never executed._
+_In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir adapter detects a single Mix project (`mix.exs`), finds its ExUnit test files (`test/**/*_test.exs`), maps `defmodule` declarations (including nested and test modules), and links files by module references (`alias`, `import`, `require`, `use`, structs, and remote calls), but isn't registered yet, so Elixir repositories don't use it today. These are the reasons it will report. Elixir and Mix are never executed._
 
 | Reason | Example change | Narrow |
 | --- | --- | --- |
@@ -1063,7 +1063,9 @@ _In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir ada
 | `Elixir Mix project contains no test/**/*_test.exs test files; full validation required` | A root `mix.exs` with no `test/**/*_test.exs` files | Add ExUnit tests under `test/` |
 | `Elixir …: dynamic or unreadable defmodule name requires full validation` | `defmodule unquote(name) do` | Use a literal module name |
 | `Elixir …: defmodule nested in an unparenthesized do: requires full validation` | `defmodule Outer, do: defmodule Inner, do: nil` | Put the body in parentheses, or use a `do … end` block |
-| `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until module dependency linking and `mix test` commands land | Not yet: later steps of #590 link dependencies |
+| `Elixir …: dynamic or unreadable module reference requires full validation` | `alias unquote(mod)` or `use unquote(mod)` | Use a literal module name |
+| `Elixir …: unresolved project module … requires full validation` | Reference to a module under a project namespace (such as `App.Missing`) that no file defines | Define the module or fix the name |
+| `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until `mix test` commands and remaining fallback rules land | Not yet: later steps of #590 finish the adapter |
 
 ### Python
 

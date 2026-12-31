@@ -7,7 +7,9 @@ import { describe, test } from "node:test";
 import {
   analyzeElixir,
   elixirAdapter,
+  linkElixirDependencies,
   mapElixirModules,
+  parseElixirFile,
   parseElixirModules,
   stripElixirNonCode,
 } from "../../src/repo/adapters/elixir.js";
@@ -62,7 +64,7 @@ describe("Elixir adapter (#590 step 1)", () => {
       assert.equal(elixirAdapter.detect(context), true);
       const result = elixirAdapter.analyze(context);
       assert.equal(result.id, "elixir");
-      assert.equal(result.version, "2");
+      assert.equal(result.version, "3");
       assert.deepEqual(result.testFiles, ["test/app/math_test.exs", "test/app_test.exs"]);
       assert.deepEqual(result.sourcePaths, [
         "lib/app.ex",
@@ -373,5 +375,147 @@ describe("Elixir defmodule mapping (#590 step 2)", () => {
 
     assert.deepEqual(parsed.blockers, []);
     assert.deepEqual(parsed.modules, ["A", "A.Inner", "B"]);
+  });
+});
+
+describe("Elixir dependency linking (#590 step 3)", () => {
+  test("resolves alias forms and scopes aliases to their enclosing block", () => {
+    const parsed = parseElixirFile(
+      "lib/aliases.ex",
+      [
+        "defmodule App.Outer do",
+        "  defmodule Inner do",
+        "    def ping, do: :pong",
+        "  end",
+        "  defmodule User do",
+        "    alias App.Alpha",
+        "    alias App.Beta, as: B",
+        "    alias App.Group.{Gamma, Delta}",
+        "    alias __MODULE__.Sub",
+        "    def run do",
+        "      Alpha.go()",
+        "      B.go()",
+        "      Gamma.go()",
+        "      Delta.go()",
+        "      Sub.go()",
+        "    end",
+        "  end",
+        "  defmodule Outside do",
+        "    def check, do: B.other()",
+        "  end",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.references, [
+      "App.Alpha",
+      "App.Beta",
+      "App.Group.Delta",
+      "App.Group.Gamma",
+      "App.Outer.User.Sub",
+      "B",
+    ]);
+  });
+
+  test("links unaliased remote calls and struct references", () => {
+    const files: Record<string, string> = {
+      "lib/a/b.ex": "defmodule A.B do\n  defstruct [:x]\n  def run, do: :ok\nend\n",
+      "lib/caller.ex": "defmodule Caller do\n  def go, do: {A.B.run(), %A.B{x: 1}}\nend\n",
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.blockers, []);
+    assert.deepEqual(linked.edges, [
+      { from: "lib/caller.ex", to: "lib/a/b.ex", kind: "import" },
+    ]);
+  });
+
+  test("links to every file when the same module is defined in two files", () => {
+    const files: Record<string, string> = {
+      "lib/shared_a.ex": "defmodule Shared.Mod do\nend\n",
+      "lib/shared_b.ex": "defmodule Shared.Mod do\nend\n",
+      "test/shared_test.exs": "defmodule Shared.ModTest do\n  alias Shared.Mod\n  def t, do: Mod.run()\nend\n",
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.blockers, []);
+    assert.deepEqual(linked.edges, [
+      { from: "test/shared_test.exs", to: "lib/shared_a.ex", kind: "import" },
+      { from: "test/shared_test.exs", to: "lib/shared_b.ex", kind: "import" },
+    ]);
+  });
+
+  test("records a blocker for unresolved project modules but ignores stdlib and deps", () => {
+    const files: Record<string, string> = {
+      "lib/app.ex": "defmodule App do\n  use Ecto.Schema\n  def f(x), do: Enum.map(x, & &1)\n  def g, do: App.Missing.run()\nend\n",
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.edges, []);
+    assert.deepEqual(linked.blockers, [
+      "Elixir lib/app.ex: unresolved project module App.Missing requires full validation",
+    ]);
+  });
+
+  test("records a blocker for dynamic module directives", () => {
+    const files: Record<string, string> = {
+      "lib/app.ex": "defmodule App do\n  use unquote(mod)\nend\n",
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.blockers, [
+      "Elixir lib/app.ex: dynamic or unreadable module reference requires full validation",
+    ]);
+  });
+
+  test("transitively reaches callers of a macro user when the macro module changes", () => {
+    const files: Record<string, string> = {
+      "lib/macros.ex": "defmodule App.Macros do\n  defmacro __using__(_), do: quote(do: :ok)\nend\n",
+      "lib/user.ex": "defmodule App.User do\n  use App.Macros\nend\n",
+      "test/caller_test.exs": "defmodule App.CallerTest do\n  alias App.User\n  def t, do: User.go()\nend\n",
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.blockers, []);
+    const dependents = new Map<string, string[]>();
+    for (const edge of linked.edges) {
+      const list = dependents.get(edge.to) ?? [];
+      list.push(edge.from);
+      dependents.set(edge.to, list);
+    }
+    const reached = new Set<string>();
+    const queue = ["lib/macros.ex"];
+    while (queue.length) {
+      const current = queue.shift()!;
+      for (const next of dependents.get(current) ?? []) {
+        if (!reached.has(next)) {
+          reached.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    assert.deepEqual([...reached].sort(), ["lib/user.ex", "test/caller_test.exs"]);
+  });
+
+  test("analyzeElixir emits dependency edges while keeping the step 3 blocker", () => {
+    const result = analyze({
+      "mix.exs": "defmodule App.MixProject do\nend\n",
+      "lib/app.ex": "defmodule App do\n  def hi, do: :ok\nend\n",
+      "test/app_test.exs": "defmodule AppTest do\n  import App\n  def t, do: hi()\nend\n",
+    });
+
+    assert.deepEqual(result.edges, [
+      { from: "test/app_test.exs", to: "lib/app.ex", kind: "import" },
+    ]);
+    assert.ok(
+      result.blockers.includes("Elixir dependency analysis is not yet implemented; full validation required"),
+      result.blockers.join("; "),
+    );
   });
 });
