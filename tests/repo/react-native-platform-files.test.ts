@@ -164,6 +164,21 @@ test("deleting the only platform file for a module falls back exactly as deletin
   assert.ok(platform.fallback.length > 0, "deleting the only platform file must fall back, not select nothing");
 });
 
+test("a stylesheet, data file or document beside a module's only platform file does not stand in for it", async () => {
+  for (const beside of ["src/lone.css", "src/lone.json", "src/lone.md", "src/lone.native.css"]) {
+    const result = await plan({ "src/lone.native.js": null }, { ...fixture, [beside]: beside.endsWith(".json") ? "{}\n" : "\n" });
+    assert.ok(result.fallback.length > 0, `beside ${beside}: selected ${result.tests.join(", ") || "nothing"}`);
+  }
+});
+
+test("deleting an implementation beside its declaration file selects the tests that loaded it", async () => {
+  const declaration = (name: string) => `export declare const ${name}: () => number;\n`;
+  const platform = await plan({ "src/lone.native.js": null }, { ...fixture, "src/lone.d.ts": declaration("lone") });
+  assert.deepEqual(platform, { tests: ["src/lone.test.js"], fallback: [] });
+  const plain = await plan({ "src/plainlone.js": null }, { ...fixture, "src/plainlone.d.ts": declaration("plainlone") });
+  assert.deepEqual(plain, { tests: ["src/plainlone.test.js"], fallback: [] });
+});
+
 test("a change to a platform file in the repository root selects the tests that load it", async () => {
   const result = await plan({ "App.native.js": "export const App = () => 2;\n" });
   assert.deepEqual(result, { tests: ["app.test.js"], fallback: [] });
