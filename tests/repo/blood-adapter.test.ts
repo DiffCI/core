@@ -188,6 +188,47 @@ describe("Blood adapter", () => {
     }
   });
 
+  it("selects wildcard members inside a nested workspace", async () => {
+    const leaf = pkg("leaf", "    deps: [Dep { name: \"csv\" }]\n");
+    for (const [workspace, dir] of [["pkg/leaf", "pkg/leaf"], ["pkg/group", "pkg/group/leaf"]] as const) {
+      await withRepo({
+        ...WORKSPACE,
+        [`${workspace}/workspace.blood`]: "Workspace { members: [\"**\"] }\n",
+        [`${dir}/package.blood`]: leaf,
+        [`${dir}/leaf.blood`]: "namespace leaf\n",
+        [`${dir}/leaf_tests.blood`]: test("leaf"),
+      }, async (root) => {
+        const { plan, commands } = await planFor(root, "pkg/csv/csv.blood");
+        assert.equal(plan.mode, "SELECTIVE", JSON.stringify(plan.fallbackReasons));
+        assert.deepEqual(commands, [`blood test apps/report/ pkg/csv/ ${dir}/`]);
+        assert.deepEqual((await planFor(root, `${dir}/leaf.blood`)).commands, [`blood test ${dir}/`]);
+      });
+    }
+    // `*` is one level, nested workspace or not.
+    await withRepo({
+      ...WORKSPACE,
+      "workspace.blood": "Workspace { members: [\"apps/*\", \"pkg/*\"], toolchain: \"0.0.28\" }\n",
+      "pkg/leaf/workspace.blood": "Workspace { members: [\".\"] }\n",
+      "pkg/leaf/package.blood": leaf,
+      "pkg/leaf/leaf_tests.blood": test("leaf"),
+    }, async (root) => {
+      assert.deepEqual((await planFor(root, "pkg/csv/csv.blood")).commands, ["blood test apps/report/ pkg/csv/ pkg/leaf/"]);
+    });
+  });
+
+  it("does not count a wildcard's parent directory as a member", () => withRepo({
+    ...WORKSPACE,
+    "pkg/package.blood": pkg("parent"),
+    "pkg/top.blood": "namespace parent\n",
+    "pkg/top_tests.blood": test("parent"),
+  }, async (root) => {
+    for (const path of ["pkg/top.blood", "pkg/top_tests.blood"]) assert.equal((await planFor(root, path)).plan.mode, "FULL", path);
+    // The packages below it are members and stay selective.
+    const { graph, commands } = await planFor(root, "pkg/csv/csv.blood");
+    assert.ok(!graph.profile.testFilePaths.includes("pkg/top_tests.blood"));
+    assert.deepEqual(commands, ["blood test apps/report/ pkg/csv/"]);
+  }));
+
   it("reads sources with the U+1FA78 extension", () => withRepo({
     ...WORKSPACE,
     "pkg/leaf/package.blood": pkg("leaf", "    deps: [Dep { name: \"csv\" }]\n"),

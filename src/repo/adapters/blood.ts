@@ -214,7 +214,7 @@ export const bloodAdapter: RepositoryAdapter = {
     const rootFile = hasWorkspace ? "workspace.blood" : "package.blood";
     // With a workspace.blood, a root package.blood only names a program unless the members list ".".
     const members = new Set<string>(hasWorkspace ? [] : [""]);
-    // A nested workspace is a boundary: its packages are not this workspace's.
+    // A nested workspace ends the package around it. A wildcard member still names the packages inside it.
     const nestedWorkspaces = files.filter(file => file.endsWith("/workspace.blood"))
       .filter(file => /^(?:\uFEFF)?(?:\s|\/\/[^\n]*\n)*\.?Workspace\s*\{/.test(read(file))).map(directoryOf);
     let pin: string | undefined;
@@ -228,9 +228,9 @@ export const bloodAdapter: RepositoryAdapter = {
         const wildcard = /^(?:(.*)\/)?(\*\*?)$/.exec(member);
         const parent = join("", wildcard ? wildcard[1] ?? "" : member);
         if (escapes(parent) || parent.includes("*")) throw new SyntaxError(`unsupported member ${member}`);
+        // As the compiler expands them: `*` one level below the parent, `**` every level, never the parent itself.
         const matched = packageDirs.filter(dir => !wildcard ? dir === parent
-          : dir !== "" && within(parent, dir) && (wildcard[2] === "**" || directoryOf(dir) === parent)
-            && !nestedWorkspaces.some(nested => within(nested, dir) && !within(nested, parent)));
+          : dir !== parent && within(parent, dir) && (wildcard[2] === "**" || directoryOf(dir) === parent));
         if (!wildcard && !matched.length) throw new SyntaxError(`member ${member} has no package.blood`);
         for (const dir of matched) members.add(dir);
       }
@@ -258,7 +258,9 @@ export const bloodAdapter: RepositoryAdapter = {
     }
     const byDir = new Map(packages.map(pkg => [pkg.dir, pkg]));
     const reason = "Blood package outside the root workspace is not modelled; a change that reaches it requires full validation";
-    const outside = [...new Set([...packageDirs.filter(dir => dir && !byDir.has(dir)), ...nestedWorkspaces.filter(dir => !byDir.has(dir))])].sort();
+    // Not a directory that holds a member, like the root: it would block the member too. Its own files are
+    // no package's sources, so a change to one is a full run without this (impact.ts).
+    const outside = [...new Set([...packageDirs, ...nestedWorkspaces])].filter(dir => !packages.some(pkg => within(dir, pkg.dir))).sort();
     if (outside.length) result.directoryBlockers = outside.map(directory => ({ directory, reason }));
     if (files.some(file => OTHER_LANGUAGE.test(file))) result.blockers.push("Mixed Blood/language repositories require explicit cross-language dependencies; full validation required");
 
