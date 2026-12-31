@@ -295,12 +295,32 @@ export class WorkspaceSources {
         const source = this.toSource(pkg, candidate);
         if (source) return source;
       }
-      return undefined;
+      // Node also reads `pkg/src/util` as `src/util.js`, unless `exports` hides the package's files.
+      return manifest.exports === undefined ? this.sourceForLoadedPath(pkg, file) : undefined;
     }
+    // No entry field at all: Node loads the package's root index file.
+    if (entry === undefined && manifest.exports === undefined) return this.sourceForLoadedPath(pkg, posix.join(pkg.root, "index"));
     if (!entry || entry.startsWith("/") || /^[A-Za-z]:/.test(entry)) return undefined;
     const target = posix.normalize(posix.join(pkg.root, entry));
     if (target !== pkg.root && !target.startsWith(`${pkg.root}/`)) return undefined;
-    return this.toSource(pkg, target) ?? this.bundledSource(pkg, subpath, target);
+    return this.toSource(pkg, target)
+      ?? (manifest.exports === undefined ? this.sourceForLoadedPath(pkg, target) : undefined)
+      ?? this.bundledSource(pkg, subpath, target);
+  }
+
+  /** The source of a path written without its extension (`"main": "src/index"`, `pkg/src/util`), in Node's order:
+   * the file with an extension, then the directory's index. Two different files at one step stay unmapped, because
+   * which one loads depends on the runner. `exports` targets are exact in Node and never come here. */
+  private sourceForLoadedPath(pkg: WorkspacePackage, targetRel: string): string | undefined {
+    for (const stem of [targetRel, posix.join(targetRel, "index")]) {
+      const sources = new Set<string>();
+      for (const extension of [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]) {
+        const source = stem.startsWith(`${pkg.root}/`) ? this.toSource(pkg, stem + extension) : undefined;
+        if (source) sources.add(source);
+      }
+      if (sources.size) return sources.size === 1 ? [...sources][0] : undefined;
+    }
+    return undefined;
   }
 
   /** A committed declaration file the manifest names for `subpath` as the package's own interface, such as

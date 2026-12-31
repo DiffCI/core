@@ -228,7 +228,9 @@ it("Bun attributes matched workspace requests through stable links, with per-dir
   assert.deepEqual(result.impact.fallbackReasons, []);
   assert.deepEqual(result.plan.selectedTests, ["packages/web/main.test.js"]);
   const implicit = (input: Files) => ({ ...input, "packages/lib/package.json": input["packages/lib/package.json"].replace(',"main":"index.js"', "") });
-  const unresolved = await checkout(implicit(files), implicit(after));
+  // Without `main` the package still loads its root index.js; with an index.ts beside it, which one loads is unknown.
+  assert.deepEqual((await checkout(implicit(files), implicit(after))).plan.selectedTests, ["packages/web/main.test.js"]);
+  const unresolved = await checkout({ ...implicit(files), "packages/lib/index.ts": 'import "beta";' }, implicit(after));
   assert.equal(unresolved.plan.mode, "FULL");
   assert.match(unresolved.impact.fallbackReasons.join("\n"), /unresolved import/);
   const sibling = await checkout({ ...files, "packages/web/sibling.test.js": test('import "beta";') }, after);
