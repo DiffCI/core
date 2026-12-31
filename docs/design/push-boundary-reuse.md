@@ -8,7 +8,7 @@ user. #471 to #473 are built and stay experimental. Core's trial ended on 2026-1
 
 The pre-push hook and `verify` already run the affected tests on the tree that gets pushed, but CI
 runs them again because receipts are not signed and not bound to a tree (#470). Two earlier
-studies, [test-result-reuse](test-result-reuse.md) and [check-result-reuse](check-result-reuse.md),
+studies, [test-result-reuse](test-result-reuse.md) and check-result reuse (#354),
 looked at reuse between *different* local trees and found about 0%. This study looks at the push
 itself. The question is how much CI test time was spent on a tree that a passing local verify had
 already tested.

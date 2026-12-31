@@ -19,7 +19,6 @@
         "tests/gitlab-component.test.ts",
         "tests/release-surfaces.test.ts",
         "tests/release-tags.test.ts",
-        "tests/scripts/check-reuse-replay.test.ts",
         "packages/diffci-cli/tests/client/cli-agent.test.ts",
         "packages/diffci-cli/tests/client/install.test.ts",
         "packages/diffci-cli/tests/client/workflow-guard.test.ts"
