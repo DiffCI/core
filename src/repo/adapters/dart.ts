@@ -24,13 +24,13 @@ function pubspecs(files: readonly string[]): string[] {
 }
 
 function isDartSource(file: string): boolean {
-  return /^lib\/.*\.dart$/.test(file) && !isIgnored(file);
+  return /^lib\/.*\.dart$/.test(file);
 }
 
 /** `integration_test/` needs a device, so it is never a test file here; a `test/` file without the
  * `_test.dart` suffix is a helper or fixture a test imports, not a suite of its own. */
 function isDartTest(file: string): boolean {
-  return /^test\/.*_test\.dart$/.test(file) && !isIgnored(file);
+  return /^test\/.*_test\.dart$/.test(file);
 }
 
 export function analyzeDart(context: AdapterContext): AdapterContribution {
@@ -47,6 +47,13 @@ export function analyzeDart(context: AdapterContext): AdapterContribution {
       `Dart package outside the repository root (${manifests.join(", ")}) is not yet supported; full validation required`,
     );
     return result;
+  }
+
+  const nested = manifests.filter(manifest => manifest !== "pubspec.yaml");
+  if (nested.length) {
+    result.blockers.push(
+      `Dart package below the repository root (${nested.join(", ")}) is not yet supported; full validation required`,
+    );
   }
 
   const sources = context.files.filter(isDartSource).sort();
