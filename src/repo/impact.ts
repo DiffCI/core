@@ -1379,6 +1379,7 @@ export class ImpactAnalyzer {
     this.collectRouteVisitTests(profile, graph, affectedEntryPoints, affectedTests, evidence);
     this.collectAlwaysRunTests(profile, graph, affectedTests, evidence, graphResult.profile.vueRuntimeAlwaysRunPaths ?? []);
     this.collectComputedImportTests(graphResult, graph, changedImpacts, affectedTests, evidence, riskSignals, fallbackReasons);
+    this.collectUnmappedPackageTests(graphResult, graph, changedImpacts, affectedTests, evidence);
     this.collectRepositoryListingTests(delta, graph, affectedTests, evidence);
     if (setupScopes.size > 0) {
       const known = this.knownTestPaths(profile, graph);
@@ -3059,6 +3060,49 @@ export class ImpactAnalyzer {
       const skipped = loaders.length - runners.length;
       const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot || "the repository's single package"}, generated before tests run)` : "loads a computed module specifier";
       evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that only load its package through re-exports are not)` : ""}`));
+    }
+  }
+
+  /**
+   * An import of a workspace package whose file DiffCI cannot name (two possible entry files, say) has no
+   * edge, so a change to that package reached none of the importer's tests, silently. The package is known
+   * even when the file is not: when the change, or anything depending on it, lies in the package, every test
+   * that runs the importer is selected. An importer reached this way can itself be in a package someone
+   * imports the same way, so this repeats until it finds nothing new. Where type-only edges select nothing
+   * but type tests, neither does a type-only import.
+   */
+  private collectUnmappedPackageTests(
+    graphResult: DependencyGraphResult,
+    graph: DependencyGraph,
+    changedImpacts: ChangedImpact[],
+    affectedTests: Map<string, TestImpact>,
+    evidence: ImpactEvidence[],
+  ): void {
+    const runtimeOnly = this.runtimeTestSelection && typeof graph.transitiveRuntimeDependentsOf === "function";
+    let pending = graphResult.unresolved.filter((ref) => ref.targetRoot !== undefined && !ref.computed && !(runtimeOnly && ref.typeOnly && !this.isTypeTest(ref.importer)));
+    if (!pending.length) return;
+    const reached = new Set<string>();
+    const reach = (path: string) => {
+      if (reached.has(path)) return;
+      reached.add(path);
+      for (const dependent of this.testDependents(graph, path, graph.transitiveDependentsOf(path))) reached.add(dependent);
+    };
+    for (const impact of changedImpacts) for (const path of allChangePaths(impact.file)) reach(path);
+    for (let found = true; found;) {
+      found = false;
+      // What another package imports is neither a test file nor prose. A module that loads the prose still counts.
+      const inReach = [...reached].filter((path) => !this.isTestFile(path) && !/\.(md|adoc|asciidoc)$/i.test(path));
+      const waiting: UnresolvedDependency[] = [];
+      for (const ref of pending) {
+        if (reached.has(ref.importer)) continue;
+        if (!inReach.some((path) => path.startsWith(`${ref.targetRoot}/`))) { waiting.push(ref); continue; }
+        found = true;
+        reach(ref.importer);
+        const tests = [ref.importer, ...this.testDependents(graph, ref.importer, graph.transitiveDependentsOf(ref.importer))].filter((path) => this.isTestFile(path));
+        for (const test of tests) this.addAffectedTest(ref.importer, test, graph, affectedTests, "COMPUTED_IMPORT", evidence);
+        evidence.push(makeEvidence("COMPUTED_IMPORT", ref.importer, `${ref.importer} imports ${ref.specifier}, and DiffCI cannot tell which file of ${ref.targetRoot} that loads; the change reaches that package, so the ${tests.length} test(s) that run the importer are selected`));
+      }
+      pending = waiting;
     }
   }
 

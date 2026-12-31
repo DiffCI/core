@@ -283,6 +283,9 @@ export interface UnresolvedDependency {
   /** Declared workspace package containing a computed importer. Absent for root or unowned importers,
    * except "" for a generated import owned by a single-package repository's root package (#481). */
   workspaceRoot?: string;
+  /** The workspace package a literal import names when DiffCI cannot tell which of its files loads. The
+   * missing edge ends somewhere in this directory, so a change that reaches it selects the importer's tests. */
+  targetRoot?: string;
   /** An Astro content-collection glob loader whose pattern or base could not be read statically. */
   astroContentGlob?: boolean;
   /** A computed load of a path built from a `.json` file name: only a changed `.json` file can alter it (#482). */

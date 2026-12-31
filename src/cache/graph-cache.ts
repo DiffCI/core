@@ -34,7 +34,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 33: `astro:content` imports have edges to the content config, and results carry contentLoads (#593).
 // 34: Svelte and Astro script imports are edges, and only components DiffCI does not read add scoped blockers (#585).
 // 35: Blood adapter: package-level sources and tests; bloodSources, bloodTestTargets.
-export const GRAPH_CACHE_SCHEMA_VERSION = "35";
+// 36: workspace entries written without an extension are edges; unmapped workspace imports carry targetRoot.
+export const GRAPH_CACHE_SCHEMA_VERSION = "36";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

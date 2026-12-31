@@ -485,6 +485,10 @@ against the `cwd` option, or without one against the repository root, the test's
 directory. When DiffCI cannot tell which file a spawned Node process runs (a variable entry point, a build
 output such as `dist/cli.js`), the test is selected for every code change, like a computed import.
 
+An import of a workspace package can also be unclear: before an install, `"main": "src/index"` with both
+`src/index.js` and `src/index.ts` could load either file. A change that reaches that package then selects every
+test that runs the importing file. Name the file with its extension to select by file instead.
+
 A test also depends on the files in a named directory listed by a JavaScript or TypeScript helper it imports
 or runs. DiffCI follows a literal repository-relative path and paths anchored at the helper's own location,
 such as `new URL('../src/', import.meta.url)`. The path can come from a `const`, a loop over an array of

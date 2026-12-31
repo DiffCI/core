@@ -1178,6 +1178,7 @@ export async function buildDependencyGraph(
     ref: ImportRef,
     reason: string,
     generatedIn?: string,
+    targetRoot?: string,
   ): void {
     if (ref.mock) return;
     // A nested workspace package can safely confine a computed load only when impact analysis can
@@ -1195,6 +1196,7 @@ export async function buildDependencyGraph(
       ...(ref.computed || generated ? { computed: true } : {}),
       ...(generated ? { generated: true } : {}),
       ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
+      ...(targetRoot !== undefined ? { targetRoot } : {}),
       ...(ref.astroContentGlob ? { astroContentGlob: true } : {}),
       ...(ref.computed && ref.jsonOnly ? { jsonOnly: true } : {}),
       ...(ref.computed && ref.bareDefault ? { bareDefault: true } : {}),
@@ -1774,7 +1776,7 @@ export async function buildDependencyGraph(
             recordUnresolved(importerRel, ref, `gitignored generated module inside workspace package ${pkg.root}`, pkg.root);
             recordReference("unresolved", importerRel, ref);
           } else {
-            recordUnresolved(importerRel, ref, `workspace package ${pkg.name} import could not be mapped to source`);
+            recordUnresolved(importerRel, ref, `workspace package ${pkg.name} import could not be mapped to source`, undefined, pkg.root);
             recordReference("unresolved", importerRel, ref);
           }
           continue;
