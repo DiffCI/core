@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: MIT
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
+import type { DependencyEdge } from "../types.js";
 import { contribution, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 /**
- * Elixir (Mix + ExUnit) repositories, steps 1–2 of #590: detect a single Mix project (`mix.exs`),
- * discover its ExUnit test files (`test/**\/*_test.exs`), and statically map `defmodule` declarations
- * (including nested modules, multiple modules per file, and test modules) to their files.
+ * Elixir (Mix + ExUnit) repositories, steps 1–3 of #590: detect a single Mix project (`mix.exs`),
+ * discover its ExUnit test files (`test/**\/*_test.exs`), statically map `defmodule` declarations
+ * (including nested modules, multiple modules per file, and test modules), and link files by the
+ * modules they reference (`alias`, `import`, `require`, `use`, structs, and remote calls).
  * Static reading only; Elixir and Mix are never executed.
  *
- * Not registered in REPOSITORY_ADAPTERS yet: registration waits until module dependency linking
- * and `mix test` command generation land. Every analyzed Mix project records a blocker so an
- * incomplete graph never looks like "nothing affected".
+ * Not registered in REPOSITORY_ADAPTERS yet: registration waits until `mix test` command generation
+ * and fallback rules land. Every analyzed Mix project still records a blocker so an incomplete
+ * graph never looks like "nothing affected".
  */
 
 const IGNORED_DIRS = new Set(["deps", "_build", ".elixir_ls"]);
 const STATIC_MODULE_NAME = /^[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*$/;
+const MODULE_OR_SELF = /^(?:__MODULE__|[A-Z][A-Za-z0-9_]*)(?:\.[A-Z][A-Za-z0-9_]*)*$/;
 
 function isIgnored(path: string): boolean {
   return path.split("/").slice(0, -1).some(segment => IGNORED_DIRS.has(segment));
@@ -50,24 +53,37 @@ const SIGIL_CLOSE: Record<string, string> = {
   "'": "'",
 };
 
-function scanQuoted(source: string, start: number, close: string, interpolate: boolean): number {
+function scanQuoted(
+  source: string,
+  start: number,
+  close: string,
+  interpolate: boolean,
+  out: string[],
+): number {
   let j = start;
   while (j < source.length) {
-    if (source.startsWith(close, j)) return j + close.length;
+    if (source.startsWith(close, j)) {
+      out.push(blank(close));
+      return j + close.length;
+    }
     if (source[j] === "\\") {
-      j += 2;
+      const stop = Math.min(source.length, j + 2);
+      out.push(blank(source.slice(j, stop)));
+      j = stop;
       continue;
     }
     if (interpolate && source[j] === "#" && source[j + 1] === "{") {
-      j = scanInterpolation(source, j + 2);
+      out.push("  ");
+      j = scanInterpolation(source, j + 2, out);
       continue;
     }
+    out.push(source[j] === "\n" ? "\n" : " ");
     j++;
   }
   return source.length;
 }
 
-function scanSigilEnd(source: string, start: number): number | undefined {
+function scanSigil(source: string, start: number, out: string[]): number | undefined {
   const rest = source.slice(start + 1);
   const nameMatch = /^(?:[a-z]|[A-Z][A-Z0-9_]*)/.exec(rest);
   if (!nameMatch) return undefined;
@@ -88,64 +104,77 @@ function scanSigilEnd(source: string, start: number): number | undefined {
     return undefined;
   }
 
+  const contentStart = delimStart + open.length;
+  out.push(blank(source.slice(start, contentStart)));
   const interpolate = sigilName.length === 1 && sigilName >= "a" && sigilName <= "z";
-  return scanQuoted(source, delimStart + open.length, close, interpolate);
+  return scanQuoted(source, contentStart, close, interpolate, out);
 }
 
-function scanNonCodeToken(source: string, i: number): number | undefined {
+function scanNonCodeToken(source: string, i: number, out: string[]): number | undefined {
   const char = source[i]!;
   if (char === "#") {
     const end = source.indexOf("\n", i);
-    return end === -1 ? source.length : end;
+    const stop = end === -1 ? source.length : end;
+    out.push(blank(source.slice(i, stop)));
+    return stop;
   }
   if (char === "?") {
     const prev = i > 0 ? source[i - 1]! : "";
     if (!/[A-Za-z0-9_]/.test(prev) && i + 1 < source.length) {
-      return Math.min(source.length, i + (source[i + 1] === "\\" ? 3 : 2));
+      const stop = Math.min(source.length, i + (source[i + 1] === "\\" ? 3 : 2));
+      out.push(blank(source.slice(i, stop)));
+      return stop;
     }
     return undefined;
   }
   if (char === "~") {
-    return scanSigilEnd(source, i);
+    return scanSigil(source, i, out);
   }
   if (char === "\"" || char === "'") {
     const quote = source.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
-    return scanQuoted(source, i + quote.length, quote, true);
+    out.push(blank(quote));
+    return scanQuoted(source, i + quote.length, quote, true, out);
   }
   return undefined;
 }
 
-function scanInterpolation(source: string, start: number): number {
+function scanInterpolation(source: string, start: number, out: string[]): number {
   let j = start;
   let depth = 1;
   while (j < source.length) {
-    const stop = scanNonCodeToken(source, j);
+    const stop = scanNonCodeToken(source, j, out);
     if (stop !== undefined) {
       j = stop;
       continue;
     }
-    if (source[j] === "{") depth++;
-    else if (source[j] === "}" && --depth === 0) return j + 1;
+    if (source[j] === "{") {
+      depth++;
+      out.push("{");
+    } else if (source[j] === "}" && --depth === 0) {
+      out.push(" ");
+      return j + 1;
+    } else {
+      out.push(source[j]!);
+    }
     j++;
   }
   return source.length;
 }
 
-/** Replaces `#` comments, char literals, sigils, strings, charlists, and heredocs with spaces, keeping line breaks. */
+/** Replaces non-code literals with spaces while keeping line breaks and `#{...}` interpolation code. */
 export function stripElixirNonCode(source: string): string {
-  let out = "";
+  const out: string[] = [];
   let i = 0;
   while (i < source.length) {
-    const stop = scanNonCodeToken(source, i);
+    const stop = scanNonCodeToken(source, i, out);
     if (stop !== undefined) {
-      out += blank(source.slice(i, stop));
       i = stop;
       continue;
     }
-    out += source[i]!;
+    out.push(source[i]!);
     i++;
   }
-  return out;
+  return out.join("");
 }
 
 export interface ElixirParsedModules {
@@ -153,8 +182,145 @@ export interface ElixirParsedModules {
   blockers: string[];
 }
 
-function currentPrefix(stack: ReadonlyArray<string | null>): string {
-  return stack.filter((entry): entry is string => entry !== null).join(".");
+export interface ElixirParsedFile extends ElixirParsedModules {
+  references: string[];
+}
+
+export interface ElixirDependencyLinks {
+  edges: DependencyEdge[];
+  blockers: string[];
+}
+
+interface BlockFrame {
+  module: string | null;
+  aliases: Map<string, string>;
+}
+
+function currentPrefix(stack: readonly BlockFrame[]): string {
+  return stack
+    .map(frame => frame.module)
+    .filter((entry): entry is string => entry !== null)
+    .join(".");
+}
+
+function activeAliases(rootAliases: Map<string, string>, stack: readonly BlockFrame[]): Map<string, string> {
+  return stack.length > 0 ? stack[stack.length - 1]!.aliases : rootAliases;
+}
+
+function pushFrame(rootAliases: Map<string, string>, stack: BlockFrame[], module: string | null): void {
+  stack.push({ module, aliases: new Map(activeAliases(rootAliases, stack)) });
+}
+
+function resolveModuleRef(raw: string, prefix: string, aliases: ReadonlyMap<string, string>): string | undefined {
+  if (raw === "__MODULE__") return prefix || undefined;
+  if (raw.startsWith("__MODULE__.")) {
+    return prefix ? `${prefix}.${raw.slice("__MODULE__.".length)}` : undefined;
+  }
+  const dot = raw.indexOf(".");
+  if (dot === -1) {
+    return aliases.get(raw) ?? raw;
+  }
+  const head = raw.slice(0, dot);
+  const expanded = aliases.get(head);
+  return expanded ? `${expanded}${raw.slice(dot)}` : raw;
+}
+
+function lastSegment(moduleName: string): string {
+  const dot = moduleName.lastIndexOf(".");
+  return dot === -1 ? moduleName : moduleName.slice(dot + 1);
+}
+
+function readDirectiveTarget(text: string, start: number): { target: string; nextIndex: number } {
+  let i = start;
+  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
+
+  let end = i;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  while (end < text.length) {
+    const char = text[end]!;
+    if (char === "(") parenDepth++;
+    else if (char === ")" && parenDepth > 0) parenDepth--;
+    else if (char === "{") braceDepth++;
+    else if (char === "}" && braceDepth > 0) braceDepth--;
+    else if (parenDepth === 0 && braceDepth === 0 && (char === "," || char === ";" || char === "\n")) break;
+    else if (parenDepth === 0 && braceDepth === 0 && char === "d" && /\bdo\b/.test(text.slice(end, end + 2)) && !/[A-Za-z0-9_]/.test(text[end + 2] ?? "") && /\s/.test(text[end - 1] ?? "")) break;
+    end++;
+  }
+  return { target: text.slice(i, end).trim(), nextIndex: end };
+}
+
+function handleAliasDirective(
+  file: string,
+  text: string,
+  afterKeyword: number,
+  prefix: string,
+  aliases: Map<string, string>,
+  references: Set<string>,
+  blockers: string[],
+): number {
+  const { target, nextIndex } = readDirectiveTarget(text, afterKeyword);
+  const multiMatch = /^((?:__MODULE__|[A-Z][A-Za-z0-9_]*)(?:\.[A-Z][A-Za-z0-9_]*)*)\.\{([\s\S]*)\}$/.exec(target);
+  if (multiMatch) {
+    const base = resolveModuleRef(multiMatch[1]!, prefix, aliases);
+    const items = multiMatch[2]!.split(",").map(item => item.trim()).filter(Boolean);
+    if (!base || !items.length || items.some(item => !STATIC_MODULE_NAME.test(item))) {
+      blockers.push(`Elixir ${file}: dynamic or unreadable module reference requires full validation`);
+      return nextIndex;
+    }
+    for (const item of items) {
+      const full = `${base}.${item}`;
+      references.add(full);
+      aliases.set(lastSegment(item), full);
+    }
+    return nextIndex;
+  }
+
+  if (!MODULE_OR_SELF.test(target)) {
+    blockers.push(`Elixir ${file}: dynamic or unreadable module reference requires full validation`);
+    return nextIndex;
+  }
+
+  const resolved = resolveModuleRef(target, prefix, aliases);
+  if (!resolved) {
+    blockers.push(`Elixir ${file}: dynamic or unreadable module reference requires full validation`);
+    return nextIndex;
+  }
+  references.add(resolved);
+
+  let bindAs = lastSegment(resolved);
+  const rest = text.slice(nextIndex);
+  const asMatch = /^\s*,\s*as\s*:\s*([A-Z][A-Za-z0-9_]*)/.exec(rest);
+  let advance = nextIndex;
+  if (asMatch) {
+    bindAs = asMatch[1]!;
+    advance = nextIndex + asMatch[0].length;
+  }
+  aliases.set(bindAs, resolved);
+  return advance;
+}
+
+function handleModuleDirective(
+  file: string,
+  text: string,
+  afterKeyword: number,
+  prefix: string,
+  aliases: ReadonlyMap<string, string>,
+  references: Set<string>,
+  blockers: string[],
+): number {
+  const { target, nextIndex } = readDirectiveTarget(text, afterKeyword);
+  if (!MODULE_OR_SELF.test(target)) {
+    blockers.push(`Elixir ${file}: dynamic or unreadable module reference requires full validation`);
+    return nextIndex;
+  }
+  const resolved = resolveModuleRef(target, prefix, aliases);
+  if (!resolved) {
+    blockers.push(`Elixir ${file}: dynamic or unreadable module reference requires full validation`);
+    return nextIndex;
+  }
+  references.add(resolved);
+  return nextIndex;
 }
 
 /** Index just past the `)` matching the `(` at `open`, or the end of the text when it never closes. */
@@ -209,19 +375,42 @@ function readDefmoduleHeader(text: string, start: number): { rawName: string; op
   return { rawName, opensBlock: true, nextIndex: rest };
 }
 
-/** Extracts full `defmodule` names (resolving nesting) and flags dynamic/unreadable names as blockers. */
-export function parseElixirModules(file: string, source: string): ElixirParsedModules {
+/** Single shared walker extracting `defmodule` declarations and scoped module references. */
+export function parseElixirFile(file: string, source: string): ElixirParsedFile {
   const text = stripElixirNonCode(source);
   const modules: string[] = [];
+  const references = new Set<string>();
   const blockers: string[] = [];
-  const stack: Array<string | null> = [];
+  const rootAliases = new Map<string, string>();
+  const stack: BlockFrame[] = [];
   /** Open `defmodule X, do: (...)` bodies: where each one ends, and the stack depth to restore there. */
   const inlineBodies: Array<{ end: number; depth: number }> = [];
-  const token = /\b(defmodule|do|fn|end)\b/g;
+  const token =
+    /%(__MODULE__|[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)(?=\s*\{)|\b(defmodule|alias|import|require|use|do|fn|end)\b|\b((?:__MODULE__|[A-Z][A-Za-z0-9_]*)(?:\.[A-Z][A-Za-z0-9_]*)*)\.(?=[a-z_])/g;
 
   let match: RegExpExecArray | null;
   while ((match = token.exec(text))) {
-    const word = match[1]!;
+    while (inlineBodies.length && inlineBodies[inlineBodies.length - 1]!.end <= match.index) {
+      stack.length = Math.min(stack.length, inlineBodies.pop()!.depth);
+    }
+
+    const structRef = match[1];
+    if (structRef) {
+      const resolved = resolveModuleRef(structRef, currentPrefix(stack), activeAliases(rootAliases, stack));
+      if (resolved) references.add(resolved);
+      continue;
+    }
+
+    const remoteRef = match[3];
+    if (remoteRef) {
+      const prev = match.index > 0 ? text[match.index - 1] : "";
+      if (prev === "." || prev === ":") continue;
+      const resolved = resolveModuleRef(remoteRef, currentPrefix(stack), activeAliases(rootAliases, stack));
+      if (resolved) references.add(resolved);
+      continue;
+    }
+
+    const word = match[2]!;
     const prev = match.index > 0 ? text[match.index - 1] : "";
     const afterIndex = match.index + word.length;
     const next = text[afterIndex] ?? "";
@@ -230,27 +419,23 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
     // `do!` is a name, but `end!= x` is `end` followed by the `!=` operator.
     if (next === "!" && text[afterIndex + 1] !== "=") continue;
 
-    while (inlineBodies.length && inlineBodies[inlineBodies.length - 1]!.end <= match.index) {
-      stack.length = Math.min(stack.length, inlineBodies.pop()!.depth);
-    }
-
     if (word === "defmodule") {
       const header = readDefmoduleHeader(text, afterIndex);
       if (STATIC_MODULE_NAME.test(header.rawName)) {
         const prefix = currentPrefix(stack);
         const fullName = prefix ? `${prefix}.${header.rawName}` : header.rawName;
         modules.push(fullName);
-        if (header.opensBlock) stack.push(header.rawName);
+        if (header.opensBlock) pushFrame(rootAliases, stack, header.rawName);
       } else {
         blockers.push(`Elixir ${file}: dynamic or unreadable defmodule name requires full validation`);
-        if (header.opensBlock) stack.push(null);
+        if (header.opensBlock) pushFrame(rootAliases, stack, null);
       }
       if (!header.opensBlock) {
         let body = header.nextIndex;
         while (body < text.length && /\s/.test(text[body]!)) body++;
         if (text[body] === "(") {
           inlineBodies.push({ end: closingParen(text, body), depth: stack.length });
-          stack.push(STATIC_MODULE_NAME.test(header.rawName) ? header.rawName : null);
+          pushFrame(rootAliases, stack, STATIC_MODULE_NAME.test(header.rawName) ? header.rawName : null);
         } else if (/^defmodule\b/.test(text.slice(body, body + 10))) {
           blockers.push(`Elixir ${file}: defmodule nested in an unparenthesized do: requires full validation`);
         }
@@ -259,8 +444,34 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
       continue;
     }
 
+    if (word === "alias") {
+      token.lastIndex = handleAliasDirective(
+        file,
+        text,
+        afterIndex,
+        currentPrefix(stack),
+        activeAliases(rootAliases, stack),
+        references,
+        blockers,
+      );
+      continue;
+    }
+
+    if (word === "import" || word === "require" || word === "use") {
+      token.lastIndex = handleModuleDirective(
+        file,
+        text,
+        afterIndex,
+        currentPrefix(stack),
+        activeAliases(rootAliases, stack),
+        references,
+        blockers,
+      );
+      continue;
+    }
+
     if (word === "do" || word === "fn") {
-      stack.push(null);
+      pushFrame(rootAliases, stack, null);
       continue;
     }
 
@@ -269,7 +480,58 @@ export function parseElixirModules(file: string, source: string): ElixirParsedMo
     }
   }
 
-  return { modules, blockers: [...new Set(blockers)] };
+  return { modules, references: [...references].sort(), blockers: [...new Set(blockers)] };
+}
+
+/** Extracts full `defmodule` names (resolving nesting) and flags dynamic/unreadable names as blockers. */
+export function parseElixirModules(file: string, source: string): ElixirParsedModules {
+  const { modules, blockers } = parseElixirFile(file, source);
+  return { modules, blockers };
+}
+
+/** Links each file to every defining file of the modules it references. */
+export function linkElixirDependencies(
+  files: readonly string[],
+  read: (file: string) => string,
+  moduleMap: Readonly<Record<string, readonly string[]>>,
+): ElixirDependencyLinks {
+  const projectRoots = new Set(
+    Object.keys(moduleMap)
+      .map(name => name.split(".")[0]!)
+      .filter(root => root !== "Mix"),
+  );
+  const hasMixTasks = Object.keys(moduleMap).some(name => name.startsWith("Mix.Tasks."));
+  const isProjectRef = (ref: string) =>
+    projectRoots.has(ref.split(".")[0]!) || (hasMixTasks && ref.startsWith("Mix.Tasks."));
+  const seenEdges = new Set<string>();
+  const edges: DependencyEdge[] = [];
+  const blockers: string[] = [];
+
+  for (const file of [...files].sort()) {
+    const parsed = parseElixirFile(file, read(file));
+    blockers.push(...parsed.blockers);
+
+    for (const ref of parsed.references) {
+      const owners = moduleMap[ref];
+      if (!owners) {
+        if (isProjectRef(ref)) {
+          blockers.push(`Elixir ${file}: unresolved project module ${ref} requires full validation`);
+        }
+        continue;
+      }
+
+      for (const targetFile of owners) {
+        if (targetFile === file) continue;
+        const key = `${file}->${targetFile}`;
+        if (seenEdges.has(key)) continue;
+        seenEdges.add(key);
+        edges.push({ from: file, to: targetFile, kind: "import" });
+      }
+    }
+  }
+
+  edges.sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to));
+  return { edges, blockers: [...new Set(blockers)] };
 }
 
 /** Maps each module name to all defining files (sorted). Duplicate definitions keep every file. */
@@ -320,8 +582,12 @@ export function analyzeElixir(context: AdapterContext): AdapterContribution {
   result.sourcePaths.push(...analyzedFiles);
   result.testFiles.push(...tests);
 
-  const mapped = mapElixirModules(analyzedFiles, file => readFileSync(posix.join(context.repoPath, file), "utf8"));
-  result.blockers.push(...mapped.blockers);
+  const read = (file: string) => readFileSync(posix.join(context.repoPath, file), "utf8");
+  const mapped = mapElixirModules(analyzedFiles, read);
+  const linked = linkElixirDependencies(analyzedFiles, read, mapped.modules);
+
+  result.edges.push(...linked.edges);
+  result.blockers.push(...new Set([...mapped.blockers, ...linked.blockers]));
 
   if (!tests.length) {
     result.blockers.push("Elixir Mix project contains no test/**/*_test.exs test files; full validation required");
@@ -335,7 +601,7 @@ export function analyzeElixir(context: AdapterContext): AdapterContribution {
 /** Unregistered until dependency linking and `mix test` command planning land (#590). */
 export const elixirAdapter: RepositoryAdapter = {
   id: "elixir",
-  version: "2",
+  version: "3",
   kind: "language",
   detect: ({ files }) => mixManifests(files).length > 0,
   analyze: analyzeElixir,
