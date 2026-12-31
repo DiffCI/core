@@ -164,6 +164,44 @@ describe("Blood adapter", () => {
     assert.equal((await planFor(root, "pkg/text/drafts/idea.blood")).plan.mode, "FULL");
   }));
 
+  it("selects a package whose only tests are properties", () => withRepo({
+    ...WORKSPACE,
+    "pkg/csv/csv_tests.blood": "namespace csv\n\nprop \"cells survive\" { assert true }\n",
+  }, async (root) => {
+    assert.ok(declaresBloodTest("@trials(8)\nprop r#\"name\"# { }"));
+    assert.ok(!declaresBloodTest("// prop \"commented\" { }\nlet x = y.prop \"x\"\n"));
+    assert.deepEqual((await planFor(root, "pkg/text/text.blood")).commands, ["blood test apps/report/ pkg/csv/ pkg/text/"]);
+  }));
+
+  it("finds workspace members in directories DiffCI ignores elsewhere", async () => {
+    for (const name of ["build", "vendor", "dist", "coverage", "tmp", "temp"]) {
+      await withRepo({
+        ...WORKSPACE,
+        [`pkg/${name}/package.blood`]: pkg("leaf", "    deps: [Dep { name: \"csv\" }]\n"),
+        [`pkg/${name}/leaf_tests.blood`]: test("leaf"),
+        [`pkg/${name}/out.js`]: "ignored\n",
+      }, async (root) => {
+        const { plan, commands } = await planFor(root, "pkg/csv/csv.blood");
+        assert.equal(plan.mode, "SELECTIVE", JSON.stringify(plan.fallbackReasons));
+        assert.deepEqual(commands, [`blood test ${["apps/report/", "pkg/csv/", `pkg/${name}/`].sort().join(" ")}`]);
+      });
+    }
+  });
+
+  it("reads sources with the U+1FA78 extension", () => withRepo({
+    ...WORKSPACE,
+    "pkg/leaf/package.blood": pkg("leaf", "    deps: [Dep { name: \"csv\" }]\n"),
+    "pkg/leaf/leaf.\u{1FA78}": "namespace leaf\n",
+    "pkg/leaf/build/leaf_tests.\u{1FA78}": test("leaf"),
+    "apps/other/other_tests.blood": "namespace other\ntest \"reads\" { let _ = std.sys.Fs.read_text(\"pkg/leaf/leaf.\u{1FA78}\") }\n",
+  }, async (root) => {
+    assert.ok(isBloodTestPath("a_tests.\u{1FA78}") && !isBloodTestPath("a.\u{1FA78}"));
+    assert.deepEqual((await planFor(root, "pkg/csv/csv.blood")).commands, ["blood test apps/report/ pkg/csv/ pkg/leaf/"]);
+    const { plan, commands } = await planFor(root, "pkg/leaf/leaf.\u{1FA78}");
+    assert.equal(plan.mode, "SELECTIVE", JSON.stringify(plan.fallbackReasons));
+    assert.deepEqual(commands, ["blood test apps/other/ pkg/leaf/"]);
+  }));
+
   it("follows std, declared batches and source paths named in strings", () => withRepo({
     ...WORKSPACE,
     "workspace.blood": "Workspace { members: [\"std\", \"apps/*\", \"pkg/*\"], toolchain: \"0.0.28\" }\n",

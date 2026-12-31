@@ -162,14 +162,19 @@ function pathspec(spec: string): (path: string) => boolean {
   return path => regex.test(path);
 }
 
-/** `is_test_file_path` in the compiler: files an ordinary build never compiles. */
-export function isBloodTestPath(path: string): boolean {
-  return /(?:_tests?|_spec|(?:^|\/)tests)\.blood$/.test(path) || /(?:^|\/)tests\//.test(path);
+/** `.blood`, or the compiler's alias for it, U+1FA78 (`source_ext.blood`). Manifests are always `.blood`. */
+export function isBloodSourcePath(path: string): boolean {
+  return /\.(?:blood|\u{1FA78})$/u.test(path);
 }
 
-/** Whether a file declares a `test "..."`. Text inside a string can match too, which only selects more. */
+/** `is_test_file_path` in the compiler: files an ordinary build never compiles. */
+export function isBloodTestPath(path: string): boolean {
+  return /(?:_tests?|_spec|(?:^|\/)tests)\.(?:blood|\u{1FA78})$/u.test(path) || /(?:^|\/)tests\//.test(path);
+}
+
+/** Whether a file declares a `test "..."` or a property test, `prop "..."`. Text inside a string can match too, which only selects more. */
 export function declaresBloodTest(text: string): boolean {
-  return /(?<![\w.])test\s+(?:r#*)?"/.test(text.replace(/^[ \t]*\/\/[^\n]*$/gm, ""));
+  return /(?<![\w.])(?:test|prop)\s+(?:r#*)?"/.test(text.replace(/^[ \t]*\/\/[^\n]*$/gm, ""));
 }
 
 /** `toolchain: "X.Y.Z"`, when it refuses undeclared package references. */
@@ -263,7 +268,7 @@ export const bloodAdapter: RepositoryAdapter = {
     const texts = new Map<string, string>();
     const specs = new Map(packages.map(pkg => [pkg, pkg.unloaded.map(pathspec)]));
     for (const file of files) {
-      if (!file.endsWith(".blood") || isManifest(file) || file === "workspace.blood") continue;
+      if (!isBloodSourcePath(file) || isManifest(file) || file === "workspace.blood") continue;
       let dir = directoryOf(file);
       while (dir && !boundaries.has(dir)) dir = directoryOf(dir);
       const pkg = byDir.get(dir);
@@ -317,7 +322,7 @@ export const bloodAdapter: RepositoryAdapter = {
     const production = new Set(packages.flatMap(pkg => pkg.production));
     for (const [file, pkg] of sources) {
       const from = production.has(file) ? pkg.manifest : file;
-      for (const [, literal] of texts.get(file)!.matchAll(/"([\w./-]*(?:\/|\.blood)[\w./-]*)"/g)) {
+      for (const [, literal] of texts.get(file)!.matchAll(/"([\w./-]*(?:\/|\.blood|\.\u{1FA78})[\w./-]*)"/gu)) {
         for (const base of new Set(["", pkg.dir, directoryOf(file)])) {
           const named = join(base, literal!);
           if (sources.has(named)) edge(from, named);

@@ -30,6 +30,7 @@ import { matchesGlob, testDiscoveryErrors } from "../repo/test-discovery.js";
 import { compileIgnoreRegexes, isIgnoredPath, isUnderRoots } from "../repo/runner-universe.js";
 import { END_TO_END_FRAMEWORKS, type KnownTestFramework } from "../repo/test-framework.js";
 import type { CommandSpec } from "./types.js";
+import { isBloodSourcePath } from "../repo/adapters/blood.js";
 import { angularTestCalls } from "../repo/angular-projects.js";
 import { planRustTestCommands } from "./rust-command.js";
 
@@ -616,7 +617,7 @@ export function planSelectiveTestCommands(
     return { commands: [...otherPlan.commands, ...groups.map((group) => group.commandSpec)], groups: [...otherPlan.groups, ...groups], unroutedPaths: [] };
   }
   // Blood: `blood test <dir>/` runs every test of the package (adapters/blood.ts), one command for all of them.
-  const bloodPaths = selectedPaths.filter((path) => path.endsWith(".blood")).sort();
+  const bloodPaths = selectedPaths.filter(isBloodSourcePath).sort();
   if (bloodPaths.length) {
     const targets = profile.bloodTestTargets ?? {};
     const unclaimed = bloodPaths.filter((path) => !Object.hasOwn(targets, path));
@@ -625,7 +626,7 @@ export function planSelectiveTestCommands(
     if (directories.some((dir) => dir.startsWith("-") || /[\\\r\n]/.test(dir) || dir.split("/").includes(".."))) {
       return { commands: [], groups: [], unroutedPaths: bloodPaths, refusalReason: "Invalid Blood package directory" };
     }
-    const otherPlan = planSelectiveTestCommands(profile, selectedPaths.filter((path) => !path.endsWith(".blood")));
+    const otherPlan = planSelectiveTestCommands(profile, selectedPaths.filter((path) => !isBloodSourcePath(path)));
     if (otherPlan.refusalReason) return otherPlan;
     // The root package owns no directory of its own: a bare `blood test` runs it with every member.
     const commandSpec: CommandSpec = { executable: "blood", args: ["test", ...(directories.includes("") ? [] : directories.map((dir) => `${dir}/`))] };

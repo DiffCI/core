@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { bloodAdapter } from "./blood.js";
+import { bloodAdapter, isBloodSourcePath } from "./blood.js";
 import { rustAdapter } from "./rust.js";
 import { goAdapter } from "./go.js";
 import { gradleAdapter } from "./gradle.js";
@@ -18,10 +18,11 @@ export function adapterFiles(root: string, exclusions: readonly string[] = []): 
   const files: string[] = [];
   let mavenTargets: string[] = [];
   // Blood compiles every directory of a package, whatever its name (`compiler/drive/build/`): inside one, the
-  // `.blood` files of an otherwise ignored directory are source. "output" lists only those files.
+  // Blood files of an otherwise ignored directory are source. "output" lists only those files. A workspace's
+  // members can be packages in such a directory too (`pkg/build/`), so below a root workspace.blood look in all of them.
   function walk(dir: string, prefix: string, blood: "none" | "package" | "output" = "none"): void {
     const entries = readdirSync(dir, { withFileTypes: true });
-    if (blood === "none" && entries.some(entry => entry.name === "package.blood" && entry.isFile())) blood = "package";
+    if (blood === "none" && entries.some(entry => (entry.name === "package.blood" || (!prefix && entry.name === "workspace.blood")) && entry.isFile())) blood = "package";
     for (const entry of entries) {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (exclusions.some((excluded) => path === excluded || path.startsWith(`${excluded}/`))) continue;
@@ -34,7 +35,7 @@ export function adapterFiles(root: string, exclusions: readonly string[] = []): 
       }
       if (entry.isDirectory() && (entry.name === "build" ? cargo : !ignored.has(entry.name) && !cargo)) walk(join(dir, entry.name), path, blood);
       else if (entry.isDirectory() && blood !== "none" && !entry.name.startsWith(".") && entry.name !== "node_modules") walk(join(dir, entry.name), path, "output");
-      else if (entry.isFile() && (blood !== "output" || entry.name.endsWith(".blood"))) files.push(path);
+      else if (entry.isFile() && (blood !== "output" || isBloodSourcePath(entry.name))) files.push(path);
     }
   }
   walk(root, "");
