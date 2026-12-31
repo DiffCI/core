@@ -2289,7 +2289,7 @@ export class ImpactAnalyzer {
       evidence.push(makeEvidence("CONFIG_GLOBAL", changedPath, `Global ${category} change at ${changedPath}`));
       return;
     }
-    if (infrastructureRole(changedPath) === "code" && !hasNode(graph, changedPath) && changedImpact.file.changeType !== "deleted") {
+    if (infrastructureRole(changedPath) === "code" && !hasNode(graph, changedPath) && !removed) {
       // Code under ops/ is classified like code anywhere else only while the graph can see it. Outside
       // the graph, a test can still reach it only by naming it - one dogfood repository's tests read the Worker
       // entry point `ops/cloudflare/src/index.js` as text (2026-10-28: 7 of 42 replayed fallbacks) - so
@@ -2307,7 +2307,9 @@ export class ImpactAnalyzer {
       this.processTestChange(changedPath, changedImpact, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, riskSignals, fallbackReasons);
       return;
     }
-    if (changedImpact.file.changeType === "deleted" && !hasNode(graph, changedPath)) {
+    // A rename's old path too: an unchanged importer of the old name fails at HEAD, and nothing else in the
+    // change says so. Only the deletion was checked, so the rename selected nothing (2026-12-31).
+    if (removed && !hasNode(graph, changedPath)) {
       if (this.resolveRemovedFile(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence)) return;
       if (covered) return;
       const message = `Deleted source/asset ${changedPath} not present in HEAD dependency graph; legacy dependents cannot be determined`;
@@ -2421,6 +2423,7 @@ export class ImpactAnalyzer {
     affectedTests: Map<string, TestImpact>,
     affectedScripts: Map<string, ImpactEvidence[]>,
     evidence: ImpactEvidence[],
+    { byName = true }: { byName?: boolean } = {},
   ): boolean {
     if (this.repositoryFiles?.has(removedPath)) return false;
     const key = moduleKey(removedPath);
@@ -2433,7 +2436,7 @@ export class ImpactAnalyzer {
       this.referenceBlockers.set(removedPath, [blocker]);
       return false;
     }
-    if (!this.resolveByReference(removedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true, removed: true })) return false;
+    if (byName && !this.resolveByReference(removedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true, removed: true })) return false;
     for (const node of graph.nodes) {
       if (node.path === removedPath || moduleKey(node.path) !== key) continue;
       evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", removedPath, `${node.path} may now resolve imports of the removed ${removedPath}`, node.path));
@@ -2742,6 +2745,14 @@ export class ImpactAnalyzer {
 
     if (isOldPath) {
       evidence.push(makeEvidence("RENAMED_FILE_LEGACY_IDENTITY", changedPath, `Renamed test source ${changedPath}; destination handled separately`));
+      // A test helper is imported like any module, so its old name can still have importers (2026-12-31).
+      // Files that only name it are not searched: a renamed test is usually named by nothing that runs.
+      if (file.changeType !== "renamed" || hasNode(graph, changedPath) || !this.repositoryFiles || this.repositoryFiles.has(changedPath)) return;
+      if (this.resolveRemovedFile(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { byName: false })) return;
+      const message = `Deleted source/asset ${changedPath} not present in HEAD dependency graph; legacy dependents cannot be determined`;
+      evidence.push(makeEvidence("DELETED_FILE_UNKNOWABLE_GRAPH", changedPath, message));
+      riskSignals.push({ level: "critical", reason: "DELETED_FILE_UNKNOWABLE_GRAPH", message, paths: [changedPath] });
+      if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
       return;
     }
 
