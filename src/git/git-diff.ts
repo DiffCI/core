@@ -989,7 +989,8 @@ export async function analyzeGitDelta(
     if (analysis.dependencyManifestChanged && changedPackageJson && packageChange) {
       analysis.dependencyManifestChanged = packageChange.kind === "behavioral" || packageChange.kind === "dependencies";
       if (packageChange.kind === "metadata" || packageChange.kind === "data") narrowed.add(changedPackageJson);
-      if (packageChange.kind === "data") referenceResolvedPaths.push("package.json");
+      if (packageChange.kind === "metadata" || packageChange.kind === "data") referenceResolvedPaths.push("package.json");
+      if (packageChange.kind === "metadata") analysis.metadataOnlyManifests = ["package.json"];
       if (packageChange.kind === "data" && packageChange.testScriptAddedPaths.length > 0) analysis.testScriptAddedPaths = packageChange.testScriptAddedPaths;
     }
     // #505: only a modified root text lockfile, with no root manifest edit. The Bun reader checks
@@ -1369,6 +1370,7 @@ export async function analyzeGitDelta(
       if (change.kind !== "metadata" && change.kind !== "data") continue;
       if (JSON.stringify(parsePackageScripts(before)) !== JSON.stringify(parsePackageScripts(after))) continue;
       referenceResolvedPaths.push(file.path);
+      if (change.kind === "metadata") (analysis.metadataOnlyManifests ??= []).push(file.path);
     }
     // A workflow that cannot run tests (deploy, publish, scan) cannot change a test outcome. A small,
     // statically understood test job is narrower too: only that job's test command has to run. Both

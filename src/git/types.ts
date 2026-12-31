@@ -149,6 +149,10 @@ export interface GitDeltaAnalysis {
    * changedDependencies accounts for (2026-11-05, lockfile-free repositories). Like
    * packageJsonSpecifiersOnly, ImpactAnalyzer accepts no readers of these files. */
   specifiersOnlyManifests?: string[];
+  /** Every modified package.json, root or workspace, whose edit only touched descriptive fields such as
+   * `description` or `author` (2026-12-31). No package manager, runner or bundler acts on them, so only a
+   * test that reads the file can notice: ImpactAnalyzer selects those tests and accepts finding none. */
+  metadataOnlyManifests?: string[];
   /** Workspace manifests whose only behavioral edit remaps `exports` subpaths, with the repository paths
    * those subpaths name before and after (exportsRemapTargets, 2026-11-06). ImpactAnalyzer treats each
    * target as changed. With `dataChanged` (a version bump alongside) the manifest's readers are resolved
