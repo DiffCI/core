@@ -1521,6 +1521,19 @@ export async function buildDependencyGraph(
     return compilerOptions;
   }
 
+  /** Whether a repository-relative path exists, remembered for this build. Most path strings name nothing on disk,
+   * and each is tried with a dozen extensions, so a missing directory answers for everything below it. */
+  const pathExistence = new Map<string, boolean>();
+  function repositoryPathExists(path: string): boolean {
+    let exists = pathExistence.get(path);
+    if (exists === undefined) {
+      const parent = posix.dirname(path);
+      exists = (parent === "." || repositoryPathExists(parent)) && existsSync(join(repoPath, path));
+      pathExistence.set(path, exists);
+    }
+    return exists;
+  }
+
   /** The existing code file a path string names, relative to the file holding it. */
   function pathLiteralTarget(importerRel: string, literal: string): string | undefined {
     return codeFileAt(posix.normalize(posix.join(posix.dirname(importerRel), literal)));
@@ -1533,7 +1546,7 @@ export async function buildDependencyGraph(
     const candidates = [base, ...[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].map((ext) => stem + ext), ...["index.ts", "index.tsx", "index.js"].map((name) => `${base}/${name}`)];
     for (const candidate of candidates) {
       if (!isSourceFileName(candidate) || candidate.endsWith(".d.ts") || isExcludedPath(candidate, options.excludeDirs ?? [])) continue;
-      if (internalSourcePaths.has(candidate) || existsSync(join(repoPath, candidate))) return candidate;
+      if (internalSourcePaths.has(candidate) || repositoryPathExists(candidate)) return candidate;
     }
     return undefined;
   }
@@ -1546,7 +1559,7 @@ export async function buildDependencyGraph(
     for (const extension of extensions) {
       const candidate = match[1] + extension;
       if (isExcludedPath(candidate, options.excludeDirs ?? []) || candidate.split("/").includes("node_modules")) continue;
-      if (internalSourcePaths.has(candidate) || existsSync(join(repoPath, candidate))) return candidate;
+      if (internalSourcePaths.has(candidate) || repositoryPathExists(candidate)) return candidate;
     }
     return undefined;
   }
