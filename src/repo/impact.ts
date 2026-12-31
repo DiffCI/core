@@ -8,6 +8,7 @@ import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, Depen
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
 import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
 import { READABLE_COMPONENT } from "./component-scripts.js";
+import { mayReadGitignore } from "./gitignore.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
@@ -2235,11 +2236,11 @@ export class ImpactAnalyzer {
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, options)
         && subject === undefined) return;
       if (covered) return;
-      if (posix.basename(changedPath) === ".gitignore" && !this.testsNameGitignore()) {
+      if (posix.basename(changedPath) === ".gitignore" && !this.testsMayReadGitignore(changedPath)) {
         // Git reads it, no test runner does. The one effect on a test is which imports count as
         // generated output (#411, #442, #448), and those loads are selected by their package's change
         // paths (collectComputedImportTests), which include this file.
-        evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is read by git, and no test names it`));
+        evidence.push(makeEvidence("DEPENDENCY", changedPath, `${changedPath} is read by git, and no test reads it`));
         return;
       }
       const message = toolConfigurationReason(changedPath, subject) ?? `Unknown changed file: ${changedPath}`;
@@ -2556,13 +2557,11 @@ export class ImpactAnalyzer {
     return named;
   }
 
-  private gitignoreNamedByTests: boolean | undefined;
-  /** Whether any test file mentions `.gitignore`, so an edit could change what a test sees. */
-  private testsNameGitignore(): boolean {
+  /** Whether any test file could read the `.gitignore` at `path`, so an edit could change what a test sees. */
+  private testsMayReadGitignore(path: string): boolean {
     const read = this.readRepositoryFile;
     if (!read) return true;
-    this.gitignoreNamedByTests ??= this.sortedRepositoryFiles.some((path) => this.isTestFile(path) && (read(path) ?? "").includes(".gitignore"));
-    return this.gitignoreNamedByTests;
+    return this.sortedRepositoryFiles.some((file) => this.isTestFile(file) && mayReadGitignore(file, read(file) ?? "", path));
   }
 
   private resolveByReference(

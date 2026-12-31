@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { documentationOnlyWithoutTests, verifyRange } from "../../src/client/verify.js";
+import { nothingToTest, verifyRange } from "../../src/client/verify.js";
 
 function git(repo: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
@@ -47,6 +47,37 @@ test("a README-only change runs no tests", async () => {
   }
 });
 
+test("a .gitignore-only change runs no tests", async () => {
+  const { repo, base } = fixture();
+  try {
+    writeFileSync(join(repo, ".gitignore"), "dist/\n");
+    git(repo, "add", ".gitignore");
+    git(repo, "commit", "-q", "-m", "ignore");
+    const report = await verify(repo, base);
+    assert.equal(report.verification, "passed", report.reason);
+    assert.equal(report.selection, "none");
+    assert.equal(report.tests_selected, 0);
+    assert.match(report.reason, /only \.gitignore changed/);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test("a .gitignore changed with source still runs the tests", async () => {
+  const { repo, base } = fixture();
+  try {
+    writeFileSync(join(repo, ".gitignore"), "dist/\n");
+    writeFileSync(join(repo, "src", "a.js"), "export const a = 2;\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "ignore and source");
+    const report = await verify(repo, base);
+    assert.equal(report.verification, "failed", report.reason);
+    assert.notEqual(report.selection, "none");
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("documentation changed with source still runs the tests", async () => {
   const { repo, base } = fixture();
   try {
@@ -61,13 +92,17 @@ test("documentation changed with source still runs the tests", async () => {
   }
 });
 
-test("an empty selection is nothing to run only when every changed file is documentation", () => {
-  const result = { mode: "SELECTIVE", selectedTests: [], fallbackReasons: [], changedFiles: ["README.md", "docs/setup.txt"] } as unknown as Parameters<typeof documentationOnlyWithoutTests>[0];
-  assert.equal(documentationOnlyWithoutTests(result), true);
-  assert.equal(documentationOnlyWithoutTests({ ...result, changedFiles: ["README.md", "src/a.js"] }), false);
-  assert.equal(documentationOnlyWithoutTests({ ...result, changedFiles: [] }), false);
-  assert.equal(documentationOnlyWithoutTests({ ...result, mode: "FULL" }), false);
-  assert.equal(documentationOnlyWithoutTests({ ...result, selectedTests: ["test/docs.test.js"] }), false);
-  assert.equal(documentationOnlyWithoutTests({ ...result, testPhases: ["node scripts/check-docs.mjs"] }), false);
-  assert.equal(documentationOnlyWithoutTests({ ...result, fallbackReasons: ["unknown"] }), false);
+test("an empty selection is nothing to run only when every changed file is documentation or a .gitignore", () => {
+  const result = { mode: "SELECTIVE", selectedTests: [], fallbackReasons: [], changedFiles: ["README.md", "docs/setup.txt"] } as unknown as Parameters<typeof nothingToTest>[0];
+  assert.equal(nothingToTest(result), true);
+  assert.equal(nothingToTest({ ...result, changedFiles: ["README.md", "src/a.js"] }), false);
+  assert.equal(nothingToTest({ ...result, changedFiles: [".gitignore", "packages/a/.gitignore", "README.md"] }), true);
+  assert.equal(nothingToTest({ ...result, changedFiles: [".gitignore", "src/a.js"] }), false);
+  assert.equal(nothingToTest({ ...result, changedFiles: ["LICENSE"] }), false);
+  assert.equal(nothingToTest({ ...result, changedFiles: [".gitignore"], selectedTests: ["test/a.test.js"] }), false);
+  assert.equal(nothingToTest({ ...result, changedFiles: [] }), false);
+  assert.equal(nothingToTest({ ...result, mode: "FULL" }), false);
+  assert.equal(nothingToTest({ ...result, selectedTests: ["test/docs.test.js"] }), false);
+  assert.equal(nothingToTest({ ...result, testPhases: ["node scripts/check-docs.mjs"] }), false);
+  assert.equal(nothingToTest({ ...result, fallbackReasons: ["unknown"] }), false);
 });

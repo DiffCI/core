@@ -515,15 +515,15 @@ async function executeWithPolicy(
     checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
     { globalRiskSignals: globalGateRiskSignals(rangeResult?.riskSignals, { testSelectionDelegated: Boolean(rangeResult?.testSelection) }) },
   );
-  // A documentation-only change the graph selected no tests for, with no gate check to run, has nothing to
+  // A change to documentation or a .gitignore alone that the graph selected no tests for, with no gate check to run, has nothing to
   // verify. It used to fall through to the full suite (2026-12-11: Core's pre-push hook ran 677 s of
-  // npm test for a README edit). Any other empty selection still runs the full suite.
-  if (result && !enforcedFull && documentationOnlyWithoutTests(result) && planned.every((check) => check.decision === "SKIP")) {
+  // npm test for a README edit; a .gitignore edit did the same until 2026-12-31). Any other empty selection still runs the full suite.
+  if (result && !enforcedFull && nothingToTest(result) && planned.every((check) => check.decision === "SKIP")) {
     return {
       ...baseReport(before, scope, boundRange),
       verification: "passed",
       safe_to_continue: true,
-      reason: `nothing to run: only documentation changed (${result.changedFiles.length} file(s)) and no test reads it`,
+      reason: `nothing to run: only ${result.changedFiles.every(isDocumentationPath) ? "documentation" : result.changedFiles.some(isDocumentationPath) ? "documentation and .gitignore" : ".gitignore"} changed (${result.changedFiles.length} file(s)) and no test reads it`,
       changed_files: counts.changedFiles,
       tests_available: counts.testsAvailable,
       tests_selected: 0,
@@ -1507,15 +1507,15 @@ function findTreeCover(options: VerifyOptions, treeSha: string, selection: "sele
   });
 }
 
-/** Every changed file is documentation and the graph found no test, test-script phase or fallback for it. */
-export function documentationOnlyWithoutTests(result: NonNullable<ObservationReport["result"]>): boolean {
+/** Every changed file is documentation or a `.gitignore`, and the graph found no test, test-script phase or fallback for it. */
+export function nothingToTest(result: NonNullable<ObservationReport["result"]>): boolean {
   return result.mode === "SELECTIVE"
     && result.selectedTests.length === 0
     && result.fallbackReasons.length === 0
     && !result.testSelection
     && !(result.testPhases?.length)
     && result.changedFiles.length > 0
-    && result.changedFiles.every(isDocumentationPath);
+    && result.changedFiles.every((path) => isDocumentationPath(path) || /(?:^|\/)\.gitignore$/.test(path));
 }
 
 /** Shared executable plan for read-only agent selection and verification. */
