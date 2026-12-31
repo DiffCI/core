@@ -304,7 +304,8 @@ same `mcpServers` entry as above, and put the [short snippet](#short-snippet) in
 
 On Windows, if a host cannot start `npx` directly, use the launcher from
 [`integrations/agent-plugin/mcp.json`](../integrations/agent-plugin/mcp.json)
-as the `command` and `args`.
+as the `command` and `args`. It also starts an installed version without
+contacting npm, which plain `npx` does on every start.
 
 ## Grok Build and Grok Connectors
 

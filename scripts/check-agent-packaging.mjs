@@ -98,6 +98,7 @@ assert(muse.capabilities?.mcpServers?.length === 1, "Muse manifest must declare 
 assert(muse.capabilities.mcpServers[0]?.id === "diffci", "Muse MCP server id must be diffci.");
 assert(JSON.stringify(muse.capabilities.mcpServers[0]?.command) === JSON.stringify(["node", "scripts/launch-diffci-mcp.cjs"]), "Muse MCP server must use the packaged launcher.");
 assert(readText("integrations/muse-plugin/scripts/launch-diffci-mcp.cjs").includes(`@diffci.com/diffci@${version}`), "Muse launcher must pin the CLI package version.");
+assert(normalizedText("integrations/muse-plugin/scripts/launch-diffci-mcp.cjs") === normalizedText("integrations/agent-plugin/scripts/launch-diffci-mcp.cjs"), "Muse and Claude Code launchers must stay identical apart from checkout line endings.");
 assert(normalizedText("integrations/muse-plugin/skills/diffci-verify/SKILL.md") === normalizedText("integrations/agent-plugin/skills/diffci-verify/SKILL.md"), "Muse and portable plugin skills must stay identical apart from checkout line endings.");
 
 const marketplace = readJson("marketplace.json");

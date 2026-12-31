@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 "use strict";
 
-// Starts DiffCI's local MCP server for Claude Code: the published @diffci.com/diffci CLI, at the one
+// Starts DiffCI's local MCP server for Claude Code and Muse: the published @diffci.com/diffci CLI, at the one
 // exact version below, run with npx. Nothing else is downloaded or run.
 //
 // It runs npm's own npx script with the Node that started this file, so no shell is involved. If that

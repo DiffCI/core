@@ -50,13 +50,19 @@ const SKILL_AGENTS: Record<string, string> = {
 /** MCP tools that only read the checkout; Kiro runs them without asking. */
 export const KIRO_AUTO_APPROVE = ["diffci_changed_files", "diffci_select_tests", "diffci_explain_selection", "diffci_impact", "diffci_explain"] as const;
 
-/** Same launcher as the portable agent plugin: `npx` through cmd.exe on Windows, where agents cannot spawn `npx.cmd` directly. */
+/**
+ * Same launcher as the portable agent plugin. npx asks the registry on every start and hangs on a bad
+ * connection, so it first asks an offline npx where the pinned version is and starts that file with node;
+ * the network is used only when the version is missing (2026-12-31). The reasons are in
+ * integrations/agent-plugin/scripts/launch-diffci-mcp.cjs, which does the same from a file. Agents may
+ * expand variables or start this through a shell, so it has no `$`, backtick, `%`, backslash or double quote.
+ */
 export function mcpServerEntry(version: string): { command: string; args: string[] } {
   return {
     command: "node",
     args: [
       "-e",
-      `const { spawn } = require('node:child_process'); const npxArgs = ['--yes', '--package', '@diffci.com/diffci@${version}', 'diffci-mcp']; const child = process.platform === 'win32' ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npx', ...npxArgs], { stdio: 'inherit' }) : spawn('npx', npxArgs, { stdio: 'inherit' }); child.once('error', (error) => { console.error('Failed to launch DiffCI MCP:', error.message); process.exit(1); }); child.once('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));`,
+      `const { spawn, spawnSync } = require('node:child_process'); const { existsSync, readFileSync } = require('node:fs'); const { delimiter, dirname, join, resolve } = require('node:path'); const npxArgs = ['--yes', '--package', '@diffci.com/diffci@${version}', 'diffci-mcp']; const node = process.execPath; const npx = [join(dirname(node), 'node_modules'), join(dirname(node), '..', 'lib', 'node_modules')].map((modules) => join(modules, 'npm', 'bin', 'npx-cli.js')).find((file) => existsSync(file)); const installed = () => { if (!npx) return undefined; const found = spawnSync(node, [npx, '--offline', ...npxArgs.slice(0, 3), 'node', '-p', 'process.env.PATH'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 10000, windowsHide: true }); if (found.status !== 0) return undefined; for (const entry of found.stdout.trim().split(delimiter)) { try { const root = resolve(entry, '..', '@diffci.com', 'diffci'); const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')); const server = join(root, manifest.bin['diffci-mcp']); if (npxArgs[2].endsWith('@' + manifest.version) && existsSync(server)) return server; } catch {} } return undefined; }; const server = installed(); const options = { stdio: 'inherit', windowsHide: true }; const child = server ? spawn(node, [server], options) : npx ? spawn(node, [npx, ...npxArgs], options) : process.platform === 'win32' ? spawn(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npx', ...npxArgs], options) : spawn('npx', npxArgs, options); child.once('error', (error) => { console.error('Failed to launch DiffCI MCP:', error.message); process.exit(1); }); child.once('exit', (code, signal) => process.exit(code ?? (signal ? 1 : 0)));`,
     ],
   };
 }

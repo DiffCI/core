@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { Script } from "node:vm";
+import { runInNewContext, Script } from "node:vm";
 
 import { mcpServerEntry } from "../packages/diffci-cli/src/client/agent-setup.js";
 
@@ -74,6 +75,68 @@ test("the Claude Code launcher finds the pinned version on PATH and ignores any 
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+// The Codex, Cursor and `diffci init` launcher does the same from one inline script. npm and the started server are
+// stubbed: the test sees which command the script runs, on both layouts Node's installers use.
+test("the inline launcher starts the installed pinned version directly and uses the network only without it", () => {
+  const script = launcher("integrations/agent-plugin/codex.mcp.json");
+  const pinned = /@diffci\.com\/diffci@([^']+)'/.exec(script)![1]!;
+  assert.doesNotMatch(script, /["`$%\\]/, "a shell or an agent's variable expansion could change it");
+  const directory = mkdtempSync(join(tmpdir(), "diffci-inline-launcher-"));
+  const realRequire = createRequire(import.meta.url);
+  try {
+    const install = (name: string, version: string) => {
+      const modules = join(directory, name, "node_modules");
+      mkdirSync(join(modules, "@diffci.com", "diffci"), { recursive: true });
+      writeFileSync(join(modules, "@diffci.com", "diffci", "package.json"), JSON.stringify({ version, bin: { "diffci-mcp": "mcp.js" } }));
+      writeFileSync(join(modules, "@diffci.com", "diffci", "mcp.js"), "");
+      return { bin: join(modules, ".bin"), server: join(modules, "@diffci.com", "diffci", "mcp.js") };
+    };
+    const run = (execPath: string, path: string[] | undefined, platform = "linux") => {
+      const started: string[][] = [];
+      const lookups: string[][] = [];
+      runInNewContext(script, {
+        console,
+        process: { execPath, platform, env: {}, exit: () => undefined },
+        require: (id: string) => id !== "node:child_process" ? realRequire(id) as unknown : {
+          spawnSync: (command: string, args: string[]) => {
+            lookups.push([command, ...args]);
+            return path ? { status: 0, stdout: `${path.join(delimiter)}\n` } : { status: 1, stdout: "" };
+          },
+          spawn: (command: string, args: string[]) => {
+            started.push([command, ...args]);
+            return { once: () => undefined };
+          },
+        },
+      });
+      assert.equal(started.length, 1);
+      return { started: started[0]!, lookups };
+    };
+    const old = install("old", "0.0.1");
+    const current = install("current", pinned);
+    const online = ["--yes", "--package", `@diffci.com/diffci@${pinned}`, "diffci-mcp"];
+    for (const [node, modules] of [[join(directory, "win", "node.exe"), join(directory, "win", "node_modules")], [join(directory, "unix", "bin", "node"), join(directory, "unix", "lib", "node_modules")]] as const) {
+      const npx = join(modules, "npm", "bin", "npx-cli.js");
+      mkdirSync(join(modules, "npm", "bin"), { recursive: true });
+      writeFileSync(npx, "");
+      const found = run(node, [old.bin, current.bin]);
+      assert.deepEqual(found.started, [node, current.server]);
+      assert.deepEqual(found.lookups, [[node, npx, "--offline", ...online.slice(0, 3), "node", "-p", "process.env.PATH"]]);
+      assert.deepEqual(run(node, [old.bin]).started, [node, npx, ...online], "another version is not started");
+      assert.deepEqual(run(node, undefined).started, [node, npx, ...online], "a missing version is downloaded");
+    }
+    const elsewhere = join(directory, "elsewhere", "bin", "node");
+    assert.deepEqual(run(elsewhere, undefined), { started: ["npx", ...online], lookups: [] });
+    assert.deepEqual(run(elsewhere, undefined, "win32").started, ["cmd.exe", "/d", "/s", "/c", "npx", ...online]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("Muse packages the same launcher file as Claude Code", () => {
+  const read = (plugin: string) => readFileSync(new URL(`../integrations/${plugin}/scripts/launch-diffci-mcp.cjs`, import.meta.url), "utf8");
+  assert.equal(read("muse-plugin"), read("agent-plugin"));
 });
 
 // `diffci init` writes the same launcher into the agents' MCP configuration, and had the same broken ternary.
