@@ -61,7 +61,7 @@ DiffCI doesn't replace your CI, your test runner or your required checks. It rea
 - **Nothing to sign up for.** No account, config file or hosted service is needed. Plans and receipts are plain JSON in an open format ([change plan](docs/change-plan.md)).
 - **The agent setup is files in your repository.** To undo `diffci init`, delete what it wrote: its section of `AGENTS.md` and `CLAUDE.md`, the `diffci` entries in the MCP configs, the `diffci-verify` skill folders, the stop hooks and the pre-push hook ([what `init` writes](docs/agent-installation.md)).
 
-Releases are published with npm provenance, and the project holds the OpenSSF Best Practices badge ([security policy](SECURITY.md)):
+Releases are published with npm provenance, and the project holds the OpenSSF Best Practices badge ([security policy](SECURITY.md)).
 
 ## Why
 
@@ -111,6 +111,8 @@ npx -y -p @diffci.com/diffci@latest diffci-mcp
 | `diffci_changed_files` | Lists staged, unstaged and untracked changes; runs no tests |
 | `diffci_select_tests` | Returns the affected-test plan for the current changes, with fallback reasons; runs no tests |
 | `diffci_explain_selection` | The same plan plus why each test is in it and why any file forced the full suite |
+| `diffci_impact` | Before editing: the tests an edit to the named files would reach, or the fallback that would run the full suite; runs no tests |
+| `diffci_explain` | Why one test file is or is not in the plan; runs no tests |
 | `diffci_run_affected_tests` | Verifies the current changes (or, with `scope`, only the staged or named files) with the affected tests, or the full suite as a fallback; fails closed |
 | `diffci_verify_changed` | The same verification under its older name, with `redactPaths` |
 | `diffci_verify` | Verifies a clean commit range and returns a receipt bound to HEAD |
@@ -190,8 +192,8 @@ leave, and with a `push` trigger the same check lands on the pushed commit.
 See [direct pushes to main](docs/agent-actions.md#direct-pushes-to-main).
 
 The [v0.3.10 corresponding source](https://github.com/DiffCI/core/tree/4c76be14cec37d94eb7df93922f3c29d202f4e65/packages/diffci-cli)
-remains publicly available at tagged Core commit `4c76be14` (`cli-v0.3.10-source`)
-while distribution migrates to the Core-native CLI package.
+remains publicly available at tagged Core commit `4c76be14` (`cli-v0.3.10-source`).
+Current releases are built from [`packages/diffci-cli`](packages/diffci-cli) in this repository.
 
 `diffci check` compares full and selected runtime when safe to measure, writes reports outside the checkout, and uploads no report by default; it does send a usage count ([usage counting](docs/telemetry.md)). Test commands can generate files; keep required CI authoritative.
 
@@ -218,7 +220,7 @@ Write-ups on the [DiffCI blog](https://diffci.com/blog): [70% of our failing com
 [Star Core](https://github.com/DiffCI/core) · [Volunteer a pilot repository](https://diffci.com/#pilot) · [Find a first contribution](https://github.com/DiffCI/core/issues?q=is%3Aopen+label%3A%22good+first+issue%22).
 Watch → Custom → Releases and Discussions for benchmark results and support updates. [Public roadmap](docs/roadmap.md). Quick questions and CI/CD talk: [DiffCI Discord](https://discord.gg/vAftSVeYgk). For product improvements, email [aditya@diffci.com](mailto:aditya@diffci.com).
 
-This is the standalone Core engine. It analyzes local JavaScript/TypeScript repositories, supported Vue components, root and independent nested Go modules, [simple Go workspaces](docs/using-diffci.md#go), conventional Maven reactors, Python projects tested with pytest, Zig packages with a statically readable root `build.zig` ([module- and step-level](docs/using-diffci.md#zig)) and, experimentally, [Blood workspaces](docs/using-diffci.md#blood) that pin compiler 0.0.26 or newer (package-level), Cargo workspaces and Gradle multi-project builds (Rust and Gradle support are new and have not yet narrowed a real project's history, so expect full runs there for now), traces dependency impact, infers GitHub Actions structure and proposes test selections with evidence and full-run fallbacks. It works without a DiffCI account, hosted service or API key. See [the release boundary](docs/release-boundary.md) for support limits.
+This is the standalone Core engine. It analyzes local JavaScript/TypeScript repositories, supported Vue components, root and independent nested Go modules, [simple Go workspaces](docs/using-diffci.md#go), conventional Maven reactors, Python projects tested with pytest, Zig packages with a statically readable root `build.zig` ([module- and step-level](docs/using-diffci.md#zig)) and, experimentally, [Blood workspaces](docs/using-diffci.md#blood) that pin compiler 0.0.26 or newer (package-level), Cargo workspaces and Gradle multi-project builds (Rust and Gradle support are new: each has narrowed some changes in [one](docs/research/2026-11-17-rust-anstyle-replay.md) [public project](docs/using-diffci.md#gradle) and fell back to full runs on others, so expect full runs often), traces dependency impact, infers GitHub Actions structure and proposes test selections with evidence and full-run fallbacks. It works without a DiffCI account, hosted service or API key. See [the release boundary](docs/release-boundary.md) for support limits.
 
 **Want to try DiffCI in an existing repository?** Use the published CLI: `npx @diffci.com/diffci@latest check`. See [the CLI quickstart](docs/using-diffci.md) for a no-execution analysis option, prerequisites, and result interpretation, or [compare DiffCI with runner and monorepo selectors](docs/compared-to.md). To get help setting it up and have the cases that matter to your repository fixed first, [join as a design partner](https://github.com/DiffCI/core/issues/86). Tried it already? [Share your result](https://github.com/DiffCI/core/issues/new?template=community-result.yml), including fallbacks, refusals and misses, and choose whether we may publish it. The commands below build the standalone engine from source.
 
@@ -305,7 +307,7 @@ DiffCI Core is supported by its [GitHub Sponsors](https://github.com/sponsors/Di
 
 ### Current goal: a dedicated replay machine ($3,000)
 
-Every DiffCI benchmark replays a project's real CI history: it reruns past commits and checks whether DiffCI would have caught each failure. Compute is limited today, so only a few projects can be replayed. A dedicated machine (about $3,000) would let DiffCI replay more open-source projects, publish more results, and catch misses before you hit them. [One-time sponsorships](https://github.com/sponsors/DiffCI) go straight to this.
+Every DiffCI benchmark replays a project's real CI history: it reruns past commits and checks whether DiffCI would have caught each failure. A dedicated machine (about $3,000) would let DiffCI replay more open-source projects, publish more results, and catch misses before you hit them. [One-time sponsorships](https://github.com/sponsors/DiffCI) go straight to this.
 
 ### Partners
 
@@ -337,7 +339,7 @@ What stays in Core, and never moves to Cloud, is set out in [STEWARDSHIP.md](STE
 
 ## Contributing
 
-Most open work is teaching DiffCI to narrow changes it currently treats as "run everything": config files, `package.json` edits and lockfiles. Each case is small and comes with a synthetic fixture, so you don't need to learn the whole engine. Django and PHP support are next and split into one-PR steps: see the [Django](https://github.com/DiffCI/core/issues/87) and [PHP](https://github.com/DiffCI/core/issues/88) tracking issues, or the [Go](https://github.com/DiffCI/core/issues/76), [Maven](https://github.com/DiffCI/core/issues/89) and [Rust](https://github.com/DiffCI/core/issues/131) ones for fewer full-suite fallbacks. Pick a [good first issue](https://github.com/DiffCI/core/issues?q=is%3Aopen+label%3A%22good+first+issue%22) and see [CONTRIBUTING.md](CONTRIBUTING.md); a dev container is included.
+Most open work is teaching DiffCI to narrow changes it currently treats as "run everything": config files, `package.json` edits and lockfiles. Each case is small and comes with a synthetic fixture, so you don't need to learn the whole engine. Django and PHP work is split into one-PR steps: the [Django](https://github.com/DiffCI/core/issues/87) tracking issue lists what is left (`manage.py test` commands and a public replay), and the [PHP](https://github.com/DiffCI/core/issues/88) one starts from scratch. Pick a [good first issue](https://github.com/DiffCI/core/issues?q=is%3Aopen+label%3A%22good+first+issue%22) and see [CONTRIBUTING.md](CONTRIBUTING.md); a dev container is included.
 
 ### Contributors
 

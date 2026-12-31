@@ -26,7 +26,7 @@ In scope: the CLI, the MCP server, the GitHub Action, the agent plugins and the 
 
 - a plan or verification that skips work without saying so (Core must fall back to the full suite when evidence is missing);
 - command injection through repository contents, file names, workflow files or Action inputs;
-- the CLI or MCP server sending data anywhere without an explicit opt-in;
+- the CLI or MCP server sending code, file paths or reports without an explicit opt-in, or sending more than [usage counting](docs/telemetry.md) documents;
 - integrity of published packages and release artifacts.
 
 Out of scope: DiffCI Cloud and diffci.com (report those to the same channel; they're handled separately), and vulnerabilities in a repository that DiffCI merely runs the tests of.

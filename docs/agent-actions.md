@@ -33,7 +33,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - uses: DiffCI/core@8454bacd84f14ce5435ce6c3b41e230359436312 # v0.3.101
+      - uses: DiffCI/core@1472c1b178770b242290be12dd433a40738728ca # v0.3.109
         with:
           node-version: "22"
           verify: "true"
@@ -107,7 +107,7 @@ jobs:
             --allowedTools "Edit,Read,Write,Bash(npm test:*),Bash(npm run diffci:verify:*),Bash(npm run diffci:verify:staged:*),Bash(gh pr create:*)"
 ```
 
-The Action is pinned by tag here because DiffCI 0.3.107 can't look up a commit SHA unless a branch or tag points directly at it, and its pre-push hook would block the push. The [security advice below](#security) to pin commit SHAs still applies to the other actions.
+The Action is pinned by tag here because we tested it with DiffCI 0.3.107, which can't look up a commit SHA unless a branch or tag points directly at it, so its pre-push hook would block the push. DiffCI 0.3.108 fixed that: with 0.3.108 or later, follow the [security advice below](#security) and pin the commit, `anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298`. We have not rerun the test below with that pin.
 
 Ask for the pull request in the task, for example "then open a pull request yourself with `gh pr create`". By default the Action pushes a branch and leaves a link for you to open it.
 

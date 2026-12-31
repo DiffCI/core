@@ -116,11 +116,6 @@ the resulting runs at `action_required` until a maintainer approves them, so the
 required check blocks the merge. Have someone approve the run, or open the pull request as the agent's own app or a
 dedicated token. Details: [agent-actions.md](agent-actions.md#when-the-agent-opens-the-pull-request-with-the-built-in-token).
 
-### Short snippet
-
-If you only want the essentials, paste these lines instead:
-
-```md
 ### Ask before editing: impact and explain
 
 Two read-only tools answer questions while the agent is still planning a
@@ -138,6 +133,11 @@ graph, UNSAFE rules and fallbacks as verification.
   to `paths` when they are given. The CLI form is
   `diffci explain <test> [--paths <file...>] [--json]`.
 
+### Short snippet
+
+If you only want the essentials, paste these lines instead:
+
+```md
 ## Testing
 Before pushing, run `npx "@diffci.com/diffci@latest" verify --changed --json` and run the checks it lists.
 Do not pick test files yourself or run the full suite "to be safe"; DiffCI falls back to the full suite when it must.
