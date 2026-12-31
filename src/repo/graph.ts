@@ -1424,19 +1424,46 @@ export async function buildDependencyGraph(
   // aliases. Invalid project configuration remains a hard safety blocker.
   const projectOptions = new Map<string, ts.CompilerOptions>();
   const resolutionHost = memoizedResolutionHost(ts.sys);
-  function hasUnavailableExternalBase(config: unknown, errors: readonly ts.Diagnostic[]): boolean {
-    if (!config || typeof config !== "object") return false;
-    const rawExtends = (config as { extends?: unknown }).extends;
-    const entries = Array.isArray(rawExtends) ? rawExtends : [rawExtends];
-    const hasPackageBase = entries.some(value =>
-      typeof value === "string" && !value.startsWith(".") && !value.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(value),
-    );
-    if (!hasPackageBase) return false;
-    // A read-only source clone deliberately has no node_modules. TypeScript reports a package-based
-    // `extends` that would normally be supplied by devDependencies as 5083/6053. The importing
-    // project's own compilerOptions are still parsed and are safer than borrowing another package's
-    // aliases. Any other diagnostic remains a hard blocker.
-    return errors.every(error => error.code === 18003 || error.code === 5083 || error.code === 6053);
+  /** Whether an invalid configuration is invalid only because a base it extends comes from a package that is not
+   * installed. A read-only source clone deliberately has no node_modules, so TypeScript reports a package-based
+   * `extends` as 5083/6053. The options the repository's own files state are still parsed, and are safer than
+   * borrowing another package's aliases. The package can be named directly, by a local configuration this one
+   * extends (Sanity, Jest, Formbricks, Backstage), or as a path into node_modules (Vercel's AI SDK).
+   * Two things keep the blocker: any other diagnostic, and a base that is a package of this repository and
+   * states aliases, because ignoring those would hide imports. */
+  function hasUnavailableExternalBase(config: unknown, errors: readonly ts.Diagnostic[], configFile: string): boolean {
+    if (!errors.every(error => error.code === 18003 || error.code === 5083 || error.code === 6053)) return false;
+    const visited = new Set<string>([resolve(configFile)]);
+    let packageBase = false, missingLocal = false, hiddenAliases = false;
+    const basesOf = (value: unknown): string[] => {
+      const raw = value && typeof value === "object" ? (value as { extends?: unknown }).extends : undefined;
+      return (Array.isArray(raw) ? raw : [raw]).filter((entry): entry is string => typeof entry === "string");
+    };
+    const isPath = (value: string) => value.startsWith(".") || value.startsWith("/") || /^[A-Za-z]:[\\/]/.test(value);
+    const readable = (path: string) => [path, `${path}.json`, join(path, "tsconfig.json")].find((file) => ts.sys.fileExists(file));
+    const visit = (value: unknown, directory: string, insidePackage: boolean): void => {
+      const options = value && typeof value === "object" ? (value as { compilerOptions?: Record<string, unknown> }).compilerOptions : undefined;
+      if (insidePackage && options && ["paths", "baseUrl", "rootDirs"].some((name) => options[name] !== undefined)) hiddenAliases = true;
+      for (const base of basesOf(value)) {
+        const installed = /(?:^|[\\/])node_modules[\\/](?!.*[\\/]node_modules[\\/])(.+)$/.exec(base)?.[1]?.replace(/\\/g, "/");
+        const local = isPath(base) ? readable(resolve(directory, base)) : undefined;
+        const specifier = installed ?? (isPath(base) ? undefined : base);
+        let file = local;
+        if (!file && specifier) {
+          packageBase = true;
+          const owner = workspaceSources.packageFor(specifier);
+          file = owner && readable(join(repoPath, owner.pkg.root, owner.subpath));
+        } else if (!file) { missingLocal = true; continue; }
+        if (!file || visited.has(resolve(file))) continue;
+        visited.add(resolve(file));
+        const read = ts.readConfigFile(toPosix(file), ts.sys.readFile);
+        if (!read.error) visit(read.config, dirname(file), insidePackage || !local);
+      }
+    };
+    visit(config, dirname(configFile), false);
+    if (hiddenAliases || !packageBase) return false;
+    // A local base that is missing too stays fatal, unless this file itself names the package beside it.
+    return !missingLocal || basesOf(config).some((base) => !isPath(base));
   }
   // The bundled TypeScript (5.9) rejects `target`/`lib` values that newer compilers accept, such as
   // TypeScript 6's "es2025" (jshttp/cookie, first GitLab run 2026-11-05: every plan FULL). Neither
@@ -1470,7 +1497,7 @@ export async function buildDependencyGraph(
           const errors = parsed ? parsed.errors.filter(error => !isNewerTargetOrLibValue(error, parsed.options)) : [];
           // No-input diagnostics do not invalidate module-resolution options.
           const invalid = !parsed || errors.some(error => error.code !== 18003)
-            && !hasUnavailableExternalBase(read.config, errors);
+            && !hasUnavailableExternalBase(read.config, errors, config);
           if (invalid) {
             const configRel = toRelativeInternal(repoPath, config);
             const reason = `Invalid importer TypeScript configuration: ${configRel}`;
@@ -2923,7 +2950,7 @@ function extendsGeneratedFrameworkConfig(config: unknown): boolean {
   if (!config || typeof config !== "object") return false;
   const raw = (config as { extends?: unknown }).extends;
   const entries = Array.isArray(raw) ? raw : [raw];
-  return entries.some(value => typeof value === "string" && /^\.\/(?:\.nuxt|\.svelte-kit)\//.test(value));
+  return entries.some(value => typeof value === "string" && /^(?:\.\/|(?:\.\.\/)+)(?:\.nuxt|\.svelte-kit)\//.test(value));
 }
 
 /** The package directory an invalid importer tsconfig is confined to, or "" when it is not: the package
