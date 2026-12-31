@@ -484,6 +484,7 @@ export class ImpactAnalyzer {
   private dependencyLockfile: string | undefined;
   private packageJsonSpecifiersOnly = false;
   private specifiersOnlyManifests: ReadonlySet<string> = new Set();
+  private metadataOnlyManifests: ReadonlySet<string> = new Set();
   private nestedNpmPackages: NonNullable<GitDelta["analysis"]["nestedNpmPackages"]> = {};
   /** Packages no importer requests any more that had no executable (GitDeltaAnalysis.pnpmDroppedWithoutBin, #504). */
   private droppedWithoutBin: ReadonlySet<string> = new Set();
@@ -1050,6 +1051,7 @@ export class ImpactAnalyzer {
     this.dependencyLockfile = delta.analysis.dependencyLockfile;
     this.packageJsonSpecifiersOnly = delta.analysis.packageJsonSpecifiersOnly === true;
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
+    this.metadataOnlyManifests = new Set(delta.analysis.metadataOnlyManifests ?? []);
     this.nestedNpmPackages = delta.analysis.nestedNpmPackages ?? {};
     this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
@@ -2228,7 +2230,10 @@ export class ImpactAnalyzer {
       // still is (2026-11-02).
       const specifiersOnly = (changedPath === "package.json" && this.packageJsonSpecifiersOnly) || this.specifiersOnlyManifests.has(changedPath)
         || this.exportsRemaps.get(changedPath)?.dataChanged === false;
-      const options = specifiersOnly ? { allowNoReaders: true, implicitReadersUnresolvable: true } : component ? { allowNoReaders: true } : {};
+      // An edit to `description` and the like changes nothing any tool acts on, so only a reader of the
+      // file could notice it, and finding none is not a gap (2026-12-31).
+      const options = specifiersOnly ? { allowNoReaders: true, implicitReadersUnresolvable: true }
+        : component || this.metadataOnlyManifests.has(changedPath) ? { allowNoReaders: true } : {};
       // A tool configuration we recognise by name gets a reason that says what it controls, whether or
       // not some file happens to reference it: a reader of `.mocharc.json` cannot prove which tests
       // notice a change to the runner's settings, so this is still a full run (issue #142).

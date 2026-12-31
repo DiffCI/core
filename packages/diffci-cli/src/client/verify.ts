@@ -515,15 +515,19 @@ async function executeWithPolicy(
     checkBase && checkHead ? { baseSha: checkBase, headSha: checkHead } : undefined,
     { globalRiskSignals: globalGateRiskSignals(rangeResult?.riskSignals, { testSelectionDelegated: Boolean(rangeResult?.testSelection) }) },
   );
-  // A change to documentation or a .gitignore alone that the graph selected no tests for, with no gate check to run, has nothing to
-  // verify. It used to fall through to the full suite (2026-12-11: Core's pre-push hook ran 677 s of
-  // npm test for a README edit; a .gitignore edit did the same until 2026-12-31). Any other empty selection still runs the full suite.
-  if (result && !enforcedFull && nothingToTest(result) && planned.every((check) => check.decision === "SKIP")) {
+  // A change made only of files no test run can depend on (nothingToTestKind), that the graph selected no
+  // tests for, with no gate check to run, has nothing to verify. It used to fall through to the full suite
+  // (2026-12-11: Core's pre-push hook ran 677 s of npm test for a README edit; a .gitignore, .env.example or
+  // deploy workflow edit did the same until 2026-12-31). Any other empty selection still runs the full suite.
+  const cleared = result && !enforcedFull && result.mode === "SELECTIVE" && checkBase && checkHead
+    ? await contentClearedPaths(options.repoPath, checkBase, checkHead, result.changedFiles)
+    : undefined;
+  if (result && !enforcedFull && nothingToTest(result, cleared) && planned.every((check) => check.decision === "SKIP")) {
     return {
       ...baseReport(before, scope, boundRange),
       verification: "passed",
       safe_to_continue: true,
-      reason: `nothing to run: only ${result.changedFiles.every(isDocumentationPath) ? "documentation" : result.changedFiles.some(isDocumentationPath) ? "documentation and .gitignore" : ".gitignore"} changed (${result.changedFiles.length} file(s)) and no test reads it`,
+      reason: `nothing to run: only ${nothingToTestKinds(result.changedFiles, cleared)} changed (${result.changedFiles.length} file(s)) and no test reads it`,
       changed_files: counts.changedFiles,
       tests_available: counts.testsAvailable,
       tests_selected: 0,
@@ -1507,15 +1511,79 @@ function findTreeCover(options: VerifyOptions, treeSha: string, selection: "sele
   });
 }
 
-/** Every changed file is documentation or a `.gitignore`, and the graph found no test, test-script phase or fallback for it. */
-export function nothingToTest(result: NonNullable<ObservationReport["result"]>): boolean {
+const WORKFLOW_FILE = /^\.github\/workflows\/[^/]+\.ya?ml$/;
+/** Same rule as ENV_TEMPLATE in Core's file-references.ts, which falls back when a dependency loads the template. */
+const ENV_TEMPLATE_FILE = /(?:^|\/)(?:\.env(?:\.[^./]+)*\.(?:example|sample|template|dist)|env\.(?:example|sample|template))$/i;
+
+/**
+ * Changed files whose content, on both sides of the range, shows no test run can depend on them:
+ *   - a workflow that runs no tests before or after the change (a deploy or triage workflow);
+ *   - a package.json edit limited to descriptive fields such as `description`.
+ * Checked here rather than taken from the plan, whose empty selection covers other files too: a comment in
+ * the test workflow or a source file no test imports also selects nothing. Anything unreadable is not cleared.
+ */
+export async function contentClearedPaths(repoPath: string, base: string, head: string, paths: readonly string[]): Promise<Map<string, "workflow" | "manifest">> {
+  const cleared = new Map<string, "workflow" | "manifest">();
+  const workflows = paths.filter((path) => WORKFLOW_FILE.test(path));
+  const manifests = paths.filter((path) => /(?:^|\/)package\.json$/.test(path));
+  if (!workflows.length && !manifests.length) return cleared;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repoPath, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
+  try {
+    // --no-renames: a renamed workflow is compared as the deletion and addition it is.
+    const fields = git("diff", "--no-renames", "--name-status", "-z", base, head).split("\0");
+    const status = new Map<string, string>();
+    for (let index = 0; index + 1 < fields.length; index += 2) status.set(fields[index + 1]!, fields[index]!);
+    const read = (sha: string, path: string) => git("show", `${sha}:${path}`);
+    if (workflows.length) {
+      const { workflowMayRunTests } = await import("@diffci.com/core/repo/workflow-test-steps");
+      const scriptsAt = (sha: string): Record<string, string> => {
+        if (!git("ls-tree", "--name-only", sha, "--", "package.json").trim()) return {};
+        const scripts = (JSON.parse(read(sha, "package.json")) as { scripts?: unknown }).scripts;
+        return scripts && typeof scripts === "object"
+          ? Object.fromEntries(Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : {};
+      };
+      const before = scriptsAt(base);
+      const after = scriptsAt(head);
+      // A workflow renamed from one that runs tests removed a test job, whatever its new content says.
+      const changed = [...status].filter(([path]) => WORKFLOW_FILE.test(path));
+      const runsTests = changed.some(([path, change]) =>
+        (change !== "A" && workflowMayRunTests(read(base, path), before)) || (change !== "D" && workflowMayRunTests(read(head, path), after)));
+      if (!runsTests) for (const path of workflows) if (status.has(path)) cleared.set(path, "workflow");
+    }
+    if (manifests.length) {
+      const { packageJsonChangeKind } = await import("@diffci.com/core/git/git-diff");
+      for (const path of manifests) {
+        if (status.get(path) === "M" && packageJsonChangeKind(read(base, path), read(head, path)) === "metadata") cleared.set(path, "manifest");
+      }
+    }
+  } catch { return new Map(); }
+  return cleared;
+}
+
+/** What a file nothingToTest accepts is, for the receipt; undefined for any other file. */
+function nothingToTestKind(path: string, cleared: ReadonlyMap<string, "workflow" | "manifest"> | undefined): string | undefined {
+  if (isDocumentationPath(path)) return "documentation";
+  if (/(?:^|\/)\.gitignore$/.test(path)) return ".gitignore";
+  if (ENV_TEMPLATE_FILE.test(path)) return "environment templates";
+  const kind = cleared?.get(path);
+  return kind === "workflow" ? "workflows that run no tests" : kind === "manifest" ? "package.json descriptive fields" : undefined;
+}
+
+function nothingToTestKinds(paths: readonly string[], cleared: ReadonlyMap<string, "workflow" | "manifest"> | undefined): string {
+  const kinds = [...new Set(paths.flatMap((path) => nothingToTestKind(path, cleared) ?? []))];
+  return kinds.length > 1 ? `${kinds.slice(0, -1).join(", ")} and ${kinds.at(-1)}` : kinds.join("");
+}
+
+/** Every changed file is of a kind no test run depends on (nothingToTestKind), and the graph found no test, test-script phase, workflow test job or fallback for it. */
+export function nothingToTest(result: NonNullable<ObservationReport["result"]>, cleared?: ReadonlyMap<string, "workflow" | "manifest">): boolean {
   return result.mode === "SELECTIVE"
     && result.selectedTests.length === 0
     && result.fallbackReasons.length === 0
     && !result.testSelection
     && !(result.testPhases?.length)
+    && !(result.workflowTestCommands?.length)
     && result.changedFiles.length > 0
-    && result.changedFiles.every((path) => isDocumentationPath(path) || /(?:^|\/)\.gitignore$/.test(path));
+    && result.changedFiles.every((path) => nothingToTestKind(path, cleared) !== undefined);
 }
 
 /** Shared executable plan for read-only agent selection and verification. */

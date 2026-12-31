@@ -450,6 +450,26 @@ describe("packageJsonChangeKind", () => {
 });
 
 describe("end to end on a temporary repository", () => {
+  it("needs no reader for a package.json edit limited to descriptive fields, and still selects one", async () => {
+    const pkg = (extra: object) => JSON.stringify({ name: "f", version: "1.0.0", description: "a", type: "module", scripts: { test: "node --test" }, ...extra });
+    const files = { "src/a.js": "export const a = 1;\n", "test/a.test.js": 'import { a } from "../src/a.js"; a;\n' };
+    const reader = { "test/p.test.js": 'import { readFileSync } from "node:fs"; readFileSync("package.json", "utf8");\n' };
+    const analyzeIn = async (base: Record<string, string>, change: Record<string, string>) => {
+      const dir = repo(base);
+      try { return await analyze(dir, change); } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    for (const path of ["package.json", "packages/x/package.json"]) {
+      const base = { ...files, "package.json": pkg({}), [path]: pkg({}) };
+      const described = await analyzeIn(base, { [path]: pkg({ description: "b", author: "x" }) });
+      assert.deepEqual(described.fallbackReasons, [], path);
+      assert.deepEqual(described.affectedTests, [], path);
+      const released = await analyzeIn(base, { [path]: pkg({ version: "1.0.1" }) });
+      assert.deepEqual(released.fallbackReasons, [`Unknown changed file: ${path}`]);
+    }
+    const read = await analyzeIn({ ...files, ...reader, "package.json": pkg({}) }, { "package.json": pkg({ description: "b" }) });
+    assert.deepEqual(read.fallbackReasons, []);
+    assert.deepEqual(read.affectedTests.map((test) => test.path), ["test/p.test.js"]);
+  });
   function repo(files: Record<string, string>): string {
     const dir = join(tmpdir(), `diffci-ref-${randomUUID()}`);
     mkdirSync(dir, { recursive: true });
