@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { blockReason, gateSelection, mcpClientName, observationSelection, planSelection, sendUsageSignal, verificationSelection } from "../../src/client/usage-signal.js";
+import { blockReason, gateSelection, mcpClientName, mcpClientVersion, observationSelection, planSelection, sendUsageSignal, verificationSelection } from "../../src/client/usage-signal.js";
 
 test("opt-in usage sends only the documented aggregate fields", async () => {
   let body = "";
@@ -94,6 +94,22 @@ test("MCP starts and hook verifies send their agent name, and other commands omi
   assert.deepEqual(bodies[0], { schema: "diffci.usage.v1", command: "mcp", outcome: "started", version: "0.3.65", surface: "local-mcp", client: "cursor" });
   assert.deepEqual(bodies[1], { schema: "diffci.usage.v1", command: "verify", outcome: "passed", version: "0.3.77", client: "codex" });
   assert.equal(bodies[2]?.client, undefined);
+});
+
+test("MCP events send a client version only when it looks like one, and only next to a name", async () => {
+  for (const good of ["2.1.4", "v0.18.0", "1.0.0-beta.2", " 3 "]) assert.equal(mcpClientVersion(good), good.trim());
+  for (const bad of ["", "latest", "my laptop", "1.0 (C:/Users/me)", `1.${"0".repeat(40)}`, 2, undefined]) assert.equal(mcpClientVersion(bad), undefined);
+  const bodies: Record<string, unknown>[] = [];
+  const fetchImpl = (async (_url: URL, init?: RequestInit) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return new Response(null, { status: 200 });
+  }) as typeof fetch;
+  await sendUsageSignal({ command: "mcp", outcome: "called", version: "0.3.108", client: "cursor", clientVersion: "2.1.4", fetchImpl });
+  await sendUsageSignal({ command: "mcp", outcome: "listed", version: "0.3.108", clientVersion: "2.1.4", fetchImpl });
+  await sendUsageSignal({ command: "verify", outcome: "passed", version: "0.3.108", client: "claude", clientVersion: "2.1.4", fetchImpl });
+  assert.deepEqual(bodies[0], { schema: "diffci.usage.v1", command: "mcp", outcome: "called", version: "0.3.108", client: "cursor", client_version: "2.1.4" });
+  assert.equal(bodies[1]?.client_version, undefined);
+  assert.equal(bodies[2]?.client_version, undefined);
 });
 
 test("a blocked verify sends why as a fixed category, never the reason text", async () => {

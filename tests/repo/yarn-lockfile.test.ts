@@ -514,6 +514,9 @@ describe("Yarn Classic dependency changes end to end", () => {
         const { delta, result } = await changed(dir, base, { "yarn.lock": lock("1.0.1") });
         assert.equal(delta.analysis.lockfileChanged, true);
         assert.equal(result.impact.fallbackRequired, true);
+        const field = Object.keys(fields)[0];
+        const detail = field === "workspaces" ? "" : ` (unsupported root manifest field: ${field})`;
+        assert.ok(result.plan.fallbackReasons.includes(`Lockfile changed; full validation required: yarn.lock${detail}`));
       }, { "package.json": manifest(fields) });
     });
   }

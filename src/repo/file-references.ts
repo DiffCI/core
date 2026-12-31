@@ -308,21 +308,42 @@ export const DIRECTING_EXTENSIONS = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|rb|pl|
 /** The DIRECTING_EXTENSIONS that run as programs, rather than hold data for one. */
 const SCRIPT_EXTENSIONS = /\.(?:sh|bash|zsh|ps1|psm1|bat|cmd|py|rb|pl)$/i;
 
+const EMPTY_SCRIPT_NAME = /(?:^|[\s"'=&|;(])(?=$|[\s"'&|;)])/;
+const SCRIPT_LEFT_BOUNDARY = /[\s"'=&|;(]/;
+const SCRIPT_RIGHT_BOUNDARY = /[\s"'&|;)]/;
+
+/** Whether `body` mentions script `name` at a shell/command token boundary, without compiling a
+ * fresh RegExp per candidate in nested loops. */
+function scriptBodyNames(body: string, name: string): boolean {
+  if (name.length === 0) return EMPTY_SCRIPT_NAME.test(body);
+  let pos = body.indexOf(name);
+  while (pos !== -1) {
+    const end = pos + name.length;
+    if ((pos === 0 || SCRIPT_LEFT_BOUNDARY.test(body[pos - 1]!))
+      && (end === body.length || SCRIPT_RIGHT_BOUNDARY.test(body[end]!))) {
+      return true;
+    }
+    pos = body.indexOf(name, pos + 1);
+  }
+  return false;
+}
+
 /** Script names reachable from `npm test`, or from the conventional `unit` fallback when no test script
  * exists, including lifecycle hooks and any script one of those bodies names. Over-inclusive by design:
  * a script name appearing anywhere in a reachable body is followed. */
 export function testScriptClosure(scripts: Readonly<Record<string, string>>): Set<string> {
   const closure = new Set<string>();
+  const scriptNames = Object.keys(scripts);
   const queue = (typeof scripts.test === "string" ? TEST_LIFECYCLE : typeof scripts.unit === "string" ? UNIT_LIFECYCLE : TEST_LIFECYCLE)
     .filter((name) => typeof scripts[name] === "string");
-  while (queue.length > 0) {
-    const name = queue.shift()!;
+  for (let head = 0; head < queue.length; head++) {
+    const name = queue[head]!;
     if (closure.has(name)) continue;
     closure.add(name);
     for (const hook of [`pre${name}`, `post${name}`]) if (typeof scripts[hook] === "string") queue.push(hook);
     const body = scripts[name] ?? "";
-    for (const candidate of Object.keys(scripts)) {
-      if (!closure.has(candidate) && new RegExp(`(?:^|[\\s"'=&|;(])${escape(candidate)}(?=$|[\\s"'&|;)])`).test(body)) queue.push(candidate);
+    for (const candidate of scriptNames) {
+      if (!closure.has(candidate) && scriptBodyNames(body, candidate)) queue.push(candidate);
     }
   }
   return closure;
@@ -359,12 +380,23 @@ export function testReachableWorkspaceScripts(packages: readonly WorkspaceScript
   if (rootBodies.some((body) => body.includes("$") && WORKSPACE_RUNNER.test(body))) return undefined;
   const byName = new Map(packages.filter((pkg) => pkg.name).map((pkg) => [pkg.name!, pkg]));
   const root = packages.find((pkg) => pkg.dir === ".");
-  const named = (name: string) => rootBodies.some((body) => new RegExp(`(?:^|[\\s"'=&|;(])${escape(name)}(?=$|[\\s"'&|;)])`).test(body));
+  const rootNamedCache = new Map<string, boolean>();
+  const named = (name: string) => {
+    let matched = rootNamedCache.get(name);
+    if (matched === undefined) {
+      matched = rootBodies.some((body) => scriptBodyNames(body, name));
+      rootNamedCache.set(name, matched);
+    }
+    return matched;
+  };
   const tasks = turbo ? Object.keys(turbo) : [];
+  const packageScriptNames = new Map<WorkspaceScripts, string[]>();
   const queue: Array<[WorkspaceScripts, string]> = [];
   for (const pkg of packages) {
+    const scriptNames = Object.keys(pkg.scripts);
+    packageScriptNames.set(pkg, scriptNames);
     for (const name of testScriptClosure(pkg.scripts)) queue.push([pkg, name]);
-    for (const name of Object.keys(pkg.scripts)) if (named(name)) queue.push([pkg, name]);
+    for (const name of scriptNames) if (named(name)) queue.push([pkg, name]);
     for (const task of tasks) {
       const hash = task.indexOf("#");
       const owner = hash === -1 ? undefined : task.slice(0, hash);
@@ -374,8 +406,8 @@ export function testReachableWorkspaceScripts(packages: readonly WorkspaceScript
   }
   const seen = new Set<string>();
   const bodies: string[] = [];
-  while (queue.length > 0) {
-    const [pkg, name] = queue.shift()!;
+  for (let head = 0; head < queue.length; head++) {
+    const [pkg, name] = queue[head]!;
     const key = `${pkg.dir}\0${name}`;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -383,8 +415,8 @@ export function testReachableWorkspaceScripts(packages: readonly WorkspaceScript
     if (typeof body === "string") {
       bodies.push(body);
       for (const hook of [`pre${name}`, `post${name}`]) if (typeof pkg.scripts[hook] === "string") queue.push([pkg, hook]);
-      for (const other of Object.keys(pkg.scripts)) {
-        if (other !== name && new RegExp(`(?:^|[\\s"'=&|;(])${escape(other)}(?=$|[\\s"'&|;)])`).test(body)) queue.push([pkg, other]);
+      for (const other of packageScriptNames.get(pkg) ?? []) {
+        if (other !== name && scriptBodyNames(body, other) && !seen.has(`${pkg.dir}\0${other}`)) queue.push([pkg, other]);
       }
     }
     if (!turbo) continue;
@@ -599,13 +631,31 @@ function inExclusionList(content: string, index: number): boolean {
  * (shell scripts, workflow and tool configuration) set their working directory in ways not modelled
  * here, so they still count on the bare name.
  */
+const DIR_LEFT_BOUNDARY = /["'`/\s(]/;
+const DIR_RIGHT_BOUNDARY = /["'`/\s),]/;
+
+/** Whether `content` names directory segment `name` at a path/string/whitespace boundary. Every
+ * line terminator (`\n`, `\r`, `\u2028`, `\u2029`) is in `\s`, so this matches the multiline
+ * `(?:^|["'`/\s(])<name>(?=$|["'`/\s),])` pattern without compiling a RegExp per segment. */
+function contentNamesDirectorySegment(content: string, name: string): boolean {
+  let pos = content.indexOf(name);
+  while (pos !== -1) {
+    const end = pos + name.length;
+    if ((pos === 0 || DIR_LEFT_BOUNDARY.test(content[pos - 1]!))
+      && (end === content.length || DIR_RIGHT_BOUNDARY.test(content[end]!))) {
+      return true;
+    }
+    pos = content.indexOf(name, pos + 1);
+  }
+  return false;
+}
+
 function namesDirectoryOf(content: string, readerPath: string, target: string): boolean {
   if (!/\.[cm]?[jt]sx?$/.test(readerPath)) return true;
   const dir = posix.dirname(target);
   if (dir === "." || posix.dirname(readerPath) === dir) return true;
   const names = dir.split("/").filter(Boolean);
-  // `\\s`, not `\s`: in a template literal `\s` is just `s` (CodeQL alerts 27, 28).
-  return names.some((name) => new RegExp(`(?:^|["'\`/\\s(])${escape(name)}(?=$|["'\`/\\s),])`, "m").test(content));
+  return names.some((name) => contentNamesDirectorySegment(content, name));
 }
 
 /**
@@ -786,6 +836,7 @@ export function contentNamesPath(
   for (let dir = posix.dirname(target); ancestors && dir !== "." && dir !== "/"; dir = posix.dirname(dir)) dirs.push(dir);
   const names = [target, ...dirs];
   const readerDir = posix.dirname(readerPath);
+  let namesTargetDir: boolean | undefined;
   for (const match of content.matchAll(CONTENT_PATH_WORD)) {
     let word = withoutTrailingPunctuation(match[0]);
     // Judged with the characters around it, so a bare directory name in prose (`the overlay packages,`
@@ -814,7 +865,7 @@ export function contentNamesPath(
       if (names.some((name) => name === rest || name.endsWith(`/${rest}`) || rest.endsWith(`/${name}`))) return true;
       continue;
     }
-    if (!word.includes("/") && !/[!$]/.test(word) && !ancestors && !namesDirectoryOf(content, readerPath, target)) continue;
+    if (!word.includes("/") && !/[!$]/.test(word) && !ancestors && !(namesTargetDir ??= namesDirectoryOf(content, readerPath, target))) continue;
     if (!word.includes("/") || /[!$]/.test(word)) return true;
     if (/[*?{}[\]]/.test(word)) {
       if (!readGlobs) continue;
@@ -1117,6 +1168,8 @@ export function sourceTextReaders(filePath: string, tests: readonly string[], re
 const DIRECTORY_LIST_NAMES = new Set([...NODE_DIRECTORY_LIST_NAMES, "walk", "walkSync", "listFiles", "scandir"]);
 // Quotes as \x22 \x27 \x60: a raw quote in a regex literal reads as an open string to source scanners.
 const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s\x22\x27\x60,[\]]+grep\b|\b(?:readdir|opendir|walk|listFiles|scandir)\w*\s*\(/;
+const GIT_GREP_COMMAND = /^git\s+(?:-C\s+\S+\s+)?grep(?:\s|$)/;
+const GIT_LS_FILES_COMMAND = /^git\s+(?:-C\s+\S+\s+)?ls-files(?:\s|$)/;
 
 /**
  * Tests that read the whole repository (DiffCI/core#363 finding 4, 2026-12-18). QM's `test/qm-brand.test.ts`
@@ -1143,10 +1196,13 @@ export function repositoryListing(content: string | undefined, testPath: string)
     ts.forEachChild(node, gather);
   };
   gather(source);
-  const command = (sub: string) => [...strings].some((text) => new RegExp(`^git\\s+(?:-C\\s+\\S+\\s+)?${sub}(?:\\s|$)`).test(text))
-    || (strings.has("git") && strings.has(sub));
-  if (command("grep")) return "contents";
-  let lists = command("ls-files");
+  const runsGitCommand = (sub: string, pattern: RegExp) => {
+    if (strings.has("git") && strings.has(sub)) return true;
+    for (const text of strings) if (pattern.test(text)) return true;
+    return false;
+  };
+  if (runsGitCommand("grep", GIT_GREP_COMMAND)) return "contents";
+  let lists = runsGitCommand("ls-files", GIT_LS_FILES_COMMAND);
   if (!lists) {
     const { evaluate } = pathBaseEvaluator(source, testPath);
     const callee = (node: ts.CallExpression) => ts.isIdentifier(node.expression) ? node.expression.text : ts.isPropertyAccessExpression(node.expression) ? node.expression.name.text : undefined;

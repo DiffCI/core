@@ -118,6 +118,52 @@ describe("files gone at HEAD", () => {
   });
 });
 
+describe("renamed code whose importers keep the old name", () => {
+  const size = "export const size = (value: number) => value * 2;\nexport const unit = 'px';\nexport const zero = 0;\n";
+  const start = {
+    ...base,
+    "src/size.ts": size,
+    "src/box.ts": "import { size } from './size';\nexport const box = size;\n",
+    "tests/box.test.ts": "import { box } from '../src/box';\nexport { box };\n",
+    "tests/helpers/make.ts": size,
+    "tests/made.test.ts": "import { size } from './helpers/make';\nexport { size };\n",
+    "ops/tool/size.ts": size,
+    "ops/tool/run.ts": "import { size } from './size';\nexport const run = size;\n",
+    "tests/tool.test.ts": "import { run } from '../ops/tool/run';\nexport { run };\n",
+  };
+  const other = { "src/other.ts": "export const other = 2;\n" };
+  const fallsBack = (impact: ImpactResult, path: string) => {
+    assert.equal(impact.fallbackRequired, true, `selected ${selected(impact).join(", ") || "nothing"}`);
+    assert.ok(impact.riskSignals.some((signal) => signal.reason === "DELETED_FILE_UNKNOWABLE_GRAPH" && signal.paths?.includes(path)), impact.fallbackReasons.join("\n"));
+  };
+
+  it("falls back for a renamed source file, alone or beside another edit", async () => {
+    const renamed = { "src/size.ts": null, "src/dimension.ts": size };
+    fallsBack(await analyzeChange(renamed, start), "src/size.ts");
+    fallsBack(await analyzeChange({ ...renamed, ...other }, start), "src/size.ts");
+  });
+
+  it("falls back for a renamed test helper and for renamed code under ops/", async () => {
+    fallsBack(await analyzeChange({ "tests/helpers/make.ts": null, "tests/helpers/build.ts": size, ...other }, start), "tests/helpers/make.ts");
+    fallsBack(await analyzeChange({ "ops/tool/size.ts": null, "ops/tool/dimension.ts": size, ...other }, start), "ops/tool/size.ts");
+  });
+
+  it("narrows the rename when every importer moved to the new name", async () => {
+    const source = await analyzeChange({ "src/size.ts": null, "src/dimension.ts": size, "src/box.ts": "import { size } from './dimension';\nexport const box = size;\n" }, start);
+    assert.equal(source.fallbackRequired, false, source.fallbackReasons.join("\n"));
+    assert.deepEqual(selected(source), ["tests/box.test.ts"]);
+    const helper = await analyzeChange({ "tests/helpers/make.ts": null, "tests/helpers/build.ts": size, "tests/made.test.ts": "import { size } from './helpers/build';\nexport { size };\n" }, start);
+    assert.equal(helper.fallbackRequired, false, helper.fallbackReasons.join("\n"));
+    assert.deepEqual(selected(helper), ["tests/made.test.ts"]);
+  });
+
+  it("selects the tests of a sibling that the old name resolves to now", async () => {
+    const impact = await analyzeChange({ "tests/helpers/make.ts": null, "tests/helpers/build.ts": size, ...other }, { ...start, "tests/helpers/make/index.ts": "export const size = 1;\n" });
+    assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("\n"));
+    assert.deepEqual(selected(impact), ["tests/made.test.ts", "tests/other.test.ts"]);
+  });
+});
+
 describe("asset fixtures", () => {
   it("claims a JSON fixture beside its tests before resolving readers", async () => {
     const start = {

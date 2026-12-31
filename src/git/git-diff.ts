@@ -390,36 +390,36 @@ const DEPENDENCY_FIELDS = new Set(["dependencies", "devDependencies", "optionalD
 
 /** Exact root requests for the supported Yarn layouts. Unlike scriptRecord, never discard an
  * invalid dependency value: an omitted root would make the lockfile attribution incomplete. */
-function yarnDirectDependencies(content: string | undefined, berry = false, workspaceRoot = false): Record<string, string> | undefined {
+function yarnDirectDependencies(content: string | undefined, berry = false, workspaceRoot = false) {
   let manifest: Record<string, unknown>;
   try { manifest = JSON.parse(content ?? "") as Record<string, unknown>; } catch { return undefined; }
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) return undefined;
-  if (berry && manifest.name !== undefined && typeof manifest.name !== "string") return undefined;
+  if (berry && manifest.name !== undefined && typeof manifest.name !== "string") return { unsupportedField: "name" };
+  // A workspace declaration routes the root to workspace analysis. It isn't itself a rejection.
   if (!workspaceRoot && manifest.workspaces !== undefined) return undefined;
-  if (["resolutions", "flat", "installConfig", "peerDependencies", "bundledDependencies", "bundleDependencies"].some((field) => manifest[field] !== undefined)) return undefined;
-  if (berry && ["dependenciesMeta", "peerDependenciesMeta"].some((field) => manifest[field] !== undefined)) return undefined;
-  if (berry && /yarn_/i.test(JSON.stringify(manifest.scripts ?? {}))) return undefined;
-  if (manifest.packageManager !== undefined && (typeof manifest.packageManager !== "string" || !(berry ? /^yarn@[234]\.\d+\.\d+(?:\+sha(?:224|512)\.[a-f0-9]+)?$/ : /^yarn@1\.\d+\.\d+$/).test(manifest.packageManager))) return undefined;
+  const unsupportedField = ["resolutions", "flat", "installConfig", "peerDependencies", "bundledDependencies", "bundleDependencies",
+    ...(berry ? ["dependenciesMeta", "peerDependenciesMeta"] : [])].find((field) => manifest[field] !== undefined);
+  if (unsupportedField) return { unsupportedField };
+  if (berry && /yarn_/i.test(JSON.stringify(manifest.scripts ?? {}))) return { unsupportedField: "scripts" };
+  if (manifest.packageManager !== undefined && (typeof manifest.packageManager !== "string" || !(berry ? /^yarn@[234]\.\d+\.\d+(?:\+sha(?:224|512)\.[a-f0-9]+)?$/ : /^yarn@1\.\d+\.\d+$/).test(manifest.packageManager))) return { unsupportedField: "packageManager" };
   const direct: Record<string, string> = Object.create(null);
   for (const field of DEPENDENCY_FIELDS) {
     const record = manifest[field];
     if (record === undefined) continue;
-    if (!record || typeof record !== "object" || Array.isArray(record)) return undefined;
+    if (!record || typeof record !== "object" || Array.isArray(record)) return { unsupportedField: field };
     for (const [name, request] of Object.entries(record)) {
-      if (typeof request !== "string" || (Object.hasOwn(direct, name) && direct[name] !== request)) return undefined;
+      if (typeof request !== "string" || (Object.hasOwn(direct, name) && direct[name] !== request)) return { unsupportedField: field };
       direct[name] = request;
     }
   }
-  return direct;
+  return { direct };
 }
 
 /** Inspect the same workspace layout at both commits. No install, working-tree globbing, or
  * resolution by package name alone. Only an edit to existing registry requests can accompany
  * the lockfile. Root manifest changes and unrelated configuration retain the global signal. */
 function yarnWorkspaceChange(base: string, head: string, repo: string | undefined, commits: CommitFiles, root: string,
-  oldLock: string, newLock: string, berry: boolean, edits: ChangedFile[]) {
-  const rootDirect = yarnDirectDependencies(root, berry, true);
-  if (!rootDirect) return undefined;
+  rootDirect: Record<string, string>, oldLock: string, newLock: string, berry: boolean, edits: ChangedFile[]) {
   const manifest = yarnWorkspaceManifest(root);
   if (!manifest?.workspaces || (!berry && manifest.private !== true)) return undefined;
   const snapshots: Map<string, YarnWorkspace>[] = [];
@@ -434,7 +434,7 @@ function yarnWorkspaceChange(base: string, head: string, repo: string | undefine
     const members = new Map<string, YarnWorkspace>();
     for (const dir of [".", ...dirs]) {
       const content = dir === "." ? root : commits.read(sha, `${dir}/package.json`);
-      const direct = dir === "." ? rootDirect : yarnDirectDependencies(content, berry);
+      const direct = dir === "." ? rootDirect : yarnDirectDependencies(content, berry)?.direct;
       if (!direct) return undefined;
       const pkg = dir === "." ? manifest : yarnWorkspaceManifest(content!);
       if (!pkg || (dir !== "." && pkg.packageManager !== undefined)) return undefined;
@@ -1079,8 +1079,11 @@ export async function analyzeGitDelta(
       const oldYarnLock = commits.read(baseSha, "yarn.lock");
       const newYarnLock = commits.read(headSha, "yarn.lock");
       const berry = /^__metadata:/m.test(oldYarnLock ?? "") && /^__metadata:/m.test(newYarnLock ?? "");
-      const beforeDirect = yarnDirectDependencies(oldPackageJson, berry);
-      const afterDirect = yarnDirectDependencies(newPackageJson, berry);
+      const before = yarnDirectDependencies(oldPackageJson, berry);
+      const after = yarnDirectDependencies(newPackageJson, berry);
+      const beforeDirect = before?.direct;
+      const afterDirect = after?.direct;
+      let unsupportedField = before?.unsupportedField ?? after?.unsupportedField;
       // A second package manager or alternate Yarn install layout is outside this model, even when
       // its configuration did not change in this delta.
       const alternateLayouts = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "bun.lock", "bun.lockb", ".yarnrc", ".pnp.js", ".pnp.cjs", ...(berry ? [".pnp.loader.mjs", ".env.yarn"] : [".yarnrc.yml"])];
@@ -1115,7 +1118,9 @@ export async function analyzeGitDelta(
         }
       } else if (!beforeDirect && !unsupportedLayout && berrySetup && oldPackageJson && oldPackageJson === newPackageJson
         && !allPaths.includes("package.json") && oldYarnLock && newYarnLock) {
-        const impact = yarnWorkspaceChange(baseSha, headSha, repoPath, commits, oldPackageJson, oldYarnLock, newYarnLock, berry, yarnManifests);
+        const root = before ?? yarnDirectDependencies(oldPackageJson, berry, true);
+        unsupportedField ??= root?.unsupportedField;
+        const impact = root?.direct && yarnWorkspaceChange(baseSha, headSha, repoPath, commits, oldPackageJson, root.direct, oldYarnLock, newYarnLock, berry, yarnManifests);
         if (impact) {
           analysis.lockfileChanged = false;
           analysis.changedDependencies = impact.dependencies;
@@ -1130,6 +1135,9 @@ export async function analyzeGitDelta(
           }
           if (yarnManifests.length) analysis.specifiersOnlyManifests = yarnManifests.map((file) => file.path).sort();
         }
+      }
+      if (analysis.lockfileChanged && !unsupportedLayout && berrySetup && unsupportedField) {
+        analysis.unsupportedYarnRootField = unsupportedField;
       }
     }
     // 2026-11-02: pnpm records each snapshot's resolved edges, peers included, so attribution follows

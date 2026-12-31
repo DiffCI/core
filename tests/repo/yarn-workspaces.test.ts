@@ -100,6 +100,18 @@ for (const yarn of ["Classic", "Berry"] as const) {
   // Classic omits peer dependencies, so even a beta importer can see an alpha bump.
   const expected = yarn === "Classic" ? [alphaTest, betaTest] : [alphaTest];
 
+  for (const path of ["package.json", manifestA]) {
+    it(`${yarn} distinguishes root and member peerDependencies in ${path}`, async () => {
+      const pkg = { ...JSON.parse(before[path]), peerDependencies: { canvas: "^2.0.0" } };
+      const fields = { [path]: JSON.stringify(pkg) };
+      const { plan } = await analyze({ ...before, ...fields }, { ...bump, ...fields });
+      assert.equal(plan.mode, "FULL");
+      assert.deepEqual([...plan.selectedTests].sort(), [alphaTest, betaTest, "src/plain.test.js"]);
+      const detail = path === "package.json" ? " (unsupported root manifest field: peerDependencies)" : "";
+      assert.ok(plan.fallbackReasons.includes(`Lockfile changed; full validation required: yarn.lock${detail}`));
+    });
+  }
+
   it(`${yarn} attributes a direct bump and keeps raw lockfile readers`, async () => {
     const reader = "src/lock.test.js";
     selected(await analyze(before, bump, { [reader]: 'require("node:fs").readFileSync("yarn.lock");\n' }), [...expected, reader]);

@@ -1,7 +1,7 @@
 /** Best-effort usage signal. Carries a repository name only when given one; never content, paths or machine details. */
 /** "mcp": the local MCP server was initialized by an agent client (outcome "started"). */
-export type UsageCommand = "check" | "observe" | "verify" | "plan" | "mcp" | "gate";
-export type UsageOutcome = "observed" | "refused" | "error" | "passed" | "failed" | "blocked" | "selective" | "full" | "started";
+export type UsageCommand = "check" | "observe" | "verify" | "plan" | "mcp" | "gate" | "init";
+export type UsageOutcome = "observed" | "refused" | "error" | "passed" | "failed" | "blocked" | "selective" | "full" | "started" | "listed" | "called" | "completed";
 export type UsageSurface = "cli" | "local-mcp" | "github-action" | "gitlab-component" | "azure-devops-task" | "circleci-orb" | "bitbucket-pipe";
 /**
  * How much of the suite a run chose: counts only, never test names. `baselineTestsSelected` is what a simple
@@ -79,6 +79,8 @@ export interface UsageSignal {
   streak?: UsageStreak;
   /** MCP client's self-reported name, or the fixed agent name from an agent-stop verification. */
   client?: string;
+  /** MCP only: the client's self-reported version (mcpClientVersion), sent next to its name. */
+  clientVersion?: string;
   /** Blocked verify only: why, as a category (blockReason). */
   blockReason?: BlockReason;
   endpoint?: string;
@@ -113,6 +115,13 @@ export function mcpClientName(name: unknown): string | undefined {
   if (typeof name !== "string") return undefined;
   const value = name.trim().toLowerCase().replace(/[^a-z0-9 ._-]+/g, "-").replace(/^[^a-z0-9]+/, "").slice(0, 48).trim();
   return /^[a-z0-9][a-z0-9 ._-]{0,47}$/.test(value) ? value : undefined;
+}
+
+/** An MCP client's self-reported clientInfo.version, or undefined unless it looks like a version number (2.1.4, v0.18.0). */
+export function mcpClientVersion(version: unknown): string | undefined {
+  if (typeof version !== "string") return undefined;
+  const value = version.trim();
+  return /^v?\d[a-z0-9.+-]{0,30}$/i.test(value) ? value : undefined;
 }
 
 /** From an observation result (observe, check). No result, or no tests found: nothing to count. */
@@ -164,6 +173,7 @@ export async function deliverUsageSignal(input: UsageSignal): Promise<DeliveryRe
         ...selectionFields(input.selection),
         ...streakFields(input.command, input.outcome, input.streak),
         ...((input.command === "mcp" || input.command === "verify") && input.client ? { client: input.client } : {}),
+        ...(input.command === "mcp" && input.client && input.clientVersion ? { client_version: input.clientVersion } : {}),
         ...(input.command === "verify" && input.outcome === "blocked" && input.blockReason && BLOCK_REASONS.includes(input.blockReason) ? { block_reason: input.blockReason } : {}),
       }),
       signal: AbortSignal.timeout(3000),
