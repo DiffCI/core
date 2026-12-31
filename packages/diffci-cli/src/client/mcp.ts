@@ -5,7 +5,7 @@ import { StringDecoder } from "node:string_decoder";
 import { agentChangedFiles, agentExplain, agentImpact, agentScopedSelection, agentSelection, selectionInstruction } from "./agent-selection.js";
 import { requireDiffciPackageIdentity } from "./package-identity.js";
 import { recordUsage } from "./telemetry.js";
-import { mcpClientName, verificationSelection } from "./usage-signal.js";
+import { mcpClientName, mcpClientVersion, verificationSelection } from "./usage-signal.js";
 
 type JsonRpcId = string | number | null;
 
@@ -24,7 +24,16 @@ interface ToolCallParams {
 const SERVER_INFO = { name: "diffci-mcp", version: requireDiffciPackageIdentity().version };
 // Counted like the CLI tools this server starts (docs/telemetry.md): surface local-mcp, same opt-outs.
 const usageEnv: NodeJS.ProcessEnv = { ...process.env, DIFFCI_MCP: "1" };
-let startCounted = false;
+// How far this server process got, each step counted once: started without called is a directory check or an idle
+// install, called is real use. Never which tool, its arguments or its result.
+type McpStep = "started" | "listed" | "called";
+const countedSteps = new Set<McpStep>();
+let mcpClient: { client?: string; clientVersion?: string } = {};
+function countStep(step: McpStep): void {
+  if (countedSteps.has(step)) return;
+  countedSteps.add(step);
+  void recordUsage("mcp", step, SERVER_INFO.version, {}, usageEnv, process.cwd(), undefined, undefined, mcpClient);
+}
 
 const SCOPE_PROPERTIES = {
   scope: { type: "string", enum: ["working-tree", "staged", "paths"], description: "working-tree (default): every uncommitted change. staged: HEAD plus the index only. paths: HEAD plus only `paths`. staged and paths work in a temporary worktree, so other sessions' uncommitted files in a shared checkout can neither fail nor pass the result." },
@@ -277,11 +286,11 @@ async function handle(request: JsonRpcRequest): Promise<void> {
         serverInfo: SERVER_INFO,
       });
       // One start per server process: an agent installed DiffCI and connected, whether or not it calls a tool.
-      if (!startCounted) {
-        startCounted = true;
-        const clientInfo = (request.params as { clientInfo?: { name?: unknown } } | undefined)?.clientInfo;
-        void recordUsage("mcp", "started", SERVER_INFO.version, {}, usageEnv, process.cwd(), undefined, undefined, { client: mcpClientName(clientInfo?.name) });
+      if (!countedSteps.has("started")) {
+        const clientInfo = (request.params as { clientInfo?: { name?: unknown; version?: unknown } } | undefined)?.clientInfo;
+        mcpClient = { client: mcpClientName(clientInfo?.name), clientVersion: mcpClientVersion(clientInfo?.version) };
       }
+      countStep("started");
       return;
     case "notifications/initialized":
       return;
@@ -291,6 +300,7 @@ async function handle(request: JsonRpcRequest): Promise<void> {
       return;
     case "tools/list":
       success(id, { tools });
+      countStep("listed");
       return;
     case "tools/call": {
       const params = request.params as ToolCallParams | undefined;
@@ -323,6 +333,7 @@ async function handle(request: JsonRpcRequest): Promise<void> {
           return;
         }
       }
+      countStep("called");
       if (params.name === "diffci_impact" || params.name === "diffci_explain") {
         const repo = stringArg(args, "repo") ?? process.cwd();
         const paths = Array.isArray(args.paths) ? args.paths as string[] : undefined;

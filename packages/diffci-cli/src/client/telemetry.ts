@@ -176,7 +176,7 @@ export function telemetryNotice(mode: TelemetryMode, installationId = false): st
 }
 
 /** Best effort: never throws and never changes the exit code. `flags` are read for --internal-usage only. */
-export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, version: string, flags: Flags, env: NodeJS.ProcessEnv, repoPath?: string, selection?: UsageSelection, streak?: UsageStreak, extra: { client?: string; blockReason?: BlockReason } = {}): Promise<void> {
+export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, version: string, flags: Flags, env: NodeJS.ProcessEnv, repoPath?: string, selection?: UsageSelection, streak?: UsageStreak, extra: { client?: string; clientVersion?: string; blockReason?: BlockReason } = {}): Promise<void> {
   try {
     if (usageCountingDisabled(env)) return;
     let preference = readTelemetryPreference(env);
@@ -199,6 +199,7 @@ export async function recordUsage(command: UsageCommand, outcome: UsageOutcome, 
       ...(selection ? { selection } : {}),
       ...(streak ? { streak } : {}),
       ...(extra.client ? { client: extra.client } : {}),
+      ...(extra.clientVersion ? { clientVersion: extra.clientVersion } : {}),
       ...(extra.blockReason ? { blockReason: extra.blockReason } : {}),
     });
     // Kept only on this machine, for `diffci telemetry`; re-read so a concurrent run's other changes are not lost.

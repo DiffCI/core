@@ -676,8 +676,22 @@ function runInit(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv
   if (!includeVerificationWorkflow) console.log("  skipped .github/workflows/diffci-verify.yml (pass --verification-workflow to add it)");
   if (!includeMergeGateWorkflow) console.log("  skipped .github/workflows/diffci-merge-gate.yml (pass --merge-gate-workflow to add it)");
   console.log(`\nDefault agent command: ${agentCommand}`);
-  console.log("\nDiffCI counts plan, check, observe, verify and gate runs with the repository name (host/owner/repo) and, outside CI, a random installation ID, never its content. diffci telemetry --mode count-only drops both; DO_NOT_TRACK=1 stops counting.");
+  console.log("\nDiffCI counts init, plan, check, observe, verify and gate runs with the repository name (host/owner/repo) and, outside CI, a random installation ID, never its content. diffci telemetry --mode count-only drops both; DO_NOT_TRACK=1 stops counting.");
   return 0;
+}
+
+/** init, counted once it has finished or failed: that a repository was set up, never which files or options. */
+async function runInitCommand(flags: Record<string, string | boolean>, env: NodeJS.ProcessEnv): Promise<number> {
+  const repoPath = resolve(typeof flags.repo === "string" ? flags.repo : env.GITHUB_WORKSPACE ?? process.cwd());
+  const version = observerIdentity().version;
+  try {
+    const code = runInit(flags, env);
+    await recordUsage("init", code === 0 ? "completed" : "error", version, flags, env, repoPath);
+    return code;
+  } catch (error) {
+    await recordUsage("init", "error", version, flags, env, repoPath);
+    throw error;
+  }
 }
 
 function runMcp(): number {
@@ -2303,7 +2317,7 @@ async function main(): Promise<void> {
       return;
     }
     case "init":
-      process.exitCode = runInit(flags, env);
+      process.exitCode = await runInitCommand(flags, env);
       return;
     case "mcp":
       process.exitCode = runMcp();

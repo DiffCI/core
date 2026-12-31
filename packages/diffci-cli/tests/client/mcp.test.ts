@@ -1,10 +1,10 @@
 import { strict as assert } from "node:assert";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { before, describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildClient } from "../helpers/build-client.js";
 
@@ -252,5 +252,61 @@ describe("DiffCI MCP server", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+/** Counting on, with fetch replaced in the child: each usage event becomes one line of `log`, and nothing is sent. */
+function captureUsage(dir: string): { env: NodeJS.ProcessEnv; events: () => Record<string, unknown>[] } {
+  const log = join(dir, "events.jsonl");
+  const preload = join(dir, "capture.mjs");
+  writeFileSync(preload, `import { appendFileSync } from "node:fs";
+globalThis.fetch = async (_url, init) => { appendFileSync(${JSON.stringify(log)}, init.body + "\\n"); return new Response(null, { status: 200 }); };
+`);
+  const env: NodeJS.ProcessEnv = { ...process.env, DIFFCI_TELEMETRY_HOME: join(dir, "home"), NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+  for (const name of ["DO_NOT_TRACK", "DIFFCI_NO_SEND", "DIFFCI_SHARE_USAGE", "NODE_TEST_CONTEXT", "DIFFCI_SURFACE", "DIFFCI_MCP"]) delete env[name];
+  return { env, events: () => existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>) : [] };
+}
+
+describe("DiffCI MCP usage counts", () => {
+  it("counts the start, the first tool list and the first valid tool call once each, with the client's name and version", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-mcp-usage-"));
+    try {
+      const { env, events } = captureUsage(dir);
+      const child = spawn(process.execPath, [MCP], { cwd: dir, env, stdio: ["pipe", "ignore", "ignore"], windowsHide: true });
+      const send = (id: number, method: string, params: unknown) => child.stdin.write(frame({ jsonrpc: "2.0", id, method, params }));
+      send(1, "initialize", { clientInfo: { name: "Inspector-CLI", version: "0.18.0" } });
+      send(2, "tools/call", { name: "no_such_tool", arguments: {} });
+      send(3, "tools/list", {});
+      send(4, "tools/list", {});
+      send(5, "tools/call", { name: "diffci_changed_files", arguments: { repo: dir } });
+      send(6, "tools/call", { name: "diffci_changed_files", arguments: { repo: dir } });
+      child.stdin.end();
+      await new Promise<void>((resolve) => child.on("close", () => resolve()));
+      const sent = events();
+      assert.deepEqual(sent.map((event) => event.outcome), ["started", "listed", "called"]);
+      for (const event of sent) {
+        assert.equal(event.command, "mcp");
+        assert.equal(event.client, "inspector-cli");
+        assert.equal(event.client_version, "0.18.0");
+      }
+      assert.doesNotMatch(JSON.stringify(sent), /changed_files|diffci-mcp-usage/, "neither the tool nor the path is sent");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("counts an init run as completed or error, and nothing with DO_NOT_TRACK", () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-init-usage-"));
+    try {
+      const { env, events } = captureUsage(dir);
+      const cli = join(ROOT, "dist-client", "src", "client", "cli.js");
+      const repo = mkdtempSync(join(dir, "repo-"));
+      const init = (target: string, extra: NodeJS.ProcessEnv = {}) => execFileSync(process.execPath, [cli, "init", "--repo", target], { env: { ...env, ...extra }, stdio: "ignore", windowsHide: true });
+      init(repo, { DO_NOT_TRACK: "1" });
+      assert.deepEqual(events(), []);
+      init(repo);
+      const file = join(dir, "not-a-directory");
+      writeFileSync(file, "");
+      assert.throws(() => init(file));
+      assert.deepEqual(events().map((event) => [event.command, event.outcome]), [["init", "completed"], ["init", "error"]]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });

@@ -8,12 +8,13 @@ sends nothing.
 
 One small HTTPS request to `https://app.diffci.com/v1/usage-events` after each `plan`, `check`,
 `observe`, `verify` and `gate` run (including runs from the GitHub Action, the GitLab component, the Azure DevOps task and the MCP
-server), and one when an agent client starts and initializes the local MCP server (CLI 0.3.65+). It contains:
+server), after each `init` (CLI 0.3.108+), and one when an agent client starts and initializes the local MCP server (CLI 0.3.65+). From CLI 0.3.108 each
+MCP server process also sends one the first time the client lists the tools and one the first time it calls a tool. It contains:
 
 | Field | Example | Notes |
 | --- | --- | --- |
-| `command` | `plan` | `plan`, `check`, `observe`, `verify`, `gate`, or `mcp` for an MCP server start |
-| `outcome` | `selective` | for example `selective`, `full`, `passed`, `failed`, `observed`, `error`; `started` for `mcp` |
+| `command` | `plan` | `plan`, `check`, `observe`, `verify`, `gate`, `init`, or `mcp` for the local MCP server |
+| `outcome` | `selective` | for example `selective`, `full`, `passed`, `failed`, `observed`, `error`; `completed` or `error` for `init`; for `mcp`, `started`, `listed` (the client asked for the tool list) or `called` (it called a tool), at most once each per server process. Which tool, its arguments and its result are never sent |
 | `version` | `0.3.30` | CLI version |
 | `surface` | `github-action` | `cli`, `local-mcp`, `github-action`, `gitlab-component`, `azure-devops-task`, `circleci-orb` or `bitbucket-pipe` |
 | `ci` | `true` | whether the run happened in CI |
@@ -26,11 +27,15 @@ server), and one when an agent client starts and initializes the local MCP serve
 | `baseline_tests_selected` | `12` | `observe` and `check` only: number of test files a simple path-rule CI would have run, the comparator DiffCI's savings are measured against |
 | `failed_before` | `2` | local `verify` only, outside CI: how many earlier `verify` runs on the same base commit failed since it last passed (within a day), read from the outcome log in `.git/diffci/`; sent on a failed run, and on a passed run that followed failures |
 | `client` | `claude-code` | `mcp`: the agent application's self-reported MCP client name (`clientInfo.name`), lower-cased and at most 48 characters. `verify`: the fixed agent name (`claude`, `codex`, `cursor` or `copilot`) when its `agent-stop` hook ran it. It names the application, not a person or machine. |
+| `client_version` | `2.1.4` | `mcp` only (CLI 0.3.108+): the version the agent application reports for itself (`clientInfo.version`), sent only when it looks like a version number, at most 32 characters |
 | `fix_seconds` | `420` | local `verify` only, on a pass that followed failures: seconds from the first of those failures to the pass (at most one day) |
 | `block_reason` | `snapshot_changed` | blocked `verify` only (CLI 0.3.76+): why it could not give a verdict, as one fixed category: `snapshot_changed` (HEAD or files changed during the run), `snapshot_unreadable`, `path_capture` (a `--paths` entry git could not read), `omitted_deletion`, `dirty_checkout`, `tests_not_run`, `out_of_time`, `no_command`, `analysis`, and from CLI 0.3.81 `no_commit` (the checked-out branch has no commit yet), `not_a_repository`, `merge_conflict` (unresolved merge entries in the index), `dependency_mismatch` (a lockfile in the verified files differs from the installed one), `worktree` (the temporary worktree could not be made) and `repository` (Git could not read the repository); `other` is a message not yet mapped; the reason text itself names files and stays in the local outcome log |
 
 The MCP server counts its own in-process `diffci_select_tests` and `diffci_explain_selection` plans as `plan` runs (surface
 `local-mcp`, CLI 0.3.65+); its other tools start the CLI, which counts them as before.
+
+The `listed` and `called` events are kept apart from run counts. They tell a tool directory that only starts the server
+from an agent that uses it.
 
 The test fields are counts only (added in CLI 0.3.61); they let the project see whether DiffCI would have
 saved work in a repository that only runs `observe`. The streak fields are counts only too (added in CLI 0.3.62): a failed
