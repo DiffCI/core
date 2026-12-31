@@ -4,7 +4,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
-import { analyzeElixir, elixirAdapter } from "../../src/repo/adapters/elixir.js";
+import {
+  analyzeElixir,
+  elixirAdapter,
+  mapElixirModules,
+  parseElixirModules,
+  stripElixirNonCode,
+} from "../../src/repo/adapters/elixir.js";
 import { REPOSITORY_ADAPTERS } from "../../src/repo/adapters/index.js";
 import type { AdapterContext, AdapterContribution } from "../../src/repo/adapters/types.js";
 import type { RepositoryProfile } from "../../src/repo/types.js";
@@ -56,7 +62,7 @@ describe("Elixir adapter (#590 step 1)", () => {
       assert.equal(elixirAdapter.detect(context), true);
       const result = elixirAdapter.analyze(context);
       assert.equal(result.id, "elixir");
-      assert.equal(result.version, "1");
+      assert.equal(result.version, "2");
       assert.deepEqual(result.testFiles, ["test/app/math_test.exs", "test/app_test.exs"]);
       assert.deepEqual(result.sourcePaths, [
         "lib/app.ex",
@@ -123,5 +129,195 @@ describe("Elixir adapter (#590 step 1)", () => {
         assert.ok(result.blockers.some(blocker => /no mix\.exs/i.test(blocker)));
       },
     );
+  });
+});
+
+describe("Elixir defmodule mapping (#590 step 2)", () => {
+  test("maps multiple top-level modules in one file", () => {
+    const parsed = parseElixirModules(
+      "lib/multi.ex",
+      [
+        "defmodule App.One do",
+        "  def value, do: 1",
+        "end",
+        "",
+        "defmodule App.Two do",
+        "  def value, do: 2",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["App.One", "App.Two"]);
+  });
+
+  test("resolves nested modules accurately across do:, fn, and nested blocks", () => {
+    const parsed = parseElixirModules(
+      "lib/outer.ex",
+      [
+        "defmodule Outer do",
+        "  def single, do: :ok",
+        "  def apply_fn(x) do",
+        "    f = fn y -> y + 1 end",
+        "    f.(x)",
+        "  end",
+        "  defmodule Inner do",
+        "    defmodule Deep, do: :leaf",
+        "    defmodule Sibling do",
+        "    end",
+        "  end",
+        "end",
+        "defmodule AfterOuter do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, [
+      "Outer",
+      "Outer.Inner",
+      "Outer.Inner.Deep",
+      "Outer.Inner.Sibling",
+      "AfterOuter",
+    ]);
+  });
+
+  test("ignores defmodule inside comments, strings, charlists, and @moduledoc heredocs", () => {
+    const source = [
+      "# defmodule Fake.Comment do end",
+      "defmodule Real.App do",
+      "  @moduledoc \"\"\"",
+      "  Example:",
+      "      defmodule Fake.ModuleDoc do",
+      "      end",
+      "  \"\"\"",
+      "  @doc '''",
+      "  defmodule Fake.DocSingle do end",
+      "  '''",
+      "  def sample_string, do: \"defmodule Fake.String do end\"",
+      "  def sample_charlist, do: 'defmodule Fake.Charlist do end'",
+      "end",
+    ].join("\n");
+
+    assert.ok(!stripElixirNonCode(source).includes("defmodule Fake."));
+    const parsed = parseElixirModules("lib/real.ex", source);
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["Real.App"]);
+  });
+
+  test("records a blocker naming the file for unreadable or dynamic defmodule names", () => {
+    const parsed = parseElixirModules(
+      "lib/dynamic.ex",
+      [
+        "defmodule Outer do",
+        "  defmodule unquote(name) do",
+        "    def ok, do: true",
+        "  end",
+        "  defmodule Inner do",
+        "  end",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.modules, ["Outer", "Outer.Inner"]);
+    assert.deepEqual(parsed.blockers, [
+      "Elixir lib/dynamic.ex: dynamic or unreadable defmodule name requires full validation",
+    ]);
+  });
+
+  test("keeps both files when the same module is defined in two files", () => {
+    const files: Record<string, string> = {
+      "lib/a.ex": "defmodule Shared.Mod do\nend\n",
+      "lib/b.ex": "defmodule Shared.Mod do\nend\n",
+      "test/shared_test.exs": "defmodule Shared.ModTest do\nend\n",
+    };
+
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    assert.deepEqual(mapped.blockers, []);
+    assert.deepEqual(mapped.modules, {
+      "Shared.Mod": ["lib/a.ex", "lib/b.ex"],
+      "Shared.ModTest": ["test/shared_test.exs"],
+    });
+  });
+
+  test("maps test file modules and surfaces dynamic module blockers in analyzeElixir", () => {
+    const result = analyze({
+      "mix.exs": "defmodule App.MixProject do\nend\n",
+      "lib/app.ex": "defmodule App do\nend\n",
+      "test/app_test.exs": "defmodule AppTest do\n  defmodule unquote(helper) do\n  end\nend\n",
+    });
+
+    assert.ok(
+      result.blockers.includes("Elixir test/app_test.exs: dynamic or unreadable defmodule name requires full validation"),
+      result.blockers.join("; "),
+    );
+    assert.ok(
+      result.blockers.includes("Elixir dependency analysis is not yet implemented; full validation required"),
+      result.blockers.join("; "),
+    );
+  });
+
+  test("handles character literals, sigils, and nested quotes in interpolation", () => {
+    const parsed = parseElixirModules(
+      "lib/syntax.ex",
+      [
+        "defmodule A do",
+        "  def quote_char, do: ?\"",
+        "  def hash_char do ?# end",
+        "  def q(s), do: s =~ ~r/\"/",
+        "  def s, do: ~s(it's)",
+        "  def h, do: ~r/#/",
+        "  def w, do: ~w(if do)",
+        "  def interp(f), do: \"#{f(\"do\")}\"",
+        "  def charlist_interp(f), do: '#{f('do')}'",
+        "  defmodule Inner do",
+        "  end",
+        "end",
+        "defmodule B do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["A", "A.Inner", "B"]);
+  });
+
+  test("ignores atoms (:do, :end) and suffixed names (end?, do!) when tracking nesting", () => {
+    const parsed = parseElixirModules(
+      "lib/atoms.ex",
+      [
+        "defmodule A do",
+        "  def check(o) do",
+        "    _ = Keyword.get(o, :end)",
+        "    _ = Keyword.get(o, :do)",
+        "    _ = end?(o)",
+        "    _ = do!(o)",
+        "  end",
+        "  defmodule Inner do",
+        "  end",
+        "end",
+        "defmodule B do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["A", "A.Inner", "B"]);
+  });
+
+  test("treats multiline defmodule with do: on the next line as single-line", () => {
+    const parsed = parseElixirModules(
+      "lib/multiline.ex",
+      [
+        "defmodule Tiny,",
+        "  do: :ok",
+        "",
+        "defmodule After do",
+        "end",
+      ].join("\n"),
+    );
+
+    assert.deepEqual(parsed.blockers, []);
+    assert.deepEqual(parsed.modules, ["Tiny", "After"]);
   });
 });
