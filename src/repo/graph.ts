@@ -107,6 +107,14 @@ function isAssetFileName(fileName: string): boolean {
   return ASSET_EXTENSIONS.has(extname(fileName).toLowerCase());
 }
 
+/** The platform suffixes a React Native project resolves an import through (`index.native.js` beside
+ * `index.js`). Jest and Metro try them for every module, so a change to one of them reaches the importer
+ * that names the module without the suffix (#597). */
+const PLATFORM_SUFFIXES = ["android", "ios", "macos", "native", "web", "windows"];
+/** A file named for a platform suffix and a source extension, and the module it is a variant of:
+ * `src/size.native.js` is `src/size`. Compiled once, never per import (#597). */
+const PLATFORM_VARIANT_FILE = new RegExp(`^(.*)\\.(?:${PLATFORM_SUFFIXES.join("|")})(\\.[^./]+)$`);
+
 function isNodeBuiltin(specifier: string): boolean {
   return isBuiltin(specifier);
 }
@@ -796,7 +804,16 @@ function findAssetCandidate(
   aliases: { pattern: string; substitutions: string[] }[],
   repoPath: string,
 ): string | undefined {
-  return assetCandidates(importerAbs, specifier, aliases, repoPath).find((candidate) => existsSync(candidate));
+  // A directory satisfies `existsSync`, and a folder whose only entry points are platform files
+  // (`only/index.native.js`, no `only/index.js`) then counted as an asset instead of an unresolved module,
+  // so nothing selected the tests that load it (#597).
+  return assetCandidates(importerAbs, specifier, aliases, repoPath).find((candidate) => {
+    try {
+      return statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  });
 }
 
 /** A file's extracted imports and exports; the graph keeps no syntax trees. */
@@ -1500,6 +1517,53 @@ export async function buildDependencyGraph(
     return undefined;
   }
 
+  /** Every analyzed file that is a platform variant, by the module it is a variant of: `src/size.native.js`
+   * under `src/size`, `src/only/index.ios.js` under `src/only/index`. One pass over the file list, because
+   * compiling two regular expressions and scanning a directory for every import made the graph 1.5 to 2 times
+   * slower on a 3,000-file project (#597). */
+  let platformFilesByModule: Map<string, string[]> | undefined;
+  function platformFiles(module: string): string[] {
+    if (!platformFilesByModule) {
+      platformFilesByModule = new Map();
+      for (const file of files) {
+        const match = PLATFORM_VARIANT_FILE.exec(file);
+        if (!match || !SOURCE_EXTENSIONS.has(match[2]!)) continue;
+        const variants = platformFilesByModule.get(match[1]!);
+        if (variants) variants.push(file);
+        else platformFilesByModule.set(match[1]!, [file]);
+      }
+    }
+    return platformFilesByModule.get(module) ?? [];
+  }
+
+  /** The platform files a runner may load for a module instead of, or beside, its plain file: `size.native.js`
+   * for `./size`, `only/index.native.js` for `./only`, and `index.ios.js` beside `index.js`. TypeScript's
+   * resolver tries none of those suffixes, so the importer kept no edge to the file the runner loads (#597).
+   * Only a known platform suffix counts, so `foo.test.ts` is not a variant of `foo.ts`. */
+  function platformVariants(rel: string): string[] {
+    const extension = extname(rel);
+    const stem = SOURCE_EXTENSIONS.has(extension.toLowerCase()) ? rel.slice(0, rel.length - extension.length) : rel;
+    // A hand-written declaration beside the platform files (`size.d.ts` with `size.native.js`) is what
+    // TypeScript resolves the import to, and the runner loads the platform file (#597).
+    const named = /\.d\.[mc]?ts$/.test(rel) ? stem.slice(0, -2) : stem;
+    // The module is the file's path without its extension, and the repository root is no special case:
+    // `App.native.js` is filed under `App`, the same key `App.js` looks up.
+    const variants = new Set([...platformFiles(named), ...platformFiles(`${named}/index`)]);
+    variants.delete(rel);
+    return [...variants];
+  }
+
+  /** Adds an edge to every platform variant of `rel`, and reports whether the module has one. */
+  function addPlatformVariantEdges(importerRel: string, rel: string, ref: ImportRef): boolean {
+    let added = false;
+    for (const variant of platformVariants(rel)) {
+      if (!followImplementation(join(repoPath, variant), variant)) continue;
+      addEdge(importerRel, variant, ref.kind, ref);
+      added = true;
+    }
+    return added;
+  }
+
   /** Parses an implementation file an import reaches outside the initial walk, rather than silently dropping
    * the edge or loading every TypeScript declaration library again; false, with a blocker, past the budget. */
   function followImplementation(absolute: string, rel: string): boolean {
@@ -1685,6 +1749,9 @@ export async function buildDependencyGraph(
           // references only some packages): parse it like any other followed implementation.
           if (source && (internalSourcePaths.has(source) || (!/\.d\.[mc]?ts$/.test(source) && followImplementation(join(repoPath, source), source)))) {
             addEdge(importerRel, source, ref.kind, ref);
+            // The package's entry file can have platform siblings too (`src/index.native.ts` beside the
+            // `src/index.ts` its manifest exports), and the runner loads one of those instead (#597).
+            addPlatformVariantEdges(importerRel, source, ref);
             recordReference("internal-source", importerRel, ref);
             continue;
           }
@@ -1743,6 +1810,18 @@ export async function buildDependencyGraph(
               recordReference("internal-asset", importerRel, ref);
               continue;
             }
+          }
+          // A module that exists only as platform files (`./size` with `size.native.js` and `size.web.js`,
+          // `./only` with `only/index.native.js`) resolves to none of them here, and the change reached no
+          // importer at all (#597).
+          let platformVariant = false;
+          for (const candidate of assetCandidates(sf.fileName, resolvableSpecifier, aliases, aliasRoot)) {
+            const base = toRelativeInternal(repoPath, candidate);
+            if (base && addPlatformVariantEdges(importerRel, base, ref)) platformVariant = true;
+          }
+          if (platformVariant) {
+            recordReference("internal-source", importerRel, ref);
+            continue;
           }
           // A generated JSON file is still data, even when a clean checkout has not run its generator.
           // Keeping it as an asset preserves the importer-to-data edge without making unrelated changes
@@ -1816,6 +1895,9 @@ export async function buildDependencyGraph(
         // no importer and selected nothing.
         const implementation = declarationImplementation(targetRel);
         if (implementation && followImplementation(join(repoPath, implementation), implementation)) addEdge(importerRel, implementation, ref.kind, ref);
+        // The runner loads the platform file beside the plain one (`index.native.js` next to `index.js`),
+        // and TypeScript resolves the import to the plain file (#597).
+        addPlatformVariantEdges(importerRel, targetRel, ref);
         recordReference("internal-source", importerRel, ref);
         continue;
       }

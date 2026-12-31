@@ -245,6 +245,13 @@ function classifyNextEntryPoint(filePath: string, layout: RepositoryLayout): Ent
 function allChangePaths(file: ChangedFile): string[] { return file.oldPath ? [file.path, file.oldPath] : [file.path]; }
 /** The module an extensionless import of `path` names: `a/x.ts` -> `a/x`, `a/x/index.ts` -> `a/x`. */
 function moduleKey(path: string): string { const stem = path.replace(/\.[^./]+$/, ""); return posix.basename(stem) === "index" ? posix.dirname(stem) : stem; }
+/** The platform suffixes a React Native project resolves an import through (#597). */
+const PLATFORM_FILE = /\.(?:android|ios|macos|native|web|windows)(\.[^./]+)$/;
+/** `moduleKey` without a platform suffix: `a/index.native.ts` and `a/index.web.ts` are one module, as are
+ * `a/size.native.ts`, `a/size.ts` and its declaration `a/size.d.ts`. */
+function platformModuleKey(path: string): string {
+  return moduleKey(path.replace(/\.d(\.[mc]?ts)$/, "$1").replace(PLATFORM_FILE, "$1"));
+}
 function nodeByPath(graph: DependencyGraph, path: string): DependencyGraphNode | undefined { return graph.nodes.find((n) => n.path === path); }
 function hasNode(graph: DependencyGraph, path: string): boolean { return nodeByPath(graph, path) !== undefined; }
 function isEntryPoint(profile: RepositoryProfile, path: string): EntryPoint | undefined { return profile.entryPoints.find((e) => e.path === path); }
@@ -2428,6 +2435,15 @@ export class ImpactAnalyzer {
     if (this.repositoryFiles?.has(removedPath)) return false;
     const key = moduleKey(removedPath);
     const names = new Set([posix.basename(removedPath), posix.basename(removedPath.replace(/\.[^./]+$/, "")), posix.basename(key)]);
+    // A removed platform file that was its module's only file (`size.native.js` for `./size`) leaves every
+    // import of the plain name unresolved, exactly as deleting a lone `size.js` does, and nothing selected
+    // those importers (#597). While a platform sibling survives (`only/index.web.js`) the loop below selects
+    // that file's readers instead, which is narrower than the full suite the name would ask for.
+    const platformKey = platformModuleKey(removedPath);
+    const sibling = this.repositoryFiles
+      ? [...this.repositoryFiles].some((file) => file !== removedPath && isSourceFilePath(file) && platformModuleKey(file) === platformKey)
+      : false;
+    if (!sibling) names.add(posix.basename(platformKey));
     // Conservative: any unresolved import whose last segment could name the file blocks, wherever it is.
     const importer = this.unresolved.find((ref) => !ref.computed && names.has(posix.basename(ref.specifier.split(/[?#]/)[0]!)));
     if (importer) {
@@ -2437,8 +2453,10 @@ export class ImpactAnalyzer {
       return false;
     }
     if (byName && !this.resolveByReference(removedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { implicitReadersUnresolvable: true, removed: true })) return false;
+    // A removed platform file's module survives in its other platform files, which is what the runner now
+    // loads, so their readers are the tests that loaded the removed one (#597).
     for (const node of graph.nodes) {
-      if (node.path === removedPath || moduleKey(node.path) !== key) continue;
+      if (node.path === removedPath || (moduleKey(node.path) !== key && platformModuleKey(node.path) !== platformKey)) continue;
       evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", removedPath, `${node.path} may now resolve imports of the removed ${removedPath}`, node.path));
       this.processSourceChange(node.path, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence);
     }

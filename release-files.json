@@ -426,6 +426,7 @@
     "tests/repo/gradle-registered.test.ts",
     "tests/repo/graph.project-references.test.ts",
     "tests/repo/graph.test.ts",
+    "tests/repo/react-native-platform-files.test.ts",
     "tests/repo/import-ref-extraction.test.ts",
     "tests/repo/impact-source.test.ts",
     "tests/repo/impact.test.ts",
