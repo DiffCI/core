@@ -53,24 +53,37 @@ const SIGIL_CLOSE: Record<string, string> = {
   "'": "'",
 };
 
-function scanQuoted(source: string, start: number, close: string, interpolate: boolean): number {
+function scanQuoted(
+  source: string,
+  start: number,
+  close: string,
+  interpolate: boolean,
+  out: string[],
+): number {
   let j = start;
   while (j < source.length) {
-    if (source.startsWith(close, j)) return j + close.length;
+    if (source.startsWith(close, j)) {
+      out.push(blank(close));
+      return j + close.length;
+    }
     if (source[j] === "\\") {
-      j += 2;
+      const stop = Math.min(source.length, j + 2);
+      out.push(blank(source.slice(j, stop)));
+      j = stop;
       continue;
     }
     if (interpolate && source[j] === "#" && source[j + 1] === "{") {
-      j = scanInterpolation(source, j + 2);
+      out.push("  ");
+      j = scanInterpolation(source, j + 2, out);
       continue;
     }
+    out.push(source[j] === "\n" ? "\n" : " ");
     j++;
   }
   return source.length;
 }
 
-function scanSigilEnd(source: string, start: number): number | undefined {
+function scanSigil(source: string, start: number, out: string[]): number | undefined {
   const rest = source.slice(start + 1);
   const nameMatch = /^(?:[a-z]|[A-Z][A-Z0-9_]*)/.exec(rest);
   if (!nameMatch) return undefined;
@@ -91,64 +104,77 @@ function scanSigilEnd(source: string, start: number): number | undefined {
     return undefined;
   }
 
+  const contentStart = delimStart + open.length;
+  out.push(blank(source.slice(start, contentStart)));
   const interpolate = sigilName.length === 1 && sigilName >= "a" && sigilName <= "z";
-  return scanQuoted(source, delimStart + open.length, close, interpolate);
+  return scanQuoted(source, contentStart, close, interpolate, out);
 }
 
-function scanNonCodeToken(source: string, i: number): number | undefined {
+function scanNonCodeToken(source: string, i: number, out: string[]): number | undefined {
   const char = source[i]!;
   if (char === "#") {
     const end = source.indexOf("\n", i);
-    return end === -1 ? source.length : end;
+    const stop = end === -1 ? source.length : end;
+    out.push(blank(source.slice(i, stop)));
+    return stop;
   }
   if (char === "?") {
     const prev = i > 0 ? source[i - 1]! : "";
     if (!/[A-Za-z0-9_]/.test(prev) && i + 1 < source.length) {
-      return Math.min(source.length, i + (source[i + 1] === "\\" ? 3 : 2));
+      const stop = Math.min(source.length, i + (source[i + 1] === "\\" ? 3 : 2));
+      out.push(blank(source.slice(i, stop)));
+      return stop;
     }
     return undefined;
   }
   if (char === "~") {
-    return scanSigilEnd(source, i);
+    return scanSigil(source, i, out);
   }
   if (char === "\"" || char === "'") {
     const quote = source.startsWith(char.repeat(3), i) ? char.repeat(3) : char;
-    return scanQuoted(source, i + quote.length, quote, true);
+    out.push(blank(quote));
+    return scanQuoted(source, i + quote.length, quote, true, out);
   }
   return undefined;
 }
 
-function scanInterpolation(source: string, start: number): number {
+function scanInterpolation(source: string, start: number, out: string[]): number {
   let j = start;
   let depth = 1;
   while (j < source.length) {
-    const stop = scanNonCodeToken(source, j);
+    const stop = scanNonCodeToken(source, j, out);
     if (stop !== undefined) {
       j = stop;
       continue;
     }
-    if (source[j] === "{") depth++;
-    else if (source[j] === "}" && --depth === 0) return j + 1;
+    if (source[j] === "{") {
+      depth++;
+      out.push("{");
+    } else if (source[j] === "}" && --depth === 0) {
+      out.push(" ");
+      return j + 1;
+    } else {
+      out.push(source[j]!);
+    }
     j++;
   }
   return source.length;
 }
 
-/** Replaces `#` comments, char literals, sigils, strings, charlists, and heredocs with spaces, keeping line breaks. */
+/** Replaces non-code literals with spaces while keeping line breaks and `#{...}` interpolation code. */
 export function stripElixirNonCode(source: string): string {
-  let out = "";
+  const out: string[] = [];
   let i = 0;
   while (i < source.length) {
-    const stop = scanNonCodeToken(source, i);
+    const stop = scanNonCodeToken(source, i, out);
     if (stop !== undefined) {
-      out += blank(source.slice(i, stop));
       i = stop;
       continue;
     }
-    out += source[i]!;
+    out.push(source[i]!);
     i++;
   }
-  return out;
+  return out.join("");
 }
 
 export interface ElixirParsedModules {
@@ -360,7 +386,7 @@ export function parseElixirFile(file: string, source: string): ElixirParsedFile 
   /** Open `defmodule X, do: (...)` bodies: where each one ends, and the stack depth to restore there. */
   const inlineBodies: Array<{ end: number; depth: number }> = [];
   const token =
-    /%(__MODULE__|[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)(?=\s*\{)|\b(defmodule|alias|import|require|use|do|fn|end)\b|\b([A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)\.(?=[a-z_])/g;
+    /%(__MODULE__|[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*)(?=\s*\{)|\b(defmodule|alias|import|require|use|do|fn|end)\b|\b((?:__MODULE__|[A-Z][A-Za-z0-9_]*)(?:\.[A-Z][A-Za-z0-9_]*)*)\.(?=[a-z_])/g;
 
   let match: RegExpExecArray | null;
   while ((match = token.exec(text))) {
@@ -469,7 +495,14 @@ export function linkElixirDependencies(
   read: (file: string) => string,
   moduleMap: Readonly<Record<string, readonly string[]>>,
 ): ElixirDependencyLinks {
-  const projectRoots = new Set(Object.keys(moduleMap).map(name => name.split(".")[0]!));
+  const projectRoots = new Set(
+    Object.keys(moduleMap)
+      .map(name => name.split(".")[0]!)
+      .filter(root => root !== "Mix"),
+  );
+  const hasMixTasks = Object.keys(moduleMap).some(name => name.startsWith("Mix.Tasks."));
+  const isProjectRef = (ref: string) =>
+    projectRoots.has(ref.split(".")[0]!) || (hasMixTasks && ref.startsWith("Mix.Tasks."));
   const seenEdges = new Set<string>();
   const edges: DependencyEdge[] = [];
   const blockers: string[] = [];
@@ -481,8 +514,7 @@ export function linkElixirDependencies(
     for (const ref of parsed.references) {
       const owners = moduleMap[ref];
       if (!owners) {
-        const root = ref.split(".")[0]!;
-        if (projectRoots.has(root)) {
+        if (isProjectRef(ref)) {
           blockers.push(`Elixir ${file}: unresolved project module ${ref} requires full validation`);
         }
         continue;

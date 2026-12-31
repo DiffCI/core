@@ -518,4 +518,59 @@ describe("Elixir dependency linking (#590 step 3)", () => {
       result.blockers.join("; "),
     );
   });
+
+  test("links module calls inside string and lowercase sigil interpolation, not uppercase sigils", () => {
+    const files: Record<string, string> = {
+      "lib/t.ex": "defmodule App.T do\n  def run, do: :ok\nend\n",
+      "lib/s.ex": "defmodule App.S do\n  def run, do: :ok\nend\n",
+      "lib/caller.ex": [
+        "defmodule App.Caller do",
+        "  def a, do: \"x #{App.T.run()}\"",
+        "  def b, do: ~s(x #{App.S.run()})",
+        "  def c, do: ~S(x #{App.Missing.run()})",
+        "end",
+      ].join("\n"),
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.blockers, []);
+    assert.deepEqual(linked.edges, [
+      { from: "lib/caller.ex", to: "lib/s.ex", kind: "import" },
+      { from: "lib/caller.ex", to: "lib/t.ex", kind: "import" },
+    ]);
+  });
+
+  test("links remote calls prefixed with __MODULE__", () => {
+    const files: Record<string, string> = {
+      "lib/c.ex": "defmodule App.C do\n  def go, do: __MODULE__.Inner.run()\nend\n",
+      "lib/c/inner.ex": "defmodule App.C.Inner do\n  def run, do: :ok\nend\n",
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.blockers, []);
+    assert.deepEqual(linked.edges, [
+      { from: "lib/c.ex", to: "lib/c/inner.ex", kind: "import" },
+    ]);
+  });
+
+  test("ignores Mix.* stdlib modules while flagging missing Mix.Tasks.* modules", () => {
+    const files: Record<string, string> = {
+      "lib/mix/tasks/app/go.ex": [
+        "defmodule Mix.Tasks.App.Go do",
+        "  use Mix.Task",
+        "  def run(_), do: Mix.shell().info(\"ok\")",
+        "  def other, do: Mix.Tasks.App.Missing.run()",
+        "end",
+      ].join("\n"),
+    };
+    const mapped = mapElixirModules(Object.keys(files), file => files[file]!);
+    const linked = linkElixirDependencies(Object.keys(files), file => files[file]!, mapped.modules);
+
+    assert.deepEqual(linked.edges, []);
+    assert.deepEqual(linked.blockers, [
+      "Elixir lib/mix/tasks/app/go.ex: unresolved project module Mix.Tasks.App.Missing requires full validation",
+    ]);
+  });
 });
