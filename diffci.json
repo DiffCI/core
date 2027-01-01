@@ -58,5 +58,16 @@
   "selectsNoTests": [
     { "files": ["packages/diffci-cli/scripts/check-package-boundary.mjs", "packages/diffci-cli/scripts/package-smoke.mjs", "scripts/audit-boundary.mjs"], "because": "Core CI runs them itself on every push, whatever DiffCI selects; no test runs or reads them" },
     { "files": ["examples/github-actions-core-plan.yml", "examples/github-actions-fast-check.yml", "examples/github-actions-observer.yml"], "because": "documentation examples; read by no test or script" }
+  ],
+  "standalonePackages": [
+    {
+      "folder": "packages/diffci-cli",
+      "reads": ["docs/schemas/**", "examples/**", "integrations/agent-plugin/**"],
+      "because": "it installs Core at the commit its package.json pins, not this checkout's src/; its tests read these files outside the folder"
+    },
+    {
+      "folder": "packages/diffci-vitest",
+      "because": "it installs Core at the commit its package.json pins, not this checkout's src/; its tests and scripts read nothing outside the folder"
+    }
   ]
 }

@@ -27,6 +27,12 @@ import { formatPipelinePlan } from "./pipeline-plan.js";
  * `node --test` / `tsx --test` call over test-file globs (`test:d1`) is skipped when no affected test matches
  * its globs and narrowed to the affected ones otherwise. Anything it cannot read runs, as before.
  *
+ * STEPS IN A SUBFOLDER (2027-01-01, Core's own CI: 0 of 8 jobs skippable). A step's `working-directory` used to be
+ * ignored, so `npm run typecheck` in packages/diffci-cli was decided by the root package's typecheck, which could
+ * also skip it wrongly. A step that runs anywhere but the repository root now always runs, unless its folder is a
+ * package `diffci.json` declares in `standalonePackages`: then its package scripts are skipped when the change
+ * touches neither the folder nor the files the declaration says it reads (standalonePackages below).
+ *
  * GROUND RULES (#349). A step DiffCI does not recognise makes its job run. Security jobs always run. A job
  * another running job needs always runs, because GitHub skips the jobs that need a skipped job. When the
  * change cannot be analysed, every job runs. The default mode is observe: the outputs say what DiffCI would
@@ -79,11 +85,13 @@ export interface StepPlanOptions {
   /** plannedChecks for the range: with `extraRoots`, the package's gate plus those scripts; without, the
    * package's gate plus the check scripts and Python checks CI workflows run. */
   checksFor: (extraRoots?: readonly string[]) => PlannedCheck[];
+  /** Every path the range changes, a rename as both its paths. Without it no standalone package is skipped. */
+  changedPaths?: readonly string[];
 }
 
 /** Steps that prepare a job and decide nothing about whether its work is needed. */
 const SETUP_ACTION = /^(?:actions\/(?:checkout|setup-node|setup-python|cache|upload-artifact)|pnpm\/action-setup|oven-sh\/setup-bun|astral-sh\/setup-uv)@/;
-const SETUP_LINE = /^(?:set\s+-[euxo]+(?:\s+pipefail)?|(?:(?:npm|pnpm|bun)\s+(?:ci|install|i)|yarn\s+install)(?:\s+--?\w[\w-]*(?:=\S+)?)*|yarn|corepack\s+enable(?:\s+\w+)?|echo\s.*|uv\s+sync(?:\s+--?\w[\w-]*(?:=\S+)?)*)$/;
+const SETUP_LINE = /^(?:set\s+-[euxo]+(?:\s+pipefail)?|(?:(?:npm|pnpm|bun)\s+(?:ci|install|i)|yarn\s+install)(?:\s+--?\w[\w-]*(?:=\S+)?)*|yarn|corepack\s+enable(?:\s+\w+)?|(?:cargo|rustc|node|npm|pnpm|yarn|bun|deno|python3?|uv)\s+(?:--version|-[vV])|go\s+version|echo\s.*|uv\s+sync(?:\s+--?\w[\w-]*(?:=\S+)?)*)$/;
 /** The step a wired workflow adds to run DiffCI's narrowed command (examples/github-actions-step-plan.yml). */
 const NARROWED_STEP = /^\$\{\{\s*needs\.[\w-]+\.outputs\.\w+_step_\d+\s*\}\}$/;
 const SCRIPT_LINE = /^(?:npm\s+run(?:-script)?|pnpm(?:\s+run)?|yarn(?:\s+run)?|bun\s+run)\s+([\w:.@/-]+)$/;
@@ -95,6 +103,8 @@ const NODE_TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const VALUE_FLAGS = new Set(["--import", "--require", "-r", "--conditions", "-C", "--loader", "--experimental-loader", "--env-file",
   "--test-reporter", "--test-reporter-destination", "--test-concurrency", "--test-timeout", "--test-name-pattern", "--test-skip-pattern"]);
 const TEST_LINE = /^(?:npm\s+(?:test|t|run\s+test)|pnpm(?:\s+run)?\s+test|yarn(?:\s+run)?\s+test|bun\s+run\s+test)$/;
+/** A package script whose work is its effect, not a check of the code: an unchanged folder does not make it needless. */
+const EFFECT_SCRIPT = /deploy|publish|release|upload|push|migrate|seed/i;
 /** Jobs that always run, whatever changed (#349 ground rule). */
 const SECURITY_ACTION = /^(?:github\/codeql-action|ossf\/scorecard-action|actions\/dependency-review-action|aquasecurity\/trivy-action|snyk\/actions|step-security\/harden-runner)\//;
 const SECURITY_NAME = /codeql|security|scorecard|dependency-review|audit|secret|trivy|snyk|sast/i;
@@ -217,6 +227,21 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     return leaves ? checkLine(leaves, line) : undefined;
   };
 
+  const standalone = standalonePackages(options.repoPath);
+
+  /** A step line that runs in `directory` (undefined: DiffCI cannot tell where), which is not the repository root. */
+  const classifyElsewhere = (line: string, directory: string | undefined, workflowPath: string): LineDecision | "setup" | undefined => {
+    if (SETUP_LINE.test(line)) return "setup";
+    const script = TEST_LINE.test(line) ? "test" : SCRIPT_LINE.exec(line)?.[1];
+    const declaration = directory === undefined ? undefined : standalone.get(directory);
+    if (!analysed || !declaration || !script || EFFECT_SCRIPT.test(script) || !options.changedPaths) return undefined;
+    const label = `${line} in ${directory}`;
+    const touched = options.changedPaths.find((path) => path === workflowPath || path === "diffci.json" || path.startsWith(`${directory}/`) || declaration.reads.some((glob) => matchesGlob(path, glob)));
+    return touched === undefined
+      ? { decision: "skip", reason: `${label}: the change touches nothing this standalone package reads (${declaration.because})` }
+      : { decision: "run", reason: `${label}: runs as written (${touched} changed)` };
+  };
+
   const jobs: PlannedJob[] = [];
   for (const file of workflowFiles(options.repoPath, options.workflow)) {
     let parsed: { jobs?: Record<string, unknown> } | null;
@@ -265,11 +290,13 @@ export function planSteps(options: StepPlanOptions): StepPlan {
           && rawSteps.slice(0, i).every((prior) => prior && typeof prior === "object" && typeof prior.uses === "string"
             && /^actions\/checkout@(?:v\d+|[a-f0-9]{40})$/.test(prior.uses)
             && Object.keys(prior).every((key) => ["uses", "name", "id"].includes(key)));
+        const directory = stepFolder(raw, job, parsed);
+        const where = directory === "." ? "" : ` in ${directory ?? "a folder the workflow does not name plainly"}`;
         for (const line of lines) {
-          const verdict = classify(line, plainMake);
+          const verdict = directory === "." ? classify(line, plainMake) : classifyElsewhere(line, directory, file.path);
           if (verdict === undefined) {
-            planned({ decision: "unrecognised", reason: `DiffCI does not plan \`${line}\`` });
-            force(`step ${i + 1} runs \`${line}\`, which DiffCI does not plan`);
+            planned({ decision: "unrecognised", reason: `DiffCI does not plan \`${line}\`${where}` });
+            force(`step ${i + 1} runs \`${line}\`${where}, which DiffCI does not plan`);
             return;
           }
           if (verdict === "setup") { replaced.push(line); continue; }
@@ -345,6 +372,59 @@ export function declaredTestScripts(repoPath: string): Map<string, string> {
       if (typeof script === "string" && /^[\w:.@/-]+$/.test(script) && typeof because === "string" && because.trim()) result.set(script, because.trim());
     }
   } catch { /* no file or not JSON: nothing declared */ }
+  return result;
+}
+
+/** The folder a `run:` step runs in, relative to the repository, or undefined when the workflow does not say plainly. */
+function stepFolder(step: unknown, job: unknown, workflow: unknown): string | undefined {
+  const byDefault = (level: unknown): unknown => (level as { defaults?: { run?: { "working-directory"?: unknown } | null } | null } | null)?.defaults?.run?.["working-directory"];
+  const value = (step as { "working-directory"?: unknown } | null)?.["working-directory"] ?? byDefault(job) ?? byDefault(workflow) ?? ".";
+  return typeof value === "string" ? repositoryFolder(value) : undefined;
+}
+
+/** `./packages/app/` as `packages/app`, the root as `.`; undefined for an absolute path, `..`, an expression or a glob. */
+function repositoryFolder(value: string): string | undefined {
+  if (value.startsWith("/") || /^[A-Za-z]:|[$*?[\]{}\\~]/.test(value)) return undefined;
+  const parts = value.split("/").filter((part) => part && part !== ".");
+  return parts.includes("..") ? undefined : parts.join("/") || ".";
+}
+
+export interface StandalonePackage { reads: string[]; because: string }
+
+const LOCKFILES = ["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"];
+/** A dependency taken from the disk instead of a registry or Git. */
+const LOCAL_DEPENDENCY = /^(?:file|link|workspace|portal):|^(?:\.{1,2}|~)?\//;
+
+/**
+ * `diffci.json` `standalonePackages`: [{ "folder": "packages/cli", "reads": ["docs/schemas/**"], "because": "…" }].
+ * The repository states that the package's scripts read nothing outside the folder but `reads`, as when it installs
+ * a pinned release of the root package instead of its source. DiffCI cannot prove that itself, so it takes the
+ * statement only where the files agree: the folder has its own package.json and lockfile, no dependency is a local
+ * path, and the repository declares no workspaces. An entry that fails any of this, or has no reason, is ignored:
+ * its steps run.
+ */
+export function standalonePackages(repoPath: string): Map<string, StandalonePackage> {
+  const result = new Map<string, StandalonePackage>();
+  const json = (path: string): Record<string, unknown> | undefined => {
+    try {
+      const value: unknown = JSON.parse(readFileSync(join(repoPath, path), "utf8"));
+      return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+    } catch { return undefined; }
+  };
+  const entries = json("diffci.json")?.standalonePackages;
+  // Workspace globs are not interpreted: a repository that has any may link one package into another.
+  if (!Array.isArray(entries) || json("package.json")?.workspaces !== undefined || existsSync(join(repoPath, "pnpm-workspace.yaml"))) return result;
+  for (const entry of entries) {
+    const { folder: written, reads = [], because } = (entry ?? {}) as { folder?: unknown; reads?: unknown; because?: unknown };
+    const folder = typeof written === "string" ? repositoryFolder(written) : undefined;
+    if (!folder || folder === "." || typeof because !== "string" || !because.trim()) continue;
+    if (!Array.isArray(reads) || !reads.every((glob): glob is string => typeof glob === "string" && glob.trim() !== "")) continue;
+    const manifest = json(`${folder}/package.json`);
+    if (!manifest || !LOCKFILES.some((name) => existsSync(join(repoPath, folder, name)))) continue;
+    const local = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]
+      .some((field) => Object.values((manifest[field] ?? {}) as Record<string, unknown>).some((spec) => typeof spec !== "string" || LOCAL_DEPENDENCY.test(spec)));
+    if (!local) result.set(folder, { reads: reads.map((glob) => glob.replace(/^\.\//, "")), because: because.trim() });
+  }
   return result;
 }
 

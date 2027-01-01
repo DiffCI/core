@@ -277,7 +277,7 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
     });
     const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
     plan = planSteps({
-      repoPath, plan: gatePlan, mode: mode as "observe" | "enforce", ...(workflow ? { workflow } : {}),
+      repoPath, plan: gatePlan, mode: mode as "observe" | "enforce", ...(workflow ? { workflow } : {}), ...changedPaths(repoPath, range),
       checksFor: (extraRoots) => plannedChecks(repoPath, range, {
         ...(extraRoots ? { extraRoots } : {}),
         ...(gatePlan.analysis.global_risk_signals?.length ? { globalRiskSignals: gatePlan.analysis.global_risk_signals } : {}),
@@ -303,6 +303,15 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
   }
   await recordUsage("plan", plan.jobs.some((job) => job.decision !== "run") ? "selective" : "full", identity.version, {}, process.env, repoPath);
   return 0;
+}
+
+/** Every path the range changes, a rename as both its paths; nothing when Git cannot say (then no standalone package is skipped). */
+function changedPaths(repoPath: string, range: { baseSha: string; headSha: string } | undefined): { changedPaths?: string[] } {
+  if (!range) return {};
+  try {
+    const out = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", range.baseSha, range.headSha, "--"], { cwd: repoPath, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    return { changedPaths: out.split("\0").filter(Boolean) };
+  } catch { return {}; }
 }
 
 const WIRE_USAGE = `Usage: diffci verify-workflow --wire-steps --workflow <file> [--base <sha>] [--head <sha>] [--repo <path>] [--write]
@@ -331,7 +340,7 @@ async function runWireStepsCommand(flags: Record<string, string | boolean>): Pro
     if (gatePlan.analysis.status !== "OBSERVED") throw new Error(`the range could not be analysed (${gatePlan.analysis.reason ?? gatePlan.analysis.status}); pass --base with an analysable commit`);
     const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
     const plan = planSteps({
-      repoPath, plan: gatePlan, mode: "observe", workflow,
+      repoPath, plan: gatePlan, mode: "observe", workflow, ...changedPaths(repoPath, range),
       checksFor: (extraRoots) => plannedChecks(repoPath, range, extraRoots ? { extraRoots } : {}),
     });
     const result = wireWorkflow(readFileSync(path, "utf8"), plan.jobs, { cliVersion: identity.version });

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import type { PlannedCheck } from "../../src/client/gate-checks.js";
 import { GATE_PLAN_SCHEMA, type GatePlan } from "../../src/client/gate.js";
-import { declaredTestScripts, formatStepPlan, githubOutput, nodeTestRunner, outputKey, planSteps, type StepPlan } from "../../src/client/plan-steps.js";
+import { declaredTestScripts, formatStepPlan, githubOutput, nodeTestRunner, outputKey, planSteps, standalonePackages, type StepPlan } from "../../src/client/plan-steps.js";
 
 function write(root: string, path: string, contents: string): void {
   mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -98,9 +98,9 @@ function gatePlan(fields: Partial<GatePlan> = {}): GatePlan {
   };
 }
 
-function plan(dir: string, options: { checks: PlannedCheck[]; gate?: GatePlan; mode?: "observe" | "enforce"; workflow?: string }): StepPlan {
+function plan(dir: string, options: { checks: PlannedCheck[]; gate?: GatePlan; mode?: "observe" | "enforce"; workflow?: string; changed?: string[] }): StepPlan {
   return planSteps({
-    repoPath: dir, plan: options.gate ?? gatePlan(), mode: options.mode ?? "observe", ...(options.workflow ? { workflow: options.workflow } : {}),
+    repoPath: dir, plan: options.gate ?? gatePlan(), mode: options.mode ?? "observe", ...(options.workflow ? { workflow: options.workflow } : {}), ...(options.changed ? { changedPaths: options.changed } : {}),
     checksFor: () => options.checks,
   });
 }
@@ -256,6 +256,122 @@ describe("planSteps", () => {
       const result = plan(dir, { checks: [check("lint", "SKIP")], workflow: "ci.yml" });
       assert.equal(job(result, "lint").decision, "run");
       assert.equal(job(result, "matrix").decision, "run");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  // Core's own CI (2027-01-01): `npm run typecheck` in packages/diffci-cli was decided by the root typecheck.
+  const FOLDERS = `jobs:
+  root:
+    steps:
+      - run: npm run lint
+        working-directory: ./
+  step:
+    steps:
+      - run: npm ci
+        working-directory: packages/cli
+      - run: npm run lint
+        working-directory: packages/cli
+      - run: npm test
+        working-directory: ./packages/cli/
+  default:
+    defaults: { run: { working-directory: packages/cli } }
+    steps:
+      - run: npm run build
+  expression:
+    steps:
+      - run: npm run lint
+        working-directory: \${{ matrix.dir }}
+  outside:
+    steps:
+      - run: npm run lint
+        working-directory: packages/cli/../..
+  other:
+    steps:
+      - run: npm run lint
+        working-directory: packages/other
+  publish:
+    steps:
+      - run: npm run publish:npm
+        working-directory: packages/cli
+  tool:
+    steps:
+      - run: ./check.sh
+        working-directory: packages/cli
+`;
+
+  function folderRepo(declaration: unknown = { folder: "packages/cli", reads: ["docs/schemas/**"], because: "installs a pinned release" }): string {
+    const dir = repo();
+    write(dir, ".github/workflows/folders.yml", FOLDERS);
+    write(dir, "packages/cli/package.json", JSON.stringify({ dependencies: { core: "git+https://example.com/core.git#abc" } }));
+    write(dir, "packages/cli/package-lock.json", "{}");
+    write(dir, "diffci.json", JSON.stringify({ standalonePackages: [declaration] }));
+    return dir;
+  }
+  const folderPlan = (dir: string, changed?: string[], gate?: GatePlan) =>
+    plan(dir, { checks: [check("lint", "SKIP")], workflow: "folders.yml", mode: "enforce", ...(changed ? { changed } : {}), ...(gate ? { gate } : {}) });
+
+  it("never decides a step in a subfolder by the root package's checks", () => {
+    const dir = folderRepo();
+    try {
+      rmSync(join(dir, "diffci.json"));
+      const result = folderPlan(dir, ["src/a.ts"]);
+      assert.equal(job(result, "root").decision, "skip", "./ is the root");
+      for (const id of ["step", "default", "expression", "outside", "other", "publish", "tool"]) assert.equal(job(result, id).decision, "run", id);
+      assert.match(job(result, "step").reason, /step 2 runs `npm run lint` in packages\/cli, which DiffCI does not plan/);
+      assert.match(job(result, "expression").reason, /a folder the workflow does not name plainly/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("skips a declared standalone package the change does not touch", () => {
+    const dir = folderRepo();
+    try {
+      const result = folderPlan(dir, ["src/a.ts", "packages/cli-extra/a.ts"]);
+      assert.equal(job(result, "step").decision, "skip");
+      assert.match(job(result, "step").steps.at(-1)!.reason, /npm test in packages\/cli: .*installs a pinned release/);
+      assert.equal(job(result, "default").decision, "skip", "any package script, a build too");
+      for (const id of ["expression", "outside", "other", "publish", "tool"]) assert.equal(job(result, id).decision, "run", id);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("runs a standalone package when its folder, a file it reads, the workflow or the declaration changed, or the paths are unknown", () => {
+    const dir = folderRepo();
+    try {
+      for (const path of ["packages/cli/src/a.ts", "docs/schemas/v1/plan.json", ".github/workflows/folders.yml", "diffci.json"]) {
+        const result = folderPlan(dir, ["src/a.ts", path]);
+        assert.equal(job(result, "step").decision, "run", path);
+        assert.ok(job(result, "step").reason.includes(`${path} changed`), path);
+      }
+      assert.equal(job(folderPlan(dir), "step").decision, "run");
+      const unanalysed = gatePlan({ analysis: { status: "ERROR", reason: "no base", fallback_reasons: [] } });
+      assert.equal(job(folderPlan(dir, ["src/a.ts"], unanalysed), "step").decision, "run");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("ignores a standalone declaration the files contradict", () => {
+    const valid = { folder: "packages/cli", because: "x" };
+    const count = (declaration: unknown, change?: (dir: string) => void): number => {
+      const dir = folderRepo(declaration);
+      try { change?.(dir); return standalonePackages(dir).size; } finally { rmSync(dir, { recursive: true, force: true }); }
+    };
+    assert.equal(count(valid), 1);
+    for (const bad of [{ folder: "packages/cli" }, { ...valid, folder: "." }, { ...valid, folder: "../cli" }, { ...valid, folder: "packages/none" }, { ...valid, reads: "docs/**" }, { ...valid, reads: [1] }, "packages/cli", null]) {
+      assert.equal(count(bad), 0, JSON.stringify(bad));
+    }
+    assert.equal(count(valid, (dir) => rmSync(join(dir, "packages/cli/package-lock.json"))), 0, "no lockfile of its own");
+    for (const spec of ["file:../..", "workspace:*", "link:../core", "../core"]) {
+      assert.equal(count(valid, (dir) => write(dir, "packages/cli/package.json", JSON.stringify({ devDependencies: { core: spec } }))), 0, spec);
+    }
+    assert.equal(count(valid, (dir) => write(dir, "package.json", JSON.stringify({ workspaces: ["apps/*"] }))), 0, "a repository with workspaces");
+    assert.equal(count(valid, (dir) => write(dir, "pnpm-workspace.yaml", "packages: []\n")), 0);
+  });
+
+  it("takes a version check for setup, and not a command that changes the version", () => {
+    const dir = repo();
+    try {
+      write(dir, ".github/workflows/version.yml", "jobs:\n  shows:\n    steps:\n      - run: cargo --version\n      - run: npm run lint\n  bumps:\n    steps:\n      - run: npm version patch\n      - run: npm run lint\n");
+      const result = plan(dir, { checks: [check("lint", "SKIP")], workflow: "version.yml" });
+      assert.equal(job(result, "shows").decision, "skip");
+      assert.equal(job(result, "bumps").decision, "run");
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 

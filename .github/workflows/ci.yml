@@ -320,6 +320,58 @@ jobs:
       - working-directory: packages/diffci-vitest
         run: npm run package:check
 
+  # Observe only (#349): this checkout's planner says which package jobs the change cannot affect, and every job still
+  # runs. Nothing waits for this job. `diffci-report` lists a job planned skip that failed as a miss; no job may use the
+  # plan in an `if:` until those reports show none.
+  diffci:
+    name: Plan package jobs (observe)
+    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    runs-on: ubuntu-26.04
+    outputs:
+      cli_package_decision: ${{ steps.plan.outputs.cli_package }}
+      vitest_plugin_decision: ${{ steps.plan.outputs.vitest_plugin }}
+      diffci_mode: ${{ steps.plan.outputs.diffci_mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/diffci-cli/package-lock.json
+      - working-directory: packages/diffci-cli
+        run: npm ci --no-audit --fund=false
+      - name: Plan
+        id: plan
+        continue-on-error: true
+        working-directory: packages/diffci-cli
+        run: node --import tsx src/client/cli.ts plan --steps --format github-output --workflow ci.yml --repo ../..
+
+  diffci-report:
+    name: Compare the plan with the package jobs
+    needs: [diffci, cli-package, vitest-plugin]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/diffci-cli/package-lock.json
+      - working-directory: packages/diffci-cli
+        run: npm ci --no-audit --fund=false
+      - name: Report
+        continue-on-error: true
+        working-directory: packages/diffci-cli
+        env:
+          DIFFCI_NEEDS: ${{ toJSON(needs) }}
+        run: node --import tsx src/client/cli.ts plan --steps --report
+
   # The nightly full run is the safety net for selective push runs, so its failure must reach a person: it opens
   # (or comments on) an issue labelled nightly-full-suite, and the next passing full run closes it. A manual run on
   # main counts too: it also runs the full suite.

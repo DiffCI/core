@@ -109,6 +109,18 @@ Without `--timings`, files are split by count. With it, they are split by time: 
 - a job that another running job `needs`, because GitHub skips every job that needs a skipped one;
 - every job, when the change cannot be analysed.
 
+A step that runs in a subfolder (`working-directory`, on the step or in `defaults.run`) always runs, unless the folder is a package you declare as standalone in `diffci.json`:
+
+```json
+{
+  "standalonePackages": [
+    { "folder": "packages/cli", "reads": ["docs/schemas/**"], "because": "installs a pinned release of the root package" }
+  ]
+}
+```
+
+Its package scripts (`npm test`, `npm run build`) are then skipped when the change touches nothing in the folder, nothing `reads` matches, and neither the workflow nor `diffci.json`. List every file outside the folder that the package's tests and scripts read: DiffCI trusts the list. It ignores an entry without a `because`, a folder without its own `package.json` and lockfile, a package with a local dependency (`file:`, `link:`, `workspace:` or a path), and every entry in a repository with workspaces. A script named like a deploy, publish or release always runs.
+
 Two kinds of test script are planned like the test command (from 0.3.78):
 
 - **A declared wrapper.** When CI runs the suite through a script of its own (`npm run ci:evidence -- --out …`), declare it in `diffci.json`: `"testScripts": [{ "script": "ci:evidence", "because": "runs npm test and records evidence" }]`. A step running it, arguments included, is skipped, narrowed to DiffCI's selected test command, or run, exactly like `npm test`. Declare only scripts whose other work may be dropped when the tests are; an entry without a `because` is ignored.
