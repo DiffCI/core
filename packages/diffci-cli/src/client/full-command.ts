@@ -311,6 +311,21 @@ function bazelCommand(repoPath: string): FullCommandDecision | undefined {
 }
 
 /**
+ * The full command of a Deno project (#589): its own `test` task, which carries the permissions the tests need.
+ * `denoProject` is newer than some bundled Cores, which report no Deno project.
+ */
+export function denoFullCommand(project: { config: string; testTask: boolean } | undefined): FullCommandDecision | undefined {
+  if (!project) return undefined;
+  return project.testTask ? { command: "deno task test", reason: `test task in ${project.config}` }
+    : { reason: `${project.config} has no test task; supply the repository's full test command` };
+}
+
+function denoCommand(repoPath: string): FullCommandDecision | undefined {
+  if (existsSync(join(repoPath, "package.json")) || !["deno.json", "deno.jsonc"].some((name) => existsSync(join(repoPath, name)))) return undefined;
+  return denoFullCommand((analyzeRepository({ repoPath }) as { denoProject?: { config: string; testTask: boolean } }).denoProject);
+}
+
+/**
  * `npm test` with Karma told to stop after one run (#591). The Karma builder watches unless told not to, even
  * under `CI=1`, so a full run would only end at the time limit. Only for a script that is one plain `ng test`.
  */
@@ -332,6 +347,8 @@ export function inferFullCommand(repoPath: string): FullCommandDecision {
 function conventionalFullCommand(repoPath: string): FullCommandDecision {
   const bazel = bazelCommand(repoPath);
   if (bazel) return bazel;
+  const deno = denoCommand(repoPath);
+  if (deno) return deno;
   if (existsSync(join(repoPath, "pom.xml"))) {
     const config = readRepositoryConfig(repoPath);
     if (config.configurationError) return { reason: `DiffCI configuration error: ${config.configurationError}` };

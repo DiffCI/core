@@ -20,6 +20,7 @@ import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./r
 import { exportLevelReach, wholeModuleReachers } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
+import { isDenoGlobalFile } from "./deno.js";
 import { binNames, commandUse, EXECUTABLE_OWNERS, findPackageUse, packageUseMatcher, pnpmHoistsPublicly } from "./package-uses.js";
 import { pnpmInstalledManifests } from "./pnpm-lockfile.js";
 import { runnerSetupFiles, scopedConfigDirectory, type SetupOwner } from "./runner-setup-files.js";
@@ -2032,6 +2033,15 @@ export class ImpactAnalyzer {
       this.addAffectedTest(changedPath, test, graph, affectedTests, "DECLARED_INPUT", evidence);
     }
     const covered = this.declaredCovered.has(changedPath);
+    if (profile.denoProject && isDenoGlobalFile(profile.denoProject, changedPath)) {
+      // These decide how every import resolves, what is installed, and which tests run with which permissions.
+      const lock = changedPath.endsWith(".lock");
+      const message = `Deno ${lock ? "lockfile" : "configuration"} changed: ${changedPath}; full validation required`;
+      evidence.push(makeEvidence(lock ? "LOCKFILE_GLOBAL" : "CONFIG_GLOBAL", changedPath, message));
+      riskSignals.push({ level: "critical", reason: lock ? "LOCKFILE_GLOBAL" : "CONFIG_GLOBAL", message, paths: [changedPath] });
+      if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
+      return;
+    }
     // #350: a Vitest config edit that only swaps built-in reporters or raises `testTimeout` does not change
     // which tests are collected. Vitest loads the file implicitly, so reader resolution cannot bound it;
     // the content check in git-diff.ts is what proves it neutral.

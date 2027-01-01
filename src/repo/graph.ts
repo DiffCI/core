@@ -1,3 +1,4 @@
+import { denoReferencedSpecifiers, denoSpawnedEntries, readDenoProject } from "./deno.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createTestFileMatcher, DEFAULT_TEST_FILE_MATCHER, testFileMatcherForProfile, type TestFileMatcher } from "./test-discovery.js";
@@ -469,6 +470,7 @@ function createProgram(
   fallbackSourceRoots: SourceRoot[] = [],
   additionalSources: string[] = [],
   syntaxOnly = false,
+  denoSources?: string[],
 ): {
   program: ts.Program;
   options: ts.CompilerOptions;
@@ -485,14 +487,18 @@ function createProgram(
   // which is precisely how this phase's own verification is done. Clamped to the repository root:
   // identical behaviour when a root tsconfig exists, and no escape when it does not.
   const rootConfigCandidate = join(repoPath, "tsconfig.json");
-  const configPath = ts.sys.fileExists(rootConfigCandidate) ? rootConfigCandidate : undefined;
+  const configPath = !denoSources && ts.sys.fileExists(rootConfigCandidate) ? rootConfigCandidate : undefined;
 
   let fileNames: readonly string[] = [];
   let options: ts.CompilerOptions = {};
   let resolvedViaProjectReferences = false;
   let configFileParsingDiagnostics: readonly ts.Diagnostic[] = [];
 
-  if (configPath) {
+  if (denoSources) {
+    // A Deno project needs no tsconfig: every script file is a module, and deno.ts resolves the imports (#589).
+    fileNames = denoSources;
+    options = { ...PLAIN_JAVASCRIPT_OPTIONS, jsx: ts.JsxEmit.Preserve };
+  } else if (configPath) {
     const { config, error } = ts.readConfigFile(toPosix(configPath), ts.sys.readFile);
     if (error) {
       throw new Error(ts.flattenDiagnosticMessageText(error.messageText, "\n"));
@@ -848,6 +854,7 @@ export async function buildDependencyGraph(
 
   const profile = analyzeRepository(options);
   markPhase("repositoryDiscovery");
+  const deno = profile.denoProject ? readDenoProject(repoPath, options.excludeDirs) : undefined;
   const scopeBlockers = applyVueScope(repoPath, profile);
   markPhase("scopeDiscovery");
   const scope = profile.vueScope;
@@ -880,7 +887,8 @@ export async function buildDependencyGraph(
   // An adapter that only confines blockers to directories models nothing, so it is not an active adapter:
   // it neither marks the repository as mixed-language nor adds that adapter's per-change checks.
   const contributions = adapterResults.filter((item) => !item.confinedOnly);
-  const adapterBlockers = [...scopeBlockers, ...adapterResults.flatMap((item) => item.blockers)];
+  // Deno settings DiffCI cannot read, or a package.json beside them (#589).
+  const adapterBlockers = [...(profile.adapterBlockers ?? []), ...(deno?.profile.blockers ?? []), ...scopeBlockers, ...adapterResults.flatMap((item) => item.blockers)];
   // The directories each narrowable blocker is confined to ("" when one of its files is not confined).
   // Outside a declared Vue suite, a blocker confined to directories only is scoped to them below.
   const blockerScopes = new Map<string, Set<string>>();
@@ -898,6 +906,10 @@ export async function buildDependencyGraph(
     if (!scopes) blockerScopes.set(reason, scopes = new Set());
     scopes.add(directory);
   };
+  for (const { directory, reason } of deno?.profile.directoryBlockers ?? []) {
+    if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
+    addScope(reason, directory);
+  }
   const packageDirectories = new Map<string, string>();
   const packageScope = (path: string) => nearestPackageDirectory(repoPath, path, packageDirectories);
   // A root package can host an independent frontend beside a backend (Gitea's `web_src/` is one
@@ -1082,7 +1094,7 @@ export async function buildDependencyGraph(
   const testSources = profile.testFilePaths
     .filter((file) => /\.[cm]?[jt]sx?$/.test(file))
     .map((file) => join(repoPath, file));
-  let { program, options: compilerOptions, resolvedViaProjectReferences, rootTexts } = createProgram(scope ? join(repoPath, scope.packageRoot) : repoPath, scope ? [] : profile.sourceRoots, [...vueSources, ...testSources], Boolean(scope));
+  let { program, options: compilerOptions, resolvedViaProjectReferences, rootTexts } = createProgram(scope ? join(repoPath, scope.packageRoot) : repoPath, scope ? [] : profile.sourceRoots, [...vueSources, ...testSources], Boolean(scope), deno?.sources.map((file) => join(repoPath, file)));
   markPhase("typescriptProgram");
   let moduleResolutionCache = ts.createModuleResolutionCache(
     repoPath,
@@ -1497,6 +1509,8 @@ export async function buildDependencyGraph(
     return options;
   }
   function findOptionsFor(file: string): ts.CompilerOptions {
+    // Deno resolves through deno.json, not through a tsconfig an editor may keep beside it.
+    if (deno) return compilerOptions;
     let directory = dirname(file);
     while (toRelativeInternal(repoPath, directory) !== undefined) {
       const config = join(directory, "tsconfig.json");
@@ -1639,6 +1653,59 @@ export async function buildDependencyGraph(
     return true;
   }
 
+  /** Resolves one specifier as Deno does and records it; the file must exist under the name it is given (#589). */
+  function followDenoImport(importerRel: string, ref: ImportRef): void {
+    const found = deno!.resolve(ref.specifier, importerRel);
+    if (found.kind === "external" || (found.kind === "unmapped" && isNodeBuiltin(ref.specifier))) {
+      recordReference(found.kind === "external" ? "external-package" : "platform-builtin", importerRel, ref);
+      return;
+    }
+    const exact = found.kind === "local" ? found.path : undefined;
+    let isFile = false;
+    try { isFile = exact !== undefined && statSync(join(repoPath, exact)).isFile(); } catch { /* not under that name */ }
+    // `unstable: ["sloppy-imports"]` guesses an extension or index file. Without it Deno fails on such an
+    // import, so the guess can only add an edge.
+    const target = isFile ? exact : exact === undefined ? undefined : codeFileAt(exact);
+    const reason = found.kind === "unresolved" ? found.reason : found.kind === "unmapped" ? "bare specifier is in no Deno import map or workspace package" : "unresolved internal module";
+    if (target === undefined || isBuiltOutput(target)) {
+      recordUnresolved(importerRel, ref, target === undefined ? reason : "resolved to gitignored build output");
+      recordReference("unresolved", importerRel, ref);
+    } else if (!isSourceFileName(target)) {
+      recordAssetEdge(importerRel, target, ref);
+      recordReference("internal-asset", importerRel, ref);
+    } else if (target === importerRel || followImplementation(join(repoPath, target), target)) {
+      if (target !== importerRel) addEdge(importerRel, target, ref.kind, ref);
+      recordReference("internal-source", importerRel, ref);
+    }
+  }
+
+  /** What a Deno module loads without an import statement: type directives, resolved paths, child processes. */
+  function followDenoReferences(importerRel: string): void {
+    let text: string;
+    try { text = readFileSync(join(repoPath, importerRel), "utf8"); } catch { return; }
+    for (const { specifier, types } of denoReferencedSpecifiers(text)) {
+      const found = deno!.resolve(specifier, importerRel);
+      // A bare type name (`lib.dom`) or a pragma's package is not a repository file.
+      if (found.kind === "local") followDenoImport(importerRel, { specifier, kind: types ? "type-import" : "import", dynamic: false });
+    }
+    const spawned = denoSpawnedEntries(text, importerRel);
+    for (const path of spawned.paths) {
+      for (const directory of new Set(["", posix.dirname(importerRel), ...deno!.profile.members.filter((member) => importerRel.startsWith(`${member}/`))])) {
+        const target = codeFileAt(posix.normalize(posix.join(directory || ".", path)));
+        if (target && target !== importerRel && followImplementation(join(repoPath, target), target)) addEdge(importerRel, target, "spawn");
+      }
+    }
+    for (const call of spawned.unresolved) {
+      unresolved.push({ importer: importerRel, specifier: `<spawned entry point> ${call}`, reason: SPAWNED_ENTRY_REASON, dynamic: true, computed: true, typeOnly: false });
+    }
+  }
+
+  // `deno test` type-checks and runs every test with these.
+  for (const { directory, path } of deno?.profile.setupFiles ?? []) {
+    if (!isSourceFileName(path) || !followImplementation(join(repoPath, path), path)) continue;
+    for (const test of profile.testFilePaths) if (test !== path && (!directory || test.startsWith(`${directory}/`))) addEdge(test, path, "import");
+  }
+
   for (const sf of sourceFiles) {
     const importerRel = toRelativeInternal(repoPath, sf.fileName);
     if (!importerRel || (!isSourceFileName(sf.fileName) && !readComponents.has(importerRel))) continue;
@@ -1666,6 +1733,7 @@ export async function buildDependencyGraph(
       for (const file of astroContentFiles(importerRel, importerRel.replace(/(?:\.config|\/config)\.\w+$/, "/"))) recordAssetEdge(importerRel, file);
     }
     if (scope && sf.referencedFiles) adapterBlockers.push(`Triple-slash file references in the scoped suite require full validation: ${importerRel}`);
+    if (deno) followDenoReferences(importerRel);
     for (const ref of refs) {
       // Expression text is not a module name. In particular, import(name) must
       // not be classified as an external package called "name".
@@ -1695,6 +1763,10 @@ export async function buildDependencyGraph(
       if (!ref.specifier) {
         recordUnresolved(importerRel, ref, "empty specifier");
         recordReference("unresolved", importerRel, ref);
+        continue;
+      }
+      if (deno) {
+        followDenoImport(importerRel, ref);
         continue;
       }
 
@@ -2466,6 +2538,8 @@ export type TypeScriptProjectKind = "root" | "nested" | "javascript" | "none";
 export function classifyRepositoryProject(repoPath: string): { capable: boolean; reason: string } {
   const typescript = classifyTypeScriptProject(repoPath);
   if (typescript.capable) return typescript;
+  const deno = readDenoProject(repoPath);
+  if (deno?.sources.length) return { capable: true, reason: `Deno project (${deno.profile.config})` };
   const files = adapterFiles(repoPath);
   if (files.includes("go.mod") || files.includes("go.work")) return { capable: true, reason: "Go module or workspace (package-level analysis)" };
   if (files.some((file) => file.endsWith(".vue"))) return { capable: true, reason: "Vue single-file components" };
@@ -2643,6 +2717,8 @@ export function validateDependencyGraph(graph: DependencyGraph): GraphIntegrityR
  * files (typeTestGlobs), and those tests are selected through every edge either way (impact.ts).
  */
 function runtimeTestSelectionEligible(repoPath: string, files: readonly string[], profile: RepositoryProfile): boolean {
+  // `deno test` type-checks by default, so a type-only change can fail a test.
+  if (profile.denoProject) return false;
   const configs = profile.testRunnerConfigs ?? [];
   if (configs.some((config) => config.runner !== "vitest")) return false;
   const read = (path: string) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } };

@@ -122,6 +122,7 @@ const RUNNER_INVOCATION: Record<KnownTestFramework, RunnerInvocation> = {
   "node:test": { binary: "node", leadingArgs: ["--test"] },
   jasmine: { binary: "jasmine", leadingArgs: [] },
   "bun:test": { binary: "bun", leadingArgs: ["test"] },
+  "deno:test": { binary: "deno", leadingArgs: ["test"] },
   playwright: { binary: "playwright", leadingArgs: ["test"], configFlag: "--config" },
   cypress: { binary: "cypress", leadingArgs: ["run"], configFlag: "--config-file", pathStyle: "comma-separated-spec-flag" },
 };
@@ -150,7 +151,7 @@ function execPrefix(packageManager: PackageManager, binary: string): { executabl
 /** Runners that are the runtime itself rather than an installed dependency, so they are invoked
  * directly rather than through a package manager's binary resolution. */
 function isDirectlyInvoked(framework: KnownTestFramework): boolean {
-  return framework === "node:test" || framework === "bun:test";
+  return framework === "node:test" || framework === "bun:test" || framework === "deno:test";
 }
 
 function frameworkOfConfig(config: TestRunnerConfig): KnownTestFramework {
@@ -531,6 +532,25 @@ function angularGroups(profile: RepositoryProfile, paths: readonly string[]): { 
 }
 
 /**
+ * `deno test` for the selected files, with the flags and environment of the repository's own test task (#589).
+ * Without that task DiffCI cannot know which permissions the tests need, and a run without them fails.
+ * Deno takes a path containing `*` or `?` as a glob, and a leading `-` as a flag, so those are refused.
+ */
+function denoPlan(profile: RepositoryProfile, project: NonNullable<RepositoryProfile["denoProject"]>, paths: string[]): SelectiveTestCommandPlan {
+  const refuse = (reason: string, unrouted = paths): SelectiveTestCommandPlan => ({ commands: [], groups: [], unroutedPaths: unrouted, refusalReason: reason });
+  if (project.blockers.length) return refuse(project.blockers.join("; "));
+  if (!project.command) return refuse(`${project.config} has no test task DiffCI can repeat for selected files`);
+  const known = new Set(profile.testFilePaths);
+  const unknown = paths.filter((path) => !known.has(path));
+  if (unknown.length) return refuse("Selected files are not tests deno test collects", unknown);
+  const unsafe = paths.filter((path) => /[*?]/.test(path) || path.startsWith("-"));
+  if (unsafe.length) return refuse(`deno test cannot be given ${unsafe[0]} literally`, unsafe);
+  const { flags, env } = project.command;
+  const commandSpec: CommandSpec = { executable: "deno", args: ["test", ...flags, ...paths], ...(env ? { env: { ...env } } : {}) };
+  return { commands: [commandSpec], groups: [{ runnerId: "deno:test", label: `deno test (${project.config} test task)`, commandSpec, paths }], unroutedPaths: [] };
+}
+
+/**
  * Routes each selected test to the runner configuration that claims it, then emits one command per
  * group. A repository with `vitest.config.ts` and `vitest.e2e.config.ts` gets two commands, because
  * running an e2e suite under the unit config is not the same job - the family distinction that
@@ -871,6 +891,7 @@ export function planSelectiveTestCommands(
   }
   const paths = [...selectedPaths].sort();
   if (paths.length === 0) return { commands: [], groups: [], unroutedPaths: [] };
+  if (profile.denoProject) return denoPlan(profile, profile.denoProject, paths);
 
   const frameworks = profile.testUniverse?.declaredFrameworks ?? [];
   const configs = profile.testRunnerConfigs ?? [];

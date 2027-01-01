@@ -36,7 +36,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 35: Blood adapter: package-level sources and tests; bloodSources, bloodTestTargets.
 // 36: workspace entries written without an extension are edges; unmapped workspace imports carry targetRoot.
 // 37: scoped blockers carry leafDirectories, which only a change inside them reaches (#613).
-export const GRAPH_CACHE_SCHEMA_VERSION = "37";
+// 38: Deno projects have a graph; the profile carries denoProject (#589).
+export const GRAPH_CACHE_SCHEMA_VERSION = "38";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

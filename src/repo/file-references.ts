@@ -889,9 +889,9 @@ export function contentNamesPath(
 }
 
 /** Calls that list a directory's contents, in the languages Core analyses and the scripts tests run. */
-const DIRECTORY_WALK = /\b(?:readdir(?:Sync)?|opendir(?:Sync)?|globSync|glob|fastGlob|fg|globby|walk(?:Sync)?|scandir|listdir|iterdir|rglob|WalkDir|Walk|ReadDir|Files\.(?:walk|list|find)|listFiles)\s*\(/;
+const DIRECTORY_WALK = /\b(?:readdir(?:Sync)?|readDir(?:Sync)?|expandGlob(?:Sync)?|opendir(?:Sync)?|globSync|glob|fastGlob|fg|globby|walk(?:Sync)?|scandir|listdir|iterdir|rglob|WalkDir|Walk|ReadDir|Files\.(?:walk|list|find)|listFiles)\s*\(/;
 const DIRECTORY_WALK_CALL = new RegExp(DIRECTORY_WALK.source, "g");
-const NODE_DIRECTORY_LIST_NAMES = new Set(["readdir", "readdirSync", "opendir", "opendirSync"]);
+const NODE_DIRECTORY_LIST_NAMES = new Set(["readdir", "readdirSync", "opendir", "opendirSync", "readDir", "readDirSync"]);
 const NODE_DIRECTORY_GLOB_NAMES = new Set(["glob", "globSync", "fastGlob", "fg", "globby"]);
 
 interface DirectoryWalkerCall { arguments: string; filters: string[] }
@@ -1140,7 +1140,7 @@ export function helperDirectoryChanges(path: string, content: string | undefined
 
 /** Calls that read a file's bytes, in the languages Core analyses. A helper that wraps one
  * (`const source = (p) => readFile(p, "utf8")`) still puts the call in the test's content. */
-const FILE_READ = /\b(?:readFile(?:Sync)?|createReadStream|read_text|read_bytes|ReadFile|readString|readAllLines|readAllBytes)\s*\(/;
+const FILE_READ = /\b(?:readFile(?:Sync)?|readTextFile(?:Sync)?|createReadStream|read_text|read_bytes|ReadFile|readString|readAllLines|readAllBytes)\s*\(/;
 
 /** Whether `content` calls a file-reading API; callers pre-filter tests with it once per analysis. */
 export function readsFiles(content: string | undefined, path?: string): boolean {
@@ -1167,7 +1167,7 @@ export function sourceTextReaders(filePath: string, tests: readonly string[], re
 /** Directory-listing calls whose first argument is the directory (globs take a pattern instead). */
 const DIRECTORY_LIST_NAMES = new Set([...NODE_DIRECTORY_LIST_NAMES, "walk", "walkSync", "listFiles", "scandir"]);
 // Quotes as \x22 \x27 \x60: a raw quote in a regex literal reads as an open string to source scanners.
-const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s\x22\x27\x60,[\]]+grep\b|\b(?:readdir|opendir|walk|listFiles|scandir)\w*\s*\(/;
+const REPOSITORY_LISTING_HINT = /\bls-files\b|\bgit\b[\s\x22\x27\x60,[\]]+grep\b|\b(?:readdir|readDir|opendir|walk|listFiles|scandir)\w*\s*\(/;
 const GIT_GREP_COMMAND = /^git\s+(?:-C\s+\S+\s+)?grep(?:\s|$)/;
 const GIT_LS_FILES_COMMAND = /^git\s+(?:-C\s+\S+\s+)?ls-files(?:\s|$)/;
 
@@ -1232,13 +1232,13 @@ export function repositoryListing(content: string | undefined, testPath: string)
       while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) node = node.expression;
       if (direct && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && /^(?:\.\/?|)$/.test(node.text)) return true;
       if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "cwd"
-        && ts.isIdentifier(node.expression.expression) && node.expression.expression.text === "process") return true;
+        && ts.isIdentifier(node.expression.expression) && /^(?:process|Deno)$/.test(node.expression.expression.text)) return true;
       return evaluate(node) === "";
     };
     const visit = (node: ts.Node): void => {
       if (lists) return;
       const name = ts.isCallExpression(node) ? callee(node) ?? "" : "";
-      if (ts.isCallExpression(node) && walkers.has(name) && node.arguments[0] && isRoot(node.arguments[0], /^(?:readdir|opendir)(?:Sync)?$|^scandir$/.test(name))) lists = true;
+      if (ts.isCallExpression(node) && walkers.has(name) && node.arguments[0] && isRoot(node.arguments[0], /^(?:readdir|readDir|opendir)(?:Sync)?$|^scandir$/.test(name))) lists = true;
       else ts.forEachChild(node, visit);
     };
     visit(source);

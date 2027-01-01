@@ -27,6 +27,8 @@
  * eligible to be selected. Under-inclusion does the opposite in both respects and is what silently
  * emptied the test universe above.
  */
+import { DENO_TEST_GLOBS } from "./deno.js";
+
 /**
  * Frameworks the engine recognises.
  *
@@ -46,6 +48,7 @@ export type KnownTestFramework =
   | "node:test"
   | "jasmine"
   | "bun:test"
+  | "deno:test"
   | "playwright"
   | "cypress";
 
@@ -88,6 +91,8 @@ export const FRAMEWORK_DEFAULT_INCLUDES: Record<KnownTestFramework, readonly str
   jasmine: ["spec/**/*[sS]pec.?(m)js", "**/*[sS]pec.{js,mjs,ts}"],
   // bun test: discovers *.test.{js,jsx,ts,tsx}, *_test.*, *.spec.* and *_spec.*
   "bun:test": ["**/*.{test,spec}.{js,jsx,ts,tsx}", "**/*_{test,spec}.{js,jsx,ts,tsx}"],
+  // deno test: {*_,*.,}test.{ts,tsx,mts,cts,js,jsx,mjs,cjs} and every script under __tests__ (deno.ts)
+  "deno:test": DENO_TEST_GLOBS,
   // playwright: `testMatch` defaults to **\/*.@(spec|test).?(c|m)[jt]s?(x)
   playwright: ["**/*.@(spec|test).?(c|m)[jt]s?(x)"],
   // cypress: `specPattern` defaults to cypress/e2e/**\/*.cy.{js,jsx,ts,tsx}
@@ -171,6 +176,7 @@ export const FRAMEWORK_DEFAULT_EXCLUDES: Record<KnownTestFramework, readonly str
   "node:test": ["**/node_modules/**"],
   jasmine: ["**/node_modules/**"],
   "bun:test": ["**/node_modules/**"],
+  "deno:test": ["**/node_modules/**"],
   playwright: ["**/node_modules/**"],
   cypress: ["**/node_modules/**", "**/cypress/support/**", "**/cypress/fixtures/**"],
 };

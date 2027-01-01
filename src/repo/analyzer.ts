@@ -21,6 +21,7 @@ import { LOCKFILE_NAMES } from "./lockfiles.js";
 import { angularTestProjects } from "./angular-projects.js";
 import { detectNativeTestSelection } from "./native-selection.js";
 import { workflowRunSteps } from "./workflow-test-steps.js";
+import { mixedDenoReason, readDenoProject } from "./deno.js";
 
 const IGNORED_DIRS = new Set([
   "node_modules",
@@ -447,7 +448,13 @@ export function analyzeRepository(
   // (static read, never executed). The middle term is Phase 01's addition: a repository that relies
   // on its runner's defaults - immer, execa - previously contributed nothing at all.
   const testDiscovery = discoverTestRunnerConfigs(repoPath, scripts, { moduleReader: workspaceModuleReader });
-  const declaredFrameworks = detectDeclaredFrameworks(packageJsonRaw);
+  // A Deno project (#589) has one runner with its own file names and settings; a stray Vite or Vitest
+  // configuration in it describes no test `deno test` runs.
+  const deno = readDenoProject(repoPath, excludeDirs);
+  const mixedDeno = mixedDenoReason(repoPath);
+  const declaredFrameworks = deno
+    ? { frameworks: ["deno:test" as const], evidence: { "deno:test": `config:${deno.profile.config}` } }
+    : detectDeclaredFrameworks(packageJsonRaw);
   const diffciConfig = readRepositoryConfig(repoPath, packageJsonRaw as Record<string, unknown> | undefined);
   // `testDiscovery.patterns` is authoritative: DiffCI's conventional globs plus whatever the
   // repository declared explicitly. A framework's own defaults are added on top, and are the only
@@ -468,7 +475,10 @@ export function analyzeRepository(
   const testExcludePatterns = options.testPatterns
     ? []
     : [...defaultExcludesFor(declaredFrameworks.frameworks), ...testDiscovery.excludeGlobs];
-  const { locations: tests, filePaths: testFilePaths } = discoverTests(
+  if (deno && !options.testPatterns) testPatterns.splice(0, testPatterns.length, ...deno.testPatterns);
+  const { locations: tests, filePaths: testFilePaths } = deno && !options.testPatterns
+    ? { locations: deno.testFiles.length ? [{ glob: "deno test", count: deno.testFiles.length }] : [], filePaths: [...deno.testFiles] }
+    : discoverTests(
     repoPath,
     testPatterns,
     excludeDirs,
@@ -511,6 +521,8 @@ export function analyzeRepository(
   const workspaceTestPackages = existsSync(join(repoPath, "package.json"))
     ? declaredWorkspaceRoots(repoPath).flatMap(packageRoot => {
         const child = analyzeRepository({ repoPath: join(repoPath, packageRoot), excludeDirs });
+        // Only the repository root decides whether Deno and Node share it; a package keeps its own runner.
+        delete child.adapterBlockers;
         if (child.packageJson.scripts.test) return [{ packageRoot, profile: child }];
         const { name, scripts } = child.packageJson;
         unscriptedWorkspacePackages.push({ packageRoot, ...(name ? { name } : {}), scripts });
@@ -569,11 +581,13 @@ export function analyzeRepository(
     tests,
     testFilePaths,
     testPatterns: [...testPatterns],
-    testExcludePatterns: [...testExcludePatterns],
-    testAuthoritativePatterns: testDiscovery.replacedDefaults ? [] : [...authoritativePatterns],
-    testIgnoreRegexSources: [...testDiscovery.ignoreRegexSources],
-    testRoots: [...testDiscovery.roots],
-    testRunnerConfigs: testDiscovery.configs,
+    testExcludePatterns: deno ? [] : [...testExcludePatterns],
+    testAuthoritativePatterns: deno || testDiscovery.replacedDefaults ? [] : [...authoritativePatterns],
+    testIgnoreRegexSources: deno ? deno.ignoreRegexes : [...testDiscovery.ignoreRegexSources],
+    testRoots: deno ? [] : [...testDiscovery.roots],
+    testRunnerConfigs: deno ? [] : testDiscovery.configs,
+    ...(deno ? { denoProject: deno.profile } : {}),
+    ...(mixedDeno ? { adapterBlockers: [mixedDeno] } : {}),
     diffciConfig,
     ...(angularProjects.length ? { angularTestProjects: angularProjects } : {}),
     testUniverse: {

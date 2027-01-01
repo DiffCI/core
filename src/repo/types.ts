@@ -1,6 +1,7 @@
 import type { DiffCiRepositoryConfig } from "./repo-config.js";
 import type { KnownTestFramework } from "./test-framework.js";
 import type { TestRunnerConfig } from "./test-discovery.js";
+import type { DenoProjectProfile } from "./deno.js";
 export type PackageManager = "npm" | "yarn" | "pnpm" | "bun" | "unknown";
 
 export interface PathAlias {
@@ -121,6 +122,8 @@ export interface RepositoryProfile {
    * that runs each file with tests. Any other changed path falls back. */
   bloodSources?: string[];
   bloodTestTargets?: Record<string, string>;
+  /** A Deno project at the repository root (deno.ts, #589): how `deno test` runs and what blocks narrowing it. */
+  denoProject?: DenoProjectProfile;
   /** Nested modules excluded by an explicit root-module execution scope. Changes here force full CI. */
   goExcludedModuleRoots?: string[];
   vueScope?: { packageRoot: string; testConfig: string };
