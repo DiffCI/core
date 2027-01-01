@@ -187,3 +187,18 @@ test("only an older run of the same pull request is ever cancelled", () => {
     assert.match(concurrency.group, /^(?:core-ci|codeql)-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| github\.run_id \}\}$/, file);
   }
 });
+
+test("DiffCI skips a package job only on an explicit 'false', and never on a change to the CLI package", () => {
+  const { jobs } = parse(readFileSync(new URL("ci.yml", directory), "utf8"));
+  for (const [id, output] of [["cli-package", "cli_package"], ["vitest-plugin", "vitest_plugin"]] as const) {
+    assert.ok(jobs[id].needs.includes("diffci"), id);
+    assert.ok(jobs[id].if.includes(`needs.diffci.outputs.${output} != 'false'`), id);
+    assert.equal(jobs.diffci.outputs[output], `\${{ steps.plan.outputs.${output}_should_run }}`);
+  }
+  // No plan on the nightly run: no output, so every package job runs.
+  assert.match(jobs.diffci.if, /event_name == 'push' \|\| github\.event_name == 'pull_request'/);
+  const plan = jobs.diffci.steps.find((step: Step & { id?: string }) => step.id === "plan");
+  assert.equal(plan["continue-on-error"], true);
+  assert.equal(plan["working-directory"], "packages/diffci-cli", "the guard below compares this folder");
+  assert.match(plan.run, /if git diff --quiet "\$COMPARE_SHA" HEAD -- \.; then mode=enforce; else mode=observe; fi/);
+});

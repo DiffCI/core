@@ -306,8 +306,8 @@ jobs:
 
   cli-package:
     name: CLI package (${{ matrix.os }}${{ matrix.shards > 1 && format(', {0}/{1}', matrix.shard, matrix.shards) || '' }})
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
+    needs: [reuse, diffci]
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && needs.diffci.outputs.cli_package != 'false' }}
     strategy:
       matrix:
         # Windows splits the suite across three runners (344 s in one on 2026-12-18); package checks run on shard 1.
@@ -351,8 +351,8 @@ jobs:
   # throwaway Git repositories and checks which test files actually ran.
   vitest-plugin:
     name: Vitest plugin (${{ matrix.os }})
-    needs: reuse
-    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
+    needs: [reuse, diffci]
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && needs.diffci.outputs.vitest_plugin != 'false' }}
     strategy:
       matrix:
         os: [ubuntu-26.04, windows-latest]
@@ -377,18 +377,18 @@ jobs:
       - working-directory: packages/diffci-vitest
         run: npm run package:check
 
-  # Observe only (#349): this checkout's planner says which package jobs the change cannot affect, and every job still
-  # runs. Nothing waits for this job. `diffci-report` lists a job planned skip that failed as a miss; no job may use the
-  # plan in an `if:` until those reports show none.
+  # DiffCI skips the package jobs a change cannot affect (#349; diffci.json standalonePackages). They run unless their
+  # output is exactly 'false', so a failed plan runs them, and the nightly run always does: a package failure that
+  # shows up only there is a miss, or main was already broken. This checkout's planner decides, so a change to the
+  # CLI package is planned in observe mode, which skips nothing: a broken planner must not skip its own tests.
   diffci:
-    name: Plan package jobs (observe)
+    name: Plan package jobs
     needs: reuse
     if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-26.04
     outputs:
-      cli_package_decision: ${{ steps.plan.outputs.cli_package }}
-      vitest_plugin_decision: ${{ steps.plan.outputs.vitest_plugin }}
-      diffci_mode: ${{ steps.plan.outputs.diffci_mode }}
+      cli_package: ${{ steps.plan.outputs.cli_package_should_run }}
+      vitest_plugin: ${{ steps.plan.outputs.vitest_plugin_should_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -422,32 +422,12 @@ jobs:
         env:
           BASE_SHA: ${{ steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
+          COMPARE_SHA: ${{ steps.range.outputs.base || github.event.pull_request.base.sha || github.event.before }}
         run: |
-          node --import tsx src/client/cli.ts plan --steps --format github-output --workflow ci.yml --repo ../.. \
+          # An unknown commit makes git diff fail, which is observe mode too.
+          if git diff --quiet "$COMPARE_SHA" HEAD -- .; then mode=enforce; else mode=observe; fi
+          node --import tsx src/client/cli.ts plan --steps --mode "$mode" --format github-output --workflow ci.yml --repo ../.. \
             ${BASE_SHA:+--base "$BASE_SHA" --head "$HEAD_SHA"}
-
-  diffci-report:
-    name: Compare the plan with the package jobs
-    needs: [diffci, cli-package, vitest-plugin]
-    if: ${{ !cancelled() && needs.diffci.result != 'skipped' }}
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: packages/diffci-cli/package-lock.json
-      - working-directory: packages/diffci-cli
-        run: npm ci --no-audit --fund=false
-      - name: Report
-        continue-on-error: true
-        working-directory: packages/diffci-cli
-        env:
-          DIFFCI_NEEDS: ${{ toJSON(needs) }}
-        run: node --import tsx src/client/cli.ts plan --steps --report
 
   # The nightly full run is the safety net for selective push runs, so its failure must reach a person: it opens
   # (or comments on) an issue labelled nightly-full-suite, and the next passing full run closes it. A manual run on
