@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
-import { planSelectiveTestCommands, workspaceVitestPhases, workspaceVitestScript } from "../../src/planner/test-command.js";
+import { planSelectiveTestCommands, rootRunsPackageTests, workspaceVitestPhases, workspaceVitestScript } from "../../src/planner/test-command.js";
 import { declaredWorkspaceRoots } from "../../src/repo/workspaces.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
@@ -143,14 +143,29 @@ it("scopes a shared Vitest helper's unreadable config to the workspace it govern
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-it("refuses workspace scripts whose extra validation or lifecycle work cannot be retained", () => {
+it("keeps an unselected package's script whole when its extra validation or lifecycle work cannot be narrowed", () => {
   const { dir, write } = fixture();
   try {
-    for (const scripts of [{ test: "vitest --coverage" }, { test: "vitest run", pretest: "node setup.js" }, { test: "lint && vitest run" }]) {
-      write("packages/b/package.json", JSON.stringify({ scripts, devDependencies: { vitest: "4.1.8" } }));
-      const plan = planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), ["packages/a/src/value.test.ts"]);
-      assert.ok(plan.refusalReason);
-      assert.equal(plan.commands.length, 0);
+    for (const scripts of [{ test: "vitest --coverage" }, { test: "vitest run", pretest: "node setup.js" }, { test: "lint && vitest run" }, { test: "node --test" }]) {
+      write("package.json", JSON.stringify({ scripts: { test: "pnpm -r run test" } }));
+      write("packages/b/package.json", JSON.stringify({ name: "b", scripts, devDependencies: { vitest: "4.1.8" } }));
+      const plan = (path = "packages/a/src/value.test.ts") => planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), [path]);
+      const kept = plan();
+      assert.equal(kept.refusalReason, undefined);
+      assert.deepEqual(kept.groups.at(-1), { runnerId: "packages/b:script", label: "Full workspace test script", paths: [], commandSpec: { executable: "pnpm", args: ["--dir", "packages/b", "run", "test"] } });
+      assert.equal(kept.commands.length, 3);
+      // A selected test in it still needs a command that names the file.
+      assert.match(plan("packages/b/src/value.test.ts").refusalReason!, /single declared Vitest phase/);
+      // A package the root leaves out is not part of full validation.
+      write("package.json", JSON.stringify({ scripts: { test: "pnpm -r --filter '!b' test" } }));
+      assert.equal(plan().refusalReason, undefined);
+      assert.equal(plan().commands.length, 2);
+      // Nothing says whether this root script runs the package.
+      for (const root of [undefined, "node scripts/test.mjs", "pnpm -r run test && pnpm lint", "pnpm --filter a test"]) {
+        write("package.json", JSON.stringify({ scripts: root ? { test: root } : {} }));
+        const refused = plan();
+        assert.ok(root === "node scripts/test.mjs" ? !refused.refusalReason : /single declared Vitest phase/.test(refused.refusalReason!), String(root));
+      }
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -362,5 +377,27 @@ it("runs only the default configuration for a bare vitest beside another phase (
     assert.match(plan("value.test.ts").refusalReason!, /one of which DiffCI did not discover/);
     write("packages/a/vitest.config.ts", "export default {test:{include:['src/value.test.ts']}};");
     assert.deepEqual(plan("value.test.ts").commands.map((command) => command.args.slice(5).join(" ")), ["--config vitest.config.ts src/value.test.ts", "--config vitest.edge.config.js src/value.test.ts"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("reads which packages a workspace-wide root test script runs (#610)", () => {
+  const runs = (script: string, name: string | undefined = "@example/app", manager = "pnpm") => rootRunsPackageTests(script, manager, name);
+  for (const script of ["pnpm -r run test", "pnpm -r test", "pnpm --recursive --parallel run test", "turbo test", "turbo run test --concurrency 16 --filter=!e2e", "pnpm --filter '!e2e' test", "lerna run test --stream", "pnpm -r --workspace-concurrency=1 test"]) assert.equal(runs(script), true, script);
+  for (const script of ["turbo test --concurrency 16 --filter=!@example/*", "pnpm -r --filter '!@example/app' test", "pnpm -F !@example/* -F !e2e test"]) assert.equal(runs(script), false, script);
+  for (const script of ["", "pnpm test", "pnpm run test:unit", "pnpm -r run test:unit", "pnpm -r run lint test", "pnpm -r test --coverage", "pnpm --filter @example/app test", "turbo test --filter=...[main]", "turbo test --filter=!./examples/*", "turbo test --affected", "turbo test --filter=!*app", "turbo test && pnpm e2e", "turbo test lint", "npm test -ws"]) assert.equal(runs(script), undefined, script);
+  assert.equal(rootRunsPackageTests("turbo test --filter=!e2e", "pnpm", undefined), undefined);
+  assert.equal(runs("npm test --workspaces --if-present", "b", "npm"), true);
+  assert.equal(runs("npm run test -ws", "b", "npm"), true);
+});
+
+it("narrows around a package that also declares Playwright when its test script only runs Vitest (#610)", () => {
+  const { dir, write } = fixture();
+  try {
+    write("packages/b/package.json", JSON.stringify({ scripts: { test: "vitest run", "test:e2e": "playwright test" }, devDependencies: { vitest: "4.1.8", "@playwright/test": "1.61.1" } }));
+    const plan = (path: string) => planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), [path]);
+    const around = plan("packages/a/src/value.test.ts");
+    assert.equal(around.refusalReason, undefined);
+    assert.ok(around.commands.every((command) => command.args.includes("packages/a")));
+    assert.match(plan("packages/b/src/value.test.ts").refusalReason!, /single declared Vitest phase/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

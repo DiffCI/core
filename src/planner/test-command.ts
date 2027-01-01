@@ -391,6 +391,47 @@ export function workspaceVitestScript(script: string | undefined): { config?: st
   return { ...(file ? { config: file } : {}), typecheck };
 }
 
+/** Options of a workspace-wide test run that change how packages run, not which ones. */
+const NEUTRAL_WORKSPACE_FLAGS = new Set(["--parallel", "--stream", "--no-bail", "--if-present", "--aggregate-output", "--continue"]);
+
+/**
+ * Whether the root `test` script runs the `test` script of the package called `name`: true or false when the
+ * script is one workspace-wide run that DiffCI can read, and undefined otherwise. `--filter=!@example/*` leaves
+ * packages out on purpose, often end-to-end suites that need their own setup, so they must not be added back.
+ */
+export function rootRunsPackageTests(rootScript: string | undefined, packageManager: string, name: string | undefined): boolean | undefined {
+  const script = (rootScript ?? "").trim();
+  if (/[&|;<>$`()\\]/.test(script)) return undefined;
+  const words = script.split(/\s+/).map((word) => word.replace(/^(["'])(.*)\1$/, "$2"));
+  const tool = words.shift();
+  if (tool !== "turbo" && tool !== "lerna" && !(tool === packageManager && (tool === "pnpm" || tool === "npm"))) return undefined;
+  let everywhere = tool === "turbo" || tool === "lerna";
+  const excluded: string[] = [];
+  const rest: string[] = [];
+  for (let index = 0; index < words.length; index++) {
+    const word = words[index]!;
+    const filter = tool === "pnpm" || tool === "turbo" ? /^(?:--filter|-F)(?:=(.+))?$/.exec(word) : null;
+    if (filter) {
+      const selector = (filter[1] ?? words[++index] ?? "").replace(/^(["'])(.*)\1$/, "$2");
+      // Anything but leaving packages out by name (`!e2e`, `!@example/*`) needs the tool's own graph.
+      if (!/^!(?:@[\w.*-]+\/)?[\w*][\w.*-]*$/.test(selector)) return undefined;
+      excluded.push(selector.slice(1));
+    } else if (tool === "pnpm" && (word === "-r" || word === "--recursive") || tool === "npm" && (word === "--workspaces" || word === "-ws")) everywhere = true;
+    else if (word === "--concurrency" || word === "--workspace-concurrency") index++;
+    else if (!NEUTRAL_WORKSPACE_FLAGS.has(word) && !/^--(?:workspace-)?concurrency=\S+$/.test(word)) rest.push(word);
+  }
+  if (rest[0] === "run") rest.shift();
+  else if (tool === "lerna") return undefined;
+  // With only exclusions, pnpm runs every other package, as `-r` does.
+  if (rest.length !== 1 || rest[0] !== "test" || !(everywhere || excluded.length)) return undefined;
+  if (!excluded.length) return true;
+  if (!name) return undefined;
+  const matches = (pattern: string, star: string) => new RegExp(`^${pattern.split("*").map((part) => part.replace(/[.\\-]/g, "\\$&")).join(star)}$`).test(name);
+  if (excluded.some((pattern) => matches(pattern, "[^/]*"))) return false;
+  // Tools differ on whether `*` crosses the slash of a scoped name.
+  return excluded.some((pattern) => matches(pattern, ".*")) ? undefined : true;
+}
+
 /** The configuration a bare `vitest` loads: Vitest prefers its own file over Vite's. */
 function defaultVitestConfig(profile: RepositoryProfile): string | undefined {
   const files = (profile.testRunnerConfigs ?? []).filter((config) => config.runner === "vitest").map((config) => config.file);
@@ -528,12 +569,25 @@ export function planSelectiveTestCommands(
       const script = child.packageJson.scripts.test?.trim();
       const phases = workspaceVitestPhases(child.packageJson.scripts);
       const paths = selectedPaths.filter(path => path.startsWith(`${suite.packageRoot}/`)).map(path => path.slice(suite.packageRoot.length + 1));
-      if (!phases || child.testUniverse?.blindSpot || child.testUniverse?.declaredFrameworks.length !== 1 || child.testUniverse.declaredFrameworks[0] !== "vitest" || child.workspaceTestPackages?.length) {
+      if (!phases || child.testUniverse?.blindSpot || !child.testUniverse?.declaredFrameworks.includes("vitest") || (paths.length > 0 && child.testUniverse.declaredFrameworks.length !== 1) || child.workspaceTestPackages?.length) {
         // A package with no selected test has nothing to narrow when the root test script never runs
         // workspace scripts, so their extra phases are not part of full validation either, unless it
         // runs type tests, which the graph does not track (2026-11-04: LobeHub's root runs only its own
         // Vitest suite, and 13 packages, `e2e` among them, have other scripts).
         if (!paths.length && !runsWorkspaceScripts && !/--typecheck\b/.test(script ?? "")) continue;
+        // One the root script does run is kept whole, hooks included, so that it does not stop the other
+        // packages from being narrowed (#610: one `node --test` package among Vercel AI's 94).
+        const included = paths.length ? undefined : rootRunsPackageTests(rootScript, profile.packageManager, child.packageJson.name);
+        if (included === false) continue;
+        if (included) {
+          groups.push({
+            runnerId: `${suite.packageRoot}:script`, label: "Full workspace test script", paths: [],
+            commandSpec: profile.packageManager === "npm"
+              ? { executable: "npm", args: ["run", "test", `--workspace=${suite.packageRoot}`] }
+              : { executable: "pnpm", args: ["--dir", suite.packageRoot, "run", "test"] },
+          });
+          continue;
+        }
         return refuse("Workspace test scripts require a single declared Vitest phase without lifecycle hooks or discovery blind spots");
       }
       const several = phases.length > 1;
