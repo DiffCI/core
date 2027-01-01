@@ -150,6 +150,19 @@ describe("Vitest configs read through imports (#405)", () => {
     assert.equal(discover({ "vitest.config.mts": storybook })["vitest.config.mts"]!.authoritative, false);
   });
 
+  it("reads a config with the bare @workflow/vitest plugin, and marks that its setup loads the whole package (#610)", () => {
+    const config = (plugins: string, head = "import { workflow } from '@workflow/vitest';") =>
+      discover({ "vitest.integration.config.mjs": `${head}\nimport { defineConfig } from 'vitest/config';\nexport default defineConfig({ plugins: ${plugins}, test: { include: ['**/*.integration.test.ts'] } });\n` })["vitest.integration.config.mjs"]!;
+    const read = config("[workflow()]");
+    assert.deepEqual([read.authoritative, read.loadsWholePackage, read.includes], [true, true, ["**/*.integration.test.ts"]]);
+    for (const [plugins, head] of [
+      ["[workflow({ cwd: '../other' })]"], ["[wrap(workflow())]"], ["[workflow(), workflow(options)]"], ["workflow()"],
+      ["[run()]", "import { workflow as run } from '@workflow/vitest';"],
+      ["[workflow(), other()]", "import { workflow } from '@workflow/vitest';\nimport { other } from 'some-vitest-plugin';"],
+      ["[workflow()]", "import { workflow } from './vitest-workflow';"],
+    ] as [string, string?][]) assert.equal(config(plugins, head).authoritative, false, `${plugins} ${head ?? ""}`);
+  });
+
   it("keeps an unreadable typecheck block conservative", () => {
     const unreadable = BROWSER.replace("typecheck: {enabled: true},", "typecheck: typecheckOptions,");
     assert.equal(discover({ "vitest.config.mts": unreadable })["vitest.config.mts"]!.authoritative, false);

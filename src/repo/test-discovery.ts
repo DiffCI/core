@@ -46,6 +46,9 @@ export interface TestRunnerConfig {
    * root `test.exclude` and the project's own, which `extends: true` concatenates. */
   projects?: { name: string; includes: string[]; excludes?: string[]; runtimeSelectionSafe: boolean }[] | null;
   runtimeSelectionUnsafe?: boolean;
+  /** Its setup loads every source file of the package, imported by a test or not, so a change that reaches
+   * the package can fail any of this config's tests (`@workflow/vitest`, #610). */
+  loadsWholePackage?: boolean;
   /** Repo-relative config file, e.g. "vitest.e2e.config.ts". */
   file: string;
   runner: "vitest" | "jest";
@@ -1230,13 +1233,31 @@ const VITEST_CONFIG_TRANSFORM_FIELDS = new Set(["extends"]);
 export const VITEST_TYPECHECK_DEFAULT_INCLUDE = "**/*.{test,spec}-d.?(c|m)[jt]s?(x)";
 
 /**
+ * The bare `workflow()` call from `@workflow/vitest` in a `plugins` array (#610). Its source (5.0.2 and
+ * 5.0.29) adds a global setup and a setup file and leaves `include` alone. The global setup compiles every
+ * workflow in the package, which a test may then look up by name, hence `loadsWholePackage`. Options
+ * can point it at another directory, so a call with any stays conservative.
+ */
+function workflowPluginCall(plugins: ts.Expression, ast: ts.SourceFile): ts.Expression | undefined {
+  const imported = ast.statements.some((statement) => ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
+    && statement.moduleSpecifier.text === "@workflow/vitest" && statement.importClause?.namedBindings !== undefined
+    && ts.isNamedImports(statement.importClause.namedBindings)
+    && statement.importClause.namedBindings.elements.some((element) => element.name.text === "workflow" && element.propertyName === undefined));
+  const list = unwrapConfigExpression(plugins);
+  if (!imported || !ts.isArrayLiteralExpression(list)) return undefined;
+  return list.elements.find((element) => ts.isCallExpression(element) && element.arguments.length === 0
+    && ts.isIdentifier(element.expression) && element.expression.text === "workflow");
+}
+
+/**
  * Whether a `plugins` value may change which files are tests. A plugin's `config` hook can rewrite
  * `test.include`, and Storybook's Vitest plugin does exactly that, so anything imported from a module
  * whose name mentions Storybook or Vitest keeps the config conservative. Other plugins (React, PandaCSS,
  * a repository's own build transform) shape how files load, not which files run (#417: stagehand's
  * local decorator plugin and nuqs's in-file resolver plugin blocked every commit).
  */
-function pluginsMayConfigureTests(value: ts.Expression, ast: ts.SourceFile): boolean {
+function pluginsMayConfigureTests(value: ts.Expression, ast: ts.SourceFile, allowWorkflow = false): boolean {
+  const workflow = allowWorkflow ? workflowPluginCall(value, ast) : undefined;
   const testModules = new Set<string>();
   for (const statement of ast.statements) {
     if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !/storybook|vitest/i.test(statement.moduleSpecifier.text)) continue;
@@ -1251,6 +1272,7 @@ function pluginsMayConfigureTests(value: ts.Expression, ast: ts.SourceFile): boo
   let found = false;
   const visit = (node: ts.Node): void => {
     if (found) return;
+    if (workflow !== undefined && workflow === node) return;
     if (ts.isIdentifier(node) && testModules.has(node.text)) { found = true; return; }
     ts.forEachChild(node, visit);
   };
@@ -1514,7 +1536,7 @@ function typecheckIncludeGlobs(
  * and only its direct `test` options. This boundary is what makes a config declaration authoritative:
  * plugin options, callback return values and arbitrary wrappers can all rewrite test discovery.
  */
-function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; readModule?: ConfigModuleReader } = {}): StaticVitestConfig | undefined {
+function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; allowWorkflow?: boolean; readModule?: ConfigModuleReader } = {}): StaticVitestConfig | undefined {
   const ast = ts.createSourceFile("vitest.config.ts", source, ts.ScriptTarget.Latest, true);
   const context: VitestReadContext = { readModule: settings.readModule };
   const constants = new Map([...importedStringConstants(ast, context), ...uniqueTopLevelConstants(ast)]);
@@ -1524,7 +1546,7 @@ function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; 
   if (!config || [...VITEST_CONFIG_TRANSFORM_FIELDS].some(field => config.has(field))) return;
   // A dedicated vitest.config.* names its plugins for the test run; a vite.config.* is an app's build,
   // whose plugins stay conservative.
-  if (config.has("plugins") && (!settings.allowPlugins || pluginsMayConfigureTests(config.get("plugins")!, ast))) return;
+  if (config.has("plugins") && (!settings.allowPlugins || pluginsMayConfigureTests(config.get("plugins")!, ast, settings.allowWorkflow))) return;
   const test = config.get("test");
   if (!test) {
     // A `test` block inherited from a base config is not evaluated here.
@@ -2108,7 +2130,8 @@ export function discoverTestRunnerConfigs(
     // Vitest cannot start with it, so it is a module other configs import.
     if (runner === "vitest" && !vite && !scripted && exportsNoConfig(source)) continue;
     const moduleReader = name.includes("/") ? (options.moduleReader ?? relativeModuleReader)(join(repoPath, posix.dirname(name))) : readModule;
-    let staticVitest = runner === "vitest" ? staticVitestConfig(source, { allowPlugins: !vite, readModule: moduleReader }) : undefined;
+    let staticVitest = runner === "vitest" ? staticVitestConfig(source, { allowPlugins: !vite, allowWorkflow: true, readModule: moduleReader }) : undefined;
+    const loadsWholePackage = staticVitest !== undefined && /["']@workflow\/vitest["']/.test(source);
     let siblingFiles: string[] = [];
     if (runner === "vitest" && !staticVitest) {
       const expanded = expandVitestConfig(source, moduleReader);
@@ -2182,6 +2205,7 @@ export function discoverTestRunnerConfigs(
       ...(jestModelled?.inputs.length || named?.files.length || siblingFiles.length || json || scripted
         ? { inputs: [...(jestModelled?.inputs ?? []), ...(named?.files ?? []), ...siblingFiles, ...(json || scripted ? [name] : [])] } : {}),
       ...(runner === "vitest" && runtimeIsolationUnsafe(source, helperProjectDiscovery?.range) ? { runtimeSelectionUnsafe: true } : {}),
+      ...(loadsWholePackage ? { loadsWholePackage } : {}),
       file: name,
       runner,
       includes,

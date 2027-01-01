@@ -328,3 +328,38 @@ test("a file another package's tests load too is not confined to the script's pa
   const confined = await planForChange(scriptNamed(undefined, undefined, standard("")), ...changedZone);
   assert.deepEqual([...confined.selectedTests].sort(), ["packages/a/src/a.test.ts", "packages/other/src/o.test.ts"]);
 });
+
+// #610 (Vercel AI SDK replay): `@workflow/vitest` compiles every workflow of the package before the tests, which
+// may look one up by name, so a change that reaches the package selects the whole suite of that configuration.
+test("a change that reaches a package with the @workflow/vitest plugin selects that configuration's tests (#610)", async () => {
+  const t = (body: string) => `import { expect, test } from 'vitest';\n${body}\ntest('x', () => expect(1).toBe(1));\n`;
+  const files = project("vitest", {
+    "package.json": JSON.stringify({ name: "r", private: true, workspaces: ["packages/*"], scripts: { test: "vitest run" }, devDependencies: { vitest: "^3.0.0" } }),
+    "packages/other/package.json": JSON.stringify({ name: "other" }),
+    "packages/w/package.json": JSON.stringify({ name: "w", scripts: { test: "vitest run --config vitest.node.config.js", "test:integration": "vitest run --config vitest.integration.config.mjs" }, devDependencies: { vitest: "^3.0.0", "@workflow/vitest": "5.0.2" } }),
+    "packages/w/vitest.node.config.js": "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { include: ['**/*.test.ts'], exclude: ['**/*.integration.test.ts'] } });\n",
+    "packages/w/vitest.integration.config.mjs": "import { defineConfig } from 'vitest/config';\nimport { workflow } from '@workflow/vitest';\nexport default defineConfig({ plugins: [workflow()], test: { include: ['**/*.integration.test.ts'] } });\n",
+    "packages/w/src/flow.ts": "import { unit } from './unit';\nexport const flow = unit;\n",
+    "packages/w/src/unit.ts": "export const unit = 1;\n",
+    "packages/w/src/unit.test.ts": t("import './unit';"),
+    "packages/w/src/named.integration.test.ts": t(""),
+    "packages/w/README.md": "# w\n",
+    "packages/other/src/o.ts": "export const o = 1;\n",
+    "packages/other/src/o.test.ts": t("import './o';"),
+  });
+  const integration = "packages/w/src/named.integration.test.ts";
+  const select = async (path: string, content: string, flow?: string) => {
+    const plan = await planForChange(flow === undefined ? files : { ...files, "packages/w/src/flow.ts": flow }, path, content);
+    assert.equal(plan.mode, "SELECTIVE", `${path}: ${plan.fallbackReasons.join("; ")}`);
+    return [...plan.selectedTests].sort();
+  };
+  // No test imports flow.ts, so the graph does not hold it or what it imports.
+  assert.deepEqual(await select("packages/w/src/flow.ts", "export const flow = 2;\n"), [integration]);
+  assert.deepEqual(await select("packages/w/src/unit.ts", "export const unit = 2;\n"), [integration, "packages/w/src/unit.test.ts"]);
+  const change = ["packages/other/src/o.ts", "export const o = 2;\n"] as const;
+  assert.deepEqual(await select(...change), ["packages/other/src/o.test.ts"]);
+  for (const from of ["../../other/src/o", "other/src/o"]) {
+    assert.deepEqual(await select(...change, `import { o } from '${from}';\nexport const flow = o;\n`), ["packages/other/src/o.test.ts", integration], from);
+  }
+  assert.ok(!(await select("packages/w/README.md", "# w2\n")).includes(integration));
+});

@@ -1392,6 +1392,8 @@ export class ImpactAnalyzer {
       }
     }
 
+    this.collectWholePackageSuites(profile, graph, [...changedPaths, ...affectedSources.keys(), ...affectedAssets.keys(), ...affectedTests.keys()], affectedTests, evidence);
+
     // Changed-test self-selection invariant (2026-08-24): every executable directly-changed test
     // (added / modified / renamed-destination / copied-destination) MUST be present in the final
     // selected-test set. This is a defense-in-depth guard over the traversal above so a selection
@@ -3195,6 +3197,55 @@ export class ImpactAnalyzer {
         evidence.push(makeEvidence("ROUTE_VISIT", entry.path, why, spec.path));
       }
     }
+  }
+
+  /** A config whose setup loads its whole package (`loadsWholePackage`, #610): any change that reaches the package selects all its tests. */
+  private collectWholePackageSuites(profile: RepositoryProfile, graph: DependencyGraph, reachedPaths: readonly string[], affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[]): void {
+    for (const { packageRoot, profile: child } of [{ packageRoot: "", profile }, ...(profile.workspaceTestPackages ?? [])]) {
+      const prefix = packageRoot === "" ? "" : `${packageRoot}/`;
+      for (const config of child.testRunnerConfigs ?? []) {
+        if (!config.loadsWholePackage) continue;
+        const code = reachedPaths.filter((path) => !this.layout.isDocumentationPath(path));
+        const reached = code.find((path) => path.startsWith(prefix)) ?? (code.length && this.unreachedFileLeavesPackage(prefix, graph) ? code[0] : undefined);
+        if (reached === undefined) continue;
+        const tests = this.knownTestPaths(profile, graph).filter((test) => {
+          if (!test.startsWith(prefix)) return false;
+          const path = test.slice(prefix.length);
+          return config.includes.some((glob) => matchesTestGlob(path, glob)) && !config.excludeGlobs.some((glob) => matchesTestGlob(path, glob));
+        });
+        for (const test of tests) this.addAffectedTest(reached, test, graph, affectedTests, "SETUP_FILE_SCOPE", evidence);
+        if (tests.length) evidence.push(makeEvidence("SETUP_FILE_SCOPE", reached, `The test setup of ${prefix}${config.file} loads every source file in its package; its ${tests.length} test(s) are selected`));
+      }
+    }
+  }
+
+  /**
+   * Whether a source file of the package that the graph does not hold, because no test or entry point reaches it,
+   * may import something outside the package. A change out there then affects it without the graph showing it.
+   */
+  private unreachedFileLeavesPackage(prefix: string, graph: DependencyGraph): boolean {
+    if (prefix === "") return false;
+    let names: ReadonlySet<string> | undefined;
+    return this.sortedRepositoryFiles.some((path) => {
+      if (!path.startsWith(prefix) || !isSourceFilePath(path) || path.endsWith(".d.ts") || this.isTestFile(path) || hasNode(graph, path)) return false;
+      const content = this.readRepositoryFile?.(path);
+      if (content === undefined) return true;
+      return [...content.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["'`]([^"'`]+)["'`]/g)].some(([, specifier]) => specifier!.startsWith(".")
+        ? !posix.join(posix.dirname(path), specifier!).startsWith(prefix)
+        : (names ??= this.workspacePackageNames()).has(specifier!.split("/").slice(0, specifier!.startsWith("@") ? 2 : 1).join("/")));
+    });
+  }
+
+  private workspacePackageNames(): ReadonlySet<string> {
+    const names = new Set<string>();
+    for (const path of this.sortedRepositoryFiles) {
+      if (!path.endsWith("/package.json")) continue;
+      try {
+        const name = (JSON.parse(this.readRepositoryFile?.(path) ?? "") as { name?: unknown } | null)?.name;
+        if (typeof name === "string") names.add(name);
+      } catch { /* an unreadable manifest names no package */ }
+    }
+    return names;
   }
 
   private collectAlwaysRunTests(
