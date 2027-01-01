@@ -48,6 +48,8 @@ for (const [name, files] of Object.entries<Record<string, string>>({
   "an npm package named by a local base": { [TSCONFIG]: json({ extends: "./tsconfig.settings.json" }), [SETTINGS]: json({ extends: "@tsconfig/node22/tsconfig.json", compilerOptions: alias }) },
   "a local base written without .json": { [TSCONFIG]: json({ extends: "./tsconfig.settings" }), [SETTINGS]: json({ extends: "@tsconfig/node22/tsconfig.json", compilerOptions: alias }) },
   "a workspace package named by a local base": { [TSCONFIG]: json({ extends: "./tsconfig.settings.json" }), [SETTINGS]: json({ extends: "@x/config/base.json", compilerOptions: alias }) },
+  "an empty files list (#610)": { [TSCONFIG]: json({ files: [], compilerOptions: alias }) },
+  "an empty files list beside an npm base (#610)": { [TSCONFIG]: json({ extends: "@tsconfig/node22/tsconfig.json", files: [], compilerOptions: alias }) },
   "a path into node_modules": { [TSCONFIG]: json({ extends: "./node_modules/@x/config/base.json", compilerOptions: alias }) },
 })) {
   test(`${name} does not block the repository, and the local aliases still resolve`, async () => {
@@ -79,4 +81,9 @@ test("a generated Nuxt base one directory up is confined to its app", async () =
   });
   assert.deepEqual(result.global, []);
   assert.deepEqual(result.scoped, [{ reason: "Invalid importer TypeScript configuration: packages/web/server/tsconfig.json", directories: ["packages/web"] }]);
+});
+
+test("an empty files list does not hide another error in the same file (#610)", async () => {
+  const result = await blockers({ [TSCONFIG]: json({ files: [], compilerOptions: { ...alias, moduleResolution: "nonsense" } }) });
+  assert.ok([...result.global, ...result.scoped.map(({ reason }) => reason)].includes(REASON));
 });

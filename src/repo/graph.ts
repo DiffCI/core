@@ -1432,7 +1432,7 @@ export async function buildDependencyGraph(
    * Two things keep the blocker: any other diagnostic, and a base that is a package of this repository and
    * states aliases, because ignoring those would hide imports. */
   function hasUnavailableExternalBase(config: unknown, errors: readonly ts.Diagnostic[], configFile: string): boolean {
-    if (!errors.every(error => error.code === 18003 || error.code === 5083 || error.code === 6053)) return false;
+    if (!errors.every(error => isNoInputError(error) || error.code === 5083 || error.code === 6053)) return false;
     const visited = new Set<string>([resolve(configFile)]);
     let packageBase = false, missingLocal = false, hiddenAliases = false;
     const basesOf = (value: unknown): string[] => {
@@ -1465,6 +1465,11 @@ export async function buildDependencyGraph(
     // A local base that is missing too stays fatal, unless this file itself names the package beside it.
     return !missingLocal || basesOf(config).some((base) => !isPath(base));
   }
+  // No file matches `include` (18003), or `files` is an empty list (18002), as in Vercel AI's Angular example
+  // (#610). Neither changes how a file the configuration does govern resolves its imports.
+  function isNoInputError(error: ts.Diagnostic): boolean {
+    return error.code === 18003 || error.code === 18002;
+  }
   // The bundled TypeScript (5.9) rejects `target`/`lib` values that newer compilers accept, such as
   // TypeScript 6's "es2025" (jshttp/cookie, first GitLab run 2026-11-05: every plan FULL). Neither
   // option names a file or alias, so the rejection does not change what an import resolves to - with
@@ -1495,8 +1500,7 @@ export async function buildDependencyGraph(
           const read = ts.readConfigFile(toPosix(config), ts.sys.readFile);
           const parsed = read.error ? undefined : ts.parseJsonConfigFileContent(read.config, ts.sys, directory, undefined, config);
           const errors = parsed ? parsed.errors.filter(error => !isNewerTargetOrLibValue(error, parsed.options)) : [];
-          // No-input diagnostics do not invalidate module-resolution options.
-          const invalid = !parsed || errors.some(error => error.code !== 18003)
+          const invalid = !parsed || errors.some(error => !isNoInputError(error))
             && !hasUnavailableExternalBase(read.config, errors, config);
           if (invalid) {
             const configRel = toRelativeInternal(repoPath, config);
