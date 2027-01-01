@@ -80,6 +80,13 @@ function relativeImports(content: string): Map<string, boolean> {
   return new Map([...count(RELATIVE_IMPORT)].map(([specifier, total]) => [specifier, total > (typeOnly.get(specifier) ?? 0)]));
 }
 
+/** Options and commands that make a script run a configuration on tests outside the package's directory. */
+const MOVES_TEST_ROOT = /(?:^|\s)(?:--(?:root|dir|rootDir|roots|projects?|workspace|prefix)|-r|-C)(?=[\s=]|$)|(?:^|[\s&|;(])(?:cd|pushd)\s/;
+
+function scopedOwner(config: string, scope: string | undefined): SetupOwner {
+  return scope === undefined ? { config } : { config, scope, scopeFixed: true };
+}
+
 function isRunnerConfig(path: string): boolean {
   return !path.split("/").includes("node_modules") && RUNNER_CONFIG.test(posix.basename(path));
 }
@@ -247,6 +254,8 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
   const configs = files.filter((file) => (posix.basename(file) === "package.json" && !file.split("/").includes("node_modules")) || isRunnerConfig(file));
   const projectConfigs = new Set<string>();
   const vitestBases = new Map<string, string[]>();
+  // The package whose tests alone a script-named configuration runs, or `undefined` when that is not certain (#612).
+  const scriptScopes = new Map<string, string | undefined>();
   const scanned = new Set<string>();
   for (let index = 0; index < configs.length; index++) {
     const file = configs[index]!;
@@ -265,12 +274,15 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       // A config only a script names (`jest --config test/jest-e2e.json`) has setup files too.
       const scripts = (isManifest ? (parsed as { scripts?: Record<string, unknown> } | null)?.scripts : undefined) ?? {};
       for (const runner of ["jest", "vitest"] as const) {
-        for (const path of scriptConfigs(scripts, runner).keys()) {
+        for (const [path, names] of scriptConfigs(scripts, runner)) {
           const config = posix.join(directory, path);
           if (!fileSet.has(config)) continue;
+          const ownScope = !isRunnerConfig(config) && names.every((name) => !MOVES_TEST_ROOT.test(String(scripts[name])))
+            ? scriptConfigDirectory(config, directory, files, read) : undefined;
+          scriptScopes.set(config, scriptScopes.has(config) && scriptScopes.get(config) !== ownScope ? undefined : ownScope);
           // Its name does not show it is configuration, so a change to it, or to a config it extends, counts
           // like one to a setup file, even when the change is what stops it from naming any test.
-          if (!isRunnerConfig(config)) addOwner(config, { config: `${file}#scripts` }, true);
+          if (!isRunnerConfig(config)) addOwner(config, scopedOwner(`${file}#scripts`, ownScope), true);
           if (scanned.has(config)) continue;
           // Vitest resolves setup files against the directory it runs in, Jest against the config's rootDir.
           if (runner === "jest") projectConfigs.add(config);
@@ -287,7 +299,25 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
     }
     for (const literals of codeConfigValues(file, content)) {
       if (literals === undefined) { if (!unreadable.includes(file)) unreadable.push(file); continue; }
-      record({ config: file }, literals, jest?.bases ?? vitestBases.get(file));
+      record(scopedOwner(file, scriptScopes.get(file)), literals, jest?.bases ?? vitestBases.get(file));
+    }
+  }
+  const scopedConfigs = [...scriptScopes].filter(([, scope]) => scope !== undefined).map(([config]) => config);
+  if (scopedConfigs.length > 0) {
+    // Another package's script may run the same file (`vitest --config ../a/vitest.node.ts`), on its own tests.
+    const scoped = new Set(scopedConfigs);
+    for (const file of files) {
+      if (posix.basename(file) !== "package.json" || file.split("/").includes("node_modules")) continue;
+      const content = read(file);
+      if (content === undefined || !content.includes("../")) continue;
+      let scripts: Record<string, unknown>;
+      try { scripts = (JSON.parse(content) as { scripts?: Record<string, unknown> } | null)?.scripts ?? {}; } catch { continue; }
+      for (const script of Object.values(scripts)) {
+        for (const [token] of String(script).matchAll(/\.\.\/[^\s"'&|;]+/g)) {
+          const target = posix.normalize(posix.join(posix.dirname(file), token));
+          if (scoped.has(target)) addOwner(target, { config: `${file}#scripts` }, true);
+        }
+      }
     }
   }
 
@@ -466,6 +496,26 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       for (const file of resolved) propagate(file, atRuntime);
     }
   }
+  if (scopedConfigs.length > 0) {
+    // A standard configuration loads its relative imports too, but is no owner of them above. While a
+    // script-named configuration counted for the whole repository that could not matter; now that one may be
+    // confined to its package, a file both load also counts for the standard configuration.
+    for (const config of files.filter((file) => isRunnerConfig(file) && !file.endsWith(".json"))) {
+      const seen = new Set([config]);
+      const pending = [config];
+      for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
+        for (const specifier of relativeImports(read(next) ?? "").keys()) {
+          const target = posix.normalize(posix.join(posix.dirname(next), specifier));
+          for (const file of fileSet.has(target) ? [target] : byStem.get(target.replace(/\.[cm]?js$/, "")) ?? []) {
+            if (seen.has(file)) continue;
+            seen.add(file);
+            pending.push(file);
+            if (owners.has(file)) addOwner(file, { config }, runtime.has(file));
+          }
+        }
+      }
+    }
+  }
   return { named, owners, unreadable: unreadable.sort(), errors, runtime, runtimeOwners };
 }
 
@@ -499,16 +549,28 @@ function workspaceEntry(manifestPath: string, manifest: { main?: unknown; export
   return fileSet.has(resolved) ? resolved : undefined;
 }
 
-/** Whether a configuration names one of the widening keys outside `coverage`, which selects no test. */
-function widensScope(path: string, content: string): boolean {
-  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
+/** Whether `node` is an array of literal patterns that all stay inside the directory the runner starts in. */
+function literalPatternsInside(node: ts.Node): boolean {
+  return ts.isArrayLiteralExpression(node) && node.elements.every((element) => (ts.isStringLiteral(element) || ts.isNoSubstitutionTemplateLiteral(element))
+    && !element.text.includes("..") && !/^(?:[!/\\]|[A-Za-z]:)/.test(element.text));
+}
+
+/**
+ * Whether a configuration names one of the widening keys outside `coverage`, which selects no test. With
+ * `fromPackage` the runner is known to start in the package's directory, so a literal `include` inside it is fine.
+ */
+function widensScope(path: string, content: string, fromPackage = false): boolean {
+  const source = ts.createSourceFile(path, fromPackage && path.endsWith(".json") ? `(${content})` : content, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
   const keyOf = (node: ts.PropertyName | ts.Node): string | undefined => ts.isIdentifier(node) || ts.isStringLiteral(node) ? node.text : undefined;
   const visit = (node: ts.Node): boolean => {
     if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) ) {
       const key = keyOf(node.name);
       if (key === "coverage") return false;
+      if (fromPackage && (key === "include" || key === "includeSource") && ts.isPropertyAssignment(node) && literalPatternsInside(node.initializer)) return false;
       if (key !== undefined && SCOPE_WIDENING_KEYS.has(key)) return true;
     }
+    // `config.test.root = "../.."`.
+    if (fromPackage && ts.isBinaryExpression(node) && ts.isPropertyAccessExpression(node.left) && SCOPE_WIDENING_KEYS.has(node.left.name.text)) return true;
     return ts.forEachChild(node, (child) => visit(child) || undefined) === true;
   };
   return visit(source);
@@ -516,7 +578,7 @@ function widensScope(path: string, content: string): boolean {
 const IMPORT_SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)["']([^"']+)["']/g;
 
 /** Whether a code runner configuration (or any module it imports) widens test scope or cannot be read. */
-function configWidensScope(config: string, files: readonly string[], read: (path: string) => string | undefined): boolean {
+function configWidensScope(config: string, files: readonly string[], read: (path: string) => string | undefined, fromPackage = false): boolean {
   const fileSet = new Set(files);
   const seen = new Set<string>();
   const queue = [config];
@@ -538,7 +600,8 @@ function configWidensScope(config: string, files: readonly string[], read: (path
     seen.add(next);
     const content = read(next);
     if (content === undefined) return true;
-    if (widensScope(next, content)) return true;
+    if (widensScope(next, content, fromPackage)) return true;
+    if (next.endsWith(".json")) continue;
     for (const match of content.matchAll(IMPORT_SPECIFIER)) {
       const specifier = match[1]!;
       if (!specifier.startsWith(".")) {
@@ -561,6 +624,16 @@ function configWidensScope(config: string, files: readonly string[], read: (path
     }
   }
   return false;
+}
+
+/**
+ * The package whose tests alone a configuration only its scripts name runs (#612). Vitest starts in the
+ * package's directory and Jest in the configuration's, so nothing outside the package runs unless the
+ * configuration says so. `undefined` when that is not certain, and for the repository root.
+ */
+function scriptConfigDirectory(config: string, packageDirectory: string, files: readonly string[], read: (path: string) => string | undefined): string | undefined {
+  if (packageDirectory === "" || config.endsWith(".json")) return undefined;
+  return configWidensScope(config, files, read, true) ? undefined : packageDirectory;
 }
 
 /**

@@ -271,3 +271,60 @@ test("a shared workspace helper that names its own include keeps the full suite"
   const plan = await planForChange(sharedConfig(helper), "packages/core/src/x.ts", "export const x = 2;\n");
   assert.equal(plan.mode, "FULL");
 });
+
+// #612 (Vercel AI SDK replay): configurations only a package script names, with a literal include inside the package.
+const NODE_CONFIG = "packages/a/vitest.node.config.ts";
+const scriptNamed = (test = "include: ['**/*.test.ts{,x}'], setupFiles: ['./test/setup.ts']", script = "vitest --config vitest.node.config.ts --run", extra: Record<string, string> = {}): Record<string, string> => {
+  const { "packages/a/vitest.config.ts": _standard, ...files } = scopedFiles("");
+  return {
+    ...files,
+    [NODE_CONFIG]: `import { defineConfig } from 'vitest/config';\nimport manifest from './package.json';\nimport { zone } from '../../tools/zone';\nexport default defineConfig({ define: { V: JSON.stringify(manifest.version), Z: zone }, test: { ${test} } });\n`,
+    "tools/zone.ts": "export const zone = 'UTC';\n",
+    "packages/a/package.json": JSON.stringify({ name: "a", version: "1.0.0", scripts: { test: script }, devDependencies: { vitest: "^3.0.0" } }),
+    ...extra,
+  };
+};
+const setupReason = (plan: Awaited<ReturnType<typeof planForChange>>) => plan.fallbackReasons.some((reason) => reason.startsWith("Test setup file"));
+const changedCore = ["packages/core/src/x.ts", "export const x = 2;\n"] as const;
+const changedZone = ["tools/zone.ts", "export const zone = 'CET';\n"] as const;
+
+test("a script-named configuration's setup files and imports select its package's tests (#612)", async () => {
+  const core = await planForChange(scriptNamed(), ...changedCore);
+  assert.equal(core.mode, "SELECTIVE", core.fallbackReasons.join("; "));
+  assert.deepEqual([...core.selectedTests].sort(), ["packages/a/src/a.test.ts", "packages/core/src/x.test.ts"]);
+  const zone = await planForChange(scriptNamed(), ...changedZone);
+  assert.equal(zone.mode, "SELECTIVE", zone.fallbackReasons.join("; "));
+  assert.deepEqual(zone.selectedTests, ["packages/a/src/a.test.ts"]);
+  const config = await planForChange(scriptNamed(), NODE_CONFIG, `${scriptNamed()[NODE_CONFIG]}// changed\n`);
+  assert.ok(!setupReason(config), config.fallbackReasons.join("; "));
+  assert.ok(config.selectedTests.includes("packages/a/src/a.test.ts"));
+});
+
+for (const [name, files] of Object.entries({
+  "an include outside the package": scriptNamed("include: ['../**/*.test.ts'], setupFiles: ['./test/setup.ts']"),
+  "an include DiffCI cannot read": scriptNamed("include: patterns, setupFiles: ['./test/setup.ts']"),
+  "a root": scriptNamed("root: '../..', setupFiles: ['./test/setup.ts']"),
+  "a root set afterwards": scriptNamed("setupFiles: ['./test/setup.ts']", undefined, { [NODE_CONFIG]: "const config = { test: { root: '', setupFiles: ['./test/setup.ts'] } };\nconfig.test.root = '../..';\nexport default config;\n" }),
+  "projects": scriptNamed("projects: ['../*'], setupFiles: ['./test/setup.ts']"),
+  "a script that passes --root": scriptNamed(undefined, "vitest --root ../.. --config vitest.node.config.ts --run"),
+  "a script that changes directory": scriptNamed(undefined, "cd ../.. && vitest --config vitest.node.config.ts --run"),
+  "a root script that names it too": scriptNamed(undefined, undefined, { "package.json": JSON.stringify({ name: "r", private: true, scripts: { test: `vitest run --config ${NODE_CONFIG}` }, devDependencies: { vitest: "^3.0.0" } }) }),
+})) {
+  test(`a script-named configuration keeps the full suite with ${name} (#612)`, async () => {
+    const plan = await planForChange(files, ...changedCore);
+    assert.equal(plan.mode, "FULL");
+    assert.ok(setupReason(plan), plan.fallbackReasons.join("; "));
+  });
+}
+
+test("a file another package's tests load too is not confined to the script's package (#612)", async () => {
+  const other = { "packages/other/package.json": JSON.stringify({ name: "other", scripts: { test: "vitest --config ../a/vitest.node.config.ts --run" } }) };
+  const standard = (test: string) => ({ "packages/other/vitest.config.ts": `import { zone } from '../../tools/zone';\nexport default { define: { Z: zone }, test: { ${test} } };\n` });
+  const shared = await planForChange(scriptNamed(undefined, undefined, other), ...changedZone);
+  assert.equal(shared.mode, "FULL", "another package's script runs the same configuration");
+  const wide = await planForChange(scriptNamed(undefined, undefined, standard("include: ['../**/*.test.ts']")), ...changedZone);
+  assert.equal(wide.mode, "FULL", "a standard configuration imports the same helper");
+  assert.ok(setupReason(wide), wide.fallbackReasons.join("; "));
+  const confined = await planForChange(scriptNamed(undefined, undefined, standard("")), ...changedZone);
+  assert.deepEqual([...confined.selectedTests].sort(), ["packages/a/src/a.test.ts", "packages/other/src/o.test.ts"]);
+});
