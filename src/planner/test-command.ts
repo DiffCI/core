@@ -568,21 +568,26 @@ export function planSelectiveTestCommands(
     let outsideSuitePaths: string[] | undefined;
     // A package without a `test` script whose tests the root does not run either (#610: Vercel AI's apps/docs runs
     // its own with `node --test scripts/*.test.mjs` as `test:site`). Vitest at the root finds no test in them.
-    for (const { packageRoot, name, scripts } of profile.unscriptedWorkspacePackages ?? []) {
-      const mine = rootPaths.filter(path => path.startsWith(`${packageRoot}/`) && !suites.some(s => path.startsWith(`${s.packageRoot}/`)));
+    // The root itself comes last, for files in no such package (`test:tarballs` runs tools/tarballs there).
+    const unscripted = profile.unscriptedWorkspacePackages ?? [];
+    for (const { packageRoot, name, scripts } of [...unscripted, { packageRoot: "", name: profile.packageJson.name, scripts: profile.packageJson.scripts }]) {
+      const mine = rootPaths.filter(path => packageRoot ? path.startsWith(`${packageRoot}/`) && !suites.some(s => path.startsWith(`${s.packageRoot}/`))
+        : ![...unscripted, ...suites].some(s => path.startsWith(`${s.packageRoot}/`)));
       if (!mine.length) continue;
-      const nodeTests = profile.packageManager === "pnpm" ? mine.filter(path => nodeTestScriptRuns(scripts, path.slice(packageRoot.length + 1))) : [];
+      const workspaceWide = rootRunsPackageTests(rootScript, profile.packageManager, name) !== undefined;
+      const local = (path: string) => packageRoot ? path.slice(packageRoot.length + 1) : path;
+      const nodeTests = profile.packageManager === "pnpm" && (packageRoot || workspaceWide) ? mine.filter(path => nodeTestScriptRuns(scripts, local(path))) : [];
       if (nodeTests.length) {
-        const local = nodeTests.map(path => path.slice(packageRoot.length + 1)).sort();
-        if (unrunnablePaths("node:test", local).length || local.join(" ").length > 3500) return refuse(`The selected tests of ${packageRoot} cannot be given to node --test`);
-        const command = buildCommand("node:test", profile.packageManager, undefined, local);
+        const files = nodeTests.map(local).sort();
+        if (unrunnablePaths("node:test", files).length || files.join(" ").length > 3500) return refuse(`The selected tests of ${packageRoot || "the repository root"} cannot be given to node --test`);
+        const command = buildCommand("node:test", profile.packageManager, undefined, files);
         groups.push({
-          runnerId: `${packageRoot}:node:test`, label: "node:test (package script)", paths: [...nodeTests].sort(),
-          commandSpec: { executable: "pnpm", args: ["--dir", packageRoot, "exec", command.executable, ...command.args] },
+          runnerId: packageRoot ? `${packageRoot}:node:test` : "node:test", label: "node:test (package script)", paths: [...nodeTests].sort(),
+          commandSpec: { executable: "pnpm", args: [...(packageRoot ? ["--dir", packageRoot] : []), "exec", command.executable, ...command.args] },
         });
       }
       // A root script that only runs packages' own `test` scripts runs nothing here.
-      const unrun = rootRunsPackageTests(rootScript, profile.packageManager, name) === undefined ? [] : mine.filter(path => !nodeTests.includes(path));
+      const unrun = workspaceWide ? mine.filter(path => !nodeTests.includes(path)) : [];
       if (unrun.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...unrun];
       rootPaths = rootPaths.filter(path => !nodeTests.includes(path) && !unrun.includes(path));
     }
@@ -597,6 +602,12 @@ export function planSelectiveTestCommands(
       const script = child.packageJson.scripts.test?.trim();
       const phases = workspaceVitestPhases(child.packageJson.scripts);
       const paths = selectedPaths.filter(path => path.startsWith(`${suite.packageRoot}/`)).map(path => path.slice(suite.packageRoot.length + 1));
+      // A package the root script leaves out runs none of its tests in the full suite, selected or not.
+      const included = rootRunsPackageTests(rootScript, profile.packageManager, child.packageJson.name);
+      if (included === false) {
+        if (paths.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...paths.map(path => `${suite.packageRoot}/${path}`)];
+        continue;
+      }
       // Another framework's tests are told apart when each phase names a configuration whose includes were read:
       // a file none of them includes is outside the suite (#610: Vercel AI's Playwright specs run under `test:e2e`).
       const onlyVitest = child.testUniverse?.declaredFrameworks.length === 1 || phases?.every((phase) => child.testRunnerConfigs?.some((config) =>
@@ -608,12 +619,11 @@ export function planSelectiveTestCommands(
         // Vitest suite, and 13 packages, `e2e` among them, have other scripts).
         if (!paths.length && !runsWorkspaceScripts && !/--typecheck\b/.test(script ?? "")) continue;
         // One the root script does run is kept whole, hooks included, so that it does not stop the other
-        // packages from being narrowed (#610: one `node --test` package among Vercel AI's 94).
-        const included = paths.length ? undefined : rootRunsPackageTests(rootScript, profile.packageManager, child.packageJson.name);
-        if (included === false) continue;
+        // packages from being narrowed (#610: one `node --test` package among Vercel AI's 94). That covers its
+        // selected tests too.
         if (included) {
           groups.push({
-            runnerId: `${suite.packageRoot}:script`, label: "Full workspace test script", paths: [],
+            runnerId: `${suite.packageRoot}:script`, label: "Full workspace test script", paths: paths.map(path => `${suite.packageRoot}/${path}`).sort(),
             commandSpec: profile.packageManager === "npm"
               ? { executable: "npm", args: ["run", "test", `--workspace=${suite.packageRoot}`] }
               : { executable: "pnpm", args: ["--dir", suite.packageRoot, "run", "test"] },
