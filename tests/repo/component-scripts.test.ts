@@ -150,6 +150,13 @@ describe("gaps a replay on public projects showed (#585)", () => {
     assert.deepEqual(await planChanges(files, "src/Lone.svelte", "src/Lone.astro", OTHER), [only(), only(), only(REST)]);
   });
 
+  it("follows an unreached component through the components that import it", async () => {
+    const files = shop({
+      "src/Leaf.svelte": "<p>leaf</p>\n", "src/Page.svelte": svelte('import Leaf from "./Leaf.svelte";', "<Leaf />"), "src/Head.astro": '<script src="./menu.ts"></script>\n', "src/menu.ts": "export {};\n", [CARD]: test("./Head.astro"),
+    });
+    assert.deepEqual(await planChanges(files, "src/Leaf.svelte", "src/menu.ts"), [only(), only(CARD)]);
+  });
+
   it("reads a component that only an unread page loads", async () => {
     const files = shop({ "src/Card.svelte": svelte('import { price } from "./price";'), "src/Post.mdx": "---\nlayout: ./Base.astro\n---\n\nimport Card from './Card.svelte'\n\n<Card />\n", "src/Base.astro": "<slot />\n", "src/Post.test.ts": test("./Post.mdx"), [CARD]: test("./Card.svelte") });
     const [price, other] = await planChanges(files, PRICE, OTHER);
@@ -228,7 +235,7 @@ describe("MDX imports (#585)", () => {
 
 describe("componentScript", () => {
   it("refuses what could hide an import", () => {
-    for (const text of ["{'<!--'}<script>import './a'</script> -->", "<script>let a = 1;", "<script />", "<style>a { background: url($lib/a.png) }</style>", "<style>@import './theme';</style>", "<style>@plugin './a.js';</style>", "<img src=\"$lib/a.png\" />"]) {
+    for (const text of ["{'<!--'}<script>import './a'</script> -->", "<script>let a = 1;", "<script />", "<style>a { background: url($lib/$a.png) }</style>", '<script src={name}></script>', '<script src="./a.js">let a;</script>', "<style>@import './theme';</style>", "<style>@plugin './a.js';</style>", "<img src=\"$lib/a.png\" />"]) {
       assert.equal(componentScript("A.svelte", text), undefined, text);
     }
     assert.equal(componentScript("A.astro", "<p/>\n---\nimport './a'\n---\n"), undefined);
@@ -237,6 +244,8 @@ describe("componentScript", () => {
     assert.equal(componentScript("A.svelte", "<style>a { background: url(./a.png) } b { mask: url('../b.svg?inline#x') }</style>"), 'import "./a.png";\n;\nimport "../b.svg";');
     assert.equal(componentScript("A.svelte", '<style>@reference "../app.css"; @import url("./a.css") screen;</style>'), 'import "../app.css";\n;\nimport "./a.css";');
     assert.equal(componentScript("A.svelte", '<style>@import "tailwindcss"; @reference "tailwindcss/theme.css";</style>'), "");
+    assert.equal(componentScript("A.svelte", '<style>@reference "@/app.css"; p { background: url($lib/a.png) }</style>'), 'import "@/app.css";\n;\nimport "$lib/a.png";');
+    assert.equal(componentScript("A.astro", '<script src="./menu.ts"></script><script is:inline src="/served.js"></script><script src="https://example.com/a.js"></script>'), 'import "./menu.ts";');
     assert.equal(componentScript("A.mdx", '![a](./a.png "A")\n'), 'import "./a.png";');
   });
   it("reads a component without scripts, and skips data blocks", () => {

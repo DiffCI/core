@@ -22,9 +22,9 @@ const attribute = (attributes: string, name: string) => new RegExp(String.raw`(?
  * that is relative or starts with an alias. A root-absolute path is served, not loaded by the module. */
 const LOADS_FILE = /\bimport\s*[({.]|^\s*import\s|\brequire\s*\(|\bAstro\s*\.\s*glob\b|@(?:import|use|forward|plugin|config|reference|source|tailwind|value|custom-media)\b|["'`(=]\s*(?:\.{1,2}|[@$~#][\w-]*)\/|\bcomposes\s*:/m;
 
-/** A stylesheet or asset a style names by a relative path with its extension, which is one file and no pattern.
+/** A stylesheet or asset a style names by a relative or aliased path with its extension, which is one file and no pattern.
  * Tailwind's own stylesheet is a package. */
-const STYLE_FILE = /@(?:import|reference)\s+(?:url\(\s*)?(["'])(?:tailwindcss(?:\/[\w./-]*)?|(\.{1,2}\/[^"'\n$#{}?*]+\.(?:css|pcss|postcss|scss|sass|less)))\1(?:\s*\))?|\burl\(\s*(["']?)(\.{1,2}\/[^"'()\s$#{}?*]+\.\w+)(?:[?#][\w=&.#-]*)?\3\s*\)/g;
+const STYLE_FILE = /@(?:import|reference)\s+(?:url\(\s*)?(["'])(?:tailwindcss(?:\/[\w./-]*)?|((?:\.{1,2}|[@$~#][\w-]*)\/[^"'\n$#{}?*]+\.(?:css|pcss|postcss|scss|sass|less)))\1(?:\s*\))?|\burl\(\s*(["']?)((?:\.{1,2}|[@$~#][\w-]*)\/[^"'()\s$#{}?*]+\.\w+)(?:[?#][\w=&.#-]*)?\3\s*\)/g;
 
 /** Splits the markup into script bodies and everything else; undefined when a script cannot be read. */
 function splitScripts(text: string): { scripts: string[]; rest: string } | undefined {
@@ -54,6 +54,13 @@ function splitScripts(text: string): { scripts: string[]; rest: string } | undef
     if (!close) return undefined;
     const body = text.slice(start, start + close.index);
     const type = attribute(attributes, "type"), lang = attribute(attributes, "lang");
+    // `<script src="./menu.ts"></script>` loads that module; a served or remote address loads no repository module.
+    const src = /(?:^|\s)src\s*=\s*(["'])([^"'\n{}?#]+)\1/i.exec(attributes)?.[2];
+    if (src !== undefined && !body.trim() && /^(?:https?:)?\/|^\.{1,2}\/.+\.[cm]?[jt]s$/.test(src)) {
+      if (src.startsWith(".")) scripts.push(`import ${JSON.stringify(src)};`);
+      at = start + close.index + close[0].length;
+      continue;
+    }
     if (/(?:^|\s)src\b/i.test(attributes) || (lang !== undefined && !/^(?:ts|js|typescript|javascript)$/i.test(lang))) return undefined;
     if (type !== undefined && !/^(?:module|text\/(?:javascript|typescript|babel)|application\/javascript)$/i.test(type)) rest += body;
     else scripts.push(body);

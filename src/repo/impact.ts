@@ -2625,7 +2625,8 @@ export class ImpactAnalyzer {
       isTestFile: this.isTestFile,
       isDocumentation: (path) => layout.isDocumentationPath(path) || isAgentConfigurationPath(path),
       inGraph: (path) => hasNode(graph, path),
-      isCodeFile: (path) => isSourceFilePath(path) || pythonSources.has(path),
+      // A component in the graph is followed to the tests that reach it, like the code it holds (#585).
+      isCodeFile: (path) => isSourceFilePath(path) || pythonSources.has(path) || (path !== changedPath && /\.(?:svelte|astro)$/.test(path) && hasNode(graph, path)),
       workflowFeedsTests: (content, names) => workflowFeedsTests(content, names, scripts),
       contentCleared: this.contentCleared,
       implicitReadersUnresolvable,

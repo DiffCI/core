@@ -106,7 +106,7 @@ describe("tests that reach a change through an unread component", () => {
   it("reads lazy imports and paths in markup", async () => {
     for (const body of [svelte("", "{#await import('./price') then m}{m.price(1)}{/await}"), "<script lang=\"ts\" src=\"./price.ts\"></script>\n", "<script src=price.ts></script>\n"]) {
       const files = { "src/lib/Card.svelte": body, [CARD_TEST]: testOf("./Card.svelte") };
-      full(await plan(files, PRICE));
+      covers(await plan(files, PRICE), PRICE_TESTS);
       narrow(await plan(files, OTHER), [OTHER_TEST]);
     }
   });
