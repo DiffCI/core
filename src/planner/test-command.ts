@@ -158,6 +158,8 @@ function frameworkOfConfig(config: TestRunnerConfig): KnownTestFramework {
 }
 
 function configAllowsPath(config: TestRunnerConfig, path: string): boolean {
+  if (config.suites) return config.suites.some(suite => suite.includes.some(glob => matchesGlob(path, glob))
+    && !isIgnoredPath(path, compileIgnoreRegexes(suite.ignoreRegexSources)));
   return !config.excludeGlobs.some(glob => matchesGlob(path, glob))
     && !isIgnoredPath(path, compileIgnoreRegexes(config.ignoreRegexSources))
     && isUnderRoots(path, config.roots);

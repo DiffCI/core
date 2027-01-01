@@ -35,6 +35,10 @@ export interface TestRunnerConfig {
   discoveryError?: string;
   /** Includes a discovery error can plausibly govern. Undefined means it must block the profile. */
   discoveryErrorIncludes?: string[];
+  /** Jest ignore patterns that may or may not apply: with these, only tests one of them matches are in doubt. */
+  discoveryErrorIgnores?: string[];
+  /** Jest `projects`: a file belongs to this config when one suite includes it and that suite does not ignore it. */
+  suites?: { includes: string[]; ignoreRegexSources: string[] }[];
   /** An unreadable Vitest project only blocks changes that can reach its declared directory. */
   projectDiscoveryErrors?: { directory: string; message: string }[];
   /** Inline Vitest projects; undefined means no projects, null means ambiguous. `excludes` holds the
@@ -296,13 +300,17 @@ function namesJestTests(value: unknown): boolean {
  * file, when they say which files are tests. Without that they add nothing to the conventional suite, so
  * they are left out.
  */
-function jsonJestSource(repoPath: string, file: string): string | undefined {
+function jsonJestSource(repoPath: string, file: string, always = false): string | undefined {
   let settings: unknown;
   try {
     settings = JSON.parse(readFileSync(join(repoPath, file), "utf8").replace(/^\uFEFF/, ""));
-    if (file === "package.json") settings = (settings as { jest?: unknown } | null)?.jest;
+    if (posix.basename(file) === "package.json") settings = (settings as { jest?: unknown } | null)?.jest;
   } catch { return; }
-  if (!namesJestTests(settings)) return;
+  if (always) {
+    if (settings === undefined) return "module.exports = {};\n";
+    // package.json's `jest` may also be the path of a config file.
+    if (settings === null || typeof settings !== "object") return;
+  } else if (!namesJestTests(settings)) return;
   const write = (value: unknown): string => {
     if (Array.isArray(value)) return `[${value.map(write).join(", ")}]`;
     if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -542,6 +550,103 @@ function jestRootDirModel(repoPath: string, file: string, source: string): { inc
   return { includes: [...new Set(includes)], inputs: [...new Set(inputs)] };
 }
 
+interface JestDefaultSuite {
+  includes: string[];
+  suites?: NonNullable<TestRunnerConfig["suites"]>;
+  errors: { directory: string; message: string }[];
+  files: string[];
+  /** Globs of the part that runs under this config's own ignore patterns. */
+  own: string[];
+}
+
+const JEST_DIRECTORY_CONFIG = /^jest\.config\.(?:[cm]?[jt]s|json)$/;
+
+/**
+ * What a root Jest config that names no tests itself runs (#610): Jest's documented default patterns, and the
+ * same for each directory or config file its `projects` names. Every project is a configuration of its own,
+ * so the root's ignore patterns only bind `<rootDir>` itself. A project that cannot be read governs its
+ * directory. Undefined when the list, or where a project looks for tests, cannot be told.
+ */
+function jestDefaultSuite(repoPath: string, file: string, source: string, ignoreRegexSources: string[]): JestDefaultSuite | undefined {
+  const checkout = checkoutPath(repoPath);
+  const read = readJestConfig(source, "", file);
+  if ("error" in read) return;
+  const list = read.properties.get("projects");
+  if (!list) {
+    const globs = jestProjectGlobs(read, file, checkout);
+    return Array.isArray(globs) ? { includes: globs, errors: [], files: [], own: globs } : undefined;
+  }
+  const entries = jestStringList(list, read.constants, false);
+  // Jest resolves an entry without <rootDir> against the working directory, and has no negated entries.
+  if (read.rootDir || !entries?.length || entries.some((entry) => entry !== ROOT_DIR_TOKEN && !entry.startsWith(`${ROOT_DIR_TOKEN}/`))) return;
+  const targets = projectTargets(repoPath, entries);
+  if (!targets?.length) return;
+
+  const suites: NonNullable<TestRunnerConfig["suites"]> = [];
+  const errors: JestDefaultSuite["errors"] = [];
+  const files: string[] = [];
+  const own: string[] = [];
+  for (const target of targets) {
+    let directory = target.path;
+    let config = target.path;
+    if (target.file) {
+      // A glob's other matches (a README) are not projects.
+      if (!JEST_PROJECT_FILE.test(config) && !config.endsWith(".json")) continue;
+      directory = posix.dirname(config) === "." ? "" : posix.dirname(config);
+    } else {
+      const names = readdirSync(join(repoPath, directory));
+      const found = names.filter((name) => JEST_DIRECTORY_CONFIG.test(name));
+      if (names.includes("package.json") && (!found.length || jsonJestSource(repoPath, posix.join(directory, "package.json"), true) !== "module.exports = {};\n")) found.push("package.json");
+      // Jest refuses several configs, and climbs to the parent's when there is none.
+      if (found.length !== 1) return;
+      config = posix.join(directory, found[0]!);
+    }
+    const itself = config === file;
+    let text: string | undefined;
+    try { text = itself ? source : config.endsWith(".json") ? jsonJestSource(repoPath, config, true) : readFileSync(join(repoPath, config), "utf8"); } catch { return; }
+    if (text === undefined) return;
+    if (!itself && !config.endsWith("package.json")) files.push(config);
+    const project = readJestConfig(text, directory, config);
+    // Projects are only read from the root config.
+    if (!("error" in project)) project.properties.delete("projects");
+    const globs = "error" in project ? project : jestProjectGlobs(project, config, checkout);
+    if (Array.isArray(globs)) {
+      suites.push({ includes: globs, ignoreRegexSources: itself ? ignoreRegexSources : [] });
+      if (itself) own.push(...globs);
+      continue;
+    }
+    // An unread rootDir or roots could send it anywhere.
+    if (!directory || /\b(?:rootDir|roots)["']?\s*[:,}]/.test(stripComments(text))) return;
+    errors.push({ directory, message: `Jest project could not be statically read; full validation required (${config})` });
+  }
+  return { includes: [...new Set(suites.flatMap(({ includes }) => includes))], suites, errors, files, own };
+}
+
+/**
+ * The `testPathIgnorePatterns` of a Jest config that only apply on one side of a condition, such as
+ * `...(supportsRequireEsm ? [] : ['/packages/jest-environment-jsdom.*\/'])`; undefined when any part of the
+ * list is something else. Every other entry is a literal, which `extractTestPatterns` reads.
+ */
+function conditionalJestIgnores(source: string, file: string): string[] | undefined {
+  const config = readJestConfig(source, "", file);
+  const value = "error" in config ? undefined : config.properties.get("testPathIgnorePatterns");
+  const list = value && unwrapConfigExpression(value);
+  if ("error" in config || !list || !ts.isArrayLiteralExpression(list)) return;
+  const conditional: string[] = [];
+  for (const element of list.elements) {
+    if (ts.isStringLiteral(element) || ts.isNoSubstitutionTemplateLiteral(element)) continue;
+    const spread = ts.isSpreadElement(element) ? unwrapConfigExpression(element.expression) : undefined;
+    if (!spread || !ts.isConditionalExpression(spread)) return;
+    for (const branch of [spread.whenTrue, spread.whenFalse]) {
+      const patterns = jestStringList(branch, config.constants, false);
+      // A pattern that does not compile would be dropped, and with it the doubt.
+      if (!patterns || patterns.some((pattern) => pattern.includes(ROOT_DIR_TOKEN)) || compileIgnoreRegexes(patterns).length !== patterns.length) return;
+      conditional.push(...patterns);
+    }
+  }
+  return conditional;
+}
+
 interface TestDiscoveryProfile {
   testRunnerConfigs?: TestRunnerConfig[];
   workspaceTestPackages?: { packageRoot: string; profile: TestDiscoveryProfile }[];
@@ -563,7 +668,8 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
     ? (profile.testRunnerConfigs ?? []).flatMap(config => {
         const reachesConfigError = config.discoveryErrorIncludes === undefined || reachedPaths === undefined
           || reachedPaths.some(path => isUnderRoots(path, config.roots)
-            && config.discoveryErrorIncludes!.some(glob => matchesGlob(path, glob)));
+            && config.discoveryErrorIncludes!.some(glob => matchesGlob(path, glob))
+            && (!config.discoveryErrorIgnores || isIgnoredPath(path, compileIgnoreRegexes(config.discoveryErrorIgnores))));
         const global = config.discoveryError && reachesConfigError ? [`${config.file}: ${config.discoveryError}`] : [];
         const scoped = (config.projectDiscoveryErrors ?? []).flatMap(error => {
           const reachesProject = reachedPaths === undefined || error.directory === ""
@@ -1934,7 +2040,7 @@ export function discoverTestRunnerConfigs(
   const configs: TestRunnerConfig[] = [];
   const unreadGlobReasons = new Map<TestRunnerConfig, string>();
   const pathProjectFiles = new Map<TestRunnerConfig, string[]>();
-  const jestDefaults = new Map<TestRunnerConfig, { includes: string[]; complete: boolean }>();
+  const jestDefaults = new Map<TestRunnerConfig, JestDefaultSuite & { complete: boolean; conditional?: string[] }>();
   let entries: string[] = [];
   try { entries = existsSync(repoPath) ? readdirSync(repoPath) : []; } catch { entries = []; }
   const hasDefaultVitestConfig = entries.some((name) => VITEST_DEFAULT_CONFIG_NAME.test(name));
@@ -2058,9 +2164,8 @@ export function discoverTestRunnerConfigs(
     if (unreadGlobs) unreadGlobReasons.set(added, unreadGlobs);
     if (named && pathsRead) pathProjectFiles.set(added, named.files);
     if (runner === "jest" && !discoveryError && !unreadGlobs && !declaresTests) {
-      const read = readJestConfig(source, "", name);
-      const globs = "error" in read ? read : jestProjectGlobs(read, name, checkoutPath(repoPath));
-      if (Array.isArray(globs)) jestDefaults.set(added, { includes: globs, complete: extracted.complete });
+      const suite = jestDefaultSuite(repoPath, name, source, extracted.ignoreRegexSources);
+      if (suite) jestDefaults.set(added, { ...suite, complete: extracted.complete, conditional: extracted.complete || !extracted.rootsComplete ? undefined : conditionalJestIgnores(source, name) });
     }
   }
 
@@ -2084,9 +2189,16 @@ export function discoverTestRunnerConfigs(
       const defaults = onlyJest ? jestDefaults.get(config) : undefined;
       if (defaults) {
         config.includes = defaults.includes;
-        if (defaults.complete) continue;
+        if (defaults.suites) config.suites = defaults.suites;
+        if (defaults.files.length) config.inputs = [...(config.inputs ?? []), ...defaults.files];
+        const errors = defaults.errors.filter(({ directory }) => !ownsTestScript(repoPath, directory));
+        if (errors.length) config.projectDiscoveryErrors = errors;
+        if (defaults.complete || !defaults.own.length) continue;
         // Ignore patterns that could not be read only matter for tests this config may run.
-        config.discoveryErrorIncludes = defaults.includes;
+        config.discoveryError = "Multiple runner configurations require completely understood test includes; full validation required";
+        config.discoveryErrorIncludes = defaults.own;
+        if (defaults.conditional) config.discoveryErrorIgnores = defaults.conditional;
+        continue;
       }
       if (!config.authoritative && !config.discoveryError && !config.projectDiscoveryErrors?.length) {
         config.discoveryError = "Multiple runner configurations require completely understood test includes; full validation required";

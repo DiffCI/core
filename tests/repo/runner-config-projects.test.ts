@@ -192,10 +192,79 @@ describe("a plain Jest config beside others (#610)", () => {
     ["a preset", "module.exports = { preset: 'jest-expo' };\n"],
     ["a spread base", "module.exports = { ...require('./base') };\n"],
     ["a wrapper", "module.exports = require('next/jest')()({});\n"],
-    ["projects", "module.exports = { projects: ['<rootDir>/packages/*'] };\n"],
+    ["projects that do not exist", "module.exports = { projects: ['<rootDir>/packages/*'] };\n"],
+    ["a project without <rootDir>", "module.exports = { projects: ['src'] };\n"],
+    ["a computed project", "module.exports = { projects: ['<rootDir>', ...more] };\n"],
   ]) it(`keeps the full run for ${label}`, () => withRepository(files(config), (dir) => assert.match(errors(dir, ["docs/x.js"]).join("\n"), MULTIPLE)));
 
   it("keeps the full run beside Vitest, whose files the same patterns would claim", () => withRepository(files("module.exports = {};\n", { "vitest.config.js": "export default { test: {} };\n" }), (dir) => {
     assert.match(errors(dir, ["docs/x.js"]).join("\n"), MULTIPLE);
+  }));
+});
+
+describe("Jest projects named by directory (#610)", () => {
+  const ROOT = "module.exports = { projects: ['<rootDir>', '<rootDir>/examples/*/'], testPathIgnorePatterns: ['/examples/', ...(modern ? [] : ['/src/legacy.*/'])] };\n";
+  const pass = (name: string) => `test('${name}', () => {});\n`;
+  const files = (root = ROOT, extra: Record<string, string> = {}): Record<string, string> => ({
+    "package.json": JSON.stringify({ name: "root", scripts: { test: "jest", "test-ts": "jest --config jest.ts.config.js" }, devDependencies: { jest: "30.0.0" } }),
+    "package-lock.json": JSON.stringify({ name: "root", lockfileVersion: 3, packages: {} }),
+    "jest.config.js": root,
+    "jest.ts.config.js": "module.exports = { testMatch: ['<rootDir>/types/*.js'] };\n",
+    "src/a.js": "exports.a = 1;\n",
+    "src/a.test.js": "const { a } = require('./a'); test('a', () => a);\n",
+    "src/legacy/old.js": "exports.old = 1;\n",
+    "src/legacy/old.test.js": "const { old } = require('./old'); test('old', () => old);\n",
+    "types/t.js": pass("t"),
+    "examples/README.md": "Examples\n",
+    "examples/plain/package.json": JSON.stringify({ name: "plain" }),
+    "examples/plain/__tests__/p.js": pass("p"),
+    "examples/keyed/package.json": JSON.stringify({ name: "keyed", jest: { testMatch: ["<rootDir>/checks/*.js"] } }),
+    "examples/keyed/checks/k.js": pass("k"),
+    "examples/preset/package.json": JSON.stringify({ name: "preset" }),
+    "examples/preset/jest.config.js": "module.exports = { preset: '@react-native/jest-preset' };\n",
+    "examples/preset/r.js": "exports.r = 1;\n",
+    ...extra,
+  });
+  const config = (dir: string) => discoverTestRunnerConfigs(dir).configs.find(({ file }) => file === "jest.config.js")!;
+
+  it("reads the root and each example as its own project", () => withRepository(files(), (dir) => {
+    assert.deepEqual(config(dir).suites?.map(({ includes, ignoreRegexSources }) => [includes[0], ignoreRegexSources]), [
+      ["**/__tests__/**/*.?([mc])[jt]s?(x)", ["/examples/"]],
+      ["examples/keyed/checks/*.js", []],
+      ["examples/plain/**/__tests__/**/*.?([mc])[jt]s?(x)", []],
+    ]);
+  }));
+
+  it("blocks only the unread project and the tests a conditional ignore may drop", () => withRepository(files(), (dir) => {
+    for (const path of ["src/a.js", "src/a.test.js", "examples/plain/__tests__/p.js", "docs/x.js"]) assert.deepEqual(errors(dir, [path]), [], path);
+    assert.match(errors(dir, ["src/legacy/old.test.js"]).join("\n"), MULTIPLE);
+    assert.match(errors(dir, ["examples/preset/r.js"]).join("\n"), /Jest project could not be statically read.*examples\/preset\/jest\.config\.js/);
+    assert.match(errors(dir, ["examples/preset/jest.config.js"]).join("\n"), /changed; full validation required/);
+  }));
+
+  it("selects a source's test and runs an example the root config ignores", () => withRepository(files(), async (dir) => {
+    const graph = await buildDependencyGraph({ repoPath: dir });
+    const select = (path: string) => new ImpactAnalyzer().analyze(changed(path), graph, graph.profile);
+    assert.deepEqual(select("src/a.js").fallbackReasons, []);
+    assert.deepEqual(select("src/a.js").affectedTests.map(({ path }) => path), ["src/a.test.js"]);
+    assert.equal(select("src/legacy/old.js").fallbackRequired, true);
+    const plan = planSelectiveTestCommands(graph.profile, ["examples/keyed/checks/k.js", "examples/plain/__tests__/p.js", "src/a.test.js", "types/t.js"]);
+    assert.deepEqual(plan.groups.map(({ runnerId, paths }) => [runnerId, paths]), [
+      ["jest:jest.config.js", ["examples/keyed/checks/k.js", "examples/plain/__tests__/p.js", "src/a.test.js"]],
+      ["jest:jest.ts.config.js", ["types/t.js"]],
+    ]);
+  }));
+
+  for (const [label, root, extra] of [
+    ["a project folder with no config or package.json, where Jest climbs to the parent", ROOT, { "examples/bare/x.test.js": "" }],
+    ["a project folder with two configs", ROOT, { "examples/plain/jest.config.js": "module.exports = {};\n", "examples/plain/jest.config.mjs": "export default {};\n" }],
+    ["an unread project that sets rootDir", ROOT, { "examples/preset/jest.config.js": "module.exports = { ...base, rootDir: '../..' };\n" }],
+    ["a jest key that names a file", ROOT, { "examples/plain/package.json": JSON.stringify({ name: "plain", jest: "./other.json" }) }],
+  ] as [string, string, Record<string, string>][]) {
+    it(`keeps the full run for ${label}`, () => withRepository(files(root, extra), (dir) => assert.match(errors(dir, ["docs/x.js"]).join("\n"), MULTIPLE)));
+  }
+
+  it("keeps every root test in doubt when an ignore pattern is computed", () => withRepository(files("module.exports = { projects: ['<rootDir>'], testPathIgnorePatterns: [process.env.SKIP] };\n"), (dir) => {
+    assert.match(errors(dir, ["src/a.test.js"]).join("\n"), MULTIPLE);
   }));
 });
