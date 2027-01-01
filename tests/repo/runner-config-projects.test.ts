@@ -270,6 +270,64 @@ describe("Jest projects named by directory (#610)", () => {
   }));
 });
 
+describe("Path projects built on a workspace package's preset (#610, Strapi)", () => {
+  const PRESET = "packages/utils/vitest-config/src/presets/unit.ts";
+  const preset = (extra = "", before = "") => `import { defineConfig } from 'vitest/config';\n${before}export const unitPreset = defineConfig({ test: { globals: false, environment: 'node', include: ['**/*.vitest.test.ts'], exclude: ['**/dist/**'], testTimeout: 5000, watch: false${extra} } });\n`;
+  const config = (test = "root: __dirname") => `import { defineConfig, mergeConfig } from 'vitest/config';\nimport { unitPreset } from 'vitest-config/presets/unit';\nexport default mergeConfig(unitPreset, defineConfig({ test: { ${test} } }));\n`;
+  const strapi = (extra: Record<string, string> = {}): Record<string, string> => ({
+    "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*", "packages/utils/*"], scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.12" } }),
+    "package-lock.json": "{}",
+    "vitest.config.ts": "import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { projects: ['packages/**/vitest*.config.*'] } });\n",
+    "vitest.e2e.config.ts": E2E,
+    "packages/utils/vitest-config/package.json": JSON.stringify({ name: "vitest-config", exports: { "./presets/unit": { types: "./src/presets/unit.ts", default: "./src/presets/unit.ts" } } }),
+    [PRESET]: preset(),
+    "packages/a/package.json": JSON.stringify({ name: "@scope/a" }),
+    "packages/a/vitest.config.ts": config(),
+    "packages/a/src/alpha.ts": source("alpha"),
+    "packages/a/src/alpha.vitest.test.ts": test("alpha"),
+    "packages/b/package.json": JSON.stringify({ name: "@scope/b" }),
+    "packages/b/vitest.config.ts": config("root: import.meta.dirname, setupFiles: ['./vitest.setup.ts'], exclude: ['src/skip/**']"),
+    "packages/b/vitest.setup.ts": "export {};\n",
+    "packages/b/src/beta.ts": source("beta"),
+    "packages/b/src/beta.vitest.test.ts": test("beta"),
+    ...extra,
+  });
+
+  it("reads each package's config with the preset's tests", () => withRepository(strapi(), (dir) => {
+    const root = discoverTestRunnerConfigs(dir, {}, { moduleReader: workspaceModuleReader }).configs.find(({ file }) => file === "vitest.config.ts")!;
+    assert.deepEqual(errors(dir), []);
+    assert.deepEqual(root.projects, [
+      { name: "@scope/a", includes: ["packages/a/**/*.vitest.test.ts"], excludes: ["packages/a/**/dist/**"], runtimeSelectionSafe: true },
+      { name: "@scope/b", includes: ["packages/b/**/*.vitest.test.ts"], excludes: ["packages/b/**/dist/**", "packages/b/src/skip/**"], runtimeSelectionSafe: true },
+    ]);
+  }));
+
+  it("selects one package's test, and everything when the preset changes", () => withRepository(strapi(), async (dir) => {
+    const graph = await buildDependencyGraph({ repoPath: dir });
+    const impact = (path: string) => new ImpactAnalyzer().analyze(changed(path), graph, graph.profile);
+    assert.deepEqual(impact("packages/a/src/alpha.ts").fallbackReasons, []);
+    assert.deepEqual(impact("packages/a/src/alpha.ts").affectedTests.map(({ path }) => path), ["packages/a/src/alpha.vitest.test.ts"]);
+    assert.equal(impact(PRESET).fallbackRequired, true);
+  }));
+
+  // Each could make the tests something other than what the two files say.
+  for (const [name, extra] of Object.entries<Record<string, string>>({
+    "a preset that looks for tests in its own directory": { [PRESET]: preset(", root: __dirname") },
+    "a preset with an include that is not literal": { [PRESET]: preset("").replace("['**/*.vitest.test.ts']", "[process.env.TESTS]") },
+    "a preset that imports a file beside it": { [PRESET]: preset("", "import { more } from './more.ts';\n"), "packages/utils/vitest-config/src/presets/more.ts": "export const more = 1;\n" },
+    "a preset changed after it is made": { [PRESET]: `${preset()}unitPreset.test.include = ['**/*.other.ts'];\n` },
+    "a preset outside the workspace": { "packages/a/vitest.config.ts": config().replace("vitest-config/presets/unit", "published-preset/unit") },
+  })) {
+    it(`still blocks the package for ${name}`, () => withRepository(strapi(extra), (dir) => {
+      assert.match(errors(dir, ["packages/a/src/alpha.vitest.test.ts"]).join("\n"), /could not be statically read|Multiple runner|require/);
+    }));
+  }
+
+  it("requires the full suite when the preset sets test.dir", () => withRepository(strapi({ [PRESET]: preset(", dir: 'src'") }), (dir) => {
+    assert.notDeepEqual(errors(dir, ["packages/a/src/alpha.vitest.test.ts"]), []);
+  }));
+});
+
 describe("Workspace lookups shared within one analysis", () => {
   it("reads the workspaces again once the analysis is over", () => withRepository({ "package.json": JSON.stringify({ workspaces: ["packages/*"] }), "packages/a/package.json": "{}" }, (dir) => {
     const add = () => { mkdirSync(join(dir, "packages/b"), { recursive: true }); writeFileSync(join(dir, "packages/b/package.json"), "{}"); };

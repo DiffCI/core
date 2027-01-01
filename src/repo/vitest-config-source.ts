@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Writes out a Vitest config that is built rather than written as one object (#610): returned by a sibling
 // module's function, as in Vercel AI's `export default createVitestConfig('node')`, or joined with Vite's
-// `mergeConfig`. The result is an equivalent config source for the static reader in test-discovery.ts.
+// `mergeConfig`, with the other half in a sibling or a workspace package (Strapi's `vitest-config/presets/unit`). The result is an equivalent config source for the static reader in test-discovery.ts.
 // Nothing is executed, and any other shape gives undefined, which leaves the config unread.
 import ts from "typescript";
 import type { ConfigModuleReader } from "./test-discovery.js";
 
 export interface ExpandedConfig {
   source: string;
-  /** Sibling files the config was read from, relative to its own directory. */
+  /** Files the config was read from, relative to its own directory. */
   files: string[];
 }
 
@@ -106,10 +106,14 @@ export function expandVitestConfig(source: string, readModule: ConfigModuleReade
     const found = imported(module, name);
     return found !== undefined && found.export === exported && (found.specifier === "vitest/config" || found.specifier === "vite");
   };
-  const open = (specifier: string): Module | undefined => {
-    if (!specifier.startsWith("./")) return;
+  /** The reader resolves `./` from the config's directory, so it cannot follow a package's own relative imports. */
+  const packageModule = (module: Module): boolean => Boolean(module.file?.includes("/"));
+  const open = (specifier: string, from: Module): Module | undefined => {
+    if (specifier.startsWith(".") && (!specifier.startsWith("./") || packageModule(from))) return;
     const read = readModule?.(specifier);
     if (!read?.file) return;
+    // A package's own directory is not the config's, which is what these would be taken for.
+    if (read.file.includes("/") && /__dirname|__filename|import\.meta|process\.cwd/.test(read.source)) return;
     const known = modules.get(read.file);
     if (known) return known;
     const module = { ast: ts.createSourceFile("sibling.ts", read.source, ts.ScriptTarget.Latest, true), file: read.file };
@@ -128,7 +132,7 @@ export function expandVitestConfig(source: string, readModule: ConfigModuleReade
     if (depth > MAX_DEPTH) return;
     const from = imported(module, name);
     if (from) {
-      const target = open(from.specifier);
+      const target = open(from.specifier, module);
       if (!target) return;
       if (from.export === "default") {
         const value = defaultExport(target.ast);
@@ -249,7 +253,9 @@ export function expandVitestConfig(source: string, readModule: ConfigModuleReade
       if (ts.isExportAssignment(statement) || used.has(statement)) continue;
       if (ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)) {
         const specifier = statement.moduleSpecifier.text;
-        const read = specifier.startsWith("./") ? readModule?.(specifier) : undefined;
+        // Whatever a package's module imports from beside it is not read, and could change what it exports.
+        if (specifier.startsWith(".") && packageModule(module)) return;
+        const read = !specifier.startsWith(".") || specifier.startsWith("./") ? readModule?.(specifier) : undefined;
         if (read?.file && siblings.has(read.file)) continue;
         for (const name of declaredNames(statement)) {
           const from = imported(module, name);

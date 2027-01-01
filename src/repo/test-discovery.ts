@@ -824,7 +824,7 @@ interface PathProjectDiscovery {
 const VITEST_PROJECT_CONFIG = /^vite(?:st)?(?:\.[\w-]+)?\.config\.(?:[cm]?[jt]s)$/;
 const GLOB_CHARACTERS = /[*?[\]{}]|[!+@]\(/;
 /** Options that only shape how one file is loaded or reported, so a subset of files runs as the full run would. */
-const PER_FILE_TEST_OPTIONS = new Set(["name", "root", "include", "exclude", "environment", "isolate", "setupFiles", "globalSetup", "alias", "deps", "globals", "server", "coverage"]);
+const PER_FILE_TEST_OPTIONS = new Set(["name", "root", "include", "exclude", "environment", "isolate", "setupFiles", "globalSetup", "alias", "deps", "globals", "server", "coverage", "testTimeout", "hookTimeout", "teardownTimeout", "watch"]);
 
 /** Files and directories a Vitest `projects` list names, or undefined when one cannot be resolved here. */
 function projectTargets(repoPath: string, entries: readonly string[]): { path: string; file: boolean }[] | undefined {
@@ -899,11 +899,12 @@ function pathProjects(repoPath: string, source: string, moduleReader: (directory
     if (file ? seen.has(file) : seen.has(`${directory}/`)) continue;
     seen.add(file ?? `${directory}/`);
     if (file) result.files.push(file);
-    const project = readPathProject(repoPath, directory, file, moduleReader);
+    const project = readPathProject(repoPath, directory, file, moduleReader, result.files);
     if (!project) result.errors.push({ directory, message: `Vitest project could not be statically read; full validation required (${file ?? directory})` });
     else if (project === "outside") return null;
     else result.projects.push(project);
   }
+  result.files = [...new Set(result.files)];
   return result;
 }
 
@@ -922,6 +923,8 @@ function readPathProject(
   directory: string,
   file: string | undefined,
   moduleReader: (directory: string) => ConfigModuleReader,
+  /** Receives the other files the config was read from. */
+  files: string[],
 ): NonNullable<TestRunnerConfig["projects"]>[number] | "outside" | undefined {
   const full = join(repoPath, directory);
   let name: string | undefined;
@@ -936,10 +939,21 @@ function readPathProject(
     if (/\bdir["']?\s*[:,}]/.test(stripComments(source))) return "outside";
     // A vite.config's plugins are not trusted to leave the tests alone, as for a root config.
     const allowPlugins = posix.basename(file).startsWith("vitest");
-    const config = staticVitestConfig(source, { allowPlugins, readModule: moduleReader(full) });
+    const readModule = moduleReader(full);
+    let config = staticVitestConfig(source, { allowPlugins, readModule });
+    if (!config) {
+      const expanded = expandVitestConfig(source, readModule);
+      config = expanded && staticVitestConfig(expanded.source, { allowPlugins, readModule });
+      if (expanded && config) {
+        source = expanded.source;
+        // The preset may set `dir` too.
+        if (/\bdir["']?\s*[:,}]/.test(stripComments(source))) return "outside";
+        files.push(...expanded.files.map((module) => posix.join(directory, module)));
+      }
+    }
     if (!config || !config.complete || config.hasProjects || !config.includes.length || unsupportedRoot(source, "vitest")) return;
     const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
-    const root = staticVitestRootObject(ast, { readModule: moduleReader(full) });
+    const root = staticVitestRootObject(ast, { readModule });
     const testProperty = root?.properties.find((property) => projectPropertyName(property) === "test");
     const test = testProperty && ts.isPropertyAssignment(testProperty) ? unwrapConfigExpression(testProperty.initializer) : undefined;
     const options = objectProperties(test);
