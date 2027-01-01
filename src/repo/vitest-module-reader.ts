@@ -4,7 +4,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, normalize, relative, sep } from "node:path";
 import { relativeModuleReader, type ConfigModuleReader } from "./test-discovery.js";
-import { declaredWorkspaceRoots } from "./workspaces.js";
+import { workspacePackageDirectories } from "./workspaces.js";
 
 const MAX_ANCESTORS = 8;
 
@@ -41,10 +41,7 @@ export function workspaceModuleReader(directory: string): ConfigModuleReader {
     scanned = true;
     let current = directory;
     for (let depth = 0; depth < MAX_ANCESTORS; depth += 1) {
-      for (const root of declaredWorkspaceRoots(current)) {
-        const name = readJson(join(current, root, "package.json"))?.name;
-        if (typeof name === "string" && !packages.has(name)) packages.set(name, join(current, root));
-      }
+      for (const [name, path] of workspacePackageDirectories(current)) if (!packages.has(name)) packages.set(name, path);
       const parent = dirname(current);
       if (parent === current) break;
       current = parent;
@@ -62,6 +59,6 @@ export function workspaceModuleReader(directory: string): ConfigModuleReader {
     const file = normalize(join(packageDirectory, target));
     const inside = relative(packageDirectory, file);
     if (inside.startsWith("..") || inside.split(sep).includes("node_modules") || !existsSync(file)) return undefined;
-    try { return { source: readFileSync(file, "utf8") }; } catch { return undefined; }
+    try { return { source: readFileSync(file, "utf8"), file: relative(directory, file).split(sep).join("/") }; } catch { return undefined; }
   };
 }

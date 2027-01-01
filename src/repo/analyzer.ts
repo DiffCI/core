@@ -16,7 +16,7 @@ import { workspaceModuleReader } from "./vitest-module-reader.js";
 import { compileIgnoreRegexes, isIgnoredPath, isUnderRoots } from "./runner-universe.js";
 import { defaultExcludesFor, defaultIncludesFor, detectDeclaredFrameworks } from "./test-framework.js";
 import { readRepositoryConfig } from "./repo-config.js";
-import { declaredWorkspaceRoots } from "./workspaces.js";
+import { declaredWorkspaceRoots, sharingWorkspaces } from "./workspaces.js";
 import { LOCKFILE_NAMES } from "./lockfiles.js";
 import { angularTestProjects } from "./angular-projects.js";
 import { detectNativeTestSelection } from "./native-selection.js";
@@ -422,9 +422,11 @@ function classifyEntryPoints(
   return entries;
 }
 
-export function analyzeRepository(
-  options: AnalyzeRepositoryOptions = {},
-): RepositoryProfile {
+export function analyzeRepository(options: AnalyzeRepositoryOptions = {}): RepositoryProfile {
+  return sharingWorkspaces(() => readRepositoryProfile(options));
+}
+
+function readRepositoryProfile(options: AnalyzeRepositoryOptions): RepositoryProfile {
   const repoPath = options.repoPath ? resolve(options.repoPath) : process.cwd();
   const excludeDirs = options.excludeDirs ?? [];
   const packageManager = detectPackageManager(repoPath);

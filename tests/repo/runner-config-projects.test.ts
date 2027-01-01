@@ -13,6 +13,7 @@ import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
 import { discoverTestRunnerConfigs, testDiscoveryErrors } from "../../src/repo/test-discovery.js";
 import { workspaceModuleReader } from "../../src/repo/vitest-module-reader.js";
+import { declaredWorkspaceRoots, sharingWorkspaces } from "../../src/repo/workspaces.js";
 import type { GitDelta } from "../../src/git/types.js";
 
 const MULTIPLE = /Multiple runner configurations/;
@@ -266,5 +267,21 @@ describe("Jest projects named by directory (#610)", () => {
 
   it("keeps every root test in doubt when an ignore pattern is computed", () => withRepository(files("module.exports = { projects: ['<rootDir>'], testPathIgnorePatterns: [process.env.SKIP] };\n"), (dir) => {
     assert.match(errors(dir, ["src/a.test.js"]).join("\n"), MULTIPLE);
+  }));
+});
+
+describe("Workspace lookups shared within one analysis", () => {
+  it("reads the workspaces again once the analysis is over", () => withRepository({ "package.json": JSON.stringify({ workspaces: ["packages/*"] }), "packages/a/package.json": "{}" }, (dir) => {
+    const add = () => { mkdirSync(join(dir, "packages/b"), { recursive: true }); writeFileSync(join(dir, "packages/b/package.json"), "{}"); };
+    sharingWorkspaces(() => {
+      const first = declaredWorkspaceRoots(dir);
+      add();
+      first.push("changed by a caller");
+      assert.deepEqual(declaredWorkspaceRoots(dir), ["packages/a"]);
+    });
+    assert.deepEqual(declaredWorkspaceRoots(dir), ["packages/a", "packages/b"]);
+    assert.throws(() => sharingWorkspaces(() => { throw new Error("stop"); }), /stop/);
+    rmSync(join(dir, "packages/b"), { recursive: true });
+    assert.deepEqual(declaredWorkspaceRoots(dir), ["packages/a"]);
   }));
 });

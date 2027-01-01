@@ -4,8 +4,45 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import { matchesGlob } from "./test-discovery.js";
 
+/** What has been read during the current `sharingWorkspaces` call; undefined outside one. */
+let shared: { roots: Map<string, string[]>; packages: Map<string, Map<string, string>> } | undefined;
+
+/**
+ * Reads each directory's workspaces once while `run` is running. Listing them walks the whole tree, and every
+ * Vitest config and path project asks for them: that took 66 of Strapi's 72 seconds (#610). Only for synchronous
+ * work, so nothing outlives the call and a later analysis sees the files as they are then.
+ */
+export function sharingWorkspaces<T>(run: () => T): T {
+  if (shared) return run();
+  shared = { roots: new Map(), packages: new Map() };
+  try { return run(); } finally { shared = undefined; }
+}
+
 /** Read declared workspace membership without executing manifests or following symlinks. */
 export function declaredWorkspaceRoots(repoPath: string): string[] {
+  let roots = shared?.roots.get(repoPath);
+  if (!roots) {
+    roots = readWorkspaceRoots(repoPath);
+    shared?.roots.set(repoPath, roots);
+  }
+  return [...roots];
+}
+
+/** Workspace package names of the repository at `repoPath`, with their directories. The first of two equal names wins. */
+export function workspacePackageDirectories(repoPath: string): ReadonlyMap<string, string> {
+  const known = shared?.packages.get(repoPath);
+  if (known) return known;
+  const packages = new Map<string, string>();
+  for (const root of declaredWorkspaceRoots(repoPath)) {
+    let name: unknown;
+    try { name = JSON.parse(readFileSync(join(repoPath, root, "package.json"), "utf8"))?.name; } catch { continue; }
+    if (typeof name === "string" && !packages.has(name)) packages.set(name, join(repoPath, root));
+  }
+  shared?.packages.set(repoPath, packages);
+  return packages;
+}
+
+function readWorkspaceRoots(repoPath: string): string[] {
   let pkg;
   try { pkg = JSON.parse(readFileSync(join(repoPath, "package.json"), "utf8")); }
   catch { return []; }
