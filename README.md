@@ -67,10 +67,10 @@ Releases are published with npm provenance, and the project holds the OpenSSF Be
 
 Coding agents pass the narrow check they picked and miss wider breakage, then rerun the whole suite when they are unsure. We measured this on our own agent-built production app (about 1,100 commits in two months, most of them co-authored by Claude):
 
-- **104 pushes failed the full gates after push.** Each passed whatever the agent ran locally.
+- **104 builds failed the full gates after push**, across 73 commits. A [later replay](https://diffci.com/case-studies/agent-breakage-replay) showed that 51 of those commits only inherited a failure already on main; 22 broke the gates themselves.
 - **Agents chose their own test files 928 times and ran the full suite 282 times**, but asked a tool which tests were affected only 24 times.
-- **When DiffCI could narrow the run, it selected 2.2% of test files**, cutting test time by 93%. None of those commits had a failing test, so this shows speed, not regression catching.
-- **DiffCI still fell back to the full suite on 58% of commits**, mostly because a config file or `package.json` changed. Narrowing those safely is the main open problem, and [a good place to contribute](#contributing).
+- **When DiffCI could narrow a commit, it selected 4.7% of test files** on average (55 of 121 commits, [dogfood record](https://diffci.com/case-studies/dogfood-record)). That counts files, not time saved.
+- **DiffCI still chose the full suite on the other 66 commits (55%)**, often because a config file or `package.json` changed. Narrowing those safely is the main open problem, and [a good place to contribute](#contributing).
 
 **Check your own repository.** How many of its red pull request builds failed on checks the author could have run before pushing? This reads GitHub Actions history only, runs nothing, and needs a GitHub token ([method](docs/red-builds.md)):
 
@@ -209,7 +209,7 @@ Each study is a replay on real repositories, with its method, raw data and limit
 |---|---|
 | [Dogfood record](https://diffci.com/case-studies/dogfood-record) | CI time saved since Core and DiffCI.com started running DiffCI's selection on 2026-11-28 (updated daily). Before that, two months on our own two repositories in observe mode: 210 of 440 commits narrowed to 1.9–4.7% of the test files; 1 of 142 skip decisions checked against full CI missed a failing test (a test that reads source as text; only 3 of those commits went red; DentalPresence's D1 route tests were not in those runs) |
 | [Agent breakage replay](https://diffci.com/case-studies/agent-breakage-replay) | Every red CI commit in two agent-built repositories: 33 of 38 introduced breakages caught before push; about 70% of red commits only inherited a broken main |
-| [LobeHub vs a Vitest planner](https://diffci.com/case-studies/lobehub) | 40 commits against the maintainers' own affected-test planner: same share of tests, no planner-picked test missed, 15 of 18 introduced failures caught before push |
+| [LobeHub vs a Vitest planner](https://diffci.com/case-studies/lobehub) | 40 commits against the maintainers' own affected-test planner. On CLI 0.3.31: same share of tests, no planner-picked test missed, 15 of 18 introduced failures caught before push. Selection has since regressed: on CLI 0.3.109 all 40 commits ran the full suite. A fix is on `main`, not yet released or rerun |
 | [Paperclip red builds](https://diffci.com/case-studies/paperclip) | 74 red PR builds classified job by job: 12 failed only on the PR's own pre-push checks (11 agent-written), about 15% of red runs |
 | [Cal.com](https://diffci.com/case-studies/calcom) | Six real merges, executed and timed: 86–91.6% test-stage reduction, 44.2% at job level |
 | [deepseek-harness](https://diffci.com/case-studies/deepseek-harness) | Five merges on a dirty baseline: 79.5–89.5% job-level reduction; one result withheld because the selection was not honored |
