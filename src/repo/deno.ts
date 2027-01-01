@@ -374,20 +374,20 @@ export function readDenoProject(repoPath: string, excludeDirs: readonly string[]
 
   const task = testTask(root.json, rootConfig);
   const command = "refusal" in task ? undefined : task;
-  if ("refusal" in task && parsedRoot) blockers.push(`${task.refusal}; full validation required`);
+  if ("refusal" in task && parsedRoot) blockers.push(`Deno test task: ${task.refusal}; full validation required`);
 
   // --- Which files `deno test` collects ---------------------------------------------------------------
   const strings = (value: unknown, label: string, directory: string): FilePattern[] => {
     if (value === undefined) return [];
     const patterns = Array.isArray(value) ? value.map((entry) => typeof entry === "string" ? filePattern(entry, directory) : undefined) : [undefined];
-    if (patterns.some((pattern) => !pattern)) blockers.push(`${label} could not be read; full validation required`);
+    if (patterns.some((pattern) => !pattern)) blockers.push(`Deno setting ${label} could not be read; full validation required`);
     return patterns.filter((pattern): pattern is FilePattern => pattern !== undefined);
   };
   const settings = (item: DenoPackage) => {
     const test = isObject(item.json.test) ? item.json.test : {};
     const label = (name: string) => `${name} in ${item.config}`;
     // `test.files` is the old spelling of the same settings.
-    if (test.files !== undefined) blockers.push(`${label("test.files")} is a deprecated setting DiffCI does not read; full validation required`);
+    if (test.files !== undefined) blockers.push(`Deno setting ${label("test.files")} is deprecated and not read; full validation required`);
     return {
       include: test.include === undefined ? undefined : strings(test.include, label("test.include"), item.directory),
       // The top-level list comes first because it has lower priority.

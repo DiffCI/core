@@ -1223,6 +1223,28 @@ A Zig package with `build.zig` at the repository root is read statically; DiffCI
 | `Zig packages without a root build.zig are not modelled; a change that reaches one requires full validation` | A repository in another language with a Zig package in a subdirectory, such as `native/build.zig`. Each top-most package is confined to its directory: a change that reaches it falls back, and other changes are planned as if the repository had no Zig. |
 | `Zig package outside the root build's local dependencies is not modelled; a change that reaches it requires full validation` | A `build.zig` below the root package that is not one of its `.path` dependencies, such as an example. A change that reaches its directory falls back. |
 
+### Deno
+
+A repository with a root `deno.json` or `deno.jsonc` and no root `package.json` is analysed as a Deno project, without a `tsconfig.json`. DiffCI reads the files statically: it never runs Deno and never downloads a remote module.
+
+**Tests** are the files `deno test` collects: `*_test`, `*.test` and `test` with a JavaScript or TypeScript extension, and every script below `__tests__/`. Literal `test.include`, `test.exclude` and top-level `exclude` entries are honoured, including globs and a later `!` entry. Files the test task names replace `test.include`, and its `--ignore` replaces the excludes, as in Deno.
+
+**Imports** resolve through `imports` and `scopes` in `deno.json`, an `importMap` file, and the names and `exports` of `workspace` members. A member's own `imports` win inside it. `jsr:`, `npm:`, `node:` and `https:` are external. Type-only imports count, because `deno test` type-checks. So do `@deno-types`, `<reference types>`, `import.meta.resolve("…")`, workers and programs started with `Deno.Command`.
+
+**The command** is the repository's own `test` task with the selected files in place of its paths. With `"test": "deno test --allow-read --parallel"`, DiffCI runs `deno test --allow-read --parallel src/a_test.ts`. The full suite is `deno task test`.
+
+| Reason | Meaning / next step |
+| --- | --- |
+| `Deno test task: …; full validation required` | There is no `test` task, so the permissions are unknown, or it cannot be narrowed: it uses `--doc`, `--shard`, `--changed`, `--coverage-threshold`, `--config`, shell syntax such as `&&`, `dependencies`, or a flag DiffCI does not know. Keep `test` a plain `deno test` with the permissions CI uses and put the rest in another task. |
+| `Deno … changed: …; full validation required` | A `deno.json`, `deno.jsonc`, import map or `deno.lock` changed. These decide how every module resolves. |
+| `Deno setting … could not be read; full validation required`<br>`Deno setting … is deprecated and not read; full validation required`<br>`The import map … named by … could not be read; full validation required` | A test pattern that is not a literal path in the repository, `test.files`, or an import map at a URL or with a syntax error. |
+| `The workspace members in … could not be read; full validation required`<br>`Workspace member … has no Deno configuration DiffCI can find; full validation required`<br>`The linked package … in … could not be read; full validation required` | A `workspace`, `links` or `patch` entry names a directory DiffCI cannot read. |
+| `…, which every test loads, could not be resolved from …; full validation required` | A `--preload` module or a local `compilerOptions.types` file is missing. |
+| `The repository has both package.json and deno.json with Deno tests, and a file can belong to either runner; full validation required` | Mixed Deno and Node repositories are not split yet. A `deno.json` that declares no tests, for publishing to JSR or formatting, does not cause this. |
+| `… makes … a Node package inside a Deno project, and a file can belong to either runner; full validation required`<br>`… is a separate Deno configuration outside the root workspace; full validation required` | Only changes that reach that directory fall back. |
+
+An import DiffCI cannot resolve runs the full suite for a change that reaches it. The tests behind a computed `import(name)`, or a `Deno.Command` whose program is computed, run for every code change. A file a test reads at run time through a computed path is not seen.
+
 ### Blood
 
 Support for [Blood](https://github.com/anomalyco/blood) is experimental: the language is pre-alpha and changes often. DiffCI reads a root `workspace.blood` or `package.blood` statically and never runs `blood`. The selection unit is a package. Blood has no import statements, so a change to a source file selects the tests of the package that owns it and of every package that depends on it through `deps`, directly or not. `test_deps` count for the tests of the package that declares them only, and a change to a test file (`*_tests.blood`, `*_test.blood`, `*_spec.blood`, `tests.blood`, `tests/`) stays in its package. Both `test "…"` and `prop "…"` count as tests, and sources can use either extension the compiler accepts, `.blood` or `.🩸`. The selected packages run in one command, `blood test pkg/csv/ apps/report/`; a selected root package runs a bare `blood test`.
@@ -1269,6 +1291,9 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `Go test files require verified build tag set metadata` | A selected test has no recorded tag set under declared `go.tags`, as in a profile cached before the declaration | Run the full suite, or re-analyse |
 | `Go package target lies outside its owning module` | The recorded package target disagrees with the selected test's module | Run the full suite |
 | `Zig test roots require a statically read build.zig step` | A selected `.zig` test root with no step recorded by the Zig adapter | Run the full suite |
+| `… has no test task DiffCI can repeat for selected files` | A Deno project whose `test` task is missing or not a plain `deno test` | Run the full suite |
+| `Selected files are not tests deno test collects` | A selected file is outside the Deno project's test patterns | Run the full suite |
+| `deno test cannot be given … literally` | A test path contains `*` or `?`, or starts with `-` | Run the full suite |
 | `Blood test files require verified package metadata` | A selected `.blood` test file with no package recorded by the Blood adapter | Run the full suite |
 | `Invalid Blood package directory` | A recorded package directory that starts with `-` or contains `..` | Run the full suite |
 | `Invalid Zig test target` | A recorded Zig step, package or file that starts with `-` or contains `..` | Run the full suite |

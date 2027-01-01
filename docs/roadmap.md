@@ -12,7 +12,7 @@ This is an evaluation roadmap, not a delivery guarantee. Existing support limits
 
 ## Language support
 
-JS/TS, Vue, Go, Maven and Python (pytest) are supported today. Rust (Cargo) and Gradle are experimental: each has narrowed some changes in one public project ([anstyle](research/2026-11-17-rust-anstyle-replay.md) for Rust, [SPOT Server](using-diffci.md#gradle) for Gradle, plans only) and fell back to full runs on others, so expect full runs often (see [Rust adapter safety](using-diffci.md#rust-adapter-safety) and [Gradle](using-diffci.md#gradle)). [Blood](using-diffci.md#blood) is experimental too, and needs a pinned compiler.
+JS/TS, Vue, [Deno](using-diffci.md#deno), Go, Maven and Python (pytest) are supported today. Rust (Cargo) and Gradle are experimental: each has narrowed some changes in one public project ([anstyle](research/2026-11-17-rust-anstyle-replay.md) for Rust, [SPOT Server](using-diffci.md#gradle) for Gradle, plans only) and fell back to full runs on others, so expect full runs often (see [Rust adapter safety](using-diffci.md#rust-adapter-safety) and [Gradle](using-diffci.md#gradle)). [Blood](using-diffci.md#blood) is experimental too, and needs a pinned compiler.
 
 Open for contributors, in steps that are one PR each:
 
