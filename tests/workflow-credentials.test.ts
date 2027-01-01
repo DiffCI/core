@@ -178,3 +178,12 @@ test("a push to main skips only what its exact commit already passed on a branch
   const observe = jobs.plan.steps.find((step: Step & { id?: string }) => step.id === "observe");
   assert.equal(observe.with["base-sha"], "${{ steps.range.outputs.base }}");
 });
+
+test("only an older run of the same pull request is ever cancelled", () => {
+  for (const file of ["ci.yml", "codeql.yml"]) {
+    const { concurrency } = parse(readFileSync(new URL(file, directory), "utf8"));
+    assert.equal(concurrency["cancel-in-progress"], true, file);
+    // Groups are shared across workflows, so each needs its own prefix; run_id keeps every other run alone in its group.
+    assert.match(concurrency.group, /^(?:core-ci|codeql)-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| github\.run_id \}\}$/, file);
+  }
+});
