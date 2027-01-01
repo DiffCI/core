@@ -22,6 +22,7 @@
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { scriptConfigs } from "./script-configs.js";
+import { declaredWorkspaceRoots } from "./workspaces.js";
 import { jestTestRegexGlobs } from "./jest-test-regex.js";
 import { compileIgnoreRegexes, extractTestPatterns, isIgnoredPath, isUnderRoots, type ExtractedTestPatterns } from "./runner-universe.js";
 import { join, posix, resolve } from "node:path";
@@ -599,7 +600,7 @@ function runtimeIsolationUnsafe(source: string, projectRange?: readonly [number,
   return unsafe;
 }
 
-function inlineProjects(source: string): TestRunnerConfig["projects"] {
+function inlineProjects(source: string, readModule?: ConfigModuleReader): TestRunnerConfig["projects"] {
   const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
   let found: ts.Node[] = [];
   let sharedState = false;
@@ -624,7 +625,7 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     }
     return values;
   };
-  const constants = uniqueTopLevelConstants(ast);
+  const constants = new Map([...importedStringConstants(ast, { readModule }), ...uniqueTopLevelConstants(ast)]);
   const defaults = vitestConfigDefaultNames(ast);
   const strings = (node: ts.Expression, allowVitestDefaultExclude = false): string[] | undefined =>
     staticGlobArray(node, constants, defaults, allowVitestDefaultExclude);
@@ -637,8 +638,16 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
   const inheritedExclude = inherited?.get("exclude");
   const rootExcludes = inheritedExclude ? strings(inheritedExclude, true) : [];
   if (!rootExcludes) return null;
+  let paths = 0;
   for (const element of found[0].elements) {
+    // Projects named by path are read by pathProjects().
+    if (staticLiteralString(element, constants) !== undefined) { paths += 1; continue; }
     const project = properties(element);
+    // Without `extends: true` a project takes nothing from the root, so its own options are all there is.
+    const extending = project?.get("extends");
+    const extendsRoot = extending?.kind === ts.SyntaxKind.TrueKeyword;
+    const standalone = project !== undefined && (!extending || extending.kind === ts.SyntaxKind.FalseKeyword)
+      && !project.has("root") && !(project.has("plugins") && pluginsMayConfigureTests(project.get("plugins")!, ast));
     const test = project?.get("test");
     const fields = test && properties(test);
     const name = fields?.get("name");
@@ -646,7 +655,7 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     const exclude = fields?.get("exclude");
     // `extends: true` concatenates arrays, so a project without `include` takes the root's, and with no
     // root include Vitest's default. A root include is not modelled.
-    const runtimeIncludes = include ? strings(include) : inherited?.has("include") ? undefined : [VITEST_DEFAULT_INCLUDE];
+    const runtimeIncludes = include ? strings(include) : extendsRoot && inherited?.has("include") ? undefined : [VITEST_DEFAULT_INCLUDE];
     // A type-check project runs `typecheck.include` (Vitest's default when absent): with `only: true`
     // instead of its runtime tests, with `enabled: true` beside them (nuqs's `types` project, #417).
     const typecheck = fields?.get("typecheck");
@@ -658,16 +667,168 @@ function inlineProjects(source: string): TestRunnerConfig["projects"] {
     if (typecheck && (!typecheckFields || !typecheckIncludes)) return null;
     const includes = typecheckOnly ? typecheckIncludes : runtimeIncludes && [...runtimeIncludes, ...typecheckIncludes!];
     const excludes = exclude ? strings(exclude, true) : [];
-    if (!project || project.size !== 2 || project.get("extends")?.kind !== ts.SyntaxKind.TrueKeyword || !fields || !name || !ts.isStringLiteral(name) || !/^[\w-]+$/.test(name.text) || !includes?.length || !excludes) return null;
+    if (!project || !(extendsRoot ? project.size === 2 : standalone && fields && !fields.has("dir") && !fields.has("root") && !fields.has("projects")) || !fields || !name || !ts.isStringLiteral(name) || !/^[\w-]+$/.test(name.text) || !includes?.length || !excludes) return null;
     if (projects.some(value => value.name === name.text)) return null;
+    const inheritedExcludes = extendsRoot ? rootExcludes : [];
     projects.push({
       name: name.text,
       includes,
-      ...(rootExcludes.length || excludes.length ? { excludes: [...new Set([...rootExcludes, ...excludes])] } : {}),
-      runtimeSelectionSafe: Boolean(inheritedSafe) && !sharedState && [...fields.keys()].every(key => ["name", "include", "exclude", "environment", "isolate"].includes(key)),
+      ...(inheritedExcludes.length || excludes.length ? { excludes: [...new Set([...inheritedExcludes, ...excludes])] } : {}),
+      runtimeSelectionSafe: (!extendsRoot || Boolean(inheritedSafe)) && !sharedState && [...fields.keys()].every(key => ["name", "include", "exclude", "environment", "isolate"].includes(key)),
     });
   }
-  return projects.length ? projects : null;
+  return projects.length || paths ? projects : null;
+}
+
+interface PathProjectDiscovery {
+  projects: NonNullable<TestRunnerConfig["projects"]>;
+  errors: { directory: string; message: string }[];
+  /** Repo-relative config files the projects were read from. */
+  files: string[];
+}
+
+const VITEST_PROJECT_CONFIG = /^vite(?:st)?(?:\.[\w-]+)?\.config\.(?:[cm]?[jt]s)$/;
+const GLOB_CHARACTERS = /[*?[\]{}]|[!+@]\(/;
+/** Options that only shape how one file is loaded or reported, so a subset of files runs as the full run would. */
+const PER_FILE_TEST_OPTIONS = new Set(["name", "root", "include", "exclude", "environment", "isolate", "setupFiles", "globalSetup", "alias", "deps", "globals", "server", "coverage"]);
+
+/** Files and directories a Vitest `projects` list names, or undefined when one cannot be resolved here. */
+function projectTargets(repoPath: string, entries: readonly string[]): { path: string; file: boolean }[] | undefined {
+  const targets = new Map<string, boolean>();
+  const negated: string[] = [];
+  const globs: string[] = [];
+  for (const entry of entries) {
+    const path = entry.replace(/^(!?)<rootDir>\//, "$1").replace(/^(!?)(?:\.\/)+/, "$1").replace(/\/+$/, "");
+    const bare = path.replace(/^!/, "");
+    if (path.includes("\\") || bare.startsWith("/") || /^[A-Za-z]:/.test(bare) || bare.split("/").includes("..")) return;
+    if (/^!(?!\()/.test(path)) { negated.push(bare); continue; }
+    if (GLOB_CHARACTERS.test(path)) { globs.push(path); continue; }
+    const directory = path === "." || path === "<rootDir>" ? "" : path;
+    try { targets.set(directory, statSync(join(repoPath, directory)).isFile()); } catch { return; }
+  }
+  for (const glob of globs) {
+    const segments = glob.split("/");
+    const fixed = segments.findIndex((segment) => GLOB_CHARACTERS.test(segment));
+    // A brace group may hold a slash, which makes the depth unknown.
+    const deepest = segments.some((segment) => segment.includes("**")) || glob.includes("{") ? Infinity : segments.length;
+    const walk = (directory: string, depth: number): void => {
+      let entriesHere;
+      try { entriesHere = readdirSync(join(repoPath, directory), { withFileTypes: true }); } catch { return; }
+      for (const item of entriesHere) {
+        if (item.name === "node_modules" || item.name === ".git") continue;
+        const path = directory ? `${directory}/${item.name}` : item.name;
+        if (item.isFile() ? !matchesGlob(path, glob) : !item.isDirectory()) continue;
+        if (item.isFile() || matchesGlob(path, glob)) targets.set(path, item.isFile());
+        if (item.isDirectory() && depth < deepest) walk(path, depth + 1);
+      }
+    };
+    walk(segments.slice(0, fixed).join("/"), fixed + 1);
+  }
+  return [...targets].filter(([path]) => !negated.some((glob) => matchesGlob(path, glob)))
+    .map(([path, file]) => ({ path, file })).sort((a, b) => a.path < b.path ? -1 : 1);
+}
+
+/**
+ * Vitest `projects` entries that name a directory or a config file, by path or glob (#610, Strapi's
+ * `['packages/**\/vitest*.config.*', ...]`). Each is a configuration of its own, rooted at its directory,
+ * that inherits nothing from the root config. One that cannot be read governs only that directory, so it
+ * blocks only changes that reach it. Returns undefined when no entry is a path, null when the list itself
+ * cannot be resolved.
+ */
+function pathProjects(repoPath: string, source: string, moduleReader: (directory: string) => ConfigModuleReader): PathProjectDiscovery | null | undefined {
+  const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
+  const test = objectProperties(staticVitestRootObject(ast))?.get("test");
+  const list = test && testOptionProperties(unwrapConfigExpression(test))?.get("projects");
+  const array = list && unwrapConfigExpression(list);
+  if (!array || !ts.isArrayLiteralExpression(array)) return undefined;
+  const constants = uniqueTopLevelConstants(ast);
+  const entries = array.elements.flatMap((element) => staticLiteralString(element, constants) ?? []);
+  if (!entries.length) return undefined;
+  const targets = projectTargets(repoPath, entries);
+  if (!targets) return null;
+
+  const result: PathProjectDiscovery = { projects: [], errors: [], files: [] };
+  const seen = new Set<string>();
+  for (const target of targets) {
+    let directory = target.path;
+    let file: string | undefined;
+    if (target.file) {
+      file = target.path;
+      directory = posix.dirname(file) === "." ? "" : posix.dirname(file);
+      // Vitest refuses to start on any other file name.
+      if (!VITEST_PROJECT_CONFIG.test(posix.basename(file))) return null;
+    } else {
+      const names = readdirSync(join(repoPath, directory));
+      const name = ["vitest", "vite"].flatMap((prefix) => ["ts", "mts", "cts", "js", "mjs", "cjs"].map((extension) => `${prefix}.config.${extension}`)).find((candidate) => names.includes(candidate));
+      if (name) file = directory ? `${directory}/${name}` : name;
+    }
+    if (file ? seen.has(file) : seen.has(`${directory}/`)) continue;
+    seen.add(file ?? `${directory}/`);
+    if (file) result.files.push(file);
+    const project = readPathProject(repoPath, directory, file, moduleReader);
+    if (!project) result.errors.push({ directory, message: `Vitest project could not be statically read; full validation required (${file ?? directory})` });
+    else if (project === "outside") return null;
+    else result.projects.push(project);
+  }
+  return result;
+}
+
+/** Whether `directory` is a declared workspace package whose own `test` script runs its tests. */
+function ownsTestScript(repoPath: string, directory: string): boolean {
+  if (!directory || !declaredWorkspaceRoots(repoPath).includes(directory)) return false;
+  try {
+    const manifest = JSON.parse(readFileSync(join(repoPath, directory, "package.json"), "utf8")) as { scripts?: { test?: string } };
+    return Boolean(manifest.scripts?.test?.trim());
+  } catch { return false; }
+}
+
+/** One path project with repo-relative globs; undefined when unreadable, "outside" when its tests leave its directory. */
+function readPathProject(
+  repoPath: string,
+  directory: string,
+  file: string | undefined,
+  moduleReader: (directory: string) => ConfigModuleReader,
+): NonNullable<TestRunnerConfig["projects"]>[number] | "outside" | undefined {
+  const full = join(repoPath, directory);
+  let name: string | undefined;
+  let includes = [VITEST_DEFAULT_INCLUDE];
+  let excludes: string[] = [];
+  let runtimeSelectionSafe = true;
+  if (file) {
+    let source: string;
+    try { source = readFileSync(join(repoPath, file), "utf8"); } catch { return; }
+    // Vitest resolves a project's `test.dir` against the directory it runs in, not the project's own (checked
+    // with 5.1.2), so its tests are elsewhere.
+    if (/\bdir["']?\s*[:,}]/.test(stripComments(source))) return "outside";
+    // A vite.config's plugins are not trusted to leave the tests alone, as for a root config.
+    const allowPlugins = posix.basename(file).startsWith("vitest");
+    const config = staticVitestConfig(source, { allowPlugins, readModule: moduleReader(full) });
+    if (!config || !config.complete || config.hasProjects || !config.includes.length || unsupportedRoot(source, "vitest")) return;
+    const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
+    const root = staticVitestRootObject(ast, { readModule: moduleReader(full) });
+    const testProperty = root?.properties.find((property) => projectPropertyName(property) === "test");
+    const test = testProperty && ts.isPropertyAssignment(testProperty) ? unwrapConfigExpression(testProperty.initializer) : undefined;
+    const options = objectProperties(test);
+    const declaredName = options?.get("name");
+    name = declaredName && staticLiteralString(declaredName, uniqueTopLevelConstants(ast));
+    // Any other name cannot be given to --project. A spread could hold one too.
+    if (declaredName && !name || testProperty && !options) return;
+    includes = config.includes;
+    excludes = config.excludeGlobs;
+    runtimeSelectionSafe = Boolean(root && objectProperties(root)) && !runtimeIsolationUnsafe(source)
+      && [...options?.keys() ?? []].every((key) => PER_FILE_TEST_OPTIONS.has(key));
+  }
+  if (!name) {
+    try { name = (JSON.parse(readFileSync(join(full, "package.json"), "utf8")) as { name?: string }).name; } catch { /* the directory names it */ }
+    if (typeof name !== "string" || !name) name = posix.basename(directory || resolve(repoPath).replaceAll("\\", "/"));
+  }
+  if (!/^[\w@][\w@./-]*$/.test(name)) return;
+  const under = (glob: string): string => directory ? posix.normalize(`${directory}/${glob}`) : glob;
+  const own = (glob: string): boolean => !directory ? !glob.split("/").includes("..") : glob.startsWith(`${directory}/`);
+  includes = includes.map(under);
+  if (!includes.every(own)) return "outside";
+  excludes = excludes.map(under).filter(own);
+  return { name, includes, ...(excludes.length ? { excludes } : {}), runtimeSelectionSafe };
 }
 
 interface HelperProjectDiscovery {
@@ -903,12 +1064,13 @@ function staticVitestConfigWrappers(ast: ts.SourceFile, context?: VitestReadCont
   return wrappers;
 }
 
-/** String constants a config imports from a `./sibling` module that exports them as literals (`FUZZ_TESTS`). */
+/** String constants a config imports from a `./sibling` or workspace package module that exports them as literals
+ * (`FUZZ_TESTS`; Formbricks' `FIXTURE_DIR_EXCLUDE`, #610). The reader resolves no other package. */
 function importedStringConstants(ast: ts.SourceFile, context: VitestReadContext | undefined): Map<string, ts.Expression> {
   const imported = new Map<string, ts.Expression>();
   if (!context?.readModule) return imported;
   for (const statement of ast.statements) {
-    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier) || !statement.moduleSpecifier.text.startsWith("./")) continue;
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
     const bindings = statement.importClause?.namedBindings;
     if (!bindings || !ts.isNamedImports(bindings)) continue;
     const module = context.readModule(statement.moduleSpecifier.text);
@@ -1771,6 +1933,8 @@ export function discoverTestRunnerConfigs(
   const readModule = (options.moduleReader ?? relativeModuleReader)(repoPath);
   const configs: TestRunnerConfig[] = [];
   const unreadGlobReasons = new Map<TestRunnerConfig, string>();
+  const pathProjectFiles = new Map<TestRunnerConfig, string[]>();
+  const jestDefaults = new Map<TestRunnerConfig, { includes: string[]; complete: boolean }>();
   let entries: string[] = [];
   try { entries = existsSync(repoPath) ? readdirSync(repoPath) : []; } catch { entries = []; }
   const hasDefaultVitestConfig = entries.some((name) => VITEST_DEFAULT_CONFIG_NAME.test(name));
@@ -1839,7 +2003,21 @@ export function discoverTestRunnerConfigs(
       ? jestModelled ? undefined : unreadJestTestMatch(source, extracted.includesComplete)
         ?? (regexIncludes === "unread" ? "Jest testRegex is not a pattern DiffCI can read; full validation required" : undefined)
       : partialIncludes?.unread ? "Vitest test.include is not a list of literal globs; full validation required" : undefined;
-    const projects = runner === "vitest" && staticVitest?.hasProjects ? helperProjectDiscovery?.projects ?? inlineProjects(source) : undefined;
+    const named = runner === "vitest" && staticVitest?.hasProjects && !helperProjectDiscovery && !name.includes("/")
+      ? pathProjects(repoPath, source, options.moduleReader ?? relativeModuleReader) : undefined;
+    let projects = runner === "vitest" && staticVitest?.hasProjects ? helperProjectDiscovery?.projects ?? inlineProjects(source, readModule) : undefined;
+    let pathsRead = false;
+    if (named === null) projects = null;
+    else if (named && projects) {
+      const all = [...named.projects, ...projects];
+      // Vitest refuses to start when two projects share a name.
+      pathsRead = new Set(all.map((project) => project.name)).size === all.length;
+      // With no readable project there is nothing to route to, but the errors still name every directory.
+      projects = pathsRead && all.length ? all : null;
+    }
+    const projectErrors = [...(helperProjectDiscovery?.errors ?? []),
+      // A workspace package with its own test script is planned from its own configuration, which reports what it cannot read.
+      ...(named && pathsRead ? named.errors.filter(({ directory }) => !ownsTestScript(repoPath, directory)) : [])];
     // A missing Vitest include is not an unknown suite: Vitest documents one default glob. Only use it
     // for a statically plain configuration; projects have their own per-project universe.
     const implicitVitestInclude = runner === "vitest" && projects === undefined && hasStaticVitestImplicitInclude(staticVitest);
@@ -1851,15 +2029,16 @@ export function discoverTestRunnerConfigs(
     // An unreadable exclude or ignore can only remove tests from a fully known include/root set.
     // Preserve that boundary, so an ambiguous named config blocks the tests it could run rather than
     // unrelated packages or suites. Unknown includes, roots, projects and runner roots remain global.
-    const errorScopeIncludes = !discoveryError && !unreadGlobs && projects === undefined && !helperProjectDiscovery?.errors.length
+    const errorScopeIncludes = !discoveryError && !unreadGlobs && projects === undefined && !projectErrors.length
       && extracted.includesComplete && extracted.rootsComplete && includes.length > 0 ? includes : undefined;
     configs.push({
       ...(discoveryError ? { discoveryError } : {}),
       ...(errorScopeIncludes ? { discoveryErrorIncludes: errorScopeIncludes } : {}),
-      ...(helperProjectDiscovery?.errors.length ? { projectDiscoveryErrors: helperProjectDiscovery.errors } : {}),
+      ...(projectErrors.length ? { projectDiscoveryErrors: projectErrors } : {}),
       ...(runner === "vitest" ? { projects } : {}),
       // These file names are not known as configuration elsewhere, so a change to one is reported here.
-      ...(jestModelled?.inputs.length || json || scripted ? { inputs: [...(jestModelled?.inputs ?? []), ...(json || scripted ? [name] : [])] } : {}),
+      ...(jestModelled?.inputs.length || named?.files.length || json || scripted
+        ? { inputs: [...(jestModelled?.inputs ?? []), ...(named?.files ?? []), ...(json || scripted ? [name] : [])] } : {}),
       ...(runner === "vitest" && runtimeIsolationUnsafe(source, helperProjectDiscovery?.range) ? { runtimeSelectionUnsafe: true } : {}),
       file: name,
       runner,
@@ -1871,16 +2050,44 @@ export function discoverTestRunnerConfigs(
       roots: extracted.roots,
       declaresTests,
       isDefault,
-      authoritative: !discoveryError && !unreadGlobs && !helperProjectDiscovery?.errors.length && projectsComplete && declaresTests && extracted.complete && includes.length > 0,
+      authoritative: !discoveryError && !unreadGlobs && !projectErrors.length && projectsComplete
+        // Path projects say nothing about tests outside them, so they never replace the conventional suite.
+        && !named && declaresTests && extracted.complete && includes.length > 0,
     });
-    if (unreadGlobs) unreadGlobReasons.set(configs[configs.length - 1]!, unreadGlobs);
+    const added = configs[configs.length - 1]!;
+    if (unreadGlobs) unreadGlobReasons.set(added, unreadGlobs);
+    if (named && pathsRead) pathProjectFiles.set(added, named.files);
+    if (runner === "jest" && !discoveryError && !unreadGlobs && !declaresTests) {
+      const read = readJestConfig(source, "", name);
+      const globs = "error" in read ? read : jestProjectGlobs(read, name, checkoutPath(repoPath));
+      if (Array.isArray(globs)) jestDefaults.set(added, { includes: globs, complete: extracted.complete });
+    }
+  }
+
+  // A root config file that is one of another config's projects runs as that project, not beside it, unless
+  // a script runs it too.
+  const projectFiles = new Set([...pathProjectFiles.values()].flat());
+  for (let index = configs.length - 1; index >= 0; index -= 1) {
+    const config = configs[index]!;
+    if (projectFiles.has(config.file) && !config.scripts.length && !pathProjectFiles.has(config)) configs.splice(index, 1);
   }
 
   // A bare runner config still has a real default suite. Until those defaults can be
   // assigned per invocation, neither an explicit sibling nor a first matching config
   // can safely replace it. Partial declarations have the same missing-suite risk.
   if (configs.length > 1) {
+    // A plain Jest config that names no tests runs Jest's documented default patterns, so beside other Jest
+    // configs it claims those (#610). Beside Vitest the same patterns would claim Vitest's own files.
+    const onlyJest = configs.every((config) => config.runner === "jest");
     for (const config of configs) {
+      if (pathProjectFiles.has(config)) continue;
+      const defaults = onlyJest ? jestDefaults.get(config) : undefined;
+      if (defaults) {
+        config.includes = defaults.includes;
+        if (defaults.complete) continue;
+        // Ignore patterns that could not be read only matter for tests this config may run.
+        config.discoveryErrorIncludes = defaults.includes;
+      }
       if (!config.authoritative && !config.discoveryError && !config.projectDiscoveryErrors?.length) {
         config.discoveryError = "Multiple runner configurations require completely understood test includes; full validation required";
       }

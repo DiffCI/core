@@ -455,6 +455,7 @@
     "src/repo/runner-setup-files.ts",
     "tests/planner/angular-test-command.test.ts",
     "tests/repo/angular-setup-change.test.ts",
+    "tests/repo/runner-config-projects.test.ts",
     "tests/repo/runner-setup-change.test.ts",
     "tests/repo/script-universe.test.ts",
     "tests/repo/test-discovery.test.ts",

@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: MIT
+// Issue #610: one runner config that could not be read used to force the full suite for every change in a
+// repository with several. Path projects, standalone inline projects and plain Jest configs are now read,
+// and a project that cannot be read blocks only its own directory.
+import { strict as assert } from "node:assert";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { describe, it } from "node:test";
+import { planSelectiveTestCommands } from "../../src/planner/test-command.js";
+import { analyzeRepository } from "../../src/repo/analyzer.js";
+import { buildDependencyGraph } from "../../src/repo/graph.js";
+import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { discoverTestRunnerConfigs, testDiscoveryErrors } from "../../src/repo/test-discovery.js";
+import { workspaceModuleReader } from "../../src/repo/vitest-module-reader.js";
+import type { GitDelta } from "../../src/git/types.js";
+
+const MULTIPLE = /Multiple runner configurations/;
+const E2E = "export default { test: { include: ['e2e/**/*.e2e.ts'] } };\n";
+const UNREAD = "import { mergeConfig } from 'vitest/config'; import { preset } from 'some-preset'; export default mergeConfig(preset, { test: {} });\n";
+
+function withRepository(files: Record<string, string>, run: (dir: string) => void | Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), "diffci-runner-projects-"));
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(dir, path)), { recursive: true });
+    writeFileSync(join(dir, path), content);
+  }
+  return Promise.resolve().then(() => run(dir)).finally(() => rmSync(dir, { recursive: true, force: true }));
+}
+
+function changed(path: string): GitDelta {
+  return {
+    baseSha: "base", headSha: "head", files: [{ path, changeType: "modified" }], directories: [],
+    summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
+    analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
+  };
+}
+
+const errors = (dir: string, paths?: string[]) => testDiscoveryErrors({ testRunnerConfigs: discoverTestRunnerConfigs(dir, {}, { moduleReader: workspaceModuleReader }).configs }, paths);
+
+const source = (name: string) => `export const ${name} = 1;\n`;
+const test = (name: string) => `import { ${name} } from './${name}'; import { test } from 'vitest'; test('${name}', () => { ${name}; });\n`;
+function vitestRepository(projects: string, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    "package.json": JSON.stringify({ name: "root", scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.12" } }),
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    "vitest.config.ts": `import { defineConfig } from 'vitest/config';\nexport default defineConfig({ test: { projects: ${projects} } });\n`,
+    "vitest.e2e.config.ts": E2E,
+    "packages/a/package.json": JSON.stringify({ name: "@scope/a" }),
+    "packages/a/vitest.config.ts": "export default { test: { environment: 'node' } };\n",
+    "packages/a/src/alpha.ts": source("alpha"),
+    "packages/a/src/alpha.test.ts": test("alpha"),
+    // No config file: Vitest runs its defaults there, named after the folder.
+    "packages/b/src/beta.ts": source("beta"),
+    "packages/b/src/beta.test.ts": test("beta"),
+    ...extra,
+  };
+}
+
+describe("Vitest projects named by path (#610)", () => {
+  for (const projects of ["['packages/*']", "['./packages/*/']", "['<rootDir>/packages/a', 'packages/b']", "['packages/**/vitest*.config.*', 'packages/b']"]) {
+    it(`reads ${projects}`, () => withRepository(vitestRepository(projects), (dir) => {
+      const config = discoverTestRunnerConfigs(dir).configs.find(({ file }) => file === "vitest.config.ts")!;
+      assert.equal(config.discoveryError, undefined);
+      assert.deepEqual(config.projects?.map(({ name, includes }) => [name, includes]), [
+        ["@scope/a", ["packages/a/**/*.{test,spec}.?(c|m)[jt]s?(x)"]],
+        ["b", ["packages/b/**/*.{test,spec}.?(c|m)[jt]s?(x)"]],
+      ]);
+    }));
+  }
+
+  it("selects one project's test and runs it under that project", () => withRepository(vitestRepository("['packages/*']"), async (dir) => {
+    const graph = await buildDependencyGraph({ repoPath: dir });
+    const impact = new ImpactAnalyzer().analyze(changed("packages/a/src/alpha.ts"), graph, graph.profile);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(impact.affectedTests.map(({ path }) => path), ["packages/a/src/alpha.test.ts"]);
+    const plan = planSelectiveTestCommands(graph.profile, ["packages/a/src/alpha.test.ts"]);
+    assert.equal(plan.refusalReason, undefined);
+    assert.deepEqual(plan.commands.map(({ args }) => args.slice(-6)), [["run", "--config", "vitest.config.ts", "--project", "@scope/a", "packages/a/src/alpha.test.ts"]]);
+  }));
+
+  it("confines a project it cannot read to that project's directory", () => withRepository(vitestRepository("['packages/*']", { "packages/c/vitest.config.ts": UNREAD, "packages/c/src/c.ts": source("c") }), async (dir) => {
+    assert.deepEqual(errors(dir, ["packages/a/src/alpha.ts"]), []);
+    assert.match(errors(dir, ["packages/c/src/c.ts"]).join("\n"), /Vitest project could not be statically read.*packages\/c\/vitest\.config\.ts/);
+    const graph = await buildDependencyGraph({ repoPath: dir });
+    assert.equal(new ImpactAnalyzer().analyze(changed("packages/a/src/alpha.ts"), graph, graph.profile).fallbackRequired, false);
+    assert.equal(new ImpactAnalyzer().analyze(changed("packages/c/src/c.ts"), graph, graph.profile).fallbackRequired, true);
+  }));
+
+  it("still blocks only the project directories when none can be read (Strapi)", () => withRepository(vitestRepository("['packages/a']", { "packages/a/vitest.config.ts": UNREAD }), (dir) => {
+    assert.deepEqual(errors(dir, ["scripts/x.ts"]), []);
+    assert.equal(errors(dir, ["packages/a/src/alpha.ts"]).length, 1);
+  }));
+
+  it("reads paths beside inline projects, and leaves an excluded directory out", () => withRepository(vitestRepository("['packages/*', '!packages/b', { extends: true, test: { name: 'root', include: ['src/**/*.test.ts'] } }]"), (dir) => {
+    const config = discoverTestRunnerConfigs(dir).configs.find(({ file }) => file === "vitest.config.ts")!;
+    assert.deepEqual(config.projects?.map(({ name }) => name), ["@scope/a", "root"]);
+  }));
+
+  it("keeps the conventional suite, so a test in no project is seen and refused", () => withRepository(vitestRepository("['packages/a']"), (dir) => {
+    const profile = analyzeRepository({ repoPath: dir });
+    assert.ok(profile.testFilePaths.includes("packages/b/src/beta.test.ts"));
+    assert.match(planSelectiveTestCommands(profile, ["packages/b/src/beta.test.ts"]).refusalReason ?? "", /no declared Vitest project/);
+  }));
+
+  it("runs a project in full when its options share state between files", () => withRepository(vitestRepository("['packages/*']", { "packages/a/vitest.config.ts": "export default { test: { isolate: false } };\n" }), (dir) => {
+    const plan = planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), ["packages/a/src/alpha.test.ts"]);
+    assert.deepEqual(plan.commands.map(({ args }) => args.slice(-2)), [["--project", "@scope/a"]]);
+  }));
+
+  it("treats a change to a project's config file as a discovery change", () => withRepository(vitestRepository("['packages/*/vitest.unit.config.ts']", { "packages/a/vitest.unit.config.ts": "export default { test: {} };\n" }), (dir) => {
+    assert.match(errors(dir, ["packages/a/vitest.unit.config.ts"]).join("\n"), /configuration packages\/a\/vitest\.unit\.config\.ts changed/);
+  }));
+
+  it("does not run a root config twice when it is also a project", () => withRepository(vitestRepository("['./vitest.unit.config.ts']", { "vitest.unit.config.ts": "export default { test: { name: 'unit', include: ['src/**/*.test.ts'] } };\n", "src/gamma.ts": source("gamma"), "src/gamma.test.ts": test("gamma") }), (dir) => {
+    const plan = planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), ["src/gamma.test.ts"]);
+    assert.equal(plan.refusalReason, undefined);
+    assert.equal(plan.commands.length, 1);
+  }));
+
+  for (const [label, projects, extra] of [
+    ["a path outside the repository", "['../other']", {}],
+    ["a path that does not exist", "['packages/missing']", {}],
+    ["a computed entry", "['packages/a', ...more]", {}],
+    ["two projects with one name", "['packages/*']", { "packages/b/package.json": JSON.stringify({ name: "@scope/a" }) }],
+    ["one name beside an unreadable project", "['packages/*']", { "packages/b/package.json": JSON.stringify({ name: "@scope/a" }), "packages/c/vitest.config.ts": UNREAD }],
+    ["a project's test.dir, which Vitest resolves from the working directory", "['packages/*']", { "packages/a/vitest.config.ts": "export default { test: { dir: 'src' } };\n" }],
+    ["includes that leave the project", "['packages/*']", { "packages/a/vitest.config.ts": "export default { test: { include: ['../shared/**/*.test.ts'] } };\n" }],
+  ] as [string, string, Record<string, string>][]) {
+    it(`keeps the full run for ${label}`, () => withRepository(vitestRepository(projects, extra), (dir) => {
+      assert.match(errors(dir, ["docs/x.ts"]).join("\n"), MULTIPLE);
+    }));
+  }
+});
+
+describe("inline projects without extends (#610)", () => {
+  const files = (projects: string): Record<string, string> => ({
+    "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"], scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.12" } }),
+    "packages/lint/package.json": JSON.stringify({ name: "@acme/lint", exports: { "./fixture-dirs": "./fixture-dirs.mjs" } }),
+    "packages/lint/fixture-dirs.mjs": "export const PREFIX = 'fixtures-';\nexport const FIXTURES = `**/${PREFIX}*/**`;\n",
+    "vitest.config.ts": `import { defineConfig, configDefaults } from 'vitest/config'; import { FIXTURES } from '@acme/lint/fixture-dirs'; import paths from 'vite-tsconfig-paths'; import { storybookTest } from '@storybook/addon-vitest/vitest-plugin';
+export default defineConfig({ test: { exclude: ['e2e/**', FIXTURES], projects: ${projects} } });\n`,
+    "vitest.e2e.config.ts": E2E,
+  });
+  const read = (dir: string) => discoverTestRunnerConfigs(dir, {}, { moduleReader: workspaceModuleReader }).configs.find(({ file }) => file === "vitest.config.ts")!;
+
+  it("gives such a project its own options only, and reads an imported exclude", () => withRepository(files("[{ extends: true, test: { name: 'unit', include: ['src/**/*.test.ts'] } }, { plugins: [paths()], test: { name: 'rsc', include: ['**/*.rsc.test.ts'], exclude: [...configDefaults.exclude, FIXTURES] } }]"), (dir) => {
+    const config = read(dir);
+    assert.equal(config.discoveryError, undefined);
+    assert.deepEqual(config.projects?.map(({ name, excludes }) => [name, excludes]), [["unit", ["e2e/**", "**/fixtures-*/**"]], ["rsc", ["**/fixtures-*/**"]]]);
+  }));
+
+  for (const [label, project] of [
+    ["a plugin that may set includes", "{ plugins: [storybookTest()], test: { name: 'x', include: ['a/*.test.ts'] } }"],
+    ["its own root", "{ root: './web', test: { name: 'x', include: ['a/*.test.ts'] } }"],
+    ["a test.dir", "{ test: { name: 'x', dir: 'web', include: ['a/*.test.ts'] } }"],
+    ["an extended config file", "{ extends: './base.ts', test: { name: 'x', include: ['a/*.test.ts'] } }"],
+  ]) it(`keeps the full run for a project with ${label}`, () => withRepository(files(`[${project}]`), (dir) => assert.ok(read(dir).discoveryError)));
+});
+
+describe("a plain Jest config beside others (#610)", () => {
+  const files = (config: string, extra: Record<string, string> = {}): Record<string, string> => ({
+    "package.json": JSON.stringify({ name: "root", scripts: { test: "jest" }, devDependencies: { jest: "30.0.0" } }),
+    "package-lock.json": JSON.stringify({ name: "root", lockfileVersion: 3, packages: {} }),
+    "jest.config.js": config,
+    "jest.e2e.config.js": "module.exports = { testMatch: ['**/e2e/**/*.e2e.js'] };\n",
+    "src/a.js": "exports.a = 1;\n",
+    "src/__tests__/a.js": "const { a } = require('../a'); test('a', () => a);\n",
+    "src/b.js": "exports.b = 1;\n",
+    "src/b.test.js": "const { b } = require('./b'); test('b', () => b);\n",
+    "e2e/c.e2e.js": "const { b } = require('../src/b'); test('c', () => b);\n",
+    ...extra,
+  });
+
+  it("claims Jest's default patterns, so each test runs under the config that owns it", () => withRepository(files("module.exports = { testEnvironment: 'node' };\n"), async (dir) => {
+    const graph = await buildDependencyGraph({ repoPath: dir });
+    const select = (path: string) => new ImpactAnalyzer().analyze(changed(path), graph, graph.profile);
+    assert.deepEqual(select("src/a.js").fallbackReasons, []);
+    assert.deepEqual(select("src/a.js").affectedTests.map(({ path }) => path), ["src/__tests__/a.js"]);
+    const both = select("src/b.js").affectedTests.map(({ path }) => path).sort();
+    assert.deepEqual(both, ["e2e/c.e2e.js", "src/b.test.js"]);
+    const plan = planSelectiveTestCommands(graph.profile, both);
+    assert.deepEqual(plan.groups.map(({ runnerId, paths }) => [runnerId, paths]), [["jest:jest.config.js", ["src/b.test.js"]], ["jest:jest.e2e.config.js", ["e2e/c.e2e.js"]]]);
+  }));
+
+  it("blocks only tests it may run when an ignore pattern is unread", () => withRepository(files("module.exports = { testPathIgnorePatterns: [process.env.SKIP] };\n"), (dir) => {
+    assert.deepEqual(errors(dir, ["e2e/c.e2e.js"]), []);
+    assert.match(errors(dir, ["src/b.test.js"]).join("\n"), MULTIPLE);
+  }));
+
+  for (const [label, config] of [
+    ["a preset", "module.exports = { preset: 'jest-expo' };\n"],
+    ["a spread base", "module.exports = { ...require('./base') };\n"],
+    ["a wrapper", "module.exports = require('next/jest')()({});\n"],
+    ["projects", "module.exports = { projects: ['<rootDir>/packages/*'] };\n"],
+  ]) it(`keeps the full run for ${label}`, () => withRepository(files(config), (dir) => assert.match(errors(dir, ["docs/x.js"]).join("\n"), MULTIPLE)));
+
+  it("keeps the full run beside Vitest, whose files the same patterns would claim", () => withRepository(files("module.exports = {};\n", { "vitest.config.js": "export default { test: {} };\n" }), (dir) => {
+    assert.match(errors(dir, ["docs/x.js"]).join("\n"), MULTIPLE);
+  }));
+});
