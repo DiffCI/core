@@ -245,6 +245,9 @@ export interface ReferenceResolutionInput {
    * No explicit reader is then acceptable, but every potential reader must be readable and every
    * reader found must still resolve. Defaults to false. */
   allowNoReaders?: boolean;
+  /** The target is a module whose importers are graph edges (a Svelte or Astro component, #585), so a file too
+   * large to read hides at most a mention of its text, which only matters in a test. */
+  targetIsModule?: boolean;
   /** No code in the repository runs a Worker (suiteMayRunWorkers is false), so a wrangler config with
    * no reader is outside the suite. */
   workerConfigsOutsideSuite?: boolean;
@@ -1546,6 +1549,7 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
         // names diffci.json, readers of every one of them).
         if (candidate === "diffci.json") continue;
         const content = read(candidate);
+        if (content === undefined && input.targetIsModule && !input.isTestFile(candidate)) continue;
         if (content === undefined && input.allowNoReaders && (input.isCodeFile(candidate) || DIRECTING_EXTENSIONS.test(candidate) || isImplicitlyLoadedFile(candidate))) {
           block(`${candidate} could not be read`, target.path);
           continue;

@@ -2254,7 +2254,8 @@ export class ImpactAnalyzer {
       // An edit to `description` and the like changes nothing any tool acts on, so only a reader of the
       // file could notice it, and finding none is not a gap (2026-12-31).
       const options = specifiersOnly ? { allowNoReaders: true, implicitReadersUnresolvable: true }
-        : component || this.metadataOnlyManifests.has(changedPath) ? { allowNoReaders: true } : {};
+        : component ? { allowNoReaders: true, targetIsModule: true }
+        : this.metadataOnlyManifests.has(changedPath) ? { allowNoReaders: true } : {};
       // A tool configuration we recognise by name gets a reason that says what it controls, whether or
       // not some file happens to reference it: a reader of `.mocharc.json` cannot prove which tests
       // notice a change to the runner's settings, so this is still a full run (issue #142).
@@ -2600,7 +2601,7 @@ export class ImpactAnalyzer {
     affectedTests: Map<string, TestImpact>,
     affectedScripts: Map<string, ImpactEvidence[]>,
     evidence: ImpactEvidence[],
-    { implicitReadersUnresolvable = false, allowNoReaders = false, removed = false }: { implicitReadersUnresolvable?: boolean; allowNoReaders?: boolean; removed?: boolean } = {},
+    { implicitReadersUnresolvable = false, allowNoReaders = false, removed = false, targetIsModule = false }: { implicitReadersUnresolvable?: boolean; allowNoReaders?: boolean; removed?: boolean; targetIsModule?: boolean } = {},
   ): boolean {
     if (!this.repositoryFiles || !this.readRepositoryFile) return false;
     if (isImplicitlyLoadedFile(changedPath) && !(isWorkerConfig(changedPath) && this.workerConfigsOutsideSuite())) return false;
@@ -2632,6 +2633,7 @@ export class ImpactAnalyzer {
       implicitReadersUnresolvable,
       allowNoReaders,
       removed,
+      targetIsModule,
       testPhases: this.selectTestPhases,
       workerConfigsOutsideSuite: this.workerConfigsOutsideSuite(),
     });

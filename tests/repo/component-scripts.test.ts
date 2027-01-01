@@ -157,6 +157,11 @@ describe("gaps a replay on public projects showed (#585)", () => {
     assert.deepEqual(await planChanges(files, "src/Leaf.svelte", "src/menu.ts"), [only(), only(CARD)]);
   });
 
+  it("is not stopped by a data file too large to search", async () => {
+    const files = shop({ "src/Lone.svelte": "<p/>\n", "src/Card.svelte": "<p/>\n", [CARD]: test("./Card.svelte"), "public/laws.json": JSON.stringify("x".repeat(5_000_000)) });
+    assert.deepEqual(await planCommit(files, { "src/Lone.svelte": "<b/>\n", "src/Card.svelte": "<b/>\n" }), only(CARD));
+  });
+
   it("reads a component that only an unread page loads", async () => {
     const files = shop({ "src/Card.svelte": svelte('import { price } from "./price";'), "src/Post.mdx": "---\nlayout: ./Base.astro\n---\n\nimport Card from './Card.svelte'\n\n<Card />\n", "src/Base.astro": "<slot />\n", "src/Post.test.ts": test("./Post.mdx"), [CARD]: test("./Card.svelte") });
     const [price, other] = await planChanges(files, PRICE, OTHER);
