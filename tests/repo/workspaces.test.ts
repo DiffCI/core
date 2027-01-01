@@ -390,6 +390,30 @@ it("reads which packages a workspace-wide root test script runs (#610)", () => {
   assert.equal(runs("npm run test -ws", "b", "npm"), true);
 });
 
+it("narrows a package that also declares Playwright when its test script names each Vitest configuration (#610)", () => {
+  const { dir, write, plan } = twoConfigs();
+  const manifest = (scripts: Record<string, string>) => write("packages/a/package.json", JSON.stringify({ scripts: { "test:node": "vitest --config vitest.node.config.js --run", "test:edge": "vitest --config vitest.edge.config.js --run", "test:e2e": "playwright test", ...scripts }, devDependencies: { vitest: "4.1.8", "@playwright/test": "1.61.1" } }));
+  const args = (...paths: string[]) => plan(...paths).commands.map((command) => command.args.slice(5).join(" "));
+  try {
+    write("packages/a/playwright.config.ts", "export default {testDir:'./src',testMatch:'**/*.spec.ts'};");
+    write("packages/a/src/page.spec.ts", "import {test} from '@playwright/test'; test('x',()=>{});");
+    manifest({ test: "pnpm test:node && pnpm test:edge" });
+    assert.deepEqual(args("value.test.ts"), ["--config vitest.node.config.js src/value.test.ts", "--config vitest.edge.config.js src/value.test.ts"]);
+    // The Playwright spec is not part of the test script, and never reaches a Vitest command.
+    assert.deepEqual(args("page.spec.ts", "value.test.ts"), args("value.test.ts"));
+    assert.deepEqual(plan("page.spec.ts", "value.test.ts").outsideSuitePaths, ["packages/a/src/page.spec.ts"]);
+    assert.match(plan("page.spec.ts").refusalReason!, /full validation is required/);
+    // A script that runs Playwright, a bare Vitest, or a configuration whose includes cannot be read keeps the refusal.
+    for (const test of ["pnpm test:node && pnpm test:e2e", "pnpm test:node && vitest run", "vitest run"]) {
+      manifest({ test });
+      assert.match(plan("value.test.ts").refusalReason!, /single declared Vitest phase/, test);
+    }
+    manifest({ test: "pnpm test:node && pnpm test:edge" });
+    write("packages/a/vitest.edge.config.js", "import {files} from './files.js'; export default {test:{include:files}};");
+    assert.ok(plan("value.test.ts").refusalReason);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 it("narrows around a package that also declares Playwright when its test script only runs Vitest (#610)", () => {
   const { dir, write } = fixture();
   try {

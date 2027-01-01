@@ -569,7 +569,11 @@ export function planSelectiveTestCommands(
       const script = child.packageJson.scripts.test?.trim();
       const phases = workspaceVitestPhases(child.packageJson.scripts);
       const paths = selectedPaths.filter(path => path.startsWith(`${suite.packageRoot}/`)).map(path => path.slice(suite.packageRoot.length + 1));
-      if (!phases || child.testUniverse?.blindSpot || !child.testUniverse?.declaredFrameworks.includes("vitest") || (paths.length > 0 && child.testUniverse.declaredFrameworks.length !== 1) || child.workspaceTestPackages?.length) {
+      // Another framework's tests are told apart when each phase names a configuration whose includes were read:
+      // a file none of them includes is outside the suite (#610: Vercel AI's Playwright specs run under `test:e2e`).
+      const onlyVitest = child.testUniverse?.declaredFrameworks.length === 1 || phases?.every((phase) => child.testRunnerConfigs?.some((config) =>
+        config.file === phase.config && config.runner === "vitest" && config.includes.length > 0 && !config.discoveryError && !config.projects));
+      if (!phases || child.testUniverse?.blindSpot || !child.testUniverse?.declaredFrameworks.includes("vitest") || (paths.length > 0 && !onlyVitest) || child.workspaceTestPackages?.length) {
         // A package with no selected test has nothing to narrow when the root test script never runs
         // workspace scripts, so their extra phases are not part of full validation either, unless it
         // runs type tests, which the graph does not track (2026-11-04: LobeHub's root runs only its own
