@@ -9,6 +9,8 @@
  */
 import ts from "typescript";
 
+import { exportedConfigObject, SVELTE_CONFIG } from "./sveltekit.js";
+
 /** Component files whose imports DiffCI can read. */
 export const READABLE_COMPONENT = /\.(?:svelte|astro)$/i;
 
@@ -79,18 +81,44 @@ export function componentScript(path: string, text: string): string | undefined 
   return scripts.join("\n;\n");
 }
 
+const PREPROCESSOR_PACKAGE = /^(?:@sveltejs\/vite-plugin-svelte|@sveltejs\/kit\/vite|svelte-preprocess|mdsvex)$/;
+
 /** Whether a bundler or Svelte configuration can add imports a component does not state: a preprocessor other
- * than the standard ones, or an auto-import plugin. */
-export function configurationAddsImports(config: string): boolean {
-  if (/auto-?import|import-?assets|unplugin-svelte-components|unplugin-vue-components/i.test(config)) return true;
-  const known = String.raw`(?:vitePreprocess\s*\([^()]*\)|(?:sveltePreprocess|preprocess)\s*\(\s*\)|mdsvex\s*\([^()]*\))`;
-  const rest = config
-    .replace(/^\s*import\b[^;"']*["'][^"'\n]*["'];?/gm, "")
-    .replace(new RegExp(String.raw`\bpreprocess\s*:\s*(?:${known}|\[\s*(?:${known}\s*,?\s*)*\])`, "g"), "");
-  return /preprocess/i.test(rest);
+ * than the standard ones, or an auto-import plugin. A `svelte.config.*` that does not export a plain object may
+ * hold either. Comments are not code: SvelteKit's own template mentions preprocessors in one. */
+export function configurationAddsImports(text: string, path = "svelte.config.js"): boolean {
+  const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+  if (SVELTE_CONFIG.test(path) && !exportedConfigObject(source)) return true;
+  if (/auto-?import|import-?assets|unplugin-svelte-components|unplugin-vue-components/i.test(ts.createPrinter({ removeComments: true }).printFile(source))) return true;
+  const imported = new Map<string, string>();
+  for (const statement of source.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const bindings = statement.importClause?.namedBindings;
+    for (const name of [statement.importClause?.name, ...(bindings && ts.isNamedImports(bindings) ? bindings.elements.map((element) => element.name) : [])]) {
+      if (name) imported.set(name.text, statement.moduleSpecifier.text);
+    }
+  }
+  /** A call of a known preprocessor, whose options do not add code to what it compiles. */
+  const standard = (node: ts.Expression): boolean => {
+    if (ts.isArrayLiteralExpression(node)) return node.elements.every(standard);
+    if (!ts.isCallExpression(node) || !ts.isIdentifier(node.expression)) return false;
+    const name = node.expression.text, from = imported.get(name);
+    if (from ? !PREPROCESSOR_PACKAGE.test(from) : !/^(?:vitePreprocess|sveltePreprocess|preprocess|mdsvex)$/.test(name)) return false;
+    return name === "mdsvex" || name === "vitePreprocess" || node.arguments.every((argument) => ts.isObjectLiteralExpression(argument)
+      && !/\b(?:prependData|aliases|replace)\b|\.\.\./.test(argument.getText()));
+  };
+  let adds = false;
+  const visit = (node: ts.Node): void => {
+    if (ts.isPropertyAssignment(node) && node.name.getText().replace(/["']/g, "") === "preprocess") adds ||= !standard(node.initializer);
+    else if ((ts.isShorthandPropertyAssignment(node) || ts.isMethodDeclaration(node) || ts.isPropertyAccessExpression(node)) && node.name.getText() === "preprocess") adds = true;
+    if (!adds) ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return adds;
 }
 
-/** Framework modules that load no repository file. `astro:content`, `astro:actions` and `astro:db` do. */
-export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components)(?:\/|$)|(?:svelte|astro)(?:\/|$))/;
+/** Framework modules that load no repository file. `astro:content`, `astro:actions` and `astro:db` do, and so
+ * may any `virtual:` module whose plugin DiffCI does not know. */
+export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components)(?:\/|$)|(?:svelte|astro)(?:\/|$)|virtual:(?:pwa-|uno\.css$))/;
 /** SvelteKit and Astro write these type-only modules; they have no runtime code. */
 export const GENERATED_TYPES = /^\.{1,2}\/(?:\.\.\/)*\$types(?:\.js)?$/;

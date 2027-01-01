@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 import { posix } from "node:path";
 
+import { FRAMEWORK_MODULE } from "./component-scripts.js";
+
 /** Components that import code DiffCI does not parse: a test's edge ends at the file (#584). */
-export const UNREAD_COMPONENT = /\.(?:svelte|astro|mdx)$/;
+export const UNREAD_COMPONENT = /\.(?:svelte|svx|astro|mdx)$/;
 
 /** What an unread component may load, as far as its text shows. */
 export interface ComponentMentions {
@@ -53,5 +55,11 @@ export function svelteKitLibPath(specifier: string, packageDirectory: string): s
 
 /** Modules a framework serves, which name no repository file. */
 export function isFrameworkModule(specifier: string): boolean {
-  return /^(?:\$app\/|\$env\/|\$service-worker$|astro:|virtual:|node:|https?:|data:)/.test(specifier);
+  return FRAMEWORK_MODULE.test(specifier) || /^(?:node:|https?:|data:)/.test(specifier);
+}
+
+/** A module a plugin or framework makes up, possibly from repository files it does not name (`virtual:posts`,
+ * `astro:actions`). `astro:content` is modeled (#593). */
+export function isUnknownVirtualModule(specifier: string): boolean {
+  return /^(?:virtual|astro):/.test(specifier) && specifier !== "astro:content" && !FRAMEWORK_MODULE.test(specifier);
 }

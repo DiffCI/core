@@ -13,7 +13,7 @@ import { pythonProjectKind } from "./adapters/python.js";
 import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
 import { componentScript, configurationAddsImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
-import { componentMentions, isFrameworkModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
+import { componentMentions, isFrameworkModule, isUnknownVirtualModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
 import { extendsSvelteKitConfig, routeCompanions, routeFilesByDirectory, SVELTE_CONFIG, svelteKitAliases, type SvelteKitAliases } from "./sveltekit.js";
 import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
@@ -1352,12 +1352,25 @@ export async function buildDependencyGraph(
    * One not in here, or with an import that does not resolve, keeps the unread-component blocker (#584). */
   const readComponents = new Set<string>();
   const componentConfigs = files.filter((file) => /(?:^|\/)(?:svelte|vite|vitest|astro)(?:\.[\w-]+)?\.config\.[cm]?[jt]s$/.test(file));
-  let importsAdded: boolean | undefined;
+  const configsAddingImports = new Map<string, boolean>();
+  /** The configuration of this component's package, or of one around it, that can add imports the component
+   * does not state; undefined when there is none. */
+  function configAddingImports(rel: string): string | undefined {
+    return componentConfigs.find((config) => {
+      const directory = packageScope(config);
+      if (directory && !rel.startsWith(`${directory}/`)) return false;
+      let adds = configsAddingImports.get(config);
+      if (adds === undefined) {
+        try { adds = configurationAddsImports(readFileSync(join(repoPath, config), "utf8"), config); } catch { adds = true; }
+        configsAddingImports.set(config, adds);
+      }
+      return adds;
+    });
+  }
   function readComponent(rel: string): void {
     if (scope || !READABLE_COMPONENT.test(rel) || isExcludedPath(rel, options.excludeDirs ?? [])) return;
     try {
-      importsAdded ??= componentConfigs.some((config) => configurationAddsImports(readFileSync(join(repoPath, config), "utf8")));
-      if (importsAdded) return;
+      if (configAddingImports(rel)) return;
       const script = componentScript(rel, readFileSync(join(repoPath, rel), "utf8"));
       if (script === undefined) return;
       const parsed = parsedSourceFile(ts.createSourceFile(join(repoPath, rel), script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS));
@@ -2275,6 +2288,7 @@ export async function buildDependencyGraph(
     /** Whether an import that names no repository file may still load one, rather than an installed package. */
     const hidden = (importerRel: string, written: string): boolean => {
       const specifier = stripImportQuery(written);
+      if (isUnknownVirtualModule(specifier)) return true;
       if (isFrameworkModule(specifier) || isNodeBuiltin(specifier)) return false;
       if (classifySpecifier(specifier) !== "package" || specifier.startsWith("$")) return true;
       if (workspaceSources.size && workspaceSources.packageFor(specifier)) return true;
@@ -2293,9 +2307,13 @@ export async function buildDependencyGraph(
     }
 
     // Code can name a component in a way the resolution above did not follow (`$lib/Card.svelte`).
+    // So can code beside the components import a virtual module that is built from files it does not name.
     const unfollowedRefs = new Map<string, string[]>();
+    const componentPackages = new Set(files.filter((file) => READABLE_COMPONENT.test(file)).map(packageScope));
     for (const ref of references) {
-      if (ref.resolution === "internal-asset" || ref.resolution === "internal-source" || !UNREAD_COMPONENT.test(stripImportQuery(ref.specifier))) continue;
+      if (ref.resolution === "internal-asset" || ref.resolution === "internal-source") continue;
+      const virtual = ref.kind !== "type-import" && isUnknownVirtualModule(ref.specifier) && componentPackages.has(packageScope(ref.importer));
+      if (!virtual && !UNREAD_COMPONENT.test(stripImportQuery(ref.specifier))) continue;
       (unfollowedRefs.get(ref.importer) ?? unfollowedRefs.set(ref.importer, []).get(ref.importer)!).push(ref.specifier);
     }
     const byDirectory = new Map<string, { components: Set<string>; dependencies: Set<string>; complete: boolean }>();
@@ -2331,12 +2349,16 @@ export async function buildDependencyGraph(
       }
       const targets = new Set<string>();
       let complete = true;
+      // Why the component's own text does not settle what it loads, for the reason the user sees.
+      let cause = "";
+      const addedBy = configAddingImports(path);
+      if (addedBy) { complete = false; cause = `${addedBy} can add imports to it`; }
       try {
         const mentions = componentMentions(readFileSync(join(repoPath, path), "utf8"), path);
-        complete = !mentions.computed;
+        if (mentions.computed) { complete = false; cause ||= "computed import"; }
         for (const specifier of mentions.imports) {
           const found = targetsOf(path, specifier);
-          if (!found.length && hidden(path, specifier)) complete = false;
+          if (!found.length && hidden(path, specifier)) { complete = false; cause ||= `${specifier} is not known`; }
           for (const target of found) targets.add(target);
         }
         for (const mentioned of mentions.paths) for (const target of targetsOf(path, mentioned, false)) targets.add(target);
@@ -2351,7 +2373,7 @@ export async function buildDependencyGraph(
       if (path.endsWith(".mdx")) targets.add(path);
       if (complete && !targets.size) continue;
       const entry = entryFor(path);
-      entry.components.add(path);
+      entry.components.add(cause ? `${path} (${cause})` : path);
       if (!complete) entry.complete = false;
       for (const target of targets) entry.dependencies.add(target);
     }

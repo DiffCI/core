@@ -76,6 +76,47 @@ describe("a change an uncertain component may load is never narrowed away (#585)
   }
 });
 
+describe("what the text cannot settle requires full validation, by name (#585)", () => {
+  const REASON = (detail: string) => `Tests load components whose imports DiffCI does not read: ${detail}; full validation required`;
+  const card = { "src/Card.svelte": "<p>hi</p>\n", "src/Card.test.ts": test("./Card.svelte") };
+  const cases: Record<string, [Record<string, string>, string]> = {
+    "a custom preprocessor": [{ ...card, "svelte.config.js": 'import { icons } from "./icons.js";\nexport default { preprocess: [icons()] };\n' }, "src/Card.svelte (svelte.config.js can add imports to it)"],
+    "a configuration that is not a plain object": [{ ...card, "svelte.config.js": 'import { base } from "./base.js";\nexport default base;\n' }, "src/Card.svelte (svelte.config.js can add imports to it)"],
+    "an auto-import plugin": [{ ...card, "vite.config.ts": 'import AutoImport from "unplugin-auto-import/vite";\nexport default { plugins: [AutoImport({})] };\n' }, "src/Card.svelte (vite.config.ts can add imports to it)"],
+    "a virtual module in a component": [{ ...card, "src/Card.svelte": svelte('import posts from "virtual:posts";') }, "src/Card.svelte (virtual:posts is not known)"],
+    "a virtual module in code beside components": [{ "src/Any.svelte": "<p />\n", "src/card.ts": 'import posts from "virtual:posts";\nexport const card = posts;\n', "src/Card.test.ts": test("./card") }, "virtual:posts from src/card.ts"],
+    "Astro actions": [{ "src/Card.astro": '---\nimport { actions } from "astro:actions";\n---\n<p />\n', "src/Card.test.ts": test("./Card.astro") }, "src/Card.astro (astro:actions is not known)"],
+  };
+  for (const [name, [files, detail]] of Object.entries(cases)) {
+    it(name, async () => {
+      const [result] = await planChanges(shop(files), OTHER);
+      assert.equal(result!.mode, "FULL", JSON.stringify(result));
+      assert.deepEqual(result!.reasons, [REASON(detail)]);
+    });
+  }
+
+  it("confines a preprocessor to the package whose configuration names it", async () => {
+    const files = shop({
+      "site/package.json": JSON.stringify({ name: "site", devDependencies: { svelte: "5.0.0" } }),
+      "site/svelte.config.js": 'import { icons } from "./icons.js";\nexport default { preprocess: [icons()] };\n',
+      "site/Page.svelte": "<p />\n", "site/Page.test.ts": test("./Page.svelte"),
+      "src/Card.svelte": svelte('import { price } from "./price";'), "src/Card.test.ts": test("./Card.svelte"),
+    });
+    const [result] = await planChanges(files, PRICE);
+    assert.deepEqual(result, { mode: "SELECTIVE", tests: ["src/Card.test.ts"], reasons: [] });
+  });
+
+  it("falls back for a file an mdsvex page imports", async () => {
+    const [result] = await planChanges(shop({ "src/Post.svx": '<script>\nimport { price } from "./price";\n</script>\n\n# Post\n', "src/Post.test.ts": test("./Post.svx") }), PRICE);
+    assert.equal(result!.mode, "FULL", JSON.stringify(result));
+  });
+
+  it("keeps known virtual modules narrow", async () => {
+    const [result] = await planChanges(shop({ "src/Card.svelte": svelte('import { registerSW } from "virtual:pwa-register";'), "src/Card.test.ts": test("./Card.svelte") }), OTHER);
+    assert.deepEqual(result, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] });
+  });
+});
+
 describe("componentScript", () => {
   it("refuses what could hide an import", () => {
     for (const text of ["{'<!--'}<script>import './a'</script> -->", "<script>let a = 1;", "<script />", "<style>a { background: url(./a.png) }</style>", "<img src=\"$lib/a.png\" />"]) {
@@ -88,8 +129,14 @@ describe("componentScript", () => {
     assert.equal(componentScript("A.svelte", '<script type="application/ld+json">{"a": 1}</script>'), "");
     assert.equal(componentScript("A.astro", "---\n---\n<p/>"), "");
   });
+  it("reads code rather than comments", () => {
+    // SvelteKit's own template.
+    assert.equal(configurationAddsImports('import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";\n/** @type {import("@sveltejs/kit").Config} */\nconst config = {\n\t// for more information about preprocessors\n\tpreprocess: vitePreprocess(),\n\tkit: {}\n};\nexport default config;\n'), false);
+    assert.equal(configurationAddsImports("export default { css: { preprocessorOptions: { scss: {} } } }", "vite.config.ts"), false);
+    assert.equal(configurationAddsImports("export default defineConfig({ plugins: [svelte({ preprocess: mine() })] })", "vite.config.ts"), true);
+  });
   it("accepts only the standard preprocessors", () => {
     for (const config of ["export default { kit: {} }", "export default { preprocess: [vitePreprocess({ script: true }), mdsvex()] }", 'import preprocess from "svelte-preprocess";\nexport default { preprocess: preprocess() }']) assert.equal(configurationAddsImports(config), false, config);
-    for (const config of ["export default { preprocess }", "export default { preprocess: [vitePreprocess(), custom()] }", 'import AutoImport from "unplugin-auto-import/vite"', "sveltePreprocess({ prependData: '@use \"x\"' })"]) assert.equal(configurationAddsImports(config), true, config);
+    for (const config of ["export default { preprocess }", "export default { preprocess: [vitePreprocess(), custom()] }", "export default { ...base }", "export default make()", 'import { mdsvex } from "./mine.js";\nexport default { preprocess: mdsvex() }', "export default { preprocess: sveltePreprocess(options) }", 'import AutoImport from "unplugin-auto-import/vite"', "sveltePreprocess({ prependData: '@use \"x\"' })"]) assert.equal(configurationAddsImports(config), true, config);
   });
 });
