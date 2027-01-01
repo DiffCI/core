@@ -688,8 +688,10 @@ interface TestDiscoveryProfile {
  * `reachedPaths` is repo-relative at this level. Recursive calls strip the owning workspace prefix,
  * so nested workspaces are scoped the same way. Omit it only for diagnostics that intentionally list
  * every known blocker.
+ *
+ * `inputPaths` are the paths checked against each config's `inputs`; every reached path unless given.
  */
-export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?: readonly string[]): string[] {
+export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?: readonly string[], inputPaths = reachedPaths): string[] {
   // Planner recursion visits an otherwise-unselected package to retain e.g. a package-wide type phase.
   // With no runtime path for this profile, its runner config does not participate in this command.
   const own = reachedPaths === undefined || reachedPaths.length > 0
@@ -705,7 +707,7 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
           return reachesProject ? [`${config.file}: ${error.message}`] : [];
         });
         // A Jest project config named by `projects` (#480) or a config only a script names is read here, not by the config-change rules.
-        const inputs = reachedPaths === undefined ? [] : (config.inputs ?? []).filter(input => reachedPaths.includes(input))
+        const inputs = inputPaths === undefined ? [] : (config.inputs ?? []).filter(input => inputPaths.includes(input))
           .map(input => `${config.file}: ${config.runner === "jest" ? "Jest project" : "Vitest"} configuration ${input} changed; full validation required`);
         return [...global, ...scoped, ...inputs];
       })
@@ -716,7 +718,7 @@ export function testDiscoveryErrors(profile: TestDiscoveryProfile, reachedPaths?
       const prefix = `${suite.packageRoot}/`;
       const reached = reachedPaths?.filter(path => path.startsWith(prefix));
       if (reachedPaths !== undefined && !reached?.length) return [];
-      return testDiscoveryErrors(suite.profile, reached?.map(path => path.slice(prefix.length)))
+      return testDiscoveryErrors(suite.profile, reached?.map(path => path.slice(prefix.length)), inputPaths?.filter(path => path.startsWith(prefix)).map(path => path.slice(prefix.length)))
         .map(reason => `${suite.packageRoot}/${reason}`);
     }),
   ];

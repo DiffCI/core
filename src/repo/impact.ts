@@ -1399,6 +1399,7 @@ export class ImpactAnalyzer {
       }
     }
 
+    const readingConfigs = this.collectReadingConfigSuites(profile, graph, new Set(changedPaths), affectedSources, affectedTests, evidence, fallbackReasons);
     this.collectWholePackageSuites(profile, graph, [...changedPaths, ...affectedSources.keys(), ...affectedAssets.keys(), ...affectedTests.keys()], affectedTests, evidence);
 
     // Changed-test self-selection invariant (2026-08-24): every executable directly-changed test
@@ -1432,7 +1433,7 @@ export class ImpactAnalyzer {
     // relationship, the workspace's own incomplete runner declaration is relevant and must fall back.
     // Conversely, a shared helper in an unrelated package must not veto this package's selection.
     const discoveryReach = [...new Set([...changedPaths, ...affectedSources.keys(), ...affectedTests.keys()])];
-    for (const reason of testDiscoveryErrors(profile, discoveryReach)) {
+    for (const reason of testDiscoveryErrors(profile, discoveryReach, discoveryReach.filter((path) => !readingConfigs.has(path)))) {
       if (!fallbackReasons.includes(reason)) fallbackReasons.push(reason);
     }
 
@@ -3233,6 +3234,50 @@ export class ImpactAnalyzer {
         evidence.push(makeEvidence("ROUTE_VISIT", entry.path, why, spec.path));
       }
     }
+  }
+
+  /**
+   * A runner configuration that did not change but reads or imports something that did, such as the version in its
+   * package's manifest. Which tests run was read from files that did not change, so only how those tests behave can
+   * differ: all of them are selected. Before 2027-01-01 a configuration the runner finds by itself selected nothing
+   * here, and one split over several files (`inputs`) ran the whole repository: Vercel AI's release commits bump
+   * `packages/ai/package.json`, whose version its Vitest configuration passes to the tests. A configuration that
+   * names tests outside its package keeps the full run, and so does a split one not read completely or at the root.
+   * Returns the `inputs` covered this way.
+   */
+  private collectReadingConfigSuites(profile: RepositoryProfile, graph: DependencyGraph, changed: ReadonlySet<string>, affectedSources: ReadonlyMap<string, unknown>, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[], fallbackReasons: string[]): Set<string> {
+    const covered = new Set<string>();
+    const outside = (path: string) => posix.isAbsolute(path) || posix.normalize(path).split("/").includes("..");
+    for (const { packageRoot, profile: child } of [{ packageRoot: "", profile }, ...(profile.workspaceTestPackages ?? [])]) {
+      const prefix = packageRoot === "" ? "" : `${packageRoot}/`;
+      const configs = child.testRunnerConfigs ?? [];
+      const reads = (file: string) => affectedSources.has(prefix + file) && !changed.has(prefix + file);
+      const select = (path: string, tests: readonly string[]) => {
+        for (const test of tests) this.addAffectedTest(path, test, graph, affectedTests, "SETUP_FILE_SCOPE", evidence);
+        evidence.push(makeEvidence("SETUP_FILE_SCOPE", path, `${path} did not change but reads a changed file; the ${tests.length} test(s) it runs are selected`));
+      };
+      const reached = configs.filter((config) => reads(config.file) || config.inputs?.some(reads));
+      if (!reached.length) continue;
+      const own = this.knownTestPaths(profile, graph).filter((test) => test.startsWith(prefix));
+      for (const config of reached) {
+        if (!reads(config.file)) continue;
+        if ([...config.includes, ...config.roots].some(outside)) {
+          const message = `${prefix + config.file} reads a changed file and runs tests outside its package; full validation required`;
+          if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
+          continue;
+        }
+        const exact = config.authoritative && config.includes.length > 0;
+        select(prefix + config.file, exact ? own.filter((test) => config.includes.some((glob) => matchesTestGlob(test.slice(prefix.length), glob))) : own);
+      }
+      if (packageRoot === "" || !own.length) continue;
+      for (const input of new Set(configs.flatMap((config) => config.inputs ?? []).filter(reads))) {
+        const readers = configs.filter((config) => config.inputs?.includes(input));
+        if (readers.some((config) => config.runner !== "vitest" || !config.authoritative || config.discoveryError || config.projects || config.projectDiscoveryErrors?.length || !config.includes.length || [...config.includes, ...config.roots].some(outside))) continue;
+        covered.add(prefix + input);
+        select(prefix + input, own);
+      }
+    }
+    return covered;
   }
 
   /** A config whose setup loads its whole package (`loadsWholePackage`, #610): any change that reaches the package selects all its tests. */

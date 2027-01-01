@@ -392,6 +392,7 @@
     "tests/repo/component-scripts.test.ts",
     "src/repo/sveltekit.ts",
     "tests/repo/component-fixture.ts",
+    "tests/repo/config-reads-manifest.test.ts",
     "tests/repo/sveltekit.test.ts",
     "tests/repo/declared-inputs-adapter-tests.test.ts",
     "tests/repo/computed-test-globs.test.ts",
