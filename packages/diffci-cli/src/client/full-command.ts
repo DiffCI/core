@@ -52,6 +52,9 @@ export function inferWorkspaceComparison(repoPath: string, proposed: readonly st
   const npm = profile.packageManager === "npm" && !scripts.test;
   const pnpm = profile.packageManager === "pnpm" && scripts.test === "pnpm -r run test";
   if (!npm && !pnpm) return { reason: "Workspace full validation scope is not recognized" };
+  // `npm test -- --run` reaches only the last command of a script that calls others, and the rest could watch.
+  const direct = (script = "") => !script.includes("&&") && /^(?:npx |bunx |pnpm (?:exec )?|yarn )?vitest(?:\s|$)/.test(script.trim());
+  if (npm && !profile.workspaceTestPackages.every(suite => direct(suite.profile.packageJson.scripts.test))) return { reason: "A workspace test script runs other scripts, which npm cannot pass --run to" };
   const plan = planSelectiveTestCommands(profile, selectedTests);
   if (plan.refusalReason || !plan.commands.length) return { reason: plan.refusalReason ?? "No workspace commands" };
   const expected = plan.commands.map(commandSpecToString);

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
-import { planSelectiveTestCommands, workspaceVitestScript } from "../../src/planner/test-command.js";
+import { planSelectiveTestCommands, workspaceVitestPhases, workspaceVitestScript } from "../../src/planner/test-command.js";
 import { declaredWorkspaceRoots } from "../../src/repo/workspaces.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
@@ -288,5 +288,79 @@ it("routes a package script that names its config, and leaves a package without 
       "pnpm --dir apps/desktop exec vitest run --config vitest.config.mts src/main/app.test.ts",
     ]);
     assert.deepEqual(plan.outsideSuitePaths, ["apps/cli/e2e/flow.test.ts"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("follows a test script through the package's other scripts (#610)", () => {
+  const node = "vitest --config vitest.node.config.js --run";
+  const edge = "vitest --config vitest.edge.config.js --run";
+  const ui = "vitest --config vitest.ui.config.js --run";
+  const named = (...names: string[]) => names.map((name) => ({ config: `vitest.${name}.config.js`, typecheck: false }));
+  assert.deepEqual(workspaceVitestPhases({ test: "pnpm test:node && pnpm test:edge", "test:node": node, "test:edge": edge }), named("node", "edge"));
+  assert.deepEqual(workspaceVitestPhases({ test: "npm run unit", unit: node }), named("node"));
+  assert.deepEqual(workspaceVitestPhases({ test: "pnpm test:node && pnpm test:ui", "test:node": node, "test:ui": "pnpm test:ui:react", "test:ui:react": ui }), named("node", "ui"));
+  assert.deepEqual(workspaceVitestPhases({ test: "vitest run" }), [{ typecheck: false }]);
+  assert.deepEqual(workspaceVitestPhases({ test: `${node} && ${node} --typecheck` }), [{ config: "vitest.node.config.js", typecheck: true }]);
+  for (const scripts of [
+    {}, { test: "pnpm test:node" }, { test: "pnpm test:node && pnpm lint", "test:node": node, lint: "eslint ." },
+    { test: "pnpm test:node", "test:node": node, "pretest:node": "node setup.js" }, { test: node, posttest: "node clean.js" },
+    { test: "pnpm test:node && pnpm test:edge", "test:node": node, "test:edge": `${edge} --coverage` },
+    { test: "pnpm test:node || pnpm test:edge", "test:node": node, "test:edge": edge }, { test: "pnpm test:node; pnpm test:edge", "test:node": node, "test:edge": edge },
+    { test: "pnpm test:node -u", "test:node": node }, { test: "pnpm -r test:node", "test:node": node }, { test: "CI=1 pnpm test:node", "test:node": node },
+    { test: "pnpm test:a", "test:a": "pnpm test" }, { test: "pnpm install", install: node },
+  ] as Record<string, string>[]) assert.equal(workspaceVitestPhases(scripts), undefined, JSON.stringify(scripts));
+});
+
+/** Package `a` runs two configurations through other scripts, as Vercel AI's packages do. */
+function twoConfigs(scripts: Record<string, string> = {}) {
+  const { dir, write } = fixture();
+  write("packages/a/package.json", JSON.stringify({ scripts: { test: "pnpm test:node && pnpm test:edge", "test:node": "vitest --config vitest.node.config.js --run", "test:edge": "vitest --config vitest.edge.config.js --run", ...scripts }, devDependencies: { vitest: "4.1.8" } }));
+  rmSync(join(dir, "packages/a/vitest.config.ts"));
+  write("packages/a/vitest.node.config.js", "export default {test:{include:['**/*.test.ts']}};");
+  write("packages/a/vitest.edge.config.js", "export default {test:{include:['**/*.test.ts'],exclude:['**/*.node.test.ts']}};");
+  write("packages/a/vitest.e2e.config.js", "export default {test:{include:['**/*.flow.ts']}};");
+  for (const path of ["src/only.node.test.ts", "src/all.flow.ts"]) write(`packages/a/${path}`, "import {test} from 'vitest'; test('x',()=>{});");
+  const plan = (...paths: string[]) => planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), paths.map((path) => `packages/a/src/${path}`));
+  return { dir, write, plan };
+}
+
+it("runs each selected file under every configuration the test script runs it with (#610)", () => {
+  const { dir, plan } = twoConfigs();
+  try {
+    const both = plan("only.node.test.ts", "value.test.ts");
+    assert.equal(both.refusalReason, undefined);
+    assert.deepEqual(both.commands.map((command) => command.args.slice(5).join(" ")), [
+      "--config vitest.node.config.js src/only.node.test.ts src/value.test.ts",
+      "--config vitest.edge.config.js src/value.test.ts",
+    ]);
+    assert.equal(new Set(both.groups.map(({ runnerId }) => runnerId)).size, 2);
+    // The node phase runs it, so the edge phase leaving it out does not put it outside the suite.
+    const nodeOnly = plan("only.node.test.ts");
+    assert.deepEqual(nodeOnly.commands.map((command) => command.args.slice(5).join(" ")), ["--config vitest.node.config.js src/only.node.test.ts"]);
+    assert.equal(nodeOnly.outsideSuitePaths, undefined);
+    // Neither phase runs this one.
+    assert.deepEqual(plan("all.flow.ts", "value.test.ts").outsideSuitePaths, ["packages/a/src/all.flow.ts"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("keeps each configuration's type phase and whole shared-state run (#610)", () => {
+  const { dir, write, plan } = twoConfigs({ "test:node": "vitest --config vitest.node.config.js --run --typecheck" });
+  try {
+    assert.deepEqual(plan("value.test.ts").commands.map((command) => command.args.slice(5).join(" ")), [
+      "--config vitest.node.config.js src/value.test.ts",
+      "--config vitest.node.config.js --typecheck.only --passWithNoTests",
+      "--config vitest.edge.config.js src/value.test.ts",
+    ]);
+    write("packages/a/vitest.edge.config.js", "export default {test:{include:['**/*.test.ts'],isolate:false}};");
+    assert.ok(plan("value.test.ts").commands.some((command) => command.args.slice(5).join(" ") === "--config vitest.edge.config.js"));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("runs only the default configuration for a bare vitest beside another phase (#610)", () => {
+  const { dir, write, plan } = twoConfigs({ test: "vitest run && pnpm test:edge" });
+  try {
+    assert.match(plan("value.test.ts").refusalReason!, /one of which DiffCI did not discover/);
+    write("packages/a/vitest.config.ts", "export default {test:{include:['src/value.test.ts']}};");
+    assert.deepEqual(plan("value.test.ts").commands.map((command) => command.args.slice(5).join(" ")), ["--config vitest.config.ts src/value.test.ts", "--config vitest.edge.config.js src/value.test.ts"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

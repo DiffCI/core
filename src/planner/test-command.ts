@@ -391,6 +391,43 @@ export function workspaceVitestScript(script: string | undefined): { config?: st
   return { ...(file ? { config: file } : {}), typecheck };
 }
 
+/** The configuration a bare `vitest` loads: Vitest prefers its own file over Vite's. */
+function defaultVitestConfig(profile: RepositoryProfile): string | undefined {
+  const files = (profile.testRunnerConfigs ?? []).filter((config) => config.runner === "vitest").map((config) => config.file);
+  return files.find((file) => /^vitest\.config\.[cm]?[jt]s$/.test(file)) ?? files.find((file) => /^vite\.config\.[cm]?[jt]s$/.test(file));
+}
+
+/** Another script of the same package, run by name. A bare `pnpm build` could be a package-manager command, so
+ * the short form counts only for names none of them has: `test...` or a name with a colon. */
+function calledScript(phase: string): string | undefined {
+  const run = /^(?:npm|pnpm|yarn|bun) run ([\w:.-]+)$/.exec(phase) ?? /^(?:pnpm|yarn) (test[\w:.-]*|[\w.-]+:[\w:.-]+)$/.exec(phase) ?? /^npm (test)$/.exec(phase);
+  return run?.[1];
+}
+
+/**
+ * Every Vitest invocation behind a workspace package's `test` script, with calls to the package's other scripts
+ * followed: Vercel AI's `pnpm test:node && pnpm test:edge` runs two configurations (#610). Undefined when any
+ * phase is not a Vitest run DiffCI can repeat, a script is missing, or one of them has a `pre` or `post` hook.
+ */
+export function workspaceVitestPhases(scripts: Readonly<Record<string, string>>): { config?: string; typecheck: boolean }[] | undefined {
+  const phases = new Map<string, { config?: string; typecheck: boolean }>();
+  const read = (name: string, callers: readonly string[]): boolean => {
+    const script = scripts[name];
+    if (!script?.trim() || callers.includes(name) || scripts[`pre${name}`] || scripts[`post${name}`]) return false;
+    return script.split("&&").every((part) => {
+      const phase = part.trim();
+      const called = calledScript(phase);
+      if (called !== undefined) return read(called, [...callers, name]);
+      const vitest = workspaceVitestScript(phase);
+      if (!vitest) return false;
+      const key = vitest.config ?? "";
+      phases.set(key, { ...vitest, typecheck: vitest.typecheck || (phases.get(key)?.typecheck ?? false) });
+      return true;
+    });
+  };
+  return read("test", []) ? [...phases.values()] : undefined;
+}
+
 /**
  * `ng test` commands for the selected files that Angular projects own (#591), and the files left for the other
  * runners; undefined when no selected file belongs to one, or a reason when the selection cannot be repeated.
@@ -487,11 +524,11 @@ export function planSelectiveTestCommands(
       outsideSuitePaths = root.outsideSuitePaths;
     }
     for (const suite of scripted) {
-      let child = suite.profile;
+      const child = suite.profile;
       const script = child.packageJson.scripts.test?.trim();
-      const vitest = workspaceVitestScript(script);
-      let paths = selectedPaths.filter(path => path.startsWith(`${suite.packageRoot}/`)).map(path => path.slice(suite.packageRoot.length + 1));
-      if (!vitest || child.packageJson.scripts.pretest || child.packageJson.scripts.posttest || child.testUniverse?.blindSpot || child.testUniverse?.declaredFrameworks.length !== 1 || child.testUniverse.declaredFrameworks[0] !== "vitest" || child.workspaceTestPackages?.length) {
+      const phases = workspaceVitestPhases(child.packageJson.scripts);
+      const paths = selectedPaths.filter(path => path.startsWith(`${suite.packageRoot}/`)).map(path => path.slice(suite.packageRoot.length + 1));
+      if (!phases || child.testUniverse?.blindSpot || child.testUniverse?.declaredFrameworks.length !== 1 || child.testUniverse.declaredFrameworks[0] !== "vitest" || child.workspaceTestPackages?.length) {
         // A package with no selected test has nothing to narrow when the root test script never runs
         // workspace scripts, so their extra phases are not part of full validation either, unless it
         // runs type tests, which the graph does not track (2026-11-04: LobeHub's root runs only its own
@@ -499,66 +536,82 @@ export function planSelectiveTestCommands(
         if (!paths.length && !runsWorkspaceScripts && !/--typecheck\b/.test(script ?? "")) continue;
         return refuse("Workspace test scripts require a single declared Vitest phase without lifecycle hooks or discovery blind spots");
       }
-      if (vitest.config) {
-        // The script runs one named configuration: plan with only that one, and report files it does not
-        // include as outside the suite (apps/cli's vitest.e2e.config.mts tests run under `test:e2e`).
-        const named = child.testRunnerConfigs?.find(config => config.file === vitest.config);
-        if (!named || (named.includes.length === 0 && !named.isDefault)) return refuse("A workspace test script names a Vitest configuration DiffCI did not discover");
-        child = { ...child, testRunnerConfigs: [named] };
-        if (named.includes.length) {
-          const outside = paths.filter(path => !configAllowsPath(named, path) || !named.includes.some(glob => matchesGlob(path, glob)));
-          if (outside.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...outside.map(path => `${suite.packageRoot}/${path}`)];
-          paths = paths.filter(path => !outside.includes(path));
+      const several = phases.length > 1;
+      // How many phases leave a file out: one that any of them runs is not outside the suite.
+      const leftOut = new Map<string, number>();
+      const leaveOut = (left: readonly string[]) => { for (const path of new Set(left)) leftOut.set(path, (leftOut.get(path) ?? 0) + 1); };
+      const selected = paths;
+      for (const vitest of phases) {
+        let child = suite.profile;
+        let paths = selected;
+        const configArgs = vitest.config ? ["--config", vitest.config] : [];
+        const suffix = several ? `:${vitest.config ?? "default"}` : "";
+        // Beside another phase, a bare `vitest` runs its default configuration only.
+        const configFile = vitest.config ?? (several ? defaultVitestConfig(suite.profile) : undefined);
+        if (several && !configFile) return refuse("A workspace test script runs several Vitest configurations, one of which DiffCI did not discover");
+        if (configFile) {
+          // The phase runs one named configuration: plan with only that one, and report files it does not
+          // include as outside the suite (apps/cli's vitest.e2e.config.mts tests run under `test:e2e`).
+          const named = child.testRunnerConfigs?.find(config => config.file === configFile);
+          if (!named || (named.includes.length === 0 && !named.isDefault)) return refuse("A workspace test script names a Vitest configuration DiffCI did not discover");
+          child = { ...child, testRunnerConfigs: [named] };
+          if (named.includes.length) {
+            const outside = paths.filter(path => !configAllowsPath(named, path) || !named.includes.some(glob => matchesGlob(path, glob)));
+            leaveOut(outside.map(path => `${suite.packageRoot}/${path}`));
+            paths = paths.filter(path => !outside.includes(path));
+          }
         }
-      }
-      const wrap = (args: string[]): CommandSpec => profile.packageManager === "npm"
-        ? { executable: "npm", args: ["exec", "--offline", `--workspace=${suite.packageRoot}`, "--", "vitest", ...args] }
-        : { executable: "pnpm", args: ["--dir", suite.packageRoot, "exec", "vitest", ...args] };
-      const projectConfigs = child.testRunnerConfigs?.filter(config => config.projects !== undefined) ?? [];
-      if (projectConfigs.length) {
-        const config = projectConfigs[0]!;
-        if (projectConfigs.length !== 1 || !config.projects) return refuse("Vitest projects must be statically declared inline in one configuration");
-        const variants = child.testRunnerConfigs?.filter(other => other !== config && other.runner === "vitest") ?? [];
-        const planned = projectAndVariantGroups(
-          config,
-          variants,
-          paths,
-          wrap,
-          (variant, claimed) => wrap(["run", "--config", variant.file, ...claimed]),
-          `${suite.packageRoot}:`,
-          `${suite.packageRoot}/`,
-        );
-        if (typeof planned === "string") return refuse(planned);
-        // The package's test script is plain `vitest` (checked above), so files its projects exclude never run.
-        groups.push(...planned.groups);
-        if (planned.excluded.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...planned.excluded];
-        continue;
-      }
-      if (child.testRunnerConfigs?.some(config => config.runtimeSelectionUnsafe)) {
-        // Preserve state-sharing files together in the original package process.
-        // Only whole unaffected packages may be omitted, never files within it.
-        if (paths.length) groups.push({ runnerId: `${suite.packageRoot}:full`, label: "Full non-isolated workspace suite", paths: child.testFilePaths.map(path => `${suite.packageRoot}/${path}`), commandSpec: wrap(["run", ...(vitest.typecheck ? ["--typecheck"] : [])]) });
-        else if (vitest.typecheck) groups.push({ runnerId: `${suite.packageRoot}:types`, label: "Full workspace type tests", paths: [], commandSpec: wrap(["run", "--typecheck.only", "--passWithNoTests"]) });
-        continue;
-      }
-      // An unselected workspace can still contribute a package-wide type phase. Its runtime config is
-      // not part of this command, so do not turn an empty local plan into an all-suite diagnostic (#376).
-      const local = planSelectiveTestCommands({ ...child, packageManager: "pnpm" }, paths, { diagnoseEmptySelection: false });
-      if (local.refusalReason) return refuse(local.refusalReason);
-      if (local.outsideSuitePaths?.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...local.outsideSuitePaths.map(path => `${suite.packageRoot}/${path}`)];
-      for (const group of local.groups) {
-        const prefix = group.commandSpec.args.slice(0, group.commandSpec.args.length - group.paths.length);
-        const batches: string[][] = [[]];
-        for (const path of group.paths) {
-          if (path.length > 3000) return refuse("Workspace test path exceeds the safe command length");
-          const batch = batches[batches.length - 1]!;
-          if (batch.length && batch.join(" ").length + path.length > 3500) batches.push([path]);
-          else batch.push(path);
+        const wrap = (args: string[]): CommandSpec => profile.packageManager === "npm"
+          ? { executable: "npm", args: ["exec", "--offline", `--workspace=${suite.packageRoot}`, "--", "vitest", ...args] }
+          : { executable: "pnpm", args: ["--dir", suite.packageRoot, "exec", "vitest", ...args] };
+        const projectConfigs = child.testRunnerConfigs?.filter(config => config.projects !== undefined) ?? [];
+        if (projectConfigs.length) {
+          const config = projectConfigs[0]!;
+          if (projectConfigs.length !== 1 || !config.projects) return refuse("Vitest projects must be statically declared inline in one configuration");
+          const variants = child.testRunnerConfigs?.filter(other => other !== config && other.runner === "vitest") ?? [];
+          const planned = projectAndVariantGroups(
+            config,
+            variants,
+            paths,
+            wrap,
+            (variant, claimed) => wrap(["run", "--config", variant.file, ...claimed]),
+            `${suite.packageRoot}:`,
+            `${suite.packageRoot}/`,
+          );
+          if (typeof planned === "string") return refuse(planned);
+          // The package's test script runs only Vitest (checked above), so files its projects exclude never run.
+          groups.push(...planned.groups);
+          leaveOut(planned.excluded);
+          continue;
         }
-        for (const [index, batch] of batches.entries()) groups.push({ ...group, runnerId: `${suite.packageRoot}:${group.runnerId}:${index}`, paths: batch.map(path => `${suite.packageRoot}/${path}`), commandSpec: wrap([...prefix.slice(2), ...batch]) });
+        if (child.testRunnerConfigs?.some(config => config.runtimeSelectionUnsafe)) {
+          // Preserve state-sharing files together in the original package process.
+          // Only whole unaffected packages may be omitted, never files within it.
+          if (paths.length) groups.push({ runnerId: `${suite.packageRoot}:full${suffix}`, label: "Full non-isolated workspace suite", paths: child.testFilePaths.map(path => `${suite.packageRoot}/${path}`), commandSpec: wrap(["run", ...configArgs, ...(vitest.typecheck ? ["--typecheck"] : [])]) });
+          else if (vitest.typecheck) groups.push({ runnerId: `${suite.packageRoot}:types${suffix}`, label: "Full workspace type tests", paths: [], commandSpec: wrap(["run", ...configArgs, "--typecheck.only", "--passWithNoTests"]) });
+          continue;
+        }
+        // An unselected workspace can still contribute a package-wide type phase. Its runtime config is
+        // not part of this command, so do not turn an empty local plan into an all-suite diagnostic (#376).
+        const local = planSelectiveTestCommands({ ...child, packageManager: "pnpm" }, paths, { diagnoseEmptySelection: false });
+        if (local.refusalReason) return refuse(local.refusalReason);
+        leaveOut((local.outsideSuitePaths ?? []).map(path => `${suite.packageRoot}/${path}`));
+        for (const group of local.groups) {
+          const prefix = group.commandSpec.args.slice(0, group.commandSpec.args.length - group.paths.length);
+          const batches: string[][] = [[]];
+          for (const path of group.paths) {
+            if (path.length > 3000) return refuse("Workspace test path exceeds the safe command length");
+            const batch = batches[batches.length - 1]!;
+            if (batch.length && batch.join(" ").length + path.length > 3500) batches.push([path]);
+            else batch.push(path);
+          }
+          for (const [index, batch] of batches.entries()) groups.push({ ...group, runnerId: `${suite.packageRoot}:${group.runnerId}:${index}`, paths: batch.map(path => `${suite.packageRoot}/${path}`), commandSpec: wrap([...prefix.slice(2), ...batch]) });
+        }
+        // Type-test files are not runtime selection candidates. Retain the entire type suite.
+        if (vitest.typecheck) groups.push({ runnerId: `${suite.packageRoot}:types${suffix}`, label: "Full workspace type tests", paths: [], commandSpec: wrap(["run", ...configArgs, "--typecheck.only", "--passWithNoTests"]) });
       }
-      // Type-test files are not runtime selection candidates. Retain the entire type suite.
-      if (vitest.typecheck) groups.push({ runnerId: `${suite.packageRoot}:types`, label: "Full workspace type tests", paths: [], commandSpec: wrap(["run", "--typecheck.only", "--passWithNoTests"]) });
+      const outside = [...leftOut].filter(([, count]) => count === phases.length).map(([path]) => path);
+      if (outside.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...outside];
     }
     if (!groups.some(group => group.paths.length)) return refuse("No workspace runtime suite can be safely narrowed; full validation is required");
     return { commands: groups.map(g => g.commandSpec), groups, unroutedPaths: [], ...(outsideSuitePaths?.length ? { outsideSuitePaths: outsideSuitePaths.sort() } : {}) };
