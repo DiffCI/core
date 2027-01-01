@@ -23,6 +23,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { scriptConfigs } from "./script-configs.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
+import { expandVitestConfig, exportsNoConfig } from "./vitest-config-source.js";
 import { jestTestRegexGlobs } from "./jest-test-regex.js";
 import { compileIgnoreRegexes, extractTestPatterns, isIgnoredPath, isUnderRoots, type ExtractedTestPatterns } from "./runner-universe.js";
 import { join, posix, resolve } from "node:path";
@@ -1041,7 +1042,7 @@ function unwrapConfigExpression(value: ts.Expression): ts.Expression {
 }
 
 /** A module a Vitest config imports, read without executing it (#405). */
-export interface ConfigModule { source: string }
+export interface ConfigModule { source: string; /** File name, for a `./sibling`. */ file?: string }
 /** Reads the module a config names; relative to the config's own directory. */
 export type ConfigModuleReader = (specifier: string) => ConfigModule | undefined;
 interface VitestReadContext { readModule?: ConfigModuleReader }
@@ -2023,7 +2024,7 @@ export function relativeModuleReader(directory: string): ConfigModuleReader {
     for (const extension of MODULE_EXTENSIONS) {
       const path = join(directory, specifier + extension);
       try {
-        if (statSync(path).isFile()) return { source: readFileSync(path, "utf8") };
+        if (statSync(path).isFile()) return { source: readFileSync(path, "utf8"), file: posix.basename(specifier + extension) };
       } catch { /* try the next extension */ }
     }
     return undefined;
@@ -2080,10 +2081,20 @@ export function discoverTestRunnerConfigs(
     if (vite) viteConfigTaken = true;
     const runner = vite ? "vitest" : m![1]!.toLowerCase() as "vitest" | "jest";
     const isDefault = vite || m![2] === undefined;
-    const staticVitest = runner === "vitest" ? staticVitestConfig(source, {
-      allowPlugins: !vite,
-      readModule: name.includes("/") ? (options.moduleReader ?? relativeModuleReader)(join(repoPath, posix.dirname(name))) : readModule,
-    }) : undefined;
+    // Vitest cannot start with it, so it is a module other configs import.
+    if (runner === "vitest" && !vite && !scripted && exportsNoConfig(source)) continue;
+    const moduleReader = name.includes("/") ? (options.moduleReader ?? relativeModuleReader)(join(repoPath, posix.dirname(name))) : readModule;
+    let staticVitest = runner === "vitest" ? staticVitestConfig(source, { allowPlugins: !vite, readModule: moduleReader }) : undefined;
+    let siblingFiles: string[] = [];
+    if (runner === "vitest" && !staticVitest) {
+      const expanded = expandVitestConfig(source, moduleReader);
+      const read = expanded && staticVitestConfig(expanded.source, { allowPlugins: !vite, readModule: moduleReader });
+      if (read) {
+        staticVitest = read;
+        source = expanded.source;
+        siblingFiles = expanded.files.map((file) => posix.join(posix.dirname(name), file));
+      }
+    }
     // Generic extraction remains useful for Jest, but keys in a Vite plugin, callback or arbitrary
     // wrapper must never narrow a Vitest suite. Fall back to an explicitly incomplete declaration.
     // A vite config's literal includes may still WIDEN the universe (never authoritative): its plugins
@@ -2143,8 +2154,8 @@ export function discoverTestRunnerConfigs(
       ...(projectErrors.length ? { projectDiscoveryErrors: projectErrors } : {}),
       ...(runner === "vitest" ? { projects } : {}),
       // These file names are not known as configuration elsewhere, so a change to one is reported here.
-      ...(jestModelled?.inputs.length || named?.files.length || json || scripted
-        ? { inputs: [...(jestModelled?.inputs ?? []), ...(named?.files ?? []), ...(json || scripted ? [name] : [])] } : {}),
+      ...(jestModelled?.inputs.length || named?.files.length || siblingFiles.length || json || scripted
+        ? { inputs: [...(jestModelled?.inputs ?? []), ...(named?.files ?? []), ...siblingFiles, ...(json || scripted ? [name] : [])] } : {}),
       ...(runner === "vitest" && runtimeIsolationUnsafe(source, helperProjectDiscovery?.range) ? { runtimeSelectionUnsafe: true } : {}),
       file: name,
       runner,
