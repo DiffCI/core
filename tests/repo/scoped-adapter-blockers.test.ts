@@ -152,6 +152,59 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  // Vercel AI's examples/nuxt-openai (#613): an example app imports the package under change, no test loads it.
+  const leafRepo = (change: (root: string) => void = () => {}): string => {
+    const root = sdkRepo();
+    write(root, "pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n  - 'examples/*'\n");
+    rmSync(join(root, "dev-packages"), { recursive: true });
+    write(root, "examples/nuxt-openai/package.json", JSON.stringify({ name: "@example/nuxt-openai", private: true, scripts: { build: "nuxt build" }, dependencies: { nuxt: "4.0.0", "@sdk/utils": "workspace:*" } }));
+    write(root, "examples/nuxt-openai/tsconfig.json", JSON.stringify({ extends: "./.nuxt/tsconfig.json" }));
+    write(root, "examples/nuxt-openai/nuxt.config.ts", "export default defineNuxtConfig({ modules: ['@nuxtjs/tailwindcss'] });");
+    write(root, "examples/nuxt-openai/pages/index.vue", "<template><NuxtPage /></template>\n");
+    write(root, "examples/nuxt-openai/server/api/chat.ts", "import { bedrock } from '../../../../packages/utils/src/bedrock'; export default () => bedrock();");
+    change(root);
+    return root;
+  };
+
+  it("does not let a leaf Nuxt app decide a change to a package it uses", async () => {
+    const root = leafRepo();
+    try {
+      const { graph, impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.ok(graph.graph.transitiveDependentsOf("packages/utils/src/bedrock.ts").includes("examples/nuxt-openai/server/api/chat.ts"));
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+      assert.deepEqual(plan.selectedTests, ["packages/utils/test/bedrock.test.ts"]);
+      // The app's own files still decide.
+      for (const path of ["examples/nuxt-openai/server/api/chat.ts", "examples/nuxt-openai/pages/index.vue"]) {
+        const own = await planFor(root, path);
+        assert.ok(own.impact.fallbackReasons.some((reason) => reason.startsWith("Nuxt implicit routes")), JSON.stringify(own.impact.fallbackReasons));
+        assert.equal(own.plan.mode, "FULL");
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  const uses: [string, (root: string) => void][] = [
+    ["a test imports one of its files", (root) => write(root, "packages/utils/test/app.test.ts", "import { it } from 'vitest'; import chat from '../../../examples/nuxt-openai/server/api/chat'; it('works', () => { chat(); });")],
+    ["a test starts it by directory", (root) => write(root, "packages/utils/test/app.test.ts", "import { it } from 'vitest'; import { join } from 'node:path'; import { start } from 'server-kit'; it('works', () => start(join('examples', 'nuxt-openai')));")],
+    ["another package depends on it", (root) => write(root, "packages/site/package.json", JSON.stringify({ name: "@sdk/site", dependencies: { "@example/nuxt-openai": "workspace:*" } }))],
+    ["a root script names it", (root) => write(root, "package.json", JSON.stringify({ name: "sdk-monorepo", private: true, scripts: { test: "pnpm --filter @example/nuxt-openai build && pnpm -r test" }, devDependencies: { vitest: "4.1.8" } }))],
+    ["a runner configuration aliases into it", (root) => write(root, "packages/utils/vitest.config.ts", "export default { test: { alias: { '#app': '../../examples/nuxt-openai/server' } } };")],
+    ["the setup files tests load cannot be read", (root) => write(root, "packages/utils/vitest.config.ts", "import { setup } from './setup-list'; export default { test: { setupFiles: setup() } };")],
+    ["it has a runner configuration", (root) => write(root, "examples/nuxt-openai/playwright.config.ts", "export default { testDir: './e2e' };")],
+    ["it has a test of its own", (root) => write(root, "examples/nuxt-openai/test/chat.test.ts", "import { it } from 'vitest'; import chat from '../server/api/chat'; it('works', () => { chat(); });")],
+    ["it has a test script DiffCI found no tests for", (root) => write(root, "examples/nuxt-openai/package.json", JSON.stringify({ name: "@example/nuxt-openai", scripts: { "test:e2e": "node e2e.mjs" }, dependencies: { nuxt: "4.0.0" } }))],
+  ];
+  for (const [when, change] of uses) {
+    it(`keeps a Nuxt app's blocker for a package it uses when ${when}`, async () => {
+      const root = leafRepo(change);
+      try {
+        const { graph, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+        assert.ok(!(graph.scopedAdapterBlockers ?? []).some((blocker) => blocker.leafDirectories), JSON.stringify(graph.scopedAdapterBlockers));
+        assert.equal(plan.mode, "FULL");
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
   it("keeps the Nuxt blocker global when the app's config reaches other directories", async () => {
     const root = sdkRepo({ nuxtConfig: "export default defineNuxtConfig({ extends: ['../shared-layer'] });" });
     try {

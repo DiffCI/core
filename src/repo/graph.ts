@@ -890,6 +890,8 @@ export async function buildDependencyGraph(
   const blockerFiles = new Map<string, Set<string>>();
   // Files an unread component may load (see ScopedAdapterBlocker.dependencies).
   const blockerDependencies = new Map<string, Set<string>>();
+  // Blockers about what an app's own files load, which a leaf app keeps to itself (see leafApps).
+  const appBlockers = new Set<string>();
   const addScope = (reason: string, directory: string) => {
     if (scope) return;
     let scopes = blockerScopes.get(reason);
@@ -930,7 +932,10 @@ export async function buildDependencyGraph(
   };
   // A Go package is a directory (#78): its blockers are scoped to the directory of the file that names them.
   const goScope = (path: string) => path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
-  for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) addScope(reason, item.id === "vue" ? vueScope(path) : item.id === "go" ? goScope(path) : packageScope(path));
+  for (const item of contributions) for (const { path, reason } of [...(item.fileBlockers ?? []), ...(item.subjectBlockers ?? [])]) {
+    if (item.id === "vue") appBlockers.add(reason);
+    addScope(reason, item.id === "vue" ? vueScope(path) : item.id === "go" ? goScope(path) : packageScope(path));
+  }
   for (const item of adapterResults) {
     for (const { directory, reason, files: reaching } of item.directoryBlockers ?? []) {
       if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
@@ -1506,6 +1511,7 @@ export async function buildDependencyGraph(
             const configRel = toRelativeInternal(repoPath, config);
             const reason = `Invalid importer TypeScript configuration: ${configRel}`;
             adapterBlockers.push(reason);
+            appBlockers.add(reason);
             // Only the files this configuration governs resolve with the wrong options. That is confined
             // to a nested package only when no workspace package links to it by name and nothing the
             // configuration states points outside the package (an alias there would hide its edges).
@@ -2041,6 +2047,52 @@ export async function buildDependencyGraph(
     return loaded;
   };
 
+  /** The package directories among `directories` that hold no test and that nothing outside uses (#613): Vercel
+   * AI's `examples/nuxt-openai` imports `ai`, so every change to `ai` reached the app and ran the full suite,
+   * although no test loads it. An edge into the directory, or a manifest or a file tests load that names the
+   * package or its directory, keeps it out: a test may build or start the app. */
+  const leafApps = (directories: string[]): Set<string> => {
+    const leaves = new Set<string>();
+    if (scope || !directories.length || !profile.testFilePaths.length) return leaves;
+    const textOf = (path: string): string | undefined => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } };
+    const runnerConfigs = [...(profile.testRunnerConfigs ?? []).map((config) => config.file), ...files.filter((file) => /(?:^|\/)(?:vitest|jest|playwright|cypress|karma)\.[^/]+$/.test(file))];
+    const manifests = files.filter((file) => posix.basename(file) === "package.json");
+    const candidates = new Map<string, (text: string) => boolean>();
+    for (const directory of directories) {
+      const inside = (path: string) => path.startsWith(`${directory}/`);
+      if (!manifests.includes(`${directory}/package.json`) || [...testFileSet].some(inside) || runnerConfigs.some(inside)) continue;
+      if (edges.some((edge) => inside(edge.to) && !inside(edge.from))) continue;
+      const names = [directory];
+      const known = manifests.filter(inside).every((manifest) => {
+        try {
+          const parsed = JSON.parse(textOf(manifest) ?? "") as { name?: unknown; scripts?: Record<string, unknown> };
+          if (typeof parsed.name === "string" && parsed.name) names.push(parsed.name);
+          // A test script without a test file DiffCI found is a suite it does not know.
+          return !Object.keys(parsed.scripts ?? {}).some((name) => /^test(?::|$)/.test(name));
+        } catch { return false; }
+      });
+      if (!known) continue;
+      // `../nuxt-app` and `join(root, "examples", "nuxt-app")` name the directory by its last segment alone.
+      const last = posix.basename(directory).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const segment = new RegExp(`["'\`/]${last}(?=["'\`/])`);
+      candidates.set(directory, (text) => names.some((name) => text.includes(name)) || segment.test(text));
+    }
+    // When what tests load is not known (a setup file that cannot be read), a test may load any app.
+    const loaded = candidates.size ? filesTestsLoad() : undefined;
+    if (!loaded) return leaves;
+    // A configuration file can alias an import into the app, or start it before the tests.
+    const configs = [...runnerConfigs, ...files.filter((file) => /(?:^|\/)[^/]+\.(?:config|workspace)\.[^/]+$|(?:^|\/)\.[^/]+rc(?:\.[^/]+)?$/.test(file))];
+    for (const path of new Set([...manifests, ...configs, ...loaded])) {
+      const text = textOf(path);
+      for (const [directory, mentioned] of candidates) {
+        if (!path.startsWith(`${directory}/`) && (text === undefined || mentioned(text))) candidates.delete(directory);
+      }
+      if (!candidates.size) return leaves;
+    }
+    for (const directory of candidates.keys()) leaves.add(directory);
+    return leaves;
+  };
+
   // A test's edge to a `.svelte`, `.astro` or `.mdx` file ends there, so a test that reached a change only
   // through such a component was left out of a SELECTIVE plan with no reason (#584). What the components tests
   // load may use is followed here, through further components and through code. A change that reaches one of
@@ -2236,6 +2288,7 @@ export async function buildDependencyGraph(
       const list = `${named.slice(0, 3).join(", ")}${named.length > 3 ? ` and ${named.length - 3} more` : ""}`;
       const reason = `Unresolved Vue dependencies require full validation: ${list}`;
       adapterBlockers.push(reason);
+      appBlockers.add(reason);
       addScope(reason, directory);
     }
   }
@@ -2243,6 +2296,14 @@ export async function buildDependencyGraph(
   if (scope && unresolved.length) adapterBlockers.push("Unresolved dependencies in the declared Vue suite require full validation");
   if (scope && edges.some(edge => outsideScope(edge.from) || outsideScope(edge.to))) adapterBlockers.push("Vue asset or macro dependency crosses the declared package boundary");
   const scopedAdapterBlockers = scopeAdapterBlockers(adapterBlockers, blockerScopes, dependentsOnly, blockerFiles, blockerDependencies);
+  const leaves = leafApps([...new Set(scopedAdapterBlockers.filter((blocker) => appBlockers.has(blocker.reason)).flatMap((blocker) => blocker.directories))]);
+  for (const blocker of scopedAdapterBlockers) {
+    if (!appBlockers.has(blocker.reason)) continue;
+    const leafDirectories = blocker.directories.filter((directory) => leaves.has(directory));
+    if (!leafDirectories.length) continue;
+    blocker.leafDirectories = leafDirectories;
+    blocker.directories = blocker.directories.filter((directory) => !leaves.has(directory));
+  }
   // A type-only import of a subpath the package neither exports nor contains resolves nowhere, installed or not
   // (payloadcms/payload's stale `import type { ... } from 'payload/types'`): it hides no edge a change can reach.
   const namesNothing = (ref: ResolutionReference) => {
@@ -2844,7 +2905,8 @@ export function explainUnsafeConfidenceForDelta(result: DependencyGraphResult, c
  * inside that directory, so this is stricter than the per-importer narrowing of unresolved imports. A
  * blocker with `reach: "dependents"` ignores the files the changed files depend on. A changed file listed
  * in the blocker's `files` (a build file naming a nested Cargo root) reaches it too, and so does a change
- * to one of its `dependencies` or to anything they depend on. */
+ * to one of its `dependencies` or to anything they depend on. One of its `leafDirectories` is reached only by
+ * a changed file inside it. */
 export function relevantScopedAdapterBlockers(result: DependencyGraphResult, changedFiles: string[]): ScopedAdapterBlocker[] {
   const blockers = result.scopedAdapterBlockers ?? [];
   if (!blockers.length) return [];
@@ -2863,7 +2925,8 @@ export function relevantScopedAdapterBlockers(result: DependencyGraphResult, cha
   const reached = directoriesOf(touched), reachedByDependents = directoriesOf(dependents);
   return blockers.filter((blocker) => blocker.directories.some((directory) => (blocker.reach === "dependents" ? reachedByDependents : reached).has(directory))
     || (blocker.files ?? []).some((file) => changedFiles.includes(file))
-    || (blocker.dependencies ?? []).some((file) => dependents.has(file)));
+    || (blocker.dependencies ?? []).some((file) => dependents.has(file))
+    || (blocker.leafDirectories ?? []).some((directory) => changedFiles.some((file) => file.startsWith(`${directory}/`))));
 }
 
 /** The `reason` of the unresolved record a spawned Node entry point DiffCI cannot resolve becomes (#363). */

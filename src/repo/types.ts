@@ -363,6 +363,9 @@ export interface ScopedAdapterBlocker {
   /** Files that components DiffCI does not read may load (#584). A change to one of them, or to a file one of
    * them depends on, reaches the blocker. */
   dependencies?: string[];
+  /** Directories of apps no test loads and nothing outside uses (#613). Every relationship DiffCI cannot see
+   * starts at a file inside, so only a changed path inside one reaches the blocker. */
+  leafDirectories?: string[];
 }
 
 /**

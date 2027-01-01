@@ -1309,7 +1309,7 @@ export class ImpactAnalyzer {
       if (!fallbackReasons.includes(blocker.reason)) fallbackReasons.push(blocker.reason);
     }
     if (reachedScopedBlockers.length) {
-      const paths = [...new Set(reachedScopedBlockers.flatMap((blocker) => blocker.directories))].sort();
+      const paths = [...new Set(reachedScopedBlockers.flatMap((blocker) => [...blocker.directories, ...(blocker.leafDirectories ?? [])]))].sort();
       riskSignals.push({
         level: "critical",
         reason: "SCOPED_ADAPTER_BLOCKER",

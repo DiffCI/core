@@ -34,7 +34,7 @@ async function blockers(files: Record<string, string>): Promise<{ global: string
     const graph = await buildDependencyGraph({ repoPath: root, excludeDirs: ["node_modules", ".git"] });
     return {
       global: (graph.adapterBlockers ?? []).filter((reason) => reason.startsWith("Invalid importer")),
-      scoped: (graph.scopedAdapterBlockers ?? []).filter((blocker) => blocker.reason.startsWith("Invalid importer")).map(({ reason, directories }) => ({ reason, directories: [...directories] })),
+      scoped: (graph.scopedAdapterBlockers ?? []).filter((blocker) => blocker.reason.startsWith("Invalid importer")).map(({ reason, directories, leafDirectories }) => ({ reason, directories: [...directories], ...(leafDirectories ? { leafDirectories } : {}) })),
       edges: graph.graph.transitiveDependentsOf("packages/app/src/a.ts"),
     };
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -80,7 +80,7 @@ test("a generated Nuxt base one directory up is confined to its app", async () =
     "packages/web/server/h.ts": "export const h = 1;\n",
   });
   assert.deepEqual(result.global, []);
-  assert.deepEqual(result.scoped, [{ reason: "Invalid importer TypeScript configuration: packages/web/server/tsconfig.json", directories: ["packages/web"] }]);
+  assert.deepEqual(result.scoped, [{ reason: "Invalid importer TypeScript configuration: packages/web/server/tsconfig.json", directories: [], leafDirectories: ["packages/web"] }]);
 });
 
 test("an empty files list does not hide another error in the same file (#610)", async () => {

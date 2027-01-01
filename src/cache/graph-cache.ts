@@ -35,7 +35,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 34: Svelte and Astro script imports are edges, and only components DiffCI does not read add scoped blockers (#585).
 // 35: Blood adapter: package-level sources and tests; bloodSources, bloodTestTargets.
 // 36: workspace entries written without an extension are edges; unmapped workspace imports carry targetRoot.
-export const GRAPH_CACHE_SCHEMA_VERSION = "36";
+// 37: scoped blockers carry leafDirectories, which only a change inside them reaches (#613).
+export const GRAPH_CACHE_SCHEMA_VERSION = "37";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
