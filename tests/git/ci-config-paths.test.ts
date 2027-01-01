@@ -163,3 +163,23 @@ test("an Azure Pipelines change that a test reads still runs every test (#183)",
     assert.ok(plan.fallbackReasons.some((reason) => reason.startsWith("CI workflow definition(s) changed")));
   } finally { rmSync(r.root, { recursive: true, force: true }); }
 });
+
+// #619: both selected no tests. The first step was read as `npm ci`, the second as the root's `build`.
+test("a workflow that runs its tests through a package script is not cleared", async () => {
+  const workflow = (step: string, node: number) => `on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${node}\n      - ${step}\n`;
+  const plan = async (step: string, web: string) => {
+    const r = repository({
+      "package.json": JSON.stringify({ name: "synthetic", type: "module", scripts: { test: "node --test src/*.test.js", ci: "node --test src/*.test.js", build: "tsc" } }),
+      "web/package.json": JSON.stringify({ name: "web", scripts: { build: web } }),
+      ".github/workflows/check.yml": workflow(step, 20),
+    }, { ".github/workflows/check.yml": workflow(step, 22) });
+    try { return (await analyzeCheckout({ repoPath: r.root, base: r.base, head: "HEAD" })).plan; } finally { rmSync(r.root, { recursive: true, force: true }); }
+  };
+  const inWeb = "run: npm run build\n        working-directory: web";
+  const [root, nested, buildOnly] = await Promise.all([plan("run: npm run ci", "tsc"), plan(inWeb, "node --test"), plan(inWeb, "tsc")]);
+  assert.ok(root.commandSynthesis?.groups?.some((group) => group.label === "CI workflow .github/workflows/check.yml job check"));
+  assert.equal(nested.mode, "FULL");
+  assert.deepEqual(nested.skippedTests, []);
+  assert.equal(buildOnly.mode, "SELECTIVE");
+  assert.deepEqual(buildOnly.selectedTests, []);
+});

@@ -828,6 +828,8 @@ For `Unknown changed file` and `Deleted source/asset`, `observe --json` also ret
 | `Infrastructure code … is outside the dependency graph; full validation required` | Edit a script under `ops/` that no test imports | Yes: declare it in `inputs` |
 | `Lockfile readers could not be resolved: …; full validation required` | Change `yarn.lock` while repository code reads it in a way DiffCI cannot trace | No |
 
+A changed workflow that runs no tests selects none. To decide, DiffCI reads the body of each package script a step runs, and the scripts that one runs, from the `package.json` of the package the step runs in (`working-directory`, `cd`, `--prefix`, `--workspace`). `npm run ci` with `"ci": "vitest run"` runs tests; the same step with `"ci": "eslint . && tsc"` doesn't. A change to that job runs the full suite when a script's body can't be found, or when the step runs tests in another package.
+
 _The named `Tool configuration changed` reasons, including the Mocha fallback, were contributed by [@tyza66](https://github.com/tyza66) in [#144](https://github.com/DiffCI/core/pull/144), [#155](https://github.com/DiffCI/core/pull/155) and [#156](https://github.com/DiffCI/core/pull/156)._
 
 ### Dependencies

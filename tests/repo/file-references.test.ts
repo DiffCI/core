@@ -9,7 +9,7 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
 import { contentNamesPath, foldJoinedLiterals, infrastructureRole, isImplicitlyLoadedFile, isLintConfig, isWorkerConfig, referencePattern, referenceTokens, repositoryListing, resolveFileReferences, testScriptClosure, withoutCodeComments, knownPathBases, type ReferenceResolutionInput, testReachableWorkspaceScripts } from "../../src/repo/file-references.js";
-import { classifyWorkflowChange, workflowFeedsTests, workflowJobTestCommands, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
+import { classifyWorkflowChange, workflowFeedsTests, workflowJobTestCommands, workflowMayRunTests, type PackageScripts } from "../../src/repo/workflow-test-steps.js";
 import { analyzeGitDelta, packageJsonChangeKind } from "../../src/git/git-diff.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
@@ -356,7 +356,7 @@ describe("workflowMayRunTests", () => {
     assert.equal(workflowMayRunTests(wf("      - run: npm run build\n"), { build: "tsc" }), false);
     assert.equal(workflowMayRunTests(wf("      - run: node scripts/deploy.mjs\n")), true);
     // A script can be named like a package manager's own command.
-    for (const run of ["npm run ci", "npm run -s ci", "npm run-script ci", "npm run --workspace web ci", "pnpm run ci", "pnpm -r run ci", "yarn run ci", "yarn ci", "bun run ci"]) {
+    for (const run of ["npm run ci", "npm run -s ci", "npm run-script ci", "pnpm run ci", "yarn run ci", "yarn ci", "bun run ci"]) {
       assert.equal(workflowMayRunTests(wf(`      - run: ${run}\n`), { ci: "vitest run" }), true, run);
       assert.equal(workflowMayRunTests(wf(`      - run: ${run}\n`), { ci: "tsc" }), false, run);
       assert.equal(workflowMayRunTests(wf(`      - run: ${run === "yarn ci" ? "yarn run ci" : run}\n`)), true, `${run}, undeclared`);
@@ -368,6 +368,64 @@ describe("workflowMayRunTests", () => {
     assert.equal(workflowMayRunTests(wf("      - run: npx diffci verify --json\n")), true);
     assert.equal(workflowMayRunTests(wf("      - run: npx diffci check\n")), true);
     assert.equal(workflowMayRunTests("on: push\njobs:\n  ci:\n    if: github.event_name == 'push'\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm test\n"), true);
+  });
+});
+
+describe("package scripts a workflow step runs (#619)", () => {
+  const wf = (step: string, node = "20", top = "") => `on: push\n${top}jobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${node}\n      - ${step}\n`;
+  const web = (...scripts: Record<string, string>[]) => (): PackageScripts[] => scripts.map((entry, index) => ({ dir: index ? `packages/p${index}` : "web", name: index ? `@x/p${index}` : "@x/web", scripts: entry }));
+  const elsewhere = [
+    "run: npm run build\n        working-directory: web", "run: npm run build\n        working-directory: ./web/", "run: npm run build\n        working-directory: web/src",
+    "run: npm --prefix web run build", "run: npm run build --prefix=web", "run: npm run build -w web", "run: npm run --workspace @x/web build", "run: npm run build --workspaces",
+    "run: cd web && npm run build", "run: |\n          cd web\n          npm run build", "run: pnpm -r run build", "run: pnpm run build --filter web", "run: yarn --cwd web build",
+    "run: npm run build\n        working-directory: ${{ matrix.package }}", "run: cd \"$PACKAGE\" && npm run build",
+  ];
+
+  it("reads the script of the package the step runs in, not the root's", () => {
+    for (const step of elsewhere) {
+      assert.equal(workflowMayRunTests(wf(step), { build: "tsc" }, web({ build: "vitest run" })), true, step);
+      // pnpm and yarn read an option before the script name as unknown, whatever the package.
+      if (!step.includes("yarn --cwd")) assert.equal(workflowMayRunTests(wf(step), { build: "tsc" }, web({ build: "vite build" })), false, `${step}, build only`);
+      assert.equal(workflowMayRunTests(wf(step), {}, web({})), true, `${step}, undeclared`);
+      assert.equal(workflowMayRunTests(wf(step), { build: "tsc" }, () => [{ dir: "web" }]), true, `${step}, unreadable package.json`);
+      assert.equal(workflowMayRunTests(wf(step), { build: "tsc" }), true, `${step}, packages not given`);
+    }
+    assert.equal(workflowMayRunTests(wf("run: npm run build", "20", "defaults:\n  run:\n    working-directory: web\n"), { build: "tsc" }, web({ build: "vitest run" })), true);
+  });
+
+  it("does not read packages the step does not run in", () => {
+    const packages = web({ build: "tsc", ci: "vitest run" }, { build: "vitest run" });
+    for (const step of ["run: npm run build", "run: npm run build\n        working-directory: .", "run: npm run build\n        working-directory: ${{ github.workspace }}", "run: npm run build\n        working-directory: web", "run: npm run build -w @x/web", "run: rm -r dist && npm run build", "run: npm ci\n        working-directory: web"]) {
+      assert.equal(workflowMayRunTests(wf(step), { build: "tsc" }, packages), false, step);
+    }
+  });
+
+  it("follows scripts run by other scripts, in their own package", () => {
+    const check = (body: string, more: Record<string, string> = {}) => workflowMayRunTests(wf("run: npm run ci"), { ci: body, lint: "eslint .", build: "tsc", "check:unit": "vitest run", "check:types": "tsc", ...more }, web({ verify: "npm run inner", inner: "vitest run", build: "tsc" }));
+    for (const body of ["npm run lint && npm run check:unit", "run-s lint check:unit", "run-p lint \"check:unit -- --bail\"", "npm-run-all --parallel lint check:*", "node --run check:unit", "concurrently npm:lint npm:check:unit", "concurrently \"npm:check:*\"", "cd web && npm run verify", "npm run verify -w web", "npm run missing", "run-s lint missing", "npm run audit"]) {
+      assert.equal(check(body), true, body);
+    }
+    for (const body of ["npm run lint && npm run build", "run-s lint build", "run-p lint \"build -- --watch\"", "npm-run-all --parallel lint check:types", "node --run build", "concurrently npm:lint npm:build", "cd web && npm run build", "npm run ci"]) {
+      assert.equal(check(body), false, body);
+    }
+    assert.equal(check("npm run build", { prebuild: "vitest run" }), true);
+  });
+
+  it("knows the test task of a task runner", () => {
+    for (const run of ["npx turbo run test", "npx turbo run build test", "npx turbo test --filter=web", "npx nx run web:test", "npx nx run-many -t lint,test", "npx nx affected --target=test", "npx lerna run test"]) assert.equal(workflowMayRunTests(wf(`run: ${run}`)), true, run);
+    for (const run of ["npx turbo run build", "npx nx run-many -t lint", "npx lerna publish", "npm install nx@npm:nx@20"]) assert.equal(workflowMayRunTests(wf(`run: ${run}`)), false, run);
+  });
+
+  it("runs the full suite, with the reason, when a script's body cannot be found", () => {
+    for (const [run, scripts] of [["npm run ci", {}], ["yarn ci", {}], ["pnpm run ci", { ci: "npm run missing" }]] as const) {
+      assert.deepEqual(classifyWorkflowChange(wf(`run: ${run}`), wf(`run: ${run}`, "22"), scripts, scripts), { kind: "unknown", job: "j", reason: `runs \`${run}\`, a package script whose body DiffCI cannot find` }, run);
+    }
+  });
+
+  it("counts a step in another package as one a named file feeds", () => {
+    const job = "on: push\njobs:\n  j:\n    runs-on: x\n    steps:\n      - run: cp data.json web/\n      - run: npm run build\n        working-directory: web\n";
+    assert.equal(workflowFeedsTests(job, /data\.json/, { build: "tsc" }, web({ build: "vitest run" })), true);
+    assert.equal(workflowFeedsTests(job, /data\.json/, { build: "tsc" }, web({ build: "tsc" })), false);
   });
 });
 

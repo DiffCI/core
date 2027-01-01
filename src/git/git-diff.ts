@@ -11,7 +11,7 @@ import {
   type RepositoryInventory,
 } from "./types.js";
 import { infrastructureRole, isComposeConfigFile, isDatabaseDefinitionPath, isImplicitlyLoadedFile, testScriptClosure } from "../repo/file-references.js";
-import { classifyWorkflowChange } from "../repo/workflow-test-steps.js";
+import { classifyWorkflowChange, nestedPackageScripts } from "../repo/workflow-test-steps.js";
 import { bunLockImpact } from "../repo/bun-lockfile.js";
 import { npmLockAffectedDependencies, npmLockChangedTrees, npmMovedPackages } from "../repo/npm-lockfile.js";
 import { pnpmChangedTrees, pnpmLockAffectedDependencies, pnpmDroppedWithoutBin, pnpmLockImporters, pnpmMovedPackages, pnpmWorkspaceLockImpact, type PnpmOverridesEdit } from "../repo/pnpm-lockfile.js";
@@ -1385,6 +1385,11 @@ export async function analyzeGitDelta(
     if (analysis.workflowChanged) {
       const headScripts = scriptRecord(parsePackageScripts(commits.read(headSha, "package.json"))) ?? {};
       const baseScripts = scriptRecord(parsePackageScripts(commits.read(baseSha, "package.json"))) ?? {};
+      // A step can run a script of another package (`working-directory: web`, `npm run build -w web`).
+      const [basePackages, headPackages] = [baseSha, headSha].map((sha) => nestedPackageScripts(() => commits.list(sha), (paths) => {
+        commits.prefetch([sha], paths);
+        return paths.map((path) => commits.read(sha, path));
+      }));
       for (const file of filesWithBinary) {
         const sides = file.oldPath ? [file.path, file.oldPath] : [file.path];
         if (!sides.every((p) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p))) continue;
@@ -1393,7 +1398,7 @@ export async function analyzeGitDelta(
         const unreadable = (file.changeType !== "added" && before === undefined) || (file.changeType !== "deleted" && after === undefined);
         const change = unreadable
           ? { kind: "unknown" as const, reason: "could not be read" }
-          : classifyWorkflowChange(before, after, baseScripts, headScripts);
+          : classifyWorkflowChange(before, after, baseScripts, headScripts, basePackages, headPackages);
         if (change.kind === "unknown") {
           const job = change.job ? ` job ${change.job}` : "";
           (analysis.workflowFallbackReasons ??= []).push(`CI workflow ${file.path}${job} is not safely understood (${change.reason}); full validation required`);

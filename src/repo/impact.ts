@@ -14,7 +14,7 @@ import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } fr
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
 import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, helperDirectoryChanges, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
-import { workflowFeedsTests } from "./workflow-test-steps.js";
+import { nestedPackageScripts, workflowFeedsTests, type PackageScripts } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
 import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./route-visits.js";
@@ -494,6 +494,8 @@ export class ImpactAnalyzer {
   private exportsRemaps: ReadonlyMap<string, { targets: readonly string[]; dataChanged: boolean }> = new Map();
   private readRepositoryFile: ((path: string) => string | undefined) | undefined;
   private sortedRepositoryFiles: string[] = [];
+  /** Read only when a workflow step runs a script outside the root package. */
+  private packageScripts: () => readonly PackageScripts[] = () => [];
   private compiledProjectCache: CompiledProject[] | undefined;
   private goEmbedPaths = new Set<string>();
   private pythonAssets = new Set<string>();
@@ -1040,6 +1042,7 @@ export class ImpactAnalyzer {
     this.fallbackSoFar = [];
     this.readersNotSearched = new Set();
     this.sortedRepositoryFiles = options.repositoryFiles ? [...options.repositoryFiles].sort() : [];
+    this.packageScripts = nestedPackageScripts(() => this.sortedRepositoryFiles, (paths) => paths.map((path) => this.readRepositoryFile?.(path)));
     this.compiledProjectCache = undefined;
     // One read per file per analysis, however many changed files ask who reads them.
     const read = options.readRepositoryFile;
@@ -1990,7 +1993,7 @@ export class ImpactAnalyzer {
       }
       if (isImplicitlyLoadedFile(path) || loadsWithoutNaming(path) || posix.basename(path) === "package.json") return `${path} names it and tooling loads that file`;
       if (path.startsWith(".github/")) {
-        if (path.startsWith(".github/actions/") || (/^\.github\/workflows\//.test(path) && workflowFeedsTests(content, named, scripts))) return `${path} runs it before tests`;
+        if (path.startsWith(".github/actions/") || (/^\.github\/workflows\//.test(path) && workflowFeedsTests(content, named, scripts, this.packageScripts))) return `${path} runs it before tests`;
         continue;
       }
       if (isSourceFilePath(path) && this.isTestFile(path)) {
@@ -2639,7 +2642,7 @@ export class ImpactAnalyzer {
       inGraph: (path) => hasNode(graph, path),
       // A component in the graph is followed to the tests that reach it, like the code it holds (#585).
       isCodeFile: (path) => isSourceFilePath(path) || pythonSources.has(path) || (path !== changedPath && /\.(?:svelte|astro)$/.test(path) && hasNode(graph, path)),
-      workflowFeedsTests: (content, names) => workflowFeedsTests(content, names, scripts),
+      workflowFeedsTests: (content, names) => workflowFeedsTests(content, names, scripts, this.packageScripts),
       contentCleared: this.contentCleared,
       implicitReadersUnresolvable,
       allowNoReaders,

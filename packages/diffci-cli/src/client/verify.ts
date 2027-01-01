@@ -1536,7 +1536,15 @@ export async function contentClearedPaths(repoPath: string, base: string, head: 
     for (let index = 0; index + 1 < fields.length; index += 2) status.set(fields[index + 1]!, fields[index]!);
     const read = (sha: string, path: string) => git("show", `${sha}:${path}`);
     if (workflows.length) {
-      const { workflowMayRunTests } = await import("@diffci.com/core/repo/workflow-test-steps");
+      // nestedPackageScripts is newer than some bundled Cores, which judge every step by the root scripts.
+      type Packages = () => readonly { dir: string }[];
+      const { workflowMayRunTests, nestedPackageScripts } = await import("@diffci.com/core/repo/workflow-test-steps") as unknown as {
+        workflowMayRunTests: (text: string, scripts: Record<string, string>, packages?: Packages) => boolean;
+        nestedPackageScripts?: (files: () => readonly string[], read: (paths: readonly string[]) => readonly string[]) => Packages;
+      };
+      const packagesAt = (sha: string) => nestedPackageScripts?.(
+        () => git("ls-tree", "-r", "--full-tree", "--name-only", "-z", sha).split("\0"), (files) => files.map((path) => read(sha, path)));
+      const [basePackages, headPackages] = [packagesAt(base), packagesAt(head)];
       const scriptsAt = (sha: string): Record<string, string> => {
         if (!git("ls-tree", "--name-only", sha, "--", "package.json").trim()) return {};
         const scripts = (JSON.parse(read(sha, "package.json")) as { scripts?: unknown }).scripts;
@@ -1548,7 +1556,7 @@ export async function contentClearedPaths(repoPath: string, base: string, head: 
       // A workflow renamed from one that runs tests removed a test job, whatever its new content says.
       const changed = [...status].filter(([path]) => WORKFLOW_FILE.test(path));
       const runsTests = changed.some(([path, change]) =>
-        (change !== "A" && workflowMayRunTests(read(base, path), before)) || (change !== "D" && workflowMayRunTests(read(head, path), after)));
+        (change !== "A" && workflowMayRunTests(read(base, path), before, basePackages)) || (change !== "D" && workflowMayRunTests(read(head, path), after, headPackages)));
       if (!runsTests) for (const path of workflows) if (status.has(path)) cleared.set(path, "workflow");
     }
     if (manifests.length) {

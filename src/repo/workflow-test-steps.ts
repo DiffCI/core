@@ -14,6 +14,7 @@
  * interpreter executing a repository file (which may itself run tests). Only a workflow made entirely
  * of recognised non-test steps answers `false`.
  */
+import { posix } from "node:path";
 import { parse } from "yaml";
 import { testScriptClosure } from "./file-references.js";
 
@@ -77,28 +78,178 @@ const PACKAGE_SCRIPT = /\b(?:npm|pnpm|yarn|bun)\s+(?:(?:run|run-script|-w\s+\S+|
 const INTERPRETER_FILE = /\b(?:node|tsx|ts-node|bash|sh|zsh|pwsh|powershell|python3?|ruby|perl|deno\s+run|bun(?:\s+run)?|npx\s+(?:--\S+\s+)*tsx)\s+(?:-{1,2}[\w-]+(?:=\S+)?\s+)*\.{0,2}\/?[\w./-]+\.(?:m?[jt]s|c[jt]s|sh|ps1|py|rb|pl)\b|(?:^|[\s;&|])\.{1,2}\/[\w./-]+/;
 const PACKAGE_MANAGER_BUILTINS = new Set(["ci", "install", "i", "add", "remove", "uninstall", "publish", "pack", "version", "view", "info", "whoami", "login", "config", "cache", "audit", "outdated", "ls", "list", "exec", "dlx", "init", "create", "link", "prune", "dedupe", "rebuild", "set-script", "pkg", "fund", "doctor", "help", "--version", "-v"]);
 
-/** `strict` asks only whether the command runs a test runner or the test script; otherwise running any
- * repository file also counts, because that file may run tests itself. */
-function commandRunsTests(text: string, scripts: Readonly<Record<string, string>>, seen: Set<string> = new Set(), strict = false): boolean {
-  text = text.replace(DIFFCI_NON_TEST_COMMAND, " ");
+/** Tools that run package scripts by name without a package manager in front of each. */
+const SCRIPT_LIST_RUNNER = /(?:^|[\s/"'])(?:run-s|run-p|npm-run-all2?)\s+(.*)$/;
+const NODE_RUN = /\bnode(?:\s+-\S+)*?\s+--run[\s=]+["']?([\w:.-]+)/g;
+const CONCURRENTLY_SCRIPT = /\b(?:npm|pnpm|yarn|bun|node):([\w:.*-]+)/g;
+/** Task runners whose test task runs the packages' own test scripts (`turbo run test`, `nx run web:test`). */
+const TASK_RUNNER_TEST = /(?:^|[\s/"'`])(?:turbo|nx|lerna)\s(?:.*[\s:=,"'])?test(?=$|[\s:,"'`)])/;
+
+/** A package's scripts, for a step that runs one outside the repository root. */
+export interface PackageScripts {
+  /** Directory from the repository root, with `/` separators and no trailing one. */
+  dir: string;
+  name?: string;
+  /** Undefined when its package.json cannot be read. */
+  scripts?: Readonly<Record<string, string>>;
+}
+
+/** package.json contents as PackageScripts. */
+export function packageScripts(dir: string, manifest: string | undefined): PackageScripts {
+  let value: unknown;
+  try { value = JSON.parse((manifest ?? "").replace(/^\uFEFF/, "")); } catch { return { dir }; }
+  if (!isRecord(value)) return { dir };
+  const scripts = value.scripts ?? {};
+  return {
+    dir,
+    ...(typeof value.name === "string" ? { name: value.name } : {}),
+    ...(isRecord(scripts) ? { scripts: Object.fromEntries(Object.entries(scripts).filter((entry): entry is [string, string] => typeof entry[1] === "string")) } : {}),
+  };
+}
+
+/** Every package.json of a repository except the root's, read when a step first needs one. */
+export function nestedPackageScripts(files: () => readonly string[], read: (paths: readonly string[]) => readonly (string | undefined)[]): () => readonly PackageScripts[] {
+  let packages: PackageScripts[] | undefined;
+  return () => {
+    if (!packages) {
+      const paths = files().filter((path) => path.endsWith("/package.json") && !path.split("/").includes("node_modules"));
+      const contents = read(paths);
+      packages = paths.map((path, index) => packageScripts(posix.dirname(path), contents[index]));
+    }
+    return packages;
+  };
+}
+
+interface ScriptSource {
+  /** The root package.json's scripts. */
+  scripts: Readonly<Record<string, string>>;
+  /** Every other package. Without it, a script run outside the root cannot be read. */
+  packages?: () => readonly PackageScripts[];
+  /** Asks only whether the command runs a test runner or the test script; otherwise running any repository
+   * file also counts, because that file may run tests itself. */
+  strict?: boolean;
+}
+
+/** A directory of the repository, or null when it is not known: a variable, or a path outside the checkout. */
+type Directory = string | null;
+
+function resolveDirectory(from: Directory, value: string): Directory {
+  const path = value.replace(/^(["'])(.*)\1$/, "$2").replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/, ".");
+  if (from === null || !/^[\w.@/-]+$/.test(path) || path.startsWith("-") || path.startsWith("/")) return null;
+  const resolved = posix.normalize(posix.join(from, path)).replace(/\/$/, "");
+  return resolved === ".." || resolved.startsWith("../") ? null : resolved;
+}
+
+/** The packages whose scripts a package manager reads from `directory`: the nearest one above it, or all of them. */
+function packagesAt(directory: Directory, source: ScriptSource): readonly PackageScripts[] | undefined {
+  const root: PackageScripts = { dir: ".", scripts: source.scripts };
+  if (directory === ".") return [root];
+  const packages = source.packages?.();
+  if (!packages) return undefined;
+  if (directory === null) return [root, ...packages];
+  for (let dir = directory; dir !== "."; dir = posix.dirname(dir)) {
+    const found = packages.find((entry) => entry.dir === dir);
+    if (found) return [found];
+  }
+  return [root];
+}
+
+const DIRECTORY_FLAG = /\s(?:--prefix|--dir|--cwd|-C)(?:\s+|=)("[^"]*"|'[^']*'|\S+)/g;
+const WORKSPACE_FLAG = /\s(?:-w|--workspace)(?:\s+|=)["']?([^\s"']+)/g;
+const MANY_PACKAGES_FLAG = /\s(?:-r|--recursive|-ws|--workspaces|--filter|-F)(?=[\s=]|$)/;
+
+/** The packages one command's scripts can come from, for each directory it may run in. Undefined when one cannot be read. */
+function commandPackages(command: string, directories: readonly Directory[], source: ScriptSource): PackageScripts[] | undefined {
+  const found = new Map<string, PackageScripts>();
+  const add = (packages: readonly PackageScripts[] | undefined): boolean => {
+    for (const entry of packages ?? []) found.set(entry.dir, entry);
+    return packages !== undefined;
+  };
+  const moved = [...command.matchAll(DIRECTORY_FLAG)].map((match) => match[1]!);
+  const workspaces = [...command.matchAll(WORKSPACE_FLAG)].map((match) => match[1]!);
+  if (MANY_PACKAGES_FLAG.test(command)) return add(packagesAt(null, source)) ? [...found.values()] : undefined;
+  for (const from of directories) {
+    const targets = moved.length ? moved.map((value) => resolveDirectory(from, value)) : [from];
+    if (!workspaces.length) { if (!targets.every((target) => add(packagesAt(target, source)))) return undefined; continue; }
+    for (const workspace of workspaces) {
+      const named = source.packages?.().filter((entry) => entry.name === workspace || targets.some((target) => target !== null && entry.dir === resolveDirectory(target, workspace)));
+      if (!add(named?.length ? named : packagesAt(null, source))) return undefined;
+    }
+  }
+  return [...found.values()];
+}
+
+/** What running a command line means for the tests. "unread" is a script whose body cannot be found, which may run them. */
+type CommandTests = "tests" | "unread" | "none";
+
+function commandTests(text: string, source: ScriptSource, directory: Directory = ".", seen: Set<string> = new Set()): CommandTests {
+  text = text.replace(DIFFCI_NON_TEST_COMMAND, " ").replace(/\\\r?\n/g, " ");
   // `diffci` runs tests only as a command with a remaining subcommand (verify, check, pilot, ...); as a
   // path segment (`--prefix "$RUNNER_TEMP/diffci"`) it runs nothing.
-  if (DIFFCI_COMMAND.test(text)) return true;
-  if (denoMayRunTests(text)) return true;
-  if (TEST_RUNNERS.test(text) || (!strict && INTERPRETER_FILE.test(text))) return true;
-  for (const match of text.matchAll(PACKAGE_SCRIPT)) {
-    const name = match[1] ?? "";
-    // `npm run ci` is the script, `npm ci` the install. yarn has fewer commands of its own (`yarn ci` runs the
-    // script), so there a declared script is read whatever its name.
-    const script = /\srun(?:-script)?\s/.test(match[0]) || (match[0].startsWith("yarn") && typeof scripts[name] === "string");
-    if (!name || seen.has(name) || (!script && PACKAGE_MANAGER_BUILTINS.has(name))) continue;
-    if (name === "test" || name === "t" || name.startsWith("test:")) return true;
-    if (typeof scripts[name] !== "string") return true;
-    seen.add(name);
-    if (commandRunsTests(scripts[name] ?? "", scripts, seen, strict)) return true;
-    for (const hook of [`pre${name}`, `post${name}`]) if (typeof scripts[hook] === "string" && commandRunsTests(scripts[hook] ?? "", scripts, seen, strict)) return true;
+  if (DIFFCI_COMMAND.test(text)) return "tests";
+  if (denoMayRunTests(text)) return "tests";
+  if (TEST_RUNNERS.test(text) || (!source.strict && INTERPRETER_FILE.test(text))) return "tests";
+  let result: CommandTests = "none";
+  let directories: Directory[] = [directory];
+  for (const command of text.split(/&&|\|\||[;\n|&()]/)) {
+    const cd = /(?:^|[\s"'])(?:cd|pushd)\s+("[^"]*"|'[^']*'|\S+)/.exec(command);
+    // A `cd` in a subshell or after `||` may not hold for the next command, so where it started stays possible.
+    if (cd) {
+      directories = [...new Set([...directories, ...directories.map((from) => resolveDirectory(from, cd[1]!))])];
+      if (directories.length > 16) directories = [null];
+    }
+    if (TASK_RUNNER_TEST.test(command)) return "tests";
+
+    const names: { name: string; manager?: string; explicit: boolean }[] = [];
+    for (const match of command.matchAll(PACKAGE_SCRIPT)) {
+      names.push({ name: match[1] ?? "", manager: match[0].split(/\s/)[0]!, explicit: /\srun(?:-script)?\s/.test(match[0]) });
+    }
+    for (const match of command.matchAll(NODE_RUN)) names.push({ name: match[1]!, explicit: true });
+    if (/\bconc(?:urrently)?\s/.test(command)) for (const match of command.matchAll(CONCURRENTLY_SCRIPT)) names.push({ name: match[1]!, explicit: true });
+    // Its flags take no script names, and the words of a quoted `"build -- --watch"` past the name are arguments.
+    for (const word of SCRIPT_LIST_RUNNER.exec(command)?.[1]?.match(/"[^"]*"|'[^']*'|\S+/g) ?? []) {
+      const name = word.replace(/^["']/, "").split(/[\s"']/)[0]!;
+      if (/^[\w*!]/.test(name)) names.push({ name, explicit: true });
+    }
+    if (names.length === 0) continue;
+
+    const packages = commandPackages(command, directories, source);
+    for (const { name, manager, explicit } of names) {
+      if (!name) continue;
+      const pattern = name.includes("*") ? new RegExp(`^${name.split(/\*+/).map((part) => part.replace(/[.\\+?^${}()|[\]]/g, "\\$&")).join(".*")}$`) : undefined;
+      const declared = (packages ?? []).flatMap((entry) => Object.keys(entry.scripts ?? {}).filter((script) => pattern ? pattern.test(script) : script === name).map((script) => ({ entry, script })));
+      // `npm run ci` is the script, `npm ci` the install. yarn has fewer commands of its own: it has no `ci`,
+      // and a declared script is read whatever its name.
+      const builtin = !explicit && PACKAGE_MANAGER_BUILTINS.has(name) && !(manager === "yarn" && (name === "ci" || declared.length > 0));
+      if (builtin) continue;
+      if (name === "test" || name === "t" || name.startsWith("test:")) return "tests";
+      if (!packages || declared.length === 0 || packages.some((entry) => !entry.scripts)) result = "unread";
+      for (const { entry, script } of declared) {
+        const key = `${entry.dir}\0${script}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (script === "test" || script.startsWith("test:")) return "tests";
+        for (const hook of [script, `pre${script}`, `post${script}`]) {
+          const body = entry.scripts?.[hook];
+          const inner = body === undefined ? "none" : commandTests(body, source, entry.dir, seen);
+          if (inner === "tests") return "tests";
+          if (inner === "unread") result = "unread";
+        }
+      }
+    }
   }
-  return false;
+  return result;
+}
+
+/** Where a step runs, from its own `working-directory` or the job's or workflow's `defaults.run`. */
+function stepDirectory(step: unknown, job: unknown, document: unknown): Directory {
+  const directory = workingDirectory(step, job, document);
+  return directory === undefined || directory === null ? "." : typeof directory === "string" ? resolveDirectory(".", directory) : null;
+}
+
+function workingDirectory(step: unknown, job: unknown, document: unknown): unknown {
+  const byDefault = (value: unknown): unknown => (value as { defaults?: { run?: { "working-directory"?: unknown } } }).defaults?.run?.["working-directory"];
+  return (step as { "working-directory"?: unknown })["working-directory"] ?? byDefault(job) ?? byDefault(document);
 }
 
 /** Inputs that only choose a cache entry: actions/cache's `key` and `restore-keys`, setup-node's
@@ -133,7 +284,7 @@ function stepText(step: unknown): string {
  * command or a test runner, or an action not known to be test-free; when a reusable-workflow job or
  * job-level configuration names it in a job that runs tests; and whenever the YAML cannot be read.
  */
-export function workflowFeedsTests(workflowText: string, names: RegExp | ((text: string) => boolean), scripts: Readonly<Record<string, string>> = {}): boolean {
+export function workflowFeedsTests(workflowText: string, names: RegExp | ((text: string) => boolean), scripts: Readonly<Record<string, string>> = {}, packages?: () => readonly PackageScripts[]): boolean {
   let document: unknown;
   try { document = parse(workflowText); } catch { return true; }
   if (!document || typeof document !== "object" || DENO_SHELL.test(workflowText)) return true;
@@ -141,7 +292,7 @@ export function workflowFeedsTests(workflowText: string, names: RegExp | ((text:
   const named = typeof names === "function" ? (text: string) => names(text.replace(/\\[nrt]/g, " ").replace(/\\"/g, '"')) : (text: string) => names.test(text);
   const jobs = (document as { jobs?: unknown }).jobs;
   if (!jobs || typeof jobs !== "object") return named(workflowText);
-  const testStep = (step: unknown): boolean => {
+  const testStep = (job: unknown, step: unknown): boolean => {
     if (!step || typeof step !== "object") return true;
     const { uses, run } = step as { uses?: unknown; run?: unknown };
     if (typeof uses === "string") {
@@ -149,7 +300,7 @@ export function workflowFeedsTests(workflowText: string, names: RegExp | ((text:
       if (!NON_TEST_ACTIONS.some((known) => known.endsWith("/") ? action.startsWith(known) : action === known)) return true;
     } else if (uses !== undefined) return true;
     if (run !== undefined && typeof run !== "string") return true;
-    return typeof run === "string" && commandRunsTests(run, scripts, new Set(), true);
+    return typeof run === "string" && commandTests(run, { scripts, packages, strict: true }, stepDirectory(step, job, document)) !== "none";
   };
   for (const job of Object.values(jobs as Record<string, unknown>)) {
     if (!job || typeof job !== "object") return true;
@@ -158,9 +309,9 @@ export function workflowFeedsTests(workflowText: string, names: RegExp | ((text:
     if (uses !== undefined) { if (named(JSON.stringify(job))) return true; continue; }
     if (!Array.isArray(steps)) return true;
     const firstNaming = steps.findIndex((step) => named(stepText(step)));
-    const jobRunsTests = steps.some(testStep);
+    const jobRunsTests = steps.some((step) => testStep(job, step));
     if (jobRunsTests && named(JSON.stringify(configuration))) return true;
-    if (firstNaming !== -1 && steps.slice(firstNaming).some(testStep)) return true;
+    if (firstNaming !== -1 && steps.slice(firstNaming).some((step) => testStep(job, step))) return true;
   }
   return false;
 }
@@ -177,7 +328,6 @@ export function workflowRunSteps(workflowText: string): Array<{ command: string;
   try { document = parse(workflowText); } catch { return []; }
   const jobs = document && typeof document === "object" ? (document as { jobs?: unknown }).jobs : undefined;
   if (!jobs || typeof jobs !== "object") return [];
-  const defaultDirectory = (value: unknown): unknown => (value as { defaults?: { run?: { "working-directory"?: unknown } } }).defaults?.run?.["working-directory"];
   const commands: Array<{ command: string; directory?: string }> = [];
   for (const job of Object.values(jobs as Record<string, unknown>)) {
     if (!job || typeof job !== "object" || jobDisabled(job)) continue;
@@ -186,7 +336,7 @@ export function workflowRunSteps(workflowText: string): Array<{ command: string;
     for (const step of steps) {
       const run = step && typeof step === "object" ? (step as { run?: unknown }).run : undefined;
       if (typeof run !== "string") continue;
-      const directory = (step as { "working-directory"?: unknown })["working-directory"] ?? defaultDirectory(job) ?? defaultDirectory(document);
+      const directory = workingDirectory(step, job, document);
       commands.push({ command: run, ...(directory === undefined || directory === null ? {} : { directory: String(directory) }) });
     }
   }
@@ -194,7 +344,7 @@ export function workflowRunSteps(workflowText: string): Array<{ command: string;
 }
 
 /** True unless every job in `workflowText` is made of recognised non-test steps. */
-export function workflowMayRunTests(workflowText: string | undefined, scripts: Readonly<Record<string, string>> = {}): boolean {
+export function workflowMayRunTests(workflowText: string | undefined, scripts: Readonly<Record<string, string>> = {}, packages?: () => readonly PackageScripts[]): boolean {
   if (workflowText === undefined) return true;
   let document: unknown;
   try { document = parse(workflowText); } catch { return true; }
@@ -214,7 +364,7 @@ export function workflowMayRunTests(workflowText: string | undefined, scripts: R
         const action = uses.split("@")[0]!.toLowerCase();
         if (!NON_TEST_ACTIONS.some((known) => known.endsWith("/") ? action.startsWith(known) : action === known)) return true;
       } else if (uses !== undefined) return true;
-      if (typeof run === "string" && commandRunsTests(run, scripts)) return true;
+      if (typeof run === "string" && commandTests(run, { scripts, packages }, stepDirectory(step, job, document)) !== "none") return true;
       if (run !== undefined && typeof run !== "string") return true;
     }
   }
@@ -269,7 +419,7 @@ function simpleTestCommand(command: string, scripts: Readonly<Record<string, str
   // DiffCI, so an opaque shell fragment must stay a full fallback rather than becoming report data.
   if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return undefined;
   const match = /^(npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?([A-Za-z][\w:.-]*)(?:\s+--(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*)?$/.exec(trimmed);
-  if (!match || !commandRunsTests(trimmed, scripts, new Set(), true)) return undefined;
+  if (!match || commandTests(trimmed, { scripts, strict: true }) !== "tests") return undefined;
   return trimmed;
 }
 
@@ -327,6 +477,8 @@ function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, str
     for (const segment of segments) {
       const test = simpleTestCommand(segment, scripts);
       if (test) { commands.push(test); continue; }
+      const script = /^(?:npm|pnpm|yarn|bun)\s/.test(segment) && commandTests(segment, { scripts, strict: true }) === "unread";
+      if (script) return { kind: "unknown", reason: `runs \`${segment}\`, a package script whose body DiffCI cannot find` };
       if (!setupCommand(segment)) return { kind: "unknown", reason: `runs unsupported command \`${segment}\`` };
     }
   }
@@ -379,10 +531,12 @@ export function classifyWorkflowChange(
   afterText: string | undefined,
   beforeScripts: Readonly<Record<string, string>> = {},
   afterScripts: Readonly<Record<string, string>> = {},
+  beforePackages?: () => readonly PackageScripts[],
+  afterPackages?: () => readonly PackageScripts[],
 ): WorkflowChange {
   if (beforeText === undefined && afterText === undefined) return { kind: "unknown", reason: "could not be read" };
-  const mayRunBefore = beforeText !== undefined && workflowMayRunTests(beforeText, beforeScripts);
-  const mayRunAfter = afterText !== undefined && workflowMayRunTests(afterText, afterScripts);
+  const mayRunBefore = beforeText !== undefined && workflowMayRunTests(beforeText, beforeScripts, beforePackages);
+  const mayRunAfter = afterText !== undefined && workflowMayRunTests(afterText, afterScripts, afterPackages);
   if (!mayRunBefore && !mayRunAfter) return { kind: "no-tests" };
 
   const before = parseWorkflow(beforeText);
