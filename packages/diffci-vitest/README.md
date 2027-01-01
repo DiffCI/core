@@ -94,8 +94,8 @@ one failed ran again with the plugin:
 | [honojs/hono](https://github.com/honojs/hono)      | 88 of 100              | 88                         | 16 of 112                  |
 
 No misses in 170 bugs does not mean none are possible: it puts the miss rate for bugs like these below about 2%
-(95% confidence). The honojs/hono run was repeated on the packaged version 0.1.0 with the same result; the vuejs/core
-run used a slightly older build of the engine.
+(95% confidence). Both runs were repeated on the packaged version 0.1.0 on 1 January 2027, and every one of these bugs
+was caught again.
 
 **Not tested this way:** new, deleted or renamed files, configuration, non-TypeScript files a test reads, tests that
 read build output, several changes at once, and browser tests. If the plugin ever skips a test it should have run,
