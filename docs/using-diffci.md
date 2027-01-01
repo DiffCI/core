@@ -1245,6 +1245,8 @@ A repository with a root `deno.json` or `deno.jsonc` and no root `package.json` 
 
 An import DiffCI cannot resolve runs the full suite for a change that reaches it. The tests behind a computed `import(name)`, or a `Deno.Command` whose program is computed, run for every code change. A file a test reads at run time through a computed path is not seen.
 
+[The public replay](research/2027-01-01-deno-oak-replay.md) checks the selection against Deno's own module graph in four repositories.
+
 ### Blood
 
 Support for [Blood](https://github.com/anomalyco/blood) is experimental: the language is pre-alpha and changes often. DiffCI reads a root `workspace.blood` or `package.blood` statically and never runs `blood`. The selection unit is a package. Blood has no import statements, so a change to a source file selects the tests of the package that owns it and of every package that depends on it through `deps`, directly or not. `test_deps` count for the tests of the package that declares them only, and a change to a test file (`*_tests.blood`, `*_test.blood`, `*_spec.blood`, `tests.blood`, `tests/`) stays in its package. Both `test "…"` and `prop "…"` count as tests, and sources can use either extension the compiler accepts, `.blood` or `.🩸`. The selected packages run in one command, `blood test pkg/csv/ apps/report/`; a selected root package runs a bare `blood test`.
