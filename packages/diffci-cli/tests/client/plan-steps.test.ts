@@ -139,6 +139,17 @@ describe("planSteps", () => {
     }
   });
 
+  it("does not take the script `yarn ci` for an install", () => {
+    const dir = repo();
+    try {
+      const steps = (install: string) => `    steps:\n      - run: ${install}\n      - run: npm run lint\n`;
+      write(dir, ".github/workflows/yarn.yml", `jobs:\n  script:\n${steps("yarn ci")}  install:\n${steps("yarn install")}`);
+      const result = plan(dir, { checks: [check("lint", "SKIP")], workflow: "yarn.yml" });
+      assert.equal(job(result, "script").decision, "run");
+      assert.equal(job(result, "install").decision, "skip");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   it("skips jobs whose every check and test step DiffCI would skip, and runs the rest", () => {
     const dir = repo();
     try {

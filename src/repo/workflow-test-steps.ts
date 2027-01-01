@@ -88,7 +88,10 @@ function commandRunsTests(text: string, scripts: Readonly<Record<string, string>
   if (TEST_RUNNERS.test(text) || (!strict && INTERPRETER_FILE.test(text))) return true;
   for (const match of text.matchAll(PACKAGE_SCRIPT)) {
     const name = match[1] ?? "";
-    if (!name || seen.has(name) || PACKAGE_MANAGER_BUILTINS.has(name)) continue;
+    // `npm run ci` is the script, `npm ci` the install. yarn has fewer commands of its own (`yarn ci` runs the
+    // script), so there a declared script is read whatever its name.
+    const script = /\srun(?:-script)?\s/.test(match[0]) || (match[0].startsWith("yarn") && typeof scripts[name] === "string");
+    if (!name || seen.has(name) || (!script && PACKAGE_MANAGER_BUILTINS.has(name))) continue;
     if (name === "test" || name === "t" || name.startsWith("test:")) return true;
     if (typeof scripts[name] !== "string") return true;
     seen.add(name);
@@ -274,7 +277,7 @@ function setupCommand(command: string): boolean {
   const trimmed = command.trim();
   if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return false;
   return /^corepack\s+enable(?:\s+--install-directory\s+[A-Za-z0-9_./-]+)?$/.test(trimmed)
-    || /^(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i)(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)
+    || /^(?:(?:npm|pnpm|bun)\s+(?:ci|install|i)|yarn\s+install)(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)
     || (/^deno\s/.test(trimmed) && !denoMayRunTests(trimmed))
     || /^(?:echo(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*|true)$/.test(trimmed);
 }

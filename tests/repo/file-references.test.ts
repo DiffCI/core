@@ -355,6 +355,13 @@ describe("workflowMayRunTests", () => {
     assert.equal(workflowMayRunTests(wf("      - run: npm run check\n"), { check: "npm run lint && npm test", lint: "eslint ." }), true);
     assert.equal(workflowMayRunTests(wf("      - run: npm run build\n"), { build: "tsc" }), false);
     assert.equal(workflowMayRunTests(wf("      - run: node scripts/deploy.mjs\n")), true);
+    // A script can be named like a package manager's own command.
+    for (const run of ["npm run ci", "npm run -s ci", "npm run-script ci", "npm run --workspace web ci", "pnpm run ci", "pnpm -r run ci", "yarn run ci", "yarn ci", "bun run ci"]) {
+      assert.equal(workflowMayRunTests(wf(`      - run: ${run}\n`), { ci: "vitest run" }), true, run);
+      assert.equal(workflowMayRunTests(wf(`      - run: ${run}\n`), { ci: "tsc" }), false, run);
+      assert.equal(workflowMayRunTests(wf(`      - run: ${run === "yarn ci" ? "yarn run ci" : run}\n`)), true, `${run}, undeclared`);
+    }
+    for (const run of ["npm ci", "pnpm install", "bun ci", "yarn install", "npm publish", "npm version patch"]) assert.equal(workflowMayRunTests(wf(`      - run: ${run}\n`), { ci: "vitest run" }), false, run);
     assert.equal(workflowMayRunTests(wf("      - uses: ./.github/actions/setup\n")), true);
     assert.equal(workflowMayRunTests("jobs:\n  call:\n    uses: ./.github/workflows/ci.yml\n"), true);
     assert.equal(workflowMayRunTests("not: [valid"), true);
@@ -365,6 +372,17 @@ describe("workflowMayRunTests", () => {
 });
 
 describe("workflow change classification", () => {
+  it("reads a script named like a built-in command", () => {
+    const wf = (run: string, node = "20") => `on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${node}\n      - run: ${run}\n`;
+    for (const run of ["npm run ci", "yarn ci"]) {
+      const scripts = { ci: "vitest run" };
+      assert.deepEqual(classifyWorkflowChange(wf(run), wf(run, "22"), scripts, scripts), { kind: "test-jobs", jobs: [{ job: "j", command: run }] }, run);
+      // The script runs a file that may run tests, so the job is not setup alone.
+      const opaque = { ci: "node scripts/ci.mjs" };
+      assert.equal(classifyWorkflowChange(wf(run), wf(run, "22"), opaque, opaque).kind, "unknown", run);
+    }
+  });
+
   const testWorkflow = (matrix = "20", extra = "") => `on: pull_request
 jobs:
   test:
