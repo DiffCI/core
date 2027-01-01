@@ -153,6 +153,9 @@ export interface GitDeltaAnalysis {
    * `description` or `author` (2026-12-31). No package manager, runner or bundler acts on them, so only a
    * test that reads the file can notice: ImpactAnalyzer selects those tests and accepts finding none. */
   metadataOnlyManifests?: string[];
+  /** Modified deno.json or deno.jsonc files of which only `version` changed (#615). In a Deno project
+   * ImpactAnalyzer selects their readers, unless something imports the package by version. */
+  denoVersionOnlyConfigs?: string[];
   /** Workspace manifests whose only behavioral edit remaps `exports` subpaths, with the repository paths
    * those subpaths name before and after (exportsRemapTargets, 2026-11-06). ImpactAnalyzer treats each
    * target as changed. With `dataChanged` (a version bump alongside) the manifest's readers are resolved

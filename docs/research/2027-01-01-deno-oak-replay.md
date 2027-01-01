@@ -34,7 +34,7 @@ Only oak's tests were run. The other three were planned and compared, not tested
 | A workflow that uses `denoland/setup-deno` changed, once together with `deno.json` | 3 |
 | A 47-file commit that also changed `LICENSE` | 1 |
 
-The first and third causes are safe but unnecessary: [#615](https://github.com/DiffCI/core/issues/615) and [#616](https://github.com/DiffCI/core/issues/616).
+The first and third causes are safe but unnecessary: [#615](https://github.com/DiffCI/core/issues/615) and [#616](https://github.com/DiffCI/core/issues/616). Both were narrowed after this replay, which was not rerun.
 
 Of the 23 selective commits, 5 changed only documentation or examples and selected no test, 2 selected 2 files, 14 selected 16 to 19, and 2 selected every file.
 

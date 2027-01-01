@@ -26,7 +26,10 @@ import { ciConfigPredicate, gitlabLocalIncludes, isConventionalCiConfigPath } fr
 import { inspectCiConfigChanges } from "./ci-config-findings.js";
 import { CommitFiles, resolveObjects } from "./commit-files.js";
 import { changedPythonSettings } from "../repo/django-settings.js";
+import { denoConfigVersionOnly } from "../repo/deno.js";
 import { vitestConfigIsSelectionNeutral } from "./vitest-config-change.js";
+
+export { denoConfigVersionOnly };
 
 export const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 export const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -1371,6 +1374,10 @@ export async function analyzeGitDelta(
       if (JSON.stringify(parsePackageScripts(before)) !== JSON.stringify(parsePackageScripts(after))) continue;
       referenceResolvedPaths.push(file.path);
       if (change.kind === "metadata") (analysis.metadataOnlyManifests ??= []).push(file.path);
+    }
+    for (const file of filesWithBinary) {
+      if (file.changeType !== "modified" || !/(?:^|\/)deno\.jsonc?$/.test(file.path)) continue;
+      if (denoConfigVersionOnly(file.path, commits.read(baseSha, file.path), commits.read(headSha, file.path))) (analysis.denoVersionOnlyConfigs ??= []).push(file.path);
     }
     // A workflow that cannot run tests (deploy, publish, scan) cannot change a test outcome. A small,
     // statically understood test job is narrower too: only that job's test command has to run. Both

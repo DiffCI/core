@@ -21,7 +21,7 @@ import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./r
 import { exportLevelReach, wholeModuleReachers } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
-import { isDenoGlobalFile } from "./deno.js";
+import { denoVersionUse, isDenoGlobalFile } from "./deno.js";
 import { binNames, commandUse, EXECUTABLE_OWNERS, findPackageUse, packageUseMatcher, pnpmHoistsPublicly } from "./package-uses.js";
 import { pnpmInstalledManifests } from "./pnpm-lockfile.js";
 import { runnerSetupFiles, scopedConfigDirectory, type SetupOwner } from "./runner-setup-files.js";
@@ -487,6 +487,7 @@ export class ImpactAnalyzer {
   private packageJsonSpecifiersOnly = false;
   private specifiersOnlyManifests: ReadonlySet<string> = new Set();
   private metadataOnlyManifests: ReadonlySet<string> = new Set();
+  private denoVersionOnlyConfigs: ReadonlySet<string> = new Set();
   private nestedNpmPackages: NonNullable<GitDelta["analysis"]["nestedNpmPackages"]> = {};
   /** Packages no importer requests any more that had no executable (GitDeltaAnalysis.pnpmDroppedWithoutBin, #504). */
   private droppedWithoutBin: ReadonlySet<string> = new Set();
@@ -1047,13 +1048,14 @@ export class ImpactAnalyzer {
       if (!contents.has(path)) contents.set(path, read(path));
       return contents.get(path);
     });
-    const referenceResolved = new Set(delta.analysis.referenceResolvedPaths ?? []);
+    const referenceResolved = new Set([...(delta.analysis.referenceResolvedPaths ?? []), ...(profile.denoProject ? delta.analysis.denoVersionOnlyConfigs ?? [] : [])]);
     this.contentCleared = referenceResolved;
     this.selectionNeutral = new Set(delta.analysis.selectionNeutralPaths ?? []);
     this.dependencyLockfile = delta.analysis.dependencyLockfile;
     this.packageJsonSpecifiersOnly = delta.analysis.packageJsonSpecifiersOnly === true;
     this.specifiersOnlyManifests = new Set(delta.analysis.specifiersOnlyManifests ?? []);
     this.metadataOnlyManifests = new Set(delta.analysis.metadataOnlyManifests ?? []);
+    this.denoVersionOnlyConfigs = new Set(profile.denoProject ? delta.analysis.denoVersionOnlyConfigs ?? [] : []);
     this.nestedNpmPackages = delta.analysis.nestedNpmPackages ?? {};
     this.droppedWithoutBin = new Set(delta.analysis.pnpmDroppedWithoutBin ?? []);
     this.exportsRemaps = new Map(Object.entries(delta.analysis.exportsRemaps ?? {}));
@@ -2035,6 +2037,15 @@ export class ImpactAnalyzer {
     }
     const covered = this.declaredCovered.has(changedPath);
     if (profile.denoProject && isDenoGlobalFile(profile.denoProject, changedPath)) {
+      // A release that only raises `version` reaches the tests that read the file, unless an import depends
+      // on the version (#615).
+      if (this.denoVersionOnlyConfigs.has(changedPath) && this.repositoryFiles && this.readRepositoryFile) {
+        const use = denoVersionUse(profile.denoProject, changedPath, this.sortedRepositoryFiles, this.readRepositoryFile);
+        if (use === undefined) {
+          if (hasNode(graph, changedPath)) this.processAssetChange(changedPath, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence);
+          if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true })) return;
+        } else evidence.push(makeEvidence("CONFIG_GLOBAL", changedPath, `Only version changed in ${changedPath}, but ${use}`));
+      }
       // These decide how every import resolves, what is installed, and which tests run with which permissions.
       const lock = changedPath.endsWith(".lock");
       const message = `Deno ${lock ? "lockfile" : "configuration"} changed: ${changedPath}; full validation required`;

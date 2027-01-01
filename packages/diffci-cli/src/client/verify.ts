@@ -1518,14 +1518,15 @@ const ENV_TEMPLATE_FILE = /(?:^|\/)(?:\.env(?:\.[^./]+)*\.(?:example|sample|temp
 /**
  * Changed files whose content, on both sides of the range, shows no test run can depend on them:
  *   - a workflow that runs no tests before or after the change (a deploy or triage workflow);
- *   - a package.json edit limited to descriptive fields such as `description`.
+ *   - a package.json edit limited to descriptive fields such as `description`;
+ *   - a deno.json edit of only `version` (the plan already ran everything if an import depends on it).
  * Checked here rather than taken from the plan, whose empty selection covers other files too: a comment in
  * the test workflow or a source file no test imports also selects nothing. Anything unreadable is not cleared.
  */
 export async function contentClearedPaths(repoPath: string, base: string, head: string, paths: readonly string[]): Promise<Map<string, "workflow" | "manifest">> {
   const cleared = new Map<string, "workflow" | "manifest">();
   const workflows = paths.filter((path) => WORKFLOW_FILE.test(path));
-  const manifests = paths.filter((path) => /(?:^|\/)package\.json$/.test(path));
+  const manifests = paths.filter((path) => /(?:^|\/)(?:package\.json|deno\.jsonc?)$/.test(path));
   if (!workflows.length && !manifests.length) return cleared;
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repoPath, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] });
   try {
@@ -1551,9 +1552,14 @@ export async function contentClearedPaths(repoPath: string, base: string, head: 
       if (!runsTests) for (const path of workflows) if (status.has(path)) cleared.set(path, "workflow");
     }
     if (manifests.length) {
-      const { packageJsonChangeKind } = await import("@diffci.com/core/git/git-diff");
+      // denoConfigVersionOnly is newer than some bundled Cores, which run everything for the file anyway.
+      const { packageJsonChangeKind, denoConfigVersionOnly } = await import("@diffci.com/core/git/git-diff") as typeof import("@diffci.com/core/git/git-diff") & {
+        denoConfigVersionOnly?: (path: string, before: string, after: string) => boolean;
+      };
       for (const path of manifests) {
-        if (status.get(path) === "M" && packageJsonChangeKind(read(base, path), read(head, path)) === "metadata") cleared.set(path, "manifest");
+        if (status.get(path) !== "M") continue;
+        const [before, after] = [read(base, path), read(head, path)];
+        if (path.endsWith("package.json") ? packageJsonChangeKind(before, after) === "metadata" : denoConfigVersionOnly?.(path, before, after)) cleared.set(path, "manifest");
       }
     }
   } catch { return new Map(); }
@@ -1566,7 +1572,7 @@ function nothingToTestKind(path: string, cleared: ReadonlyMap<string, "workflow"
   if (/(?:^|\/)\.gitignore$/.test(path)) return ".gitignore";
   if (ENV_TEMPLATE_FILE.test(path)) return "environment templates";
   const kind = cleared?.get(path);
-  return kind === "workflow" ? "workflows that run no tests" : kind === "manifest" ? "package.json descriptive fields" : undefined;
+  return kind === "workflow" ? "workflows that run no tests" : kind === "manifest" ? (/deno\.jsonc?$/.test(path) ? "the deno.json version" : "package.json descriptive fields") : undefined;
 }
 
 function nothingToTestKinds(paths: readonly string[], cleared: ReadonlyMap<string, "workflow" | "manifest"> | undefined): string {

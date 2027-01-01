@@ -23,7 +23,7 @@ const NON_TEST_ACTIONS = [
   "actions/cache", "actions/upload-artifact", "actions/download-artifact", "actions/configure-pages",
   "actions/upload-pages-artifact", "actions/deploy-pages", "actions/attest-build-provenance", "actions/labeler",
   "actions/create-github-app-token", "actions/stale", "actions/first-interaction", "github/codeql-action/",
-  "pnpm/action-setup", "oven-sh/setup-bun", "softprops/action-gh-release", "peter-evans/create-pull-request",
+  "pnpm/action-setup", "oven-sh/setup-bun", "denoland/setup-deno", "softprops/action-gh-release", "peter-evans/create-pull-request",
   "peter-evans/create-or-update-comment", "aws-actions/configure-aws-credentials", "google-github-actions/auth",
   "google-github-actions/setup-gcloud", "azure/login", "dependabot/fetch-metadata", "cloudflare/wrangler-action",
   // DiffCI's own observer Action only analyses; it runs no repository command (action.yml).
@@ -33,8 +33,32 @@ const NON_TEST_ACTIONS = [
 /** Actions a test job may use to prepare its checkout without becoming an opaque test runner. */
 const TEST_SETUP_ACTIONS = [
   "actions/checkout", "actions/setup-node", "actions/setup-go", "actions/setup-java", "actions/setup-python",
-  "actions/cache", "pnpm/action-setup", "oven-sh/setup-bun",
+  "actions/cache", "pnpm/action-setup", "oven-sh/setup-bun", "denoland/setup-deno",
 ];
+
+/** Deno subcommands that run no repository code. Every other one counts as running tests: `deno task` names a
+ * task DiffCI does not read here, and `deno run`, `bench`, `eval` and `x` run code that may (#616). */
+const DENO_NON_TEST = new Set(["fmt", "lint", "check", "publish", "install", "cache", "doc", "types", "upgrade", "add", "remove", "outdated", "coverage"]);
+const DENO_WORD = /(?<![\w.@-])(?:deno(?:\.exe)?|dx)(?=[\s"')};&|]|$)/g;
+
+/** A `shell:` that hands the step's script to Deno. */
+const DENO_SHELL = /^\s*(?:-\s+)?["']?shell["']?\s*:.*\bdeno\b/m;
+
+/** Whether a command line may run repository code with Deno. */
+function denoMayRunTests(text: string): boolean {
+  const joined = text.replace(/\\\r?\n/g, " ");
+  for (const match of joined.matchAll(DENO_WORD)) {
+    const rest = /^[^\r\n;&|]*/.exec(joined.slice(match.index + match[0].length))![0].replace(/^["')}]+/, "");
+    const words = rest.trim().split(/\s+/).filter((word) => word && word !== "-q" && word !== "--quiet");
+    if (match[0] === "dx") { if (words.length) return true; continue; }
+    // `npm install -g deno` names it without running it; `… | deno` runs what it is given.
+    if (!words.length) { if (/\|\s*(?:\S*\/)?$/.test(joined.slice(0, match.index))) return true; continue; }
+    if (/^(?:--version|-V|--help|-h)$/.test(words[0]!)) continue;
+    // A flag before the subcommand can take a value, so the next word may not be the subcommand.
+    if (!DENO_NON_TEST.has(words[0]!)) return true;
+  }
+  return false;
+}
 /** DiffCI subcommands that run no tests. `verify`, `check`, `pilot` and `enforce-misses` do, so `diffci`
  * followed by anything else stays a test runner (2026-10-29: DiffCI's own observation workflows were
  * 60 of 65 workflow-triggered fallbacks in one dogfood repository's telemetry). */
@@ -60,6 +84,7 @@ function commandRunsTests(text: string, scripts: Readonly<Record<string, string>
   // `diffci` runs tests only as a command with a remaining subcommand (verify, check, pilot, ...); as a
   // path segment (`--prefix "$RUNNER_TEMP/diffci"`) it runs nothing.
   if (DIFFCI_COMMAND.test(text)) return true;
+  if (denoMayRunTests(text)) return true;
   if (TEST_RUNNERS.test(text) || (!strict && INTERPRETER_FILE.test(text))) return true;
   for (const match of text.matchAll(PACKAGE_SCRIPT)) {
     const name = match[1] ?? "";
@@ -108,7 +133,7 @@ function stepText(step: unknown): string {
 export function workflowFeedsTests(workflowText: string, names: RegExp | ((text: string) => boolean), scripts: Readonly<Record<string, string>> = {}): boolean {
   let document: unknown;
   try { document = parse(workflowText); } catch { return true; }
-  if (!document || typeof document !== "object") return true;
+  if (!document || typeof document !== "object" || DENO_SHELL.test(workflowText)) return true;
   // A word-level matcher reads steps as JSON text, whose escapes (`\n`, `\"`) would join into words.
   const named = typeof names === "function" ? (text: string) => names(text.replace(/\\[nrt]/g, " ").replace(/\\"/g, '"')) : (text: string) => names.test(text);
   const jobs = (document as { jobs?: unknown }).jobs;
@@ -170,7 +195,7 @@ export function workflowMayRunTests(workflowText: string | undefined, scripts: R
   if (workflowText === undefined) return true;
   let document: unknown;
   try { document = parse(workflowText); } catch { return true; }
-  if (!document || typeof document !== "object") return true;
+  if (!document || typeof document !== "object" || DENO_SHELL.test(workflowText)) return true;
   const jobs = (document as { jobs?: unknown }).jobs;
   if (!jobs || typeof jobs !== "object") return true;
   for (const job of Object.values(jobs as Record<string, unknown>)) {
@@ -250,6 +275,7 @@ function setupCommand(command: string): boolean {
   if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return false;
   return /^corepack\s+enable(?:\s+--install-directory\s+[A-Za-z0-9_./-]+)?$/.test(trimmed)
     || /^(?:npm|pnpm|yarn|bun)\s+(?:ci|install|i)(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)
+    || (/^deno\s/.test(trimmed) && !denoMayRunTests(trimmed))
     || /^(?:echo(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*|true)$/.test(trimmed);
 }
 
@@ -319,6 +345,10 @@ function changedJobReason(oldJob: unknown, newJob: unknown, inspection: { reason
   return `changes ${changed.map((key) => `\`${key}\``).join(", ")} in a job with field \`${inspection.field}\`, which DiffCI cannot model`;
 }
 
+function installsDeno(job: unknown): boolean {
+  return isRecord(job) && Array.isArray(job.steps) && job.steps.some((step) => isRecord(step) && typeof step.uses === "string" && actionIsKnown(step.uses, ["denoland/setup-deno"]));
+}
+
 function workflowJobs(document: WorkflowRecord): WorkflowRecord | undefined {
   return isRecord(document.jobs) ? document.jobs : undefined;
 }
@@ -385,6 +415,8 @@ export function classifyWorkflowChange(
       if (previous.kind === "unknown") return { kind: "unknown", job, reason: previous.reason };
       if (previous.kind === "test-jobs" && next.kind === "no-tests") return { kind: "unknown", job, reason: "stops a test job from running" };
     }
+    // The job's tests may run a Deno this edit changed, which running them here would not show (#616).
+    if (next.kind === "test-jobs" && [oldJob, newJob].some(installsDeno)) return { kind: "unknown", job, reason: "installs Deno for a job that runs tests" };
     if (next.kind === "test-jobs") commands.push(...next.commands.map((command) => ({ job, command })));
   }
   return commands.length > 0 ? { kind: "test-jobs", jobs: commands } : { kind: "no-tests" };

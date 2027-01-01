@@ -9,15 +9,18 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
-import { computeAnalysis } from "../../src/git/git-diff.js";
+import { analyzeGitDelta, computeAnalysis } from "../../src/git/git-diff.js";
 import type { ChangedFile, GitDelta } from "../../src/git/types.js";
 import { DefaultCIPlanner } from "../../src/planner/planner.js";
 import { createTaskRegistry } from "../../src/planner/task-registry.js";
 import { commandSpecToString } from "../../src/planner/test-command.js";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
-import { denoReferencedSpecifiers, denoSpawnedEntries, readDenoProject, readDenoTestCommand } from "../../src/repo/deno.js";
+import { denoConfigVersionOnly, denoReferencedSpecifiers, denoSpawnedEntries, readDenoProject, readDenoTestCommand } from "../../src/repo/deno.js";
 import { buildDependencyGraph, classifyRepositoryProject } from "../../src/repo/graph.js";
+import { repositoryFileReader } from "../../src/repo/file-references.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
+import { classifyWorkflowChange, workflowFeedsTests, workflowMayRunTests } from "../../src/repo/workflow-test-steps.js";
+import { commitAll, initGitRepository } from "../git-fixture.js";
 
 type Files = Record<string, string | object>;
 
@@ -346,5 +349,130 @@ describe("Deno workspaces", () => {
       assert.equal(plan.mode, "FULL");
       assert.match(plan.reasons, /Unresolved import @acme\/core\/missing/);
     });
+  });
+});
+
+describe("Deno release commits (#615)", () => {
+  const PACKAGE = { name: "@me/pkg", version: "1.0.0", exports: "./a.ts", ...TASK };
+  /** Commits `files`, then `change` on top, and plans the second commit from git. */
+  async function planCommit(files: Files, change: Files) {
+    let planned: { mode: string; tests: string[]; reasons: string } | undefined;
+    await withRepo({ ...SIMPLE, "deno.json": PACKAGE, "CHANGELOG.md": "# 1\n", ...files }, async (root) => {
+      initGitRepository(root);
+      const baseSha = commitAll(root, "base");
+      for (const [path, content] of Object.entries(change)) writeFileSync(join(root, path), typeof content === "string" ? content : JSON.stringify(content, null, 2));
+      const delta = await analyzeGitDelta({ repoPath: root, baseSha, headSha: commitAll(root, "head") });
+      assert.ok(delta.success);
+      const graph = await buildDependencyGraph({ repoPath: root });
+      const impact = new ImpactAnalyzer().analyze(delta.delta, graph, graph.profile, { repositoryFiles: delta.inventory?.files, readRepositoryFile: repositoryFileReader(root) });
+      const plan = new DefaultCIPlanner(createTaskRegistry([])).plan({ delta: delta.delta, impact, profile: graph.profile });
+      planned = { mode: plan.mode, tests: impact.affectedTests.map((test) => test.path).sort(), reasons: impact.fallbackReasons.join("\n") };
+    });
+    return planned!;
+  }
+  const release = { "deno.json": { ...PACKAGE, version: "2.0.0" }, "CHANGELOG.md": "# 2\n" };
+
+  it("selects nothing when nothing reads or imports the version", async () => {
+    const plan = await planCommit({}, release);
+    assert.equal(plan.mode, "SELECTIVE", plan.reasons);
+    assert.deepEqual(plan.tests, []);
+  });
+
+  it("keeps the tests of source files changed in the same commit", async () => {
+    assert.deepEqual((await planCommit({}, { ...release, "b.ts": "export const b = 2;\n" })).tests, ["b_test.ts"]);
+  });
+
+  it("selects the tests that import deno.json or reach code that does", async () => {
+    const plan = await planCommit({ "version.ts": 'import config from "./deno.json" with { type: "json" };\nexport const version = config.version;\n', "version_test.ts": testOf("./version.ts") }, release);
+    assert.deepEqual(plan, { mode: "SELECTIVE", tests: ["version_test.ts"], reasons: "" });
+  });
+
+  it("selects a test that reads deno.json from disk", async () => {
+    const plan = await planCommit({ "read_test.ts": 'Deno.test("v", () => { JSON.parse(Deno.readTextFileSync("deno.json")).version; });\n' }, release);
+    assert.deepEqual(plan, { mode: "SELECTIVE", tests: ["read_test.ts"], reasons: "" });
+  });
+
+  it("runs everything when a jsr: import depends on the version", async () => {
+    const cases: Record<string, Files> = {
+      "an import": { "self_test.ts": testOf("jsr:@me/pkg@1") },
+      "a slash form": { "self_test.ts": testOf("jsr:/@me/pkg@^1.0.0") },
+      "a dynamic import": { "self_test.ts": 'Deno.test("x", async () => { await import("jsr:@me/pkg@1"); });\n' },
+      "a template": { "self_test.ts": 'const v = "1";\nDeno.test("x", async () => { await import(`jsr:@me/pkg@${v}`); });\n' },
+      "a name added at run time": { "self_test.ts": 'const n = "@me/pkg@1";\nDeno.test("x", async () => { await import(`jsr:${n}`); });\n' },
+      "a type directive": { "self_test.ts": '// @deno-types="jsr:@me/pkg@1"\nimport * as m from "./a.ts";\nDeno.test("x", () => { m; });\n' },
+      "a remote package in the lockfile": { "deno.lock": { version: "5", jsr: { "@other/x@1.0.0": { dependencies: ["jsr:@me/pkg@1"] } } } },
+      "deno publish in a test": { "publish_test.ts": 'Deno.test("x", async () => { await new Deno.Command("deno", { args: ["publish", "--dry-run"] }).output(); });\n' },
+    };
+    for (const [name, files] of Object.entries(cases)) {
+      const plan = await planCommit(files, release);
+      assert.equal(plan.mode, "FULL", name);
+      assert.match(plan.reasons, /Deno configuration changed: deno\.json; full validation required/, name);
+    }
+    const mapped = { ...PACKAGE, imports: { "self": "jsr:@me/pkg@1" } };
+    assert.equal((await planCommit({ "deno.json": mapped }, { "deno.json": { ...mapped, version: "2.0.0" } })).mode, "FULL", "an import map");
+  });
+
+  it("does not count a documentation comment or another package", async () => {
+    const plan = await planCommit({ "a.ts": '/** ```ts\n * import { a } from "jsr:@me/pkg@1";\n * ``` */\nexport const a = 1;\n', "c.ts": 'import * as x from "jsr:@me/pkg-extra@1";\nexport const c = x;\n' }, release);
+    assert.equal(plan.mode, "SELECTIVE", plan.reasons);
+  });
+
+  it("keeps a workspace member's bump narrow only while nothing imports it by version", async () => {
+    const files: Files = {
+      "deno.json": { workspace: ["./one", "./two"], ...TASK },
+      "one/deno.json": { name: "@me/one", version: "1.0.0", exports: "./mod.ts" }, "one/mod.ts": "export const one = 1;\n",
+      "two/deno.json": { name: "@me/two", version: "1.0.0", exports: "./mod.ts" }, "two/mod.ts": 'export * from "@me/one";\n', "two/mod_test.ts": testOf("./mod.ts"),
+    };
+    const bump = { "one/deno.json": { name: "@me/one", version: "2.0.0", exports: "./mod.ts" } };
+    assert.equal((await planCommit(files, bump)).mode, "SELECTIVE");
+    assert.equal((await planCommit({ ...files, "two/mod.ts": 'export * from "jsr:@me/one@^1";\n' }, bump)).mode, "FULL");
+  });
+
+  it("runs everything when another setting changed too", async () => {
+    assert.equal((await planCommit({}, { "deno.json": { ...PACKAGE, version: "2.0.0", imports: { x: "./b.ts" } } })).mode, "FULL");
+  });
+
+  it("compares the two configurations", () => {
+    const json = (value: object) => JSON.stringify(value);
+    assert.equal(denoConfigVersionOnly("deno.jsonc", '{ "version": "1.0.0", } // a', '{ "version": "1.0.1" }'), true);
+    assert.equal(denoConfigVersionOnly("deno.json", json({ version: "1" }), json({ version: "2", tasks: {} })), false);
+    assert.equal(denoConfigVersionOnly("deno.json", json({}), json({ version: "2" })), false);
+    assert.equal(denoConfigVersionOnly("deno.json", '{ "version": ', json({ version: "2" })), false);
+    assert.equal(denoConfigVersionOnly("deno.json", undefined, json({ version: "2" })), false);
+    assert.equal(denoConfigVersionOnly("package.json", json({ version: "1" }), json({ version: "2" })), false);
+  });
+});
+
+describe("workflows that install Deno (#616)", () => {
+  const job = (run: string, version = "v2.x", name = "j") => `  ${name}:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - uses: denoland/setup-deno@v2\n        with:\n          deno-version: ${version}\n      - run: ${JSON.stringify(run)}\n`;
+  const workflow = (...jobs: string[]) => `on: push\njobs:\n${jobs.join("")}`;
+
+  it("knows the commands that run no repository code", () => {
+    for (const run of ["deno publish", "deno fmt --check", "deno lint && deno check mod.ts", "deno --version", "npm install -g deno", "deno \\\n  publish --dry-run", "cd deno && ls"]) {
+      assert.equal(workflowMayRunTests(workflow(job(run))), false, run);
+    }
+  });
+
+  it("counts every other Deno command as running tests", () => {
+    for (const run of ["deno test", "deno test -A", "deno task test", "deno task ci", "deno -A main.ts", "deno --log-level info test", "deno -q test", "deno run -A jsr:@me/tool", "deno bench", "deno x npm:vitest", "dx npm:vitest",
+      "deno fmt && deno test", "deno lint\ndeno test", "deno \\\n  test", "~/.deno/bin/deno test", '"$HOME/.deno/bin/deno" test', "$(which deno) test", "cat a_test.ts | deno", "deno <<EOF\nDeno.test()\nEOF"]) {
+      assert.equal(workflowMayRunTests(workflow(job(run))), true, run);
+    }
+    assert.equal(workflowMayRunTests(workflow(job("run", "v2.x").replace("      - run:", "      - shell: deno run -A {0}\n        run:"))), true);
+    assert.equal(workflowMayRunTests(workflow(job("npm run check")), { check: "deno test" }), true);
+    assert.equal(workflowFeedsTests(workflow(job("deno task test data.json")), /data\.json/), true);
+  });
+
+  it("narrows a publish workflow and a lint job, not a job that runs tests", () => {
+    assert.deepEqual(classifyWorkflowChange(workflow(job("deno publish", "v1.x")), workflow(job("deno publish"))), { kind: "no-tests" });
+    const tests = job("deno task test", "v2.x", "test");
+    assert.deepEqual(classifyWorkflowChange(workflow(job("deno fmt --check", "v1.x"), tests), workflow(job("deno fmt --check"), tests)), { kind: "no-tests" });
+    assert.deepEqual(classifyWorkflowChange(workflow(job("deno task test", "v1.x")), workflow(job("deno task test"))), { kind: "unknown", job: "j", reason: "runs unsupported command `deno task test`" });
+    assert.equal(classifyWorkflowChange(workflow(job("deno task test")), workflow(job("deno lint"))).kind, "unknown");
+  });
+
+  it("runs everything when the Deno version changes under package-manager tests", () => {
+    const scripts = { test: "deno test" };
+    assert.deepEqual(classifyWorkflowChange(workflow(job("npm test", "v1.x")), workflow(job("npm test")), scripts, scripts), { kind: "unknown", job: "j", reason: "installs Deno for a job that runs tests" });
   });
 });

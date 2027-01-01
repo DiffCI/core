@@ -86,11 +86,13 @@ export type DenoResolution =
 type Json = Record<string, unknown>;
 const isObject = (value: unknown): value is Json => value !== null && typeof value === "object" && !Array.isArray(value);
 
+function parseJsonc(path: string, text: string): Json | undefined {
+  const { config, error } = ts.parseConfigFileTextToJson(path, text);
+  return error || !isObject(config) ? undefined : config;
+}
+
 function readJsonc(path: string): Json | undefined {
-  try {
-    const { config, error } = ts.parseConfigFileTextToJson(path, readFileSync(path, "utf8"));
-    return error || !isObject(config) ? undefined : config;
-  } catch { return undefined; }
+  try { return parseJsonc(path, readFileSync(path, "utf8")); } catch { return undefined; }
 }
 
 /** The configuration file of a directory: Deno reads `deno.json` before `deno.jsonc`. */
@@ -527,6 +529,59 @@ export function readDenoProject(repoPath: string, excludeDirs: readonly string[]
 /** Whether a change to `path` can alter how any Deno module resolves or any test runs. */
 export function isDenoGlobalFile(project: DenoProjectProfile, path: string): boolean {
   return project.globalFiles.includes(path) || (/(?:^|\/)(?:deno\.jsonc?|deno\.lock|package\.json)$/.test(path) && !FIXTURE.test(path));
+}
+
+/** Whether an edit to a Deno configuration file changed only its `version` (#615). */
+export function denoConfigVersionOnly(path: string, before: string | undefined, after: string | undefined): boolean {
+  if (!/(?:^|\/)deno\.jsonc?$/.test(path) || before === undefined || after === undefined) return false;
+  const [old, current] = [parseJsonc(path, before), parseJsonc(path, after)];
+  if (!old || !current || typeof old.version !== "string" || typeof current.version !== "string") return false;
+  return JSON.stringify({ ...old, version: "" }) === JSON.stringify({ ...current, version: "" });
+}
+
+/**
+ * What in the repository makes a package's `version` matter to its tests, or undefined when nothing does (#615).
+ *
+ * Deno resolves `jsr:@scope/name@1` to the local package only while its version satisfies the range, wherever
+ * the import is written (libs/resolver/workspace.rs, read 2027-01-01), so a bump can swap local code for the
+ * published package. A bare `@scope/name` is not tied to a range. The lockfile lists what remote packages
+ * import, so it is read like an import map. In a script only strings and type directives count: a package's
+ * documentation comments usually show how to import it. A program that runs `deno publish` reads the version too.
+ */
+export function denoVersionUse(
+  project: DenoProjectProfile, config: string, files: readonly string[], read: (path: string) => string | undefined,
+): string | undefined {
+  const text = read(config);
+  const json = text === undefined ? undefined : parseJsonc(config, text);
+  if (!json) return `${config} could not be read`;
+  const name = typeof json.name === "string" ? json.name : undefined;
+  // `jsr:` at the end of a string is a specifier put together at run time.
+  const names = (value: string): boolean => /\bjsr:\/?$/.test(value) || (name !== undefined && new RegExp(`\\bjsr:/?${escape(name)}(?![\\w-])`).test(value));
+  for (const path of files) {
+    const script = SCRIPT_FILE.test(path);
+    if (!script && !isDenoGlobalFile(project, path)) continue;
+    const content = read(path);
+    if (content === undefined) return `${path} could not be read`;
+    const publishes = script && RUNS_PROGRAM.test(content) && /\bpublish\b/.test(content);
+    if (!content.includes("jsr:") && !publishes) continue;
+    if (!script) {
+      if (names(content)) return `${path} imports ${name} through jsr:`;
+      continue;
+    }
+    let found = denoReferencedSpecifiers(content).some(({ specifier }) => names(specifier));
+    let runsPublish = false;
+    const visit = (node: ts.Node): void => {
+      if (ts.isStringLiteralLike(node) || ts.isTemplateHead(node) || ts.isTemplateMiddleOrTemplateTail(node)) {
+        found ||= names(node.text);
+        runsPublish ||= publishes && /\bpublish\b/.test(node.text);
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(ts.createSourceFile(path, content, ts.ScriptTarget.Latest));
+    if (found) return `${path} imports ${name ?? "a package"} through jsr:`;
+    if (runsPublish) return `${path} may run deno publish`;
+  }
+  return undefined;
 }
 
 /** Modules a file names outside import statements: type directives and `import.meta.resolve("x")`. */

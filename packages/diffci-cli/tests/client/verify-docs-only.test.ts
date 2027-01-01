@@ -149,6 +149,21 @@ test("a source file no test imports still runs the full suite", async () => {
   assert.equal(report.verification, "failed", report.reason);
 });
 
+test("content clears a deno.json edit of only the version, when the bundled Core can compare it (#615)", async () => {
+  const { repo } = fixture();
+  const commit = (config: object) => { writeFileSync(join(repo, "deno.json"), JSON.stringify(config)); git(repo, "add", "-A"); git(repo, "commit", "-q", "-m", "edit"); return git(repo, "rev-parse", "HEAD"); };
+  try {
+    const first = commit({ name: "@me/pkg", version: "1.0.0" });
+    const bumped = commit({ name: "@me/pkg", version: "1.0.1" });
+    const mapped = commit({ name: "@me/pkg", version: "1.0.2", imports: { x: "./x.ts" } });
+    const supported = "denoConfigVersionOnly" in await import("@diffci.com/core/git/git-diff");
+    assert.deepEqual([...await contentClearedPaths(repo, first, bumped, ["deno.json"])], supported ? [["deno.json", "manifest"]] : []);
+    assert.equal((await contentClearedPaths(repo, bumped, mapped, ["deno.json"])).size, 0);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 test("content clears only workflows without tests and descriptive package.json edits", async () => {
   const { repo } = fixture();
   const write = (path: string, content: string) => { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), content); };

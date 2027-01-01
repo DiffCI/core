@@ -1237,7 +1237,7 @@ A repository with a root `deno.json` or `deno.jsonc` and no root `package.json` 
 | Reason | Meaning / next step |
 | --- | --- |
 | `Deno test task: …; full validation required` | There is no `test` task, so the permissions are unknown, or it cannot be narrowed: it uses `--doc`, `--shard`, `--changed`, `--coverage-threshold`, `--config`, shell syntax such as `&&`, `dependencies`, or a flag DiffCI does not know. Keep `test` a plain `deno test` with the permissions CI uses and put the rest in another task. |
-| `Deno … changed: …; full validation required` | A `deno.json`, `deno.jsonc`, import map or `deno.lock` changed. These decide how every module resolves. |
+| `Deno … changed: …; full validation required` | A `deno.json`, `deno.jsonc`, import map or `deno.lock` changed. These decide how every module resolves. A change of only `version` in `deno.json` selects the tests that read the file instead, unless the code, an import map or `deno.lock` imports the package through `jsr:`, which depends on the version. |
 | `Deno setting … could not be read; full validation required`<br>`Deno setting … is deprecated and not read; full validation required`<br>`The import map … named by … could not be read; full validation required` | A test pattern that is not a literal path in the repository, `test.files`, or an import map at a URL or with a syntax error. |
 | `The workspace members in … could not be read; full validation required`<br>`Workspace member … has no Deno configuration DiffCI can find; full validation required`<br>`The linked package … in … could not be read; full validation required` | A `workspace`, `links` or `patch` entry names a directory DiffCI cannot read. |
 | `…, which every test loads, could not be resolved from …; full validation required` | A `--preload` module or a local `compilerOptions.types` file is missing. |
@@ -1245,6 +1245,8 @@ A repository with a root `deno.json` or `deno.jsonc` and no root `package.json` 
 | `… makes … a Node package inside a Deno project, and a file can belong to either runner; full validation required`<br>`… is a separate Deno configuration outside the root workspace; full validation required` | Only changes that reach that directory fall back. |
 
 An import DiffCI cannot resolve runs the full suite for a change that reaches it. The tests behind a computed `import(name)`, or a `Deno.Command` whose program is computed, run for every code change. A file a test reads at run time through a computed path is not seen.
+
+A workflow that installs Deno and then only formats, lints, type-checks or publishes needs no tests. One that runs `deno test`, `deno task` or any other code runs the full suite when its job changes.
 
 [The public replay](research/2027-01-01-deno-oak-replay.md) checks the selection against Deno's own module graph in four repositories.
 
