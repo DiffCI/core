@@ -93,4 +93,4 @@ export function configurationAddsImports(config: string): boolean {
 /** Framework modules that load no repository file. `astro:content`, `astro:actions` and `astro:db` do. */
 export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components)(?:\/|$)|(?:svelte|astro)(?:\/|$))/;
 /** SvelteKit and Astro write these type-only modules; they have no runtime code. */
-export const GENERATED_TYPES = /^\.\/\$types(?:\.js)?$/;
+export const GENERATED_TYPES = /^\.{1,2}\/(?:\.\.\/)*\$types(?:\.js)?$/;

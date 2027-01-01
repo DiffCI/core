@@ -4,57 +4,10 @@
  * narrows like a module; one with anything uncertain keeps the #584 rule: a change it may load runs the full suite.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { analyzeCheckout } from "../../src/analyze.js";
-import type { GitDelta } from "../../src/git/types.js";
-import { DefaultCIPlanner } from "../../src/planner/planner.js";
-import { createTaskRegistry } from "../../src/planner/task-registry.js";
 import { componentScript, configurationAddsImports } from "../../src/repo/component-scripts.js";
-import { buildDependencyGraph } from "../../src/repo/graph.js";
-import { ImpactAnalyzer } from "../../src/repo/impact.js";
-import { createRepository } from "../git-fixture.js";
-
-const test = (module: string) => `import { expect, test } from "vitest";\nimport * as subject from "${module}";\ntest("it", () => expect(subject).toBeDefined());\n`;
-
-const writeAll = (root: string, entries: Record<string, string>) => {
-  for (const [path, content] of Object.entries(entries)) {
-    mkdirSync(dirname(join(root, path)), { recursive: true });
-    writeFileSync(join(root, path), content);
-  }
-};
-
-/** One plan per changed file, from a single graph and without Git: many times faster than `planCommit`. */
-async function planChanges(files: Record<string, string>, ...changed: string[]) {
-  const root = mkdtempSync(join(tmpdir(), "diffci-components-"));
-  try {
-    writeAll(root, files);
-    const graph = await buildDependencyGraph({ repoPath: root });
-    return changed.map((path) => {
-      const delta: GitDelta = {
-        baseSha: "base", headSha: "head", files: [{ path, changeType: "modified" }], directories: [],
-        summary: { total: 1, added: 0, modified: 1, deleted: 0, renamed: 0, copied: 0, unmerged: 0, unknown: 0 },
-        analysis: { empty: false, configChanged: false, dependencyManifestChanged: false, lockfileChanged: false, workflowChanged: false, infrastructureChanged: false, databaseChanged: false },
-      };
-      const impact = new ImpactAnalyzer().analyze(delta, graph, graph.profile, { repositoryFiles: new Set(Object.keys(files)), readRepositoryFile: (file) => files[file] });
-      const plan = new DefaultCIPlanner(createTaskRegistry([])).plan({ delta, impact, profile: graph.profile });
-      return { mode: plan.mode, tests: [...plan.selectedTests].sort(), reasons: impact.fallbackReasons };
-    });
-  } finally { rmSync(root, { recursive: true, force: true }); }
-}
-
-/** The plan for a commit in a real repository, as `diffci` makes it. */
-async function planCommit(files: Record<string, string>, change: Record<string, string>) {
-  const root = mkdtempSync(join(tmpdir(), "diffci-components-"));
-  try {
-    const [base, head] = createRepository(root, files, change);
-    const { plan } = await analyzeCheckout({ repoPath: root, base: base!, head: head! });
-    return { mode: plan.mode, tests: [...plan.selectedTests].sort(), reasons: plan.fallbackReasons };
-  } finally { rmSync(root, { recursive: true, force: true }); }
-}
+import { planChanges, planCommit, test } from "./component-fixture.js";
 
 const shop = (extra: Record<string, string>): Record<string, string> => ({
   "package.json": JSON.stringify({ name: "shop", private: true, type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "3.0.0", svelte: "5.0.0", astro: "5.0.0", clsx: "2.0.0" } }),

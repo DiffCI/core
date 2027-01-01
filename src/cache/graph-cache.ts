@@ -37,7 +37,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 36: workspace entries written without an extension are edges; unmapped workspace imports carry targetRoot.
 // 37: scoped blockers carry leafDirectories, which only a change inside them reaches (#613).
 // 38: Deno projects have a graph; the profile carries denoProject (#589).
-export const GRAPH_CACHE_SCHEMA_VERSION = "38";
+// 39: SvelteKit aliases without the generated config, and edges from route components to what the router loads (#585).
+export const GRAPH_CACHE_SCHEMA_VERSION = "39";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

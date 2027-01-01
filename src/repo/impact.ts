@@ -8,6 +8,7 @@ import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, Depen
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
 import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
 import { READABLE_COMPONENT } from "./component-scripts.js";
+import { routeDependents } from "./sveltekit.js";
 import { mayReadGitignore } from "./gitignore.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
@@ -2142,6 +2143,14 @@ export class ImpactAnalyzer {
         this.processSourceChange(reader, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false }, changedPath);
         if (this.isTestFile(reader)) this.addAffectedTest(changedPath, reader, graph, affectedTests, "DELETED_FILE_LEGACY_DEPENDENTS", evidence);
         if (componentReason && !fallbackReasons.includes(componentReason)) fallbackReasons.push(componentReason);
+      }
+    }
+    // A SvelteKit route file that is gone was loaded by the router with these components, which never named it (#585).
+    if (!hasNode(graph, changedPath)) {
+      for (const component of routeDependents(changedPath, this.sortedRepositoryFiles)) {
+        if (!hasNode(graph, component)) continue;
+        evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", changedPath, `SvelteKit loaded ${changedPath} with ${component}`, component));
+        this.processSourceChange(component, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false }, changedPath);
       }
     }
     // Go's embed metadata is ownership evidence regardless of suffix or documentation naming.

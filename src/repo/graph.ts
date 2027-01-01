@@ -15,6 +15,7 @@ import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js"
 import { componentScript, configurationAddsImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
 import { componentMentions, isFrameworkModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
+import { extendsSvelteKitConfig, routeCompanions, routeFilesByDirectory, SVELTE_CONFIG, svelteKitAliases, type SvelteKitAliases } from "./sveltekit.js";
 import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
@@ -1331,10 +1332,16 @@ export async function buildDependencyGraph(
     });
   }
 
+  let routeFiles: Map<string, string[]> | undefined;
   function recordAssetEdge(importerRel: string, assetRel: string, ref?: ImportRef): void {
     if (!assetPaths.has(assetRel)) {
       assetPaths.add(assetRel);
       readComponent(assetRel);
+      for (const companion of routeCompanions(assetRel, routeFiles ??= routeFilesByDirectory(files))) {
+        if (isExcludedPath(companion, options.excludeDirs ?? [])) continue;
+        if (!isSourceFileName(companion)) recordAssetEdge(assetRel, companion);
+        else if (followImplementation(join(repoPath, companion), companion)) addEdge(assetRel, companion, "import");
+      }
     }
     // A component runs its own imports, so export-level selection must see the import that loads it (#585).
     if (ref && READABLE_COMPONENT.test(assetRel)) addEdge(importerRel, assetRel, ref.kind, ref);
@@ -1508,9 +1515,43 @@ export async function buildDependencyGraph(
   function optionsFor(file: string): ts.CompilerOptions {
     const key = dirname(file);
     let options = nearestConfig.get(key);
-    if (!options) { options = findOptionsFor(file); nearestConfig.set(key, options); }
+    if (!options) { options = withSvelteKitAliases(file, findOptionsFor(file)); nearestConfig.set(key, options); }
     return options;
   }
+
+  const svelteKitProjects = new Map<string, SvelteKitAliases | undefined>();
+  /** The aliases of the SvelteKit project in this package directory; undefined when it is not one (#585). */
+  function svelteKitProject(directory: string): SvelteKitAliases | undefined {
+    if (svelteKitProjects.has(directory)) return svelteKitProjects.get(directory);
+    const prefix = directory ? `${directory}/` : "";
+    const own = files.filter((path) => path.startsWith(prefix) && !path.slice(prefix.length).includes("/") && (SVELTE_CONFIG.test(path) || VITE_CONFIG_NAMES.includes(path.slice(prefix.length))));
+    let project: SvelteKitAliases | undefined;
+    if (own.some((path) => SVELTE_CONFIG.test(path)) && declaresPackage(`${prefix}package.json`, "@sveltejs/kit")) {
+      try { project = svelteKitAliases(own.map((path) => ({ path, text: readFileSync(join(repoPath, path), "utf8") }))); }
+      catch { project = { paths: {}, unknown: `${own[0]} cannot be read` }; }
+    }
+    svelteKitProjects.set(directory, project);
+    return project;
+  }
+
+  /** SvelteKit resolves `$lib` and `kit.alias` itself. TypeScript learns them from `.svelte-kit/tsconfig.json`,
+   * which a clean checkout does not have and a project without a tsconfig.json never uses (#585). */
+  function withSvelteKitAliases(file: string, found: ts.CompilerOptions): ts.CompilerOptions {
+    const importer = toRelativeInternal(repoPath, file);
+    const directory = importer === undefined ? "" : packageScope(importer);
+    const project = importer === undefined || found.paths?.$lib ? undefined : svelteKitProject(directory);
+    if (!project) return found;
+    if (project.unknown) {
+      const reason = `SvelteKit path aliases are not known: ${project.unknown}; run \`svelte-kit sync\` before DiffCI, or full validation is required`;
+      if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
+      addScope(reason, directory);
+      return found;
+    }
+    const root = join(repoPath, directory);
+    const paths = Object.fromEntries(Object.entries(project.paths).map(([name, target]) => [name, [toPosix(resolve(root, target))]]));
+    return { ...found, paths: { ...paths, ...found.paths } };
+  }
+
   // Sibling directories share every ancestor above them, so each directory is probed once.
   const holdsConfig = new Map<string, boolean>();
   function findOptionsFor(file: string): ts.CompilerOptions {
@@ -1524,6 +1565,13 @@ export async function buildDependencyGraph(
       if (held) {
         if (!projectOptions.has(config)) {
           const read = ts.readConfigFile(toPosix(config), ts.sys.readFile);
+          // The base `svelte-kit sync` writes is not committed. Its resolver options are fixed, and its aliases
+          // come from `withSvelteKitAliases`, so without the file the project's own options are enough (#585).
+          const configPath = toRelativeInternal(repoPath, config);
+          if (!read.error && configPath && extendsSvelteKitConfig(read.config) && !existsSync(join(directory, ".svelte-kit/tsconfig.json")) && svelteKitProject(packageScope(configPath))) {
+            const { extends: _generated, ...own } = read.config as { extends?: unknown; compilerOptions?: object };
+            read.config = { ...own, compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "esnext", allowJs: true, verbatimModuleSyntax: true, ...own.compilerOptions } };
+          }
           const parsed = read.error ? undefined : ts.parseJsonConfigFileContent(read.config, ts.sys, directory, undefined, config);
           const errors = parsed ? parsed.errors.filter(error => !isNewerTargetOrLibValue(error, parsed.options)) : [];
           const invalid = !parsed || errors.some(error => !isNoInputError(error))
@@ -1781,6 +1829,9 @@ export async function buildDependencyGraph(
         recordReference("platform-builtin", importerRel, ref);
         continue;
       }
+
+      // `./$types` declares a route's types and has no runtime module.
+      if (GENERATED_TYPES.test(ref.specifier) && svelteKitProject(packageScope(importerRel))) continue;
 
       if (ref.specifier === "astro:content" && ref.kind !== "type-import") {
         for (const target of astroContentTargets(importerRel)) {
