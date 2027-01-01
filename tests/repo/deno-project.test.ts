@@ -120,9 +120,10 @@ describe("Deno detection", () => {
 
   it("confines a nested Node package or separate Deno project to its directory", async () => {
     await withRepo({ ...SIMPLE, "web/package.json": { scripts: { test: "vitest" } }, "web/w.ts": "export const w = 1;\n", "web/w.test.ts": testOf("./w.ts"),
-      "tool/deno.json": {}, "tool/t.ts": "export const t = 1;\n", "testdata/deno.json": {}, "testdata/package.json": {} }, async (root) => {
+      "tool/deno.json": {}, "tool/t.ts": "export const t = 1;\n", "testdata/deno.json": {}, "testdata/package.json": {}, "fixture_precompile/valid/deno.json": {}, "fixture_precompile/valid/f.ts": "export const f = 1;\n" }, async (root) => {
       assert.equal((await planFor(root, "a.ts")).mode, "SELECTIVE");
       assert.match((await planFor(root, "web/w.ts")).reasons, /web\/package\.json makes web a Node package inside a Deno project/);
+      assert.doesNotMatch((await planFor(root, "fixture_precompile/valid/f.ts")).reasons, /separate Deno configuration/);
       assert.match((await planFor(root, "tool/t.ts")).reasons, /tool\/deno\.json is a separate Deno configuration/);
     });
   });

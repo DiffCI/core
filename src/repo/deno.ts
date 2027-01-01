@@ -32,7 +32,7 @@ export const DENO_TEST_GLOBS: readonly string[] = [
   "**/__tests__/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}",
 ];
 /** Directories whose configuration files describe fixtures, not projects of this repository. */
-const FIXTURE = /(?:^|\/)(?:(?:__)?(?:test-?)?fixtures?(?:__)?|testdata|test_data|__snapshots__)\//i;
+const FIXTURE = /(?:^|\/)(?:(?:__)?(?:test-?)?fixtures?(?:__|[_-][\w-]+)?|testdata|test_data|__snapshots__)\//i;
 
 export interface DenoTestCommand {
   /** Flags of the repository's own `deno test`, in order, without its file operands. */
