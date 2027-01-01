@@ -53,6 +53,8 @@ export interface DjangoSettingsProject {
 export interface RepositoryProfile {
   /** Declared package ownership; child profiles retain package-local runner configuration. */
   workspaceTestPackages?: { packageRoot: string; profile: RepositoryProfile }[];
+  /** Declared packages without a `test` script: a workspace-wide test run does nothing in them (#610). */
+  unscriptedWorkspacePackages?: { packageRoot: string; name?: string; scripts: Record<string, string> }[];
   /** Adapter coverage and concrete Go test-file to package routing. */
   adapters?: { id: string; version: string; blockers: string[] }[];
   adapterBlockers?: string[];

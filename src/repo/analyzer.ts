@@ -507,10 +507,14 @@ export function analyzeRepository(
 
   const nextConfigFile = findConfig(repoPath, "next.config");
 
+  const unscriptedWorkspacePackages: NonNullable<RepositoryProfile["unscriptedWorkspacePackages"]> = [];
   const workspaceTestPackages = existsSync(join(repoPath, "package.json"))
     ? declaredWorkspaceRoots(repoPath).flatMap(packageRoot => {
         const child = analyzeRepository({ repoPath: join(repoPath, packageRoot), excludeDirs });
-        return child.packageJson.scripts.test ? [{ packageRoot, profile: child }] : [];
+        if (child.packageJson.scripts.test) return [{ packageRoot, profile: child }];
+        const { name, scripts } = child.packageJson;
+        unscriptedWorkspacePackages.push({ packageRoot, ...(name ? { name } : {}), scripts });
+        return [];
       }) : [];
   for (const suite of workspaceTestPackages) {
     for (const path of suite.profile.testFilePaths) {
@@ -545,6 +549,7 @@ export function analyzeRepository(
 
   return {
     ...(workspaceTestPackages.length ? { workspaceTestPackages } : {}),
+    ...(workspaceTestPackages.length && unscriptedWorkspacePackages.length ? { unscriptedWorkspacePackages } : {}),
     ...(nativeTestSelection ? { nativeTestSelection } : {}),
     packageManager,
     packageJson: {

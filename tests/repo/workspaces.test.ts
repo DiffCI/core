@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { it } from "node:test";
 import { analyzeRepository } from "../../src/repo/analyzer.js";
-import { planSelectiveTestCommands, rootRunsPackageTests, workspaceVitestPhases, workspaceVitestScript } from "../../src/planner/test-command.js";
+import { nodeTestScriptRuns, planSelectiveTestCommands, rootRunsPackageTests, workspaceVitestPhases, workspaceVitestScript } from "../../src/planner/test-command.js";
 import { declaredWorkspaceRoots } from "../../src/repo/workspaces.js";
 import { buildDependencyGraph } from "../../src/repo/graph.js";
 import { ImpactAnalyzer } from "../../src/repo/impact.js";
@@ -378,6 +378,40 @@ it("runs only the default configuration for a bare vitest beside another phase (
     write("packages/a/vitest.config.ts", "export default {test:{include:['src/value.test.ts']}};");
     assert.deepEqual(plan("value.test.ts").commands.map((command) => command.args.slice(5).join(" ")), ["--config vitest.config.ts src/value.test.ts", "--config vitest.edge.config.js src/value.test.ts"]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("runs a package's node --test files with node, not with the root's Vitest (#610)", () => {
+  const { dir, write } = fixture();
+  const root = (test: string) => write("package.json", JSON.stringify({ scripts: { test }, devDependencies: { vitest: "4.1.8" } }));
+  const docs = (scripts: Record<string, string>) => write("packages/docs/package.json", JSON.stringify({ name: "docs", scripts }));
+  const plan = (...paths: string[]) => planSelectiveTestCommands(analyzeRepository({ repoPath: dir }), paths);
+  const file = "packages/docs/scripts/links.test.mjs", value = "packages/a/src/value.test.ts";
+  try {
+    root("pnpm -r run test");
+    docs({ "test:site": "node --test scripts/*.test.mjs" });
+    for (const path of [file, "packages/docs/lib/other.test.mjs"]) write(path, "import test from 'node:test'; test('x',()=>{});");
+    const alone = plan(file);
+    assert.equal(alone.refusalReason, undefined);
+    assert.deepEqual(alone.groups.filter(({ paths }) => paths.length).map(({ commandSpec }) => [commandSpec.executable, ...commandSpec.args].join(" ")), ["pnpm --dir packages/docs exec node --test scripts/links.test.mjs"]);
+    assert.deepEqual(alone.groups.find(({ paths }) => paths.length)!.paths, [file]);
+    // No script names this one, and the root only runs packages' own test scripts.
+    const both = plan("packages/docs/lib/other.test.mjs", file, value);
+    assert.deepEqual(both.outsideSuitePaths, ["packages/docs/lib/other.test.mjs"]);
+    assert.ok(both.groups.some(({ paths }) => paths.includes(value)));
+    assert.ok(!both.groups.some(({ paths }) => paths.includes("packages/docs/lib/other.test.mjs")));
+    // Without a plain node --test script the file is outside the suite, never handed to Vitest.
+    docs({ "test:site": "node --test --import ./setup.mjs scripts/*.test.mjs" });
+    assert.deepEqual(plan(file, value).outsideSuitePaths, [file]);
+    // A root script that runs tests itself may run them, so the root still plans them.
+    root("vitest run");
+    assert.equal(plan("packages/docs/lib/other.test.mjs").outsideSuitePaths, undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it("recognises only a plain node --test script (#610)", () => {
+  const runs = (script: string) => nodeTestScriptRuns({ "test:site": script }, "scripts/a.test.mjs");
+  for (const script of ["node --test scripts/*.test.mjs", "node --test ./scripts/a.test.mjs", "node --test lib/b.test.mjs scripts/*.test.mjs"]) assert.equal(runs(script), true, script);
+  for (const script of ["node --test", "node --test lib/*.test.mjs", "node --test --import tsx scripts/*.test.mjs", "node --test scripts/*.test.mjs && echo ok", "tsx --test scripts/*.test.mjs", "CI=1 node --test scripts/*.test.mjs"]) assert.equal(runs(script), false, script);
 });
 
 it("reads which packages a workspace-wide root test script runs (#610)", () => {

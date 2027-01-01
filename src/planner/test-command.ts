@@ -469,6 +469,14 @@ export function workspaceVitestPhases(scripts: Readonly<Record<string, string>>)
   return read("test", []) ? [...phases.values()] : undefined;
 }
 
+/** Whether one of the package's scripts is a plain `node --test <files>` that runs `path` (relative to the package). */
+export function nodeTestScriptRuns(scripts: Readonly<Record<string, string>>, path: string): boolean {
+  return Object.values(scripts).some((script) => {
+    const files = /^node --test((?: +[\w@./*-]+)+)$/.exec(script.trim())?.[1]?.trim().split(/ +/);
+    return files !== undefined && !files.some((file) => file.startsWith("-")) && files.some((file) => matchesGlob(path, file.replace(/^\.\//, "")));
+  });
+}
+
 /**
  * `ng test` commands for the selected files that Angular projects own (#591), and the files left for the other
  * runners; undefined when no selected file belongs to one, or a reason when the selection cannot be repeated.
@@ -552,17 +560,37 @@ export function planSelectiveTestCommands(
     // Tests no workspace package owns belong to the root package's own suite, planned as a
     // single-package repository would be (2026-11-04: LobeHub keeps its app and server tests at the
     // root beside `packages/*`, and every selection was refused).
-    const rootPaths = selectedPaths.filter(path => !owned(path));
+    let rootPaths = selectedPaths.filter(path => !owned(path));
     if (rootPaths.some(path => scripted.some(s => path.startsWith(`${s.packageRoot}/`)))) return refuse("A selected test has no verified workspace owner");
     const rootScript = profile.packageJson.scripts.test ?? "";
     const runsWorkspaceScripts = !rootScript.trim() || /(?:^|\s)(?:-r|--recursive|--filter|-F|--workspaces?|-ws)(?:[\s=]|$)|\b(?:turbo|nx|lerna)\b/.test(rootScript);
     const groups: SelectiveTestCommandGroup[] = [];
     let outsideSuitePaths: string[] | undefined;
+    // A package without a `test` script whose tests the root does not run either (#610: Vercel AI's apps/docs runs
+    // its own with `node --test scripts/*.test.mjs` as `test:site`). Vitest at the root finds no test in them.
+    for (const { packageRoot, name, scripts } of profile.unscriptedWorkspacePackages ?? []) {
+      const mine = rootPaths.filter(path => path.startsWith(`${packageRoot}/`) && !suites.some(s => path.startsWith(`${s.packageRoot}/`)));
+      if (!mine.length) continue;
+      const nodeTests = profile.packageManager === "pnpm" ? mine.filter(path => nodeTestScriptRuns(scripts, path.slice(packageRoot.length + 1))) : [];
+      if (nodeTests.length) {
+        const local = nodeTests.map(path => path.slice(packageRoot.length + 1)).sort();
+        if (unrunnablePaths("node:test", local).length || local.join(" ").length > 3500) return refuse(`The selected tests of ${packageRoot} cannot be given to node --test`);
+        const command = buildCommand("node:test", profile.packageManager, undefined, local);
+        groups.push({
+          runnerId: `${packageRoot}:node:test`, label: "node:test (package script)", paths: [...nodeTests].sort(),
+          commandSpec: { executable: "pnpm", args: ["--dir", packageRoot, "exec", command.executable, ...command.args] },
+        });
+      }
+      // A root script that only runs packages' own `test` scripts runs nothing here.
+      const unrun = rootRunsPackageTests(rootScript, profile.packageManager, name) === undefined ? [] : mine.filter(path => !nodeTests.includes(path));
+      if (unrun.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...unrun];
+      rootPaths = rootPaths.filter(path => !nodeTests.includes(path) && !unrun.includes(path));
+    }
     if (rootPaths.length) {
       const root = planSelectiveTestCommands({ ...profile, workspaceTestPackages: undefined }, rootPaths);
       if (root.refusalReason || root.unroutedPaths.length) return refuse(root.refusalReason ?? "A selected root test has no runner");
       groups.push(...root.groups);
-      outsideSuitePaths = root.outsideSuitePaths;
+      if (root.outsideSuitePaths?.length) outsideSuitePaths = [...(outsideSuitePaths ?? []), ...root.outsideSuitePaths];
     }
     for (const suite of scripted) {
       const child = suite.profile;
