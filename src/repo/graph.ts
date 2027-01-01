@@ -901,8 +901,8 @@ export async function buildDependencyGraph(
   const blockerDependencies = new Map<string, Set<string>>();
   // Blockers about what an app's own files load, which a leaf app keeps to itself (see leafApps).
   const appBlockers = new Set<string>();
-  // Directories holding an unmodeled file of a language other than Svelte and Astro: never a leaf app for that blocker.
-  const otherLanguageDirectories = new Set<string>();
+  // Unmodeled files of a language other than Svelte and Astro, which a leaf app is checked against (see leafApps).
+  const otherLanguageFiles: string[] = [];
   const addScope = (reason: string, directory: string) => {
     if (scope) return;
     let scopes = blockerScopes.get(reason);
@@ -1021,10 +1021,11 @@ export async function buildDependencyGraph(
     for (const file of unmodeledLanguageFiles) {
       const directory = packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "") || rustScope(file);
       addScope(reason, directory);
-      if (!/\.(?:svelte|astro)$/.test(file)) otherLanguageDirectories.add(directory);
+      if (!/\.(?:svelte|astro)$/.test(file)) otherLanguageFiles.push(file);
     }
-    // A Svelte or Astro app no test loads and nothing uses matters only when it changes (2027-01-01, decided with
-    // the maintainer, #613). Scripts in other languages keep the rule above: what they read is not modelled.
+    // An app with a package.json that no test loads and nothing uses matters only when it changes (decided with the
+    // maintainer, #613: Svelte and Astro first, then every language, for Vercel AI's `examples/next-fastapi`).
+    // Scripts outside such an app keep the rule above: what they read is not modelled.
     appBlockers.add(reason);
     // In a Cargo-only repository the unmodeled files are scripts Cargo never runs (#415).
     if (cargoOnly) dependentsOnly.add(reason);
@@ -2226,10 +2227,14 @@ export async function buildDependencyGraph(
     const textOf = (path: string): string | undefined => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } };
     const runnerConfigs = [...(profile.testRunnerConfigs ?? []).map((config) => config.file), ...files.filter((file) => /(?:^|\/)(?:vitest|jest|playwright|cypress|karma)\.[^/]+$/.test(file))];
     const manifests = files.filter((file) => posix.basename(file) === "package.json");
+    // A test in a language DiffCI does not model here: by its name or folder, or inside a Rust source file.
+    const holdsOtherTest = (file: string) => /(?:^|[/_.-])(?:tests?|spec|conftest)(?=[/_.-])|(?:Tests?|TestCase|IT|Spec)\.\w+$/.test(file)
+      || (file.endsWith(".rs") && /#\[(?:cfg\(test\)|(?:\w+::)*test\b)/.test(textOf(file) ?? "#[test]"));
     const candidates = new Map<string, (text: string) => boolean>();
     for (const directory of directories) {
       const inside = (path: string) => path.startsWith(`${directory}/`);
       if (!manifests.includes(`${directory}/package.json`) || [...testFileSet].some(inside) || runnerConfigs.some(inside)) continue;
+      if (files.some((file) => inside(file) && /\.(?:py|rs|cs|java|kt|go|rb|php)$/.test(file) && holdsOtherTest(file))) continue;
       if (edges.some((edge) => inside(edge.to) && !inside(edge.from))) continue;
       const names = [directory];
       const known = manifests.filter(inside).every((manifest) => {
@@ -2251,7 +2256,9 @@ export async function buildDependencyGraph(
     if (!loaded) return leaves;
     // A configuration file can alias an import into the app, or start it before the tests.
     const configs = [...runnerConfigs, ...files.filter((file) => /(?:^|\/)[^/]+\.(?:config|workspace)\.[^/]+$|(?:^|\/)\.[^/]+rc(?:\.[^/]+)?$/.test(file))];
-    for (const path of new Set([...manifests, ...configs, ...loaded])) {
+    // A script in another language, or that language's test settings, can name the app as a test does.
+    const otherScripts = otherLanguageFiles.length ? [...otherLanguageFiles, ...files.filter((file) => /(?:^|\/)(?:pyproject\.toml|setup\.cfg|tox\.ini|pytest\.ini|Cargo\.toml|Makefile)$/.test(file))] : [];
+    for (const path of new Set([...manifests, ...configs, ...loaded, ...otherScripts])) {
       const text = textOf(path);
       for (const [directory, mentioned] of candidates) {
         if (!path.startsWith(`${directory}/`) && (text === undefined || mentioned(text))) candidates.delete(directory);
@@ -2484,7 +2491,7 @@ export async function buildDependencyGraph(
   const leaves = leafApps([...new Set(scopedAdapterBlockers.filter((blocker) => appBlockers.has(blocker.reason)).flatMap((blocker) => blocker.directories))]);
   for (const blocker of scopedAdapterBlockers) {
     if (!appBlockers.has(blocker.reason)) continue;
-    const leafDirectories = blocker.directories.filter((directory) => leaves.has(directory) && !(blocker.reason === UNMODELED_LANGUAGES && otherLanguageDirectories.has(directory)));
+    const leafDirectories = blocker.directories.filter((directory) => leaves.has(directory));
     if (!leafDirectories.length) continue;
     blocker.leafDirectories = leafDirectories;
     blocker.directories = blocker.directories.filter((directory) => !leafDirectories.includes(directory));

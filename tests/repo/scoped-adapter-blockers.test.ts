@@ -208,7 +208,7 @@ describe("framework blockers confined to nested package directories", () => {
   });
 
   for (const [when, change] of [
-    ["it also holds a Python file", (root) => write(root, "examples/kit/scripts/seed.py", "print('seed')\n")],
+    ["it also holds a Python test", (root) => write(root, "examples/kit/scripts/test_seed.py", "def test_seed(): pass\n")],
     ["a test names it", (root) => write(root, "packages/utils/test/app.test.ts", "import { it } from 'vitest'; import { start } from 'server-kit'; it('works', () => start('examples/kit'));")],
   ] as [string, (root: string) => void][]) {
     it(`keeps a Svelte app's blocker for a package it uses when ${when}`, async () => {
@@ -216,6 +216,49 @@ describe("framework blockers confined to nested package directories", () => {
       try {
         const { impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
         assert.ok(impact.fallbackReasons.includes(unmodeled), JSON.stringify(impact.fallbackReasons));
+        assert.equal(plan.mode, "FULL");
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  // Vercel AI's examples/next-fastapi (#613): a Next.js example with its API in Python.
+  const pythonApp = (root: string) => {
+    write(root, "examples/fastapi/package.json", JSON.stringify({ name: "@example/fastapi", scripts: { dev: "next dev" }, dependencies: { "@sdk/utils": "workspace:*" } }));
+    write(root, "examples/fastapi/app/page.ts", "import { bedrock } from '../../../packages/utils/src/bedrock'; export default () => bedrock();");
+    write(root, "examples/fastapi/api/index.py", "app = None\n");
+    write(root, "packages/ui/package.json", JSON.stringify({ name: "@sdk/ui" }));
+    write(root, "packages/ui/Button.vue", "<template><button /></template>\n");
+  };
+
+  it("does not let a leaf app with Python files decide a change to a package it uses", async () => {
+    const root = leafRepo(pythonApp);
+    try {
+      const { impact, plan, graph } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.deepEqual(graph.scopedAdapterBlockers?.find((blocker) => blocker.reason === unmodeled)?.leafDirectories, ["examples/fastapi"]);
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+      for (const path of ["examples/fastapi/api/index.py", "examples/fastapi/app/page.ts"]) {
+        const own = await planFor(root, path);
+        assert.ok(own.impact.fallbackReasons.includes(unmodeled), `${path}: ${JSON.stringify(own.impact.fallbackReasons)}`);
+        assert.equal(own.plan.mode, "FULL");
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  for (const [when, change] of [
+    ["it holds a Python test", (root) => write(root, "examples/fastapi/api/test_index.py", "def test_app(): pass\n")],
+    ["it holds a tests folder", (root) => write(root, "examples/fastapi/api/tests/index.py", "def check(): pass\n")],
+    ["it holds a Java test", (root) => write(root, "examples/fastapi/src/AppTest.java", "class AppTest {}\n")],
+    ["it holds a Rust unit test", (root) => write(root, "examples/fastapi/src/lib.rs", "#[cfg(test)]\nmod checks { #[test] fn works() {} }\n")],
+    ["a Python script elsewhere names it", (root) => write(root, "tools/run.py", "import subprocess\nsubprocess.run(['next', 'dev'], cwd='examples/fastapi')\n")],
+    ["a Makefile names it", (root) => write(root, "Makefile", "test:\n\tcd examples/fastapi && python -m unittest\n")],
+    ["it has no package.json", (root) => rmSync(join(root, "examples/fastapi/package.json"))],
+  ] as [string, (root: string) => void][]) {
+    it(`keeps a Python app's blocker for a package it uses when ${when}`, async () => {
+      const root = leafRepo((path) => { pythonApp(path); change(path); });
+      try {
+        const { graph, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+        assert.ok(!(graph.scopedAdapterBlockers ?? []).some((blocker) => blocker.reason === unmodeled && blocker.leafDirectories?.includes("examples/fastapi")), JSON.stringify(graph.scopedAdapterBlockers));
         assert.equal(plan.mode, "FULL");
       } finally { rmSync(root, { recursive: true, force: true }); }
     });
