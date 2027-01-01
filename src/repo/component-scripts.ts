@@ -16,6 +16,8 @@ export const READABLE_COMPONENT = /\.(?:svelte|astro|mdx)$/i;
 
 const ATTRIBUTES = String.raw`(?:[^>"'{}]|"[^"]*"|'[^']*'|\{[^{}]*\})*`;
 const SCRIPT_OPEN = new RegExp(String.raw`<script(?=[\s>/])(${ATTRIBUTES})>`, "iy");
+/** An Astro script whose text is a template string: `<script set:html={`…`}>` (#618). */
+const SCRIPT_FILLED = new RegExp(String.raw`<script(?=\s)(${ATTRIBUTES})\sset:html\s*=\s*\{\s*` + "`((?:[^`\\\\]|\\\\[\\s\\S])*)`" + String.raw`\s*\}(${ATTRIBUTES})>`, "iy");
 const attribute = (attributes: string, name: string) => new RegExp(String.raw`(?:^|\s)${name}\s*=\s*["']?([^"'\s>]*)`, "i").exec(attributes)?.[1];
 
 /** Markup or styles that may load a file: a dynamic import, a stylesheet directive, or a quoted or `url()` path
@@ -26,8 +28,17 @@ const LOADS_FILE = /\bimport\s*[({.]|^\s*import\s|\brequire\s*\(|\bAstro\s*\.\s*
  * Tailwind's own stylesheet is a package. */
 const STYLE_FILE = /@(?:import|reference)\s+(?:url\(\s*)?(["'])(?:tailwindcss(?:\/[\w./-]*)?|((?:\.{1,2}|[@$~#][\w-]*)\/[^"'\n$#{}?*]+\.(?:css|pcss|postcss|scss|sass|less)))\1(?:\s*\))?|\burl\(\s*(["']?)((?:\.{1,2}|[@$~#][\w-]*)\/[^"'()\s$#{}?*]+\.\w+)(?:[?#][\w=&.#-]*)?\3\s*\)/g;
 
+/** Whether the text of a script filled through `set:html` can be searched like markup. A browser template is data.
+ * Text the browser may run has to be known in full and import nothing; without a plain type, it may be run. */
+function filledTextIsKnown(attributes: string, html: string): boolean {
+  if (/(?:^|\s)(?:src|lang)\b/i.test(attributes) || /\$\{(?!\s*[A-Za-z_$][\w$]*\s*\})/.test(html)) return false;
+  const type = /\{\s*\.\.\./.test(attributes) ? undefined : attribute(attributes, "type");
+  const data = type !== undefined && /^[\w-]+\/[\w.+-]+$/.test(type) && !/script|babel|jsx|tsx/i.test(type);
+  return data || !/\$\{|\b(?:import|require)\b/.test(html);
+}
+
 /** Splits the markup into script bodies and everything else; undefined when a script cannot be read. */
-function splitScripts(text: string): { scripts: string[]; rest: string } | undefined {
+function splitScripts(text: string, astro: boolean): { scripts: string[]; rest: string } | undefined {
   const scripts: string[] = [];
   let rest = "", at = 0;
   while (at < text.length) {
@@ -44,6 +55,20 @@ function splitScripts(text: string): { scripts: string[]; rest: string } | undef
     }
     if (script < 0) break;
     rest += text.slice(at, script);
+    SCRIPT_FILLED.lastIndex = script;
+    const filled = astro ? SCRIPT_FILLED.exec(text) : null;
+    if (filled) {
+      const attributes = `${filled[1]} ${filled[3]}`;
+      if (!filledTextIsKnown(attributes, filled[2]!)) return undefined;
+      rest += filled[2];
+      at = script + filled[0].length;
+      // Astro closes `<script … />` itself. Otherwise the element must be empty: its text is the string.
+      if (/\/\s*$/.test(attributes)) continue;
+      const end = /^\s*<\/script\s*>/i.exec(text.slice(at));
+      if (!end) return undefined;
+      at += end[0].length;
+      continue;
+    }
     SCRIPT_OPEN.lastIndex = script;
     const open = SCRIPT_OPEN.exec(text);
     if (!open) return undefined;
@@ -125,7 +150,7 @@ export function componentScript(path: string, text: string): string | undefined 
       markup = markup.slice(fence[0].length);
     } else if (/^\s*---/m.test(markup)) return undefined;
   }
-  const split = splitScripts(markup);
+  const split = splitScripts(markup, /\.astro$/i.test(path));
   if (!split) return undefined;
   // A style's files become imports: one that names no file leaves the component unread, as any import does.
   const styles = new Set<string>();

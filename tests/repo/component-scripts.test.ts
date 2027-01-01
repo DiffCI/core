@@ -238,6 +238,41 @@ describe("MDX imports (#585)", () => {
   });
 });
 
+describe("an Astro script filled through set:html (#618)", () => {
+  const template = "\n  <li>{{#if meta.image}}<img src=\"${prefix}{{ meta.image }}\">{{/if}}</li>\n";
+  const filled = (attributes: string, html: string, end = "></script>") => `<script is:inline ${attributes} set:html={\`${html}\`}${end}\n`;
+  const read = (text: string) => componentScript("A.astro", text);
+
+  it("narrows a component holding a browser template", async () => {
+    for (const end of ["></script>", "\n/>"]) {
+      const card = `---\nimport { price } from "./price";\nconst prefix = "";\n---\n<div>\n${filled('type="text/x-template"', template, end)}</div>\n<script src="./menu.ts"></script>\n`;
+      const files = shop({ "src/Card.astro": card, "src/menu.ts": "export {};\n", "src/Card.test.ts": test("./Card.astro") });
+      const narrow = { mode: "SELECTIVE", tests: ["src/Card.test.ts"], reasons: [] };
+      assert.deepEqual(await planChanges(files, PRICE, "src/menu.ts", OTHER), [narrow, narrow, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] }], end);
+    }
+  });
+
+  it("reads the text as text, wherever the type stands", () => {
+    const after = '<script>import "./a";</script>';
+    for (const script of [
+      filled('type="text/x-template"', "<script>{ </script> <!-- > \\` }"),
+      `<script set:html={ \`{{a}}\` } type="text/x-template"></script>`,
+      filled("", "window.a = { b: 1 };"),
+    ]) assert.equal(read(script + after), 'import "./a";', script);
+  });
+
+  it("refuses text that may load a file or that it cannot know", () => {
+    for (const script of [
+      filled('type="text/x-template"', "{{a}} ${render(a)}"), filled('type="text/x-template"', "${`{`}"), filled('type="text/x-template"', '{ <img src="./a.png"> }'),
+      filled("", 'import "a"; {}'), filled('type="module"', "{ import('/a.js') }"), filled("", "run({ a: ${name} });"),
+      filled("type={kind}", "{ ${name} }"), filled("{...rest} type=\"text/x-template\"", "{ ${name} }"), filled("type='text/javascript'", "{ ${name} }"),
+      filled('src="./a.ts"', "{}"), filled('lang="coffee"', "{}"), filled('type="text/x-template"', "{}", ">import './a'</script>"),
+      '<script type="text/x-template" set:html={`{`></script>', '<script type="text/x-template" set:html={`{}` + more}></script>',
+    ]) assert.equal(read(script), undefined, script);
+    assert.equal(componentScript("A.svelte", filled('type="text/x-template"', "{{a}}")), undefined);
+  });
+});
+
 describe("componentScript", () => {
   it("refuses what could hide an import", () => {
     for (const text of ["{'<!--'}<script>import './a'</script> -->", "<script>let a = 1;", "<script />", "<style>a { background: url($lib/$a.png) }</style>", '<script src={name}></script>', '<script src="./a.js">let a;</script>', "<style>@import './theme';</style>", "<style>@plugin './a.js';</style>", "<img src=\"$lib/a.png\" />"]) {
