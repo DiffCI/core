@@ -177,6 +177,24 @@ This installs the same local MCP launcher and skill. The Anthropic directory is
 an additional discovery channel; the public Core marketplace is sufficient for
 direct installation.
 
+**Keep it up to date.** Each plugin release pins one DiffCI version, and Claude
+Code does not update plugins from third-party marketplaces by default, so an
+installed plugin stays on its version until you update it:
+
+```sh
+claude plugin marketplace update diffci-marketplace
+claude plugin update diffci@diffci-marketplace
+```
+
+Then start a new session, or run `/reload-plugins` in an open one.
+`claude plugin list` shows the installed version.
+
+To update automatically, run `/plugin` in a terminal session, open
+**Marketplaces**, select `diffci-marketplace` and turn on auto-update. Auto-update
+stays off where `DISABLE_AUTOUPDATER=1` is set. If the plugin stays on an old
+version in the Claude desktop app, run the two commands above from a terminal,
+then start a new session in the app.
+
 ## Cursor
 
 The public marketplace package lives at
