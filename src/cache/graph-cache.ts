@@ -41,7 +41,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 40: components a configuration or a virtual module can add imports to block their package (#585).
 // 41: MDX imports are edges (#585).
 // 42: every Svelte and Astro component is a node, and the files its styles name are edges (#585).
-export const GRAPH_CACHE_SCHEMA_VERSION = "42";
+// 43: leafDirectories also cover Svelte and Astro apps (#613).
+export const GRAPH_CACHE_SCHEMA_VERSION = "43";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

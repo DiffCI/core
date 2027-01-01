@@ -183,6 +183,44 @@ describe("framework blockers confined to nested package directories", () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  const svelteApp = (root: string): void => {
+    rmSync(join(root, "examples/nuxt-openai"), { recursive: true });
+    write(root, "examples/kit/package.json", JSON.stringify({ name: "@example/kit", private: true, scripts: { build: "vite build" }, dependencies: { "@sdk/utils": "workspace:*" }, devDependencies: { svelte: "5.0.0" } }));
+    write(root, "examples/kit/src/routes/+page.svelte", "<script>import { bedrock } from '../lib/chat';</script>\n");
+    write(root, "examples/kit/src/routes/api/+server.ts", "import { bedrock } from '../../../../../packages/utils/src/bedrock'; export const GET = () => bedrock();");
+    // The blocker needs an active adapter beside the unmodeled files.
+    write(root, "packages/ui/package.json", JSON.stringify({ name: "@sdk/ui" }));
+    write(root, "packages/ui/Button.vue", "<template><button /></template>\n");
+  };
+  const unmodeled = "Unmodeled languages alongside an adapter require full validation";
+
+  it("does not let a leaf Svelte app decide a change to a package it uses", async () => {
+    const root = leafRepo(svelteApp);
+    try {
+      const { impact, plan, graph } = await planFor(root, "packages/utils/src/bedrock.ts");
+      assert.deepEqual(graph.scopedAdapterBlockers?.find((blocker) => blocker.reason === unmodeled)?.leafDirectories, ["examples/kit"]);
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+      const own = await planFor(root, "examples/kit/src/routes/+page.svelte");
+      assert.ok(own.impact.fallbackReasons.includes(unmodeled), JSON.stringify(own.impact.fallbackReasons));
+      assert.equal(own.plan.mode, "FULL");
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  for (const [when, change] of [
+    ["it also holds a Python file", (root) => write(root, "examples/kit/scripts/seed.py", "print('seed')\n")],
+    ["a test names it", (root) => write(root, "packages/utils/test/app.test.ts", "import { it } from 'vitest'; import { start } from 'server-kit'; it('works', () => start('examples/kit'));")],
+  ] as [string, (root: string) => void][]) {
+    it(`keeps a Svelte app's blocker for a package it uses when ${when}`, async () => {
+      const root = leafRepo((path) => { svelteApp(path); change(path); });
+      try {
+        const { impact, plan } = await planFor(root, "packages/utils/src/bedrock.ts");
+        assert.ok(impact.fallbackReasons.includes(unmodeled), JSON.stringify(impact.fallbackReasons));
+        assert.equal(plan.mode, "FULL");
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
   const uses: [string, (root: string) => void][] = [
     ["a test imports one of its files", (root) => write(root, "packages/utils/test/app.test.ts", "import { it } from 'vitest'; import chat from '../../../examples/nuxt-openai/server/api/chat'; it('works', () => { chat(); });")],
     ["a test starts it by directory", (root) => write(root, "packages/utils/test/app.test.ts", "import { it } from 'vitest'; import { join } from 'node:path'; import { start } from 'server-kit'; it('works', () => start(join('examples', 'nuxt-openai')));")],

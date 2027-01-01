@@ -901,6 +901,8 @@ export async function buildDependencyGraph(
   const blockerDependencies = new Map<string, Set<string>>();
   // Blockers about what an app's own files load, which a leaf app keeps to itself (see leafApps).
   const appBlockers = new Set<string>();
+  // Directories holding an unmodeled file of a language other than Svelte and Astro: never a leaf app for that blocker.
+  const otherLanguageDirectories = new Set<string>();
   const addScope = (reason: string, directory: string) => {
     if (scope) return;
     let scopes = blockerScopes.get(reason);
@@ -1007,7 +1009,7 @@ export async function buildDependencyGraph(
   };
   const unmodeledLanguageFiles = contributions.length ? files.filter((file) => ((!pythonModeled && /\.py$/.test(file)) || (!rustModeled && !rustConfined && /\.rs$/.test(file)) || /\.(?:cs|svelte|astro)$/.test(file) || !contributions.some((item) => item.id === "maven" || item.id === "gradle") && /\.(?:java|kt)$/.test(file)) && !fixtureOnly(file)) : [];
   if (unmodeledLanguageFiles.length) {
-    const reason = "Unmodeled languages alongside an adapter require full validation";
+    const reason = UNMODELED_LANGUAGES;
     adapterBlockers.push(reason);
     // A file outside every nested package is confined to its top-level directory (2026-11-26, decided with the
     // maintainer). A change to the file itself, or one reaching that directory through the graph, still falls
@@ -1016,7 +1018,14 @@ export async function buildDependencyGraph(
     // suite when that file changes. Before this, one root package.json made every script in the repository
     // global (an outside Maven/TypeScript/Python adopter planned in full on every run). Root-level files and
     // .github/ (CI can run them against anything) stay global.
-    for (const file of unmodeledLanguageFiles) addScope(reason, packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "") || rustScope(file));
+    for (const file of unmodeledLanguageFiles) {
+      const directory = packageScope(file) || (file.includes("/") && !file.startsWith(".github/") ? file.slice(0, file.indexOf("/")) : "") || rustScope(file);
+      addScope(reason, directory);
+      if (!/\.(?:svelte|astro)$/.test(file)) otherLanguageDirectories.add(directory);
+    }
+    // A Svelte or Astro app no test loads and nothing uses matters only when it changes (2027-01-01, decided with
+    // the maintainer, #613). Scripts in other languages keep the rule above: what they read is not modelled.
+    appBlockers.add(reason);
     // In a Cargo-only repository the unmodeled files are scripts Cargo never runs (#415).
     if (cargoOnly) dependentsOnly.add(reason);
   }
@@ -2475,10 +2484,10 @@ export async function buildDependencyGraph(
   const leaves = leafApps([...new Set(scopedAdapterBlockers.filter((blocker) => appBlockers.has(blocker.reason)).flatMap((blocker) => blocker.directories))]);
   for (const blocker of scopedAdapterBlockers) {
     if (!appBlockers.has(blocker.reason)) continue;
-    const leafDirectories = blocker.directories.filter((directory) => leaves.has(directory));
+    const leafDirectories = blocker.directories.filter((directory) => leaves.has(directory) && !(blocker.reason === UNMODELED_LANGUAGES && otherLanguageDirectories.has(directory)));
     if (!leafDirectories.length) continue;
     blocker.leafDirectories = leafDirectories;
-    blocker.directories = blocker.directories.filter((directory) => !leaves.has(directory));
+    blocker.directories = blocker.directories.filter((directory) => !leafDirectories.includes(directory));
   }
   // A type-only import of a subpath the package neither exports nor contains resolves nowhere, installed or not
   // (payloadcms/payload's stale `import type { ... } from 'payload/types'`): it hides no edge a change can reach.
@@ -3259,6 +3268,8 @@ function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (
     return crate ?? (file.includes("/") ? file.slice(0, file.indexOf("/")) : "");
   };
 }
+
+const UNMODELED_LANGUAGES = "Unmodeled languages alongside an adapter require full validation";
 
 /** Moves blockers confined to directories out of `adapterBlockers` and returns them scoped to those
  * directories (2026-11-08: Sentry's JavaScript SDK keeps 19 Nuxt, SvelteKit and Vue E2E applications whose
