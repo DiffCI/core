@@ -156,3 +156,25 @@ test("a failed full run on main opens an issue, with only the issues scope", () 
   assert.ok(!notice.steps.some((step: Step) => step.uses?.startsWith("actions/checkout@")), "no checkout next to a write token");
   assert.ok(!notice.steps.some((step: Step) => (step.run ?? "").includes("${{")), "values reach the script only through the environment");
 });
+
+test("a push to main skips only what its exact commit already passed on a branch", () => {
+  const { jobs } = parse(readFileSync(new URL("ci.yml", directory), "utf8"));
+  const find = jobs.reuse.steps[0];
+  assert.deepEqual(jobs.reuse.permissions, { actions: "read" });
+  assert.match(jobs.reuse.if, /event_name == 'push' && github\.ref == 'refs\/heads\/main' && github\.run_attempt == 1/, "a rerun runs everything");
+  assert.equal(find["continue-on-error"], true, "a failed lookup runs everything");
+  assert.match(find.run, /head_sha=\$GITHUB_SHA&event=push&status=success/);
+  assert.match(find.run, /head_branch != "main" and \.conclusion == "success"/);
+  // A skipped or failed `reuse` must never skip a job: only the exact output 'true' does.
+  for (const id of ["plan", "check", "observer-action", "observer-action-shallow", "cli-package", "vitest-plugin", "diffci"]) {
+    assert.ok([jobs[id].needs].flat().includes("reuse"), id);
+    assert.match(jobs[id].if, /^\$\{\{ !cancelled\(\) && needs\.reuse\.outputs\.passed != 'true'/, id);
+  }
+  // Main may reuse a branch run, so that run must be planned from where the branch left main.
+  for (const id of ["plan", "diffci"]) {
+    const range = jobs[id].steps.find((step: Step & { id?: string }) => step.id === "range");
+    assert.match(range.run, /git merge-base origin\/main "\$GITHUB_SHA"/, id);
+  }
+  const observe = jobs.plan.steps.find((step: Step & { id?: string }) => step.id === "observe");
+  assert.equal(observe.with["base-sha"], "${{ steps.range.outputs.base }}");
+});

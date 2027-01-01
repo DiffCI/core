@@ -17,13 +17,44 @@ env:
   DO_NOT_TRACK: "1"
 
 jobs:
+  # Work is pushed to a branch first and main is fast-forwarded to the same commit once it is green, so the run on
+  # main repeated it (33 of 140 pushes to main, 2026-12-23 to 2027-01-01). A push to main whose exact commit already
+  # passed this workflow on its branch skips the jobs below. The same commit means the same workflow file, and a
+  # branch run selects Windows tests for everything main lacks (the `range` steps), so it covers this push's range.
+  # Anything else runs in full: no such pass, a failed lookup, or a rerun of this run.
+  reuse:
+    name: Look for a pass of this commit
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == 1 }}
+    runs-on: ubuntu-26.04
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.find.outputs.passed }}
+    steps:
+      - id: find
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success&per_page=20" \
+            --jq '[.workflow_runs[] | select(.head_branch != "main" and .conclusion == "success") | .html_url][0] // empty')
+          if [ -n "$url" ]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "This commit already passed Core CI on its branch, so its jobs are skipped: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No earlier pass of this commit: every job runs."
+          fi
+
   # Core runs on its own selection: the published CLI decides which root test files a push or pull
   # request affects. `check` runs only those on Windows, where the tests are slowest. On Linux it runs them
   # and then every other test, so a test DiffCI wrongly skipped fails the same push (#547). Windows runs
   # everything too whenever DiffCI is unsure, when this job fails, and on the nightly schedule.
   plan:
     name: Plan affected tests
-    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-26.04
     outputs:
       full-suite-required: ${{ steps.observe.outputs.full-suite-required }}
@@ -43,17 +74,32 @@ jobs:
           version=$(npm view @diffci.com/diffci@latest version)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # A branch push is planned from where the branch left main, not from the branch's previous push: the run on main
+      # may reuse this one. Empty on main and for pull requests, where the event names the base.
+      - name: Find where the branch left main
+        id: range
+        if: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git merge-base origin/main "$GITHUB_SHA")
+          if [ "$base" != "$GITHUB_SHA" ]; then
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+            echo "head=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
       - id: observe
         uses: ./
         with:
+          base-sha: ${{ steps.range.outputs.base }}
+          head-sha: ${{ steps.range.outputs.head }}
           cli-version: ${{ steps.published_cli.outputs.version }}
           upload-artifact: "false"
           update-notice: "false"
 
   check:
-    needs: plan
+    needs: [reuse, plan]
     # Also when planning failed or was skipped: the test step then runs the full suite.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
     env:
       # The real Cargo execution fixture (tests/repo/rust-execution.test.ts) builds workspaces; the
       # Linux Node 24 jobs prove it and fail if Cargo is missing, the other matrix entries skip it.
@@ -108,7 +154,8 @@ jobs:
   observer-action:
     name: Observer Action smoke
     # A nightly or manual run has no change to observe.
-    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -157,7 +204,8 @@ jobs:
 
   observer-action-shallow:
     name: Observer Action smoke (shallow checkout)
-    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-26.04
     steps:
       # The default one-commit clone: the Action must fetch the base commit itself.
@@ -253,6 +301,8 @@ jobs:
 
   cli-package:
     name: CLI package (${{ matrix.os }}${{ matrix.shards > 1 && format(', {0}/{1}', matrix.shard, matrix.shards) || '' }})
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
     strategy:
       matrix:
         # Windows splits the suite across three runners (344 s in one on 2026-12-18); package checks run on shard 1.
@@ -296,6 +346,8 @@ jobs:
   # throwaway Git repositories and checks which test files actually ran.
   vitest-plugin:
     name: Vitest plugin (${{ matrix.os }})
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' }}
     strategy:
       matrix:
         os: [ubuntu-26.04, windows-latest]
@@ -325,7 +377,8 @@ jobs:
   # plan in an `if:` until those reports show none.
   diffci:
     name: Plan package jobs (observe)
-    if: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+    needs: reuse
+    if: ${{ !cancelled() && needs.reuse.outputs.passed != 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') }}
     runs-on: ubuntu-26.04
     outputs:
       cli_package_decision: ${{ steps.plan.outputs.cli_package }}
@@ -343,16 +396,35 @@ jobs:
           cache-dependency-path: packages/diffci-cli/package-lock.json
       - working-directory: packages/diffci-cli
         run: npm ci --no-audit --fund=false
+      # A branch push is planned from where the branch left main, not from the branch's previous push: the run on main
+      # may reuse this one. Empty on main and for pull requests, where the event names the base.
+      - name: Find where the branch left main
+        id: range
+        if: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=$(git merge-base origin/main "$GITHUB_SHA")
+          if [ "$base" != "$GITHUB_SHA" ]; then
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+            echo "head=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
       - name: Plan
         id: plan
         continue-on-error: true
         working-directory: packages/diffci-cli
-        run: node --import tsx src/client/cli.ts plan --steps --format github-output --workflow ci.yml --repo ../..
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
+        run: |
+          node --import tsx src/client/cli.ts plan --steps --format github-output --workflow ci.yml --repo ../.. \
+            ${BASE_SHA:+--base "$BASE_SHA" --head "$HEAD_SHA"}
 
   diffci-report:
     name: Compare the plan with the package jobs
     needs: [diffci, cli-package, vitest-plugin]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'pull_request') }}
+    if: ${{ !cancelled() && needs.diffci.result != 'skipped' }}
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
