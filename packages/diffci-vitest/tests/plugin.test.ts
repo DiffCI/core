@@ -138,6 +138,23 @@ for (const [label, vitestDir] of vitestDirs) {
     }
   });
 
+  test(`vitest ${label}: renaming a file that is still imported by its old name beside another edit fails the run`, () => {
+    const repo = makeRepo(vitestDir, {
+      "src/old.js": "export const old = () => 3;\n",
+      "src/c.js": 'import { old } from "./old.js";\nexport const c = () => old();\n',
+      "tests/c.test.js": 'import { test, expect } from "vitest";\nimport { c } from "../src/c.js";\ntest("c", () => expect(c()).toBe(3));\n',
+    });
+    try {
+      write(repo.root, "src/a.js", "export const a = () => 1; // changed\n");
+      git(repo.root, "mv", "src/old.js", "src/new.js");
+      const result = runVitest(repo, vitestDir, { DIFFCI_AFFECTED: "1" });
+      assert.ok(result.ran.includes("tests/c.test.js"), result.output);
+      assert.equal(result.status, 1, result.output);
+    } finally {
+      repo.cleanup();
+    }
+  });
+
   test(`vitest ${label}: a Vitest config change falls back to every test and says why`, () => {
     const repo = makeRepo(vitestDir);
     try {
