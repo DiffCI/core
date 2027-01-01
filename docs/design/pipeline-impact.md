@@ -158,6 +158,14 @@ Where: the GitHub Action (`action.yml`) and a CLI command for other CI systems.
   runs `plan --steps --report` on `toJSON(needs)`, so every job planned skip or narrowed that then failed is
   recorded as a miss or possible miss. Declared test wrappers and `node --test` glob scripts (2026-12-06) took
   DentalPresence from 0 to 26 of 52 job decisions narrowed or skipped; checks and deploy jobs still run.
+  **Subfolders and standalone packages implemented 2027-01-01**: a step with a `working-directory` is no longer
+  decided by the root package's checks. It runs, unless `diffci.json` declares its folder in `standalonePackages`
+  and the change touches nothing the package reads.
+- **Core enforces it on itself since 2027-01-01.** Its CLI and Vitest plugin jobs are skipped when the change
+  cannot affect them. They took about 17% of Core CI's job minutes in the nine days before, on the runs that did
+  not need them (an estimate from changed paths). A failed plan runs them, a change to the CLI package skips
+  nothing because the planner lives there, and the nightly run always runs them. There was no observe period, so
+  the nightly run is what finds a miss.
 - `diffci gate` runs the selected steps in one command, for builders that run a script instead of
   workflow jobs (the Cloudflare Sandbox runs `npm run check` and the full test suite on every build).
   **Observe mode implemented 2026-10-30** (`packages/diffci-cli/src/client/gate.ts`): it runs every gate
