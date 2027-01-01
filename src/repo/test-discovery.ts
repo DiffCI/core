@@ -1086,7 +1086,7 @@ function unwrapConfigExpression(value: ts.Expression): ts.Expression {
 export interface ConfigModule { source: string; /** File name, for a `./sibling`. */ file?: string }
 /** Reads the module a config names; relative to the config's own directory. */
 export type ConfigModuleReader = (specifier: string) => ConfigModule | undefined;
-interface VitestReadContext { readModule?: ConfigModuleReader }
+interface VitestReadContext { readModule?: ConfigModuleReader; /** Read Astro's `getViteConfig` as a wrapper. */ astro?: boolean }
 
 /** `param.a.b` or `param?.a?.b`, spelled with exactly these property names. */
 function isParameterChain(value: ts.Expression, parameter: string, names: readonly string[]): boolean {
@@ -1190,6 +1190,22 @@ function helperKeepsDiscovery(source: string, exportName: string): boolean {
   return sawTest;
 }
 
+/** Whether `astro.config.*` may hold Vitest options; true when it cannot be looked for. */
+function astroConfigNamesTests(context: VitestReadContext): boolean {
+  if (!context.readModule) return true;
+  const config = context.readModule("./astro.config");
+  return config !== undefined && /\btest\b["'\]]*\s*[:,(}]/.test(stripComments(config.source));
+}
+
+/** The second argument of `getViteConfig`: Astro options that leave Vite's alone. */
+function isPlainAstroConfig(value: ts.Expression): boolean {
+  const object = unwrapConfigExpression(value);
+  return ts.isObjectLiteralExpression(object) && object.properties.every((property) => {
+    const name = ts.isSpreadAssignment(property) ? undefined : projectPropertyName(property);
+    return name !== undefined && name !== "vite" && name !== "configFile" && name !== "root";
+  });
+}
+
 function staticVitestConfigWrappers(ast: ts.SourceFile, context?: VitestReadContext): Set<string> {
   const wrappers = new Set<string>();
   for (const statement of ast.statements) {
@@ -1197,6 +1213,14 @@ function staticVitestConfigWrappers(ast: ts.SourceFile, context?: VitestReadCont
     const module = statement.moduleSpecifier.text;
     const bindings = statement.importClause?.namedBindings;
     if (!bindings || !ts.isNamedImports(bindings)) continue;
+    // Astro's documented Vitest setup (#585): `getViteConfig` merges this object with the Astro project's own
+    // Vite settings, which add to the suite only when they have a `test` block.
+    if (module === "astro/config") {
+      if (context?.astro && !astroConfigNamesTests(context)) {
+        for (const element of bindings.elements) if ((element.propertyName ?? element.name).text === "getViteConfig") wrappers.add(element.name.text);
+      }
+      continue;
+    }
     if (module !== "vitest/config" && module !== "vite") {
       // A workspace helper that wraps Vitest's `defineConfig` is read like it, once its source shows it
       // only passes the config through.
@@ -1376,6 +1400,9 @@ function staticVitestRootObject(ast: ts.SourceFile, context?: VitestReadContext)
   });
   if (exports.length !== 1) return;
   const wrappers = staticVitestConfigWrappers(ast, context);
+  const astroWrappers = new Set(ast.statements.flatMap((statement) => ts.isImportDeclaration(statement) && ts.isStringLiteral(statement.moduleSpecifier)
+    && statement.moduleSpecifier.text === "astro/config" && statement.importClause?.namedBindings && ts.isNamedImports(statement.importClause.namedBindings)
+    ? statement.importClause.namedBindings.elements.map((element) => element.name.text) : []));
   const constants = uniqueTopLevelConstants(ast);
   const resolve = (expression: ts.Expression, seen = new Set<string>()): ts.ObjectLiteralExpression | undefined => {
     const value = unwrapConfigExpression(expression);
@@ -1386,7 +1413,8 @@ function staticVitestRootObject(ast: ts.SourceFile, context?: VitestReadContext)
       const constant = constants.get(value.text);
       return constant ? resolve(constant, new Set([...seen, value.text])) : undefined;
     }
-    if (!ts.isCallExpression(value) || !ts.isIdentifier(value.expression) || !wrappers.has(value.expression.text) || value.arguments.length !== 1) return;
+    if (!ts.isCallExpression(value) || !ts.isIdentifier(value.expression) || !wrappers.has(value.expression.text)) return;
+    if (value.arguments.length !== 1 && !(value.arguments.length === 2 && astroWrappers.has(value.expression.text) && isPlainAstroConfig(value.arguments[1]!))) return;
     const argument = unwrapConfigExpression(value.arguments[0]!);
     return ts.isObjectLiteralExpression(argument) ? argument : undefined;
   };
@@ -1552,7 +1580,7 @@ function typecheckIncludeGlobs(
  */
 function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; allowWorkflow?: boolean; readModule?: ConfigModuleReader } = {}): StaticVitestConfig | undefined {
   const ast = ts.createSourceFile("vitest.config.ts", source, ts.ScriptTarget.Latest, true);
-  const context: VitestReadContext = { readModule: settings.readModule };
+  const context: VitestReadContext = { readModule: settings.readModule, astro: settings.allowPlugins === true };
   const constants = new Map([...importedStringConstants(ast, context), ...uniqueTopLevelConstants(ast)]);
   const root = staticVitestRootObject(ast, context);
   const bases = new Map<string, BaseConfig>();

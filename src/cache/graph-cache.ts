@@ -40,7 +40,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 39: SvelteKit aliases without the generated config, and edges from route components to what the router loads (#585).
 // 40: components a configuration or a virtual module can add imports to block their package (#585).
 // 41: MDX imports are edges (#585).
-export const GRAPH_CACHE_SCHEMA_VERSION = "41";
+// 42: every Svelte and Astro component is a node, and the files its styles name are edges (#585).
+export const GRAPH_CACHE_SCHEMA_VERSION = "42";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

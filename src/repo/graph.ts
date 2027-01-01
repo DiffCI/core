@@ -1333,16 +1333,18 @@ export async function buildDependencyGraph(
   }
 
   let routeFiles: Map<string, string[]> | undefined;
-  function recordAssetEdge(importerRel: string, assetRel: string, ref?: ImportRef): void {
-    if (!assetPaths.has(assetRel)) {
-      assetPaths.add(assetRel);
-      readComponent(assetRel);
-      for (const companion of routeCompanions(assetRel, routeFiles ??= routeFilesByDirectory(files))) {
-        if (isExcludedPath(companion, options.excludeDirs ?? [])) continue;
-        if (!isSourceFileName(companion)) recordAssetEdge(assetRel, companion);
-        else if (followImplementation(join(repoPath, companion), companion)) addEdge(assetRel, companion, "import");
-      }
+  function addAsset(assetRel: string): void {
+    if (assetPaths.has(assetRel)) return;
+    assetPaths.add(assetRel);
+    readComponent(assetRel);
+    for (const companion of routeCompanions(assetRel, routeFiles ??= routeFilesByDirectory(files))) {
+      if (isExcludedPath(companion, options.excludeDirs ?? [])) continue;
+      if (!isSourceFileName(companion)) recordAssetEdge(assetRel, companion);
+      else if (followImplementation(join(repoPath, companion), companion)) addEdge(assetRel, companion, "import");
     }
+  }
+  function recordAssetEdge(importerRel: string, assetRel: string, ref?: ImportRef): void {
+    addAsset(assetRel);
     // A component runs its own imports, so export-level selection must see the import that loads it (#585).
     if (ref && READABLE_COMPONENT.test(assetRel)) addEdge(importerRel, assetRel, ref.kind, ref);
     else addEdge(importerRel, assetRel, "asset");
@@ -1781,6 +1783,9 @@ export async function buildDependencyGraph(
     if (!isSourceFileName(path) || !followImplementation(join(repoPath, path), path)) continue;
     for (const test of profile.testFilePaths) if (test !== path && (!directory || test.startsWith(`${directory}/`))) addEdge(test, path, "import");
   }
+  // Every component is in the graph, like every source file, so a change to one no test reaches selects nothing
+  // instead of being an unknown file, and one only an unread page loads is still read (#585).
+  if (!scope) for (const file of files) if (/\.(?:svelte|astro)$/.test(file) && !isExcludedPath(file, options.excludeDirs ?? [])) addAsset(file);
 
   for (const sf of sourceFiles) {
     const importerRel = toRelativeInternal(repoPath, sf.fileName);
@@ -2280,7 +2285,10 @@ export async function buildDependencyGraph(
         svelteKitLibPath(specifier, packageScope(importerRel)),
         ...(specifier.startsWith("#") ? packageImportsTargets(packageScope(importerRel), specifier) : []),
         // A path without a leading `./` in markup or a stylesheet is relative to the component.
-        ...(classifySpecifier(specifier) === "package" ? [posix.normalize(posix.join(posix.dirname(importerRel), specifier))] : []),
+        // An import written that way may instead start at the package or the repository root, through an alias
+        // the configuration computes.
+        ...(classifySpecifier(specifier) === "package" ? [posix.normalize(posix.join(posix.dirname(importerRel), specifier)),
+          ...(isImport ? [posix.join(packageScope(importerRel), specifier), posix.normalize(specifier)] : [])] : []),
       ];
       const found = new Set<string>();
       for (const base of bases) {
@@ -2314,7 +2322,10 @@ export async function buildDependencyGraph(
     for (const ref of references) {
       if (ref.resolution !== "external-package" || !followed.has(ref.importer) || FRAMEWORK_MODULE.test(ref.specifier)) continue;
       const name = ref.specifier.split("/").slice(0, ref.specifier.startsWith("@") ? 2 : 1).join("/");
-      if (!declaresPackage(ref.importer, name) || workspaceSources.packageFor(stripImportQuery(ref.specifier))) followed.delete(ref.importer);
+      // An undeclared package is usually another package's dependency. It matters only when the specifier may
+      // name a repository file some other way.
+      if (workspaceSources.packageFor(stripImportQuery(ref.specifier))
+        || !declaresPackage(ref.importer, name) && (hidden(ref.importer, ref.specifier) || targetsOf(ref.importer, ref.specifier).length)) followed.delete(ref.importer);
     }
 
     // Code can name a component in a way the resolution above did not follow (`$lib/Card.svelte`).

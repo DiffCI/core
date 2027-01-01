@@ -22,6 +22,10 @@ const attribute = (attributes: string, name: string) => new RegExp(String.raw`(?
  * that is relative or starts with an alias. A root-absolute path is served, not loaded by the module. */
 const LOADS_FILE = /\bimport\s*[({.]|^\s*import\s|\brequire\s*\(|\bAstro\s*\.\s*glob\b|@(?:import|use|forward|plugin|config|reference|source|tailwind|value|custom-media)\b|["'`(=]\s*(?:\.{1,2}|[@$~#][\w-]*)\/|\bcomposes\s*:/m;
 
+/** A stylesheet or asset a style names by a relative path with its extension, which is one file and no pattern.
+ * Tailwind's own stylesheet is a package. */
+const STYLE_FILE = /@(?:import|reference)\s+(?:url\(\s*)?(["'])(?:tailwindcss(?:\/[\w./-]*)?|(\.{1,2}\/[^"'\n$#{}?*]+\.(?:css|pcss|postcss|scss|sass|less)))\1(?:\s*\))?|\burl\(\s*(["']?)(\.{1,2}\/[^"'()\s$#{}?*]+\.\w+)(?:[?#][\w=&.#-]*)?\3\s*\)/g;
+
 /** Splits the markup into script bodies and everything else; undefined when a script cannot be read. */
 function splitScripts(text: string): { scripts: string[]; rest: string } | undefined {
   const scripts: string[] = [];
@@ -91,13 +95,15 @@ function mdxScript(text: string): string | undefined {
       statements.push(code);
     } else rest.push(line);
   }
+  const images = new Set<string>();
   const prose = rest.join("\n")
     // Inline code and links to other pages load nothing.
     .replace(/(`+)[^`\n]+\1(?!`)/g, (span) => span.includes("${") ? span : "")
-    .replace(/(?<!!)\[[^\[\]!]*\]\([^()\n]*\)/g, "");
-  // A relative image becomes an import in Astro and with common plugins.
+    .replace(/(?<!!)\[[^\[\]!]*\]\([^()\n]*\)/g, "")
+    // A relative image becomes an import in Astro and with common plugins, so it counts as one here.
+    .replace(/!\[[^\[\]]*\]\(\s*(\.{1,2}\/[^\s()<>"'`{}?#*%]+\.\w+)(?:\s+"[^"\n]*")?\s*\)/g, (_match, path: string) => { images.add(path); return ""; });
   if (LOADS_FILE.test(prose) || /`{3}|~{3}|!\[[^\]]*\]\(\s*<?(?!https?:|\/|data:|#)|^\s*\[[^\]]+\]:\s*<?\.{1,2}\//m.test(prose)) return undefined;
-  return statements.join("\n;\n");
+  return [...statements, ...[...images].map((path) => `import ${JSON.stringify(path)};`)].join("\n;\n");
 }
 
 /** One TypeScript source holding the component's scripts, or undefined when it cannot be read in full. */
@@ -113,12 +119,19 @@ export function componentScript(path: string, text: string): string | undefined 
     } else if (/^\s*---/m.test(markup)) return undefined;
   }
   const split = splitScripts(markup);
-  if (!split || LOADS_FILE.test(split.rest)) return undefined;
+  if (!split) return undefined;
+  // A style's files become imports: one that names no file leaves the component unread, as any import does.
+  const styles = new Set<string>();
+  const rest = split.rest.replace(STYLE_FILE, (_match, _quote, sheet?: string, _urlQuote?: string, asset?: string) => {
+    if (sheet ?? asset) styles.add((sheet ?? asset)!);
+    return "";
+  });
+  if (LOADS_FILE.test(rest)) return undefined;
   scripts.push(...split.scripts);
   if (scripts.some((script) => /\bAstro\s*\.\s*glob\b/.test(script))) return undefined;
   // Each script is checked alone: joined, one could close a bracket another left open.
   if (!scripts.every((script) => parses(script, ts.ScriptKind.TS))) return undefined;
-  return scripts.join("\n;\n");
+  return [...scripts, ...[...styles].map((path) => `import ${JSON.stringify(path)};`)].join("\n;\n");
 }
 
 const PREPROCESSOR_PACKAGE = /^(?:@sveltejs\/vite-plugin-svelte|@sveltejs\/kit\/vite|@astrojs\/svelte|svelte-preprocess|mdsvex)$/;
@@ -172,8 +185,8 @@ export function configurationAddsMarkdownImports(text: string, path = "vite.conf
 }
 
 /** Framework modules that load no repository file. `astro:content`, `astro:actions` and `astro:db` do, and so
- * may any `virtual:` module whose plugin DiffCI does not know. `~icons/` (unplugin-icons) serves installed icon
+ * may any `virtual:` module whose plugin DiffCI does not know. `astro:container` loads the renderer packages it is given. `~icons/` (unplugin-icons) serves installed icon
  * sets; a repository's own icon is an asset no import names, which falls back by itself. */
-export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components)(?:\/|$)|(?:svelte|astro)(?:\/|$)|virtual:(?:pwa-|icons\/|uno\.css$)|~icons\/)/;
+export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components|container)(?:\/|$)|(?:svelte|astro)(?:\/|$)|virtual:(?:pwa-|icons\/|uno\.css$)|~icons\/)/;
 /** SvelteKit and Astro write these type-only modules; they have no runtime code. */
 export const GENERATED_TYPES = /^\.{1,2}\/(?:\.\.\/)*\$types(?:\.js)?$/;

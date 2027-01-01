@@ -120,6 +120,70 @@ describe("what the text cannot settle requires full validation, by name (#585)",
   });
 });
 
+describe("gaps a replay on public projects showed (#585)", () => {
+  const only = (...tests: string[]) => ({ mode: "SELECTIVE", tests, reasons: [] });
+  const CARD = "src/Card.test.ts", REST = "src/other.test.ts";
+
+  it("narrows a component that imports a package the manifest does not declare", async () => {
+    const files = shop({ "src/Card.svelte": svelte('import { twMerge } from "tailwind-merge";\nimport { price } from "./price";'), [CARD]: test("./Card.svelte") });
+    assert.deepEqual(await planChanges(files, PRICE, OTHER), [only(CARD), only(REST)]);
+  });
+
+  it("still falls back when an undeclared name is a directory of the repository", async () => {
+    const files = shop({ "src/Card.svelte": svelte('import { total } from "src/total";'), "src/total.ts": "export const total = 1;\n", [CARD]: test("./Card.svelte") });
+    const [result] = await planChanges(files, "src/total.ts");
+    assert.ok(result!.mode === "FULL" || result!.tests.includes(CARD), JSON.stringify(result));
+  });
+
+  it("selects by the files a style names", async () => {
+    const files = shop({ "src/Card.svelte": svelte('import { price } from "./price";', '<style>@reference "./app.css"; p { background: url("./dash.svg"); }</style>'), "src/app.css": '@import "./base.css";\n', "src/base.css": "p {}\n", "src/dash.svg": "<svg/>\n", [CARD]: test("./Card.svelte") });
+    assert.deepEqual(await planChanges(files, PRICE, "src/app.css", "src/base.css", "src/dash.svg", OTHER), [only(CARD), only(CARD), only(CARD), only(CARD), only(REST)]);
+  });
+
+  it("falls back when a style names a file that is not there", async () => {
+    const files = shop({ "src/Card.svelte": svelte('import { price } from "./price";', '<style>p { background: url("./gone.svg"); }</style>'), [CARD]: test("./Card.svelte") });
+    assert.equal((await planChanges(files, PRICE))[0]!.mode, "FULL");
+  });
+
+  it("treats a component no test loads like such a source file", async () => {
+    const files = shop({ "src/Lone.svelte": svelte('import { price } from "./price";'), "src/Lone.astro": "---\n---\n<p/>\n", "src/Broken.svelte": svelte('import gone from "./gone";') });
+    assert.deepEqual(await planChanges(files, "src/Lone.svelte", "src/Lone.astro", OTHER), [only(), only(), only(REST)]);
+  });
+
+  it("reads a component that only an unread page loads", async () => {
+    const files = shop({ "src/Card.svelte": svelte('import { price } from "./price";'), "src/Post.mdx": "---\nlayout: ./Base.astro\n---\n\nimport Card from './Card.svelte'\n\n<Card />\n", "src/Base.astro": "<slot />\n", "src/Post.test.ts": test("./Post.mdx"), [CARD]: test("./Card.svelte") });
+    const [price, other] = await planChanges(files, PRICE, OTHER);
+    assert.equal(price!.mode, "FULL");
+    assert.ok(price!.reasons.every((reason) => reason.includes("src/Post.mdx") && !reason.includes("Card.svelte")), JSON.stringify(price));
+    assert.deepEqual(other, only(REST));
+  });
+
+  const astro = (include: string, rest = "") => `import { getViteConfig } from "astro/config";\nexport default getViteConfig({ test: { globals: true, setupFiles: ["./setup.ts"], include: ${include} } }${rest});\n`;
+  const configs = (rest?: string) => ({ "setup.ts": "export {};\n", "vitest.config.ts": astro('["**/*.test.ts", "!**/*.browser.test.ts"]', rest), "vitest.browser.config.ts": astro('["**/*.browser.test.ts"]', rest), "src/Card.browser.test.ts": test("./price") });
+
+  it("reads Vitest configurations made with Astro's getViteConfig", async () => {
+    for (const rest of ["", ', { site: "https://example.com" }']) {
+      const [price, other, setup] = await planChanges(shop({ ...configs(rest), "astro.config.mjs": 'export default { site: "https://example.com", vite: { plugins: [] } };\n' }), PRICE, OTHER, "setup.ts");
+      assert.deepEqual(price, only("src/Card.browser.test.ts"));
+      assert.deepEqual(other, only(REST));
+      assert.equal(setup!.mode, "FULL");
+    }
+  });
+
+  it("does not read getViteConfig when Astro's configuration may add tests", async () => {
+    const plans = [
+      shop({ ...configs(), "astro.config.mjs": 'export default { vite: { test: { include: ["more/**/*.ts"] } } };\n' }),
+      shop(configs(", { vite: { test: {} } }")), shop(configs(", { ...more }")), shop(configs(", more")),
+    ];
+    for (const files of plans) assert.equal((await planChanges(files, OTHER))[0]!.mode, "FULL", files["vitest.config.ts"]);
+  });
+
+  it("knows astro:container as a module that loads no repository file", async () => {
+    const files = shop({ "src/Any.astro": "<p/>\n", "src/render.ts": 'import { loadRenderers } from "astro:container";\nexport const render = loadRenderers;\n', "src/render.test.ts": test("./render") });
+    assert.deepEqual(await planChanges(files, OTHER), [only(REST)]);
+  });
+});
+
 describe("MDX imports (#585)", () => {
   const page = (body: string, extra: Record<string, string> = {}) => shop({ "src/Post.mdx": body, "src/Post.test.ts": test("./Post.mdx"), ...extra });
   const narrow = { mode: "SELECTIVE", tests: ["src/Post.test.ts"], reasons: [] };
@@ -152,7 +216,7 @@ describe("MDX imports (#585)", () => {
     assert.equal(read("# Use\n\n```ts\nimport x from './x';\n```\n\nSee `import('./x')` and [more](./more.mdx).\n"), "");
     assert.equal(read("import a from './a'\r\n\r\n# Hi\r\n"), "import a from './a'");
     assert.equal(read("export const a = {\n\n  b: 1,\n}\n\n# Hi\n"), "export const a = {\n\n  b: 1,\n}");
-    for (const text of ["- ```\n  a\n  ```\n\nimport x from './x'\n", "```\nimport x from './x'\n", "{import('./x')}\n", "![a](./a.png)\n", "![a](a.png)\n", "![a][b]\n\n[b]: ./a.png\n", "import x from './x\n\n# Hi\n", "{`${import('./x')}`}\n", "---\nlayout: '@/Base.astro'\n---\n"]) assert.equal(read(text), undefined, text);
+    for (const text of ["- ```\n  a\n  ```\n\nimport x from './x'\n", "```\nimport x from './x'\n", "{import('./x')}\n", "![a](./a b.png)\n", "![a](a.png)\n", "![a][b]\n\n[b]: ./a.png\n", "import x from './x\n\n# Hi\n", "{`${import('./x')}`}\n", "---\nlayout: '@/Base.astro'\n---\n"]) assert.equal(read(text), undefined, text);
   });
 
   it("accepts only Markdown plugins that leave imports alone", () => {
@@ -164,10 +228,16 @@ describe("MDX imports (#585)", () => {
 
 describe("componentScript", () => {
   it("refuses what could hide an import", () => {
-    for (const text of ["{'<!--'}<script>import './a'</script> -->", "<script>let a = 1;", "<script />", "<style>a { background: url(./a.png) }</style>", "<img src=\"$lib/a.png\" />"]) {
+    for (const text of ["{'<!--'}<script>import './a'</script> -->", "<script>let a = 1;", "<script />", "<style>a { background: url($lib/a.png) }</style>", "<style>@import './theme';</style>", "<style>@plugin './a.js';</style>", "<img src=\"$lib/a.png\" />"]) {
       assert.equal(componentScript("A.svelte", text), undefined, text);
     }
     assert.equal(componentScript("A.astro", "<p/>\n---\nimport './a'\n---\n"), undefined);
+  });
+  it("turns the files a style or a Markdown image names into imports", () => {
+    assert.equal(componentScript("A.svelte", "<style>a { background: url(./a.png) } b { mask: url('../b.svg?inline#x') }</style>"), 'import "./a.png";\n;\nimport "../b.svg";');
+    assert.equal(componentScript("A.svelte", '<style>@reference "../app.css"; @import url("./a.css") screen;</style>'), 'import "../app.css";\n;\nimport "./a.css";');
+    assert.equal(componentScript("A.svelte", '<style>@import "tailwindcss"; @reference "tailwindcss/theme.css";</style>'), "");
+    assert.equal(componentScript("A.mdx", '![a](./a.png "A")\n'), 'import "./a.png";');
   });
   it("reads a component without scripts, and skips data blocks", () => {
     assert.equal(componentScript("A.svelte", "<p>hello</p>"), "");
