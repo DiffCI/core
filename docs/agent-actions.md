@@ -98,7 +98,7 @@ jobs:
           node-version: 22
       # Claude and DiffCI run your repository's own tests, so install dependencies first.
       - run: npm ci
-      - uses: anthropics/claude-code-action@v1.0.298
+      - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
         with:
           # Set one of these two secrets; the other stays empty.
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -107,7 +107,7 @@ jobs:
             --allowedTools "Edit,Read,Write,Bash(npm test:*),Bash(npm run diffci:verify:*),Bash(npm run diffci:verify:staged:*),Bash(gh pr create:*)"
 ```
 
-The Action is pinned by tag here because we tested it with DiffCI 0.3.107, which can't look up a commit SHA unless a branch or tag points directly at it, so its pre-push hook would block the push. DiffCI 0.3.108 fixed that: with 0.3.108 or later, follow the [security advice below](#security) and pin the commit, `anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298`. We have not rerun the test below with that pin.
+With DiffCI older than 0.3.108, pin the Action by tag (`@v1.0.298`) instead: those versions can't look up this commit, so the pre-push hook would block the push.
 
 Ask for the pull request in the task, for example "then open a pull request yourself with `gh pr create`". By default the Action pushes a branch and leaves a link for you to open it.
 
@@ -125,7 +125,7 @@ The stop hook checks uncommitted changes only. When Claude has already committed
 
 Use DiffCI 0.3.107 or later. In earlier versions `verify --staged` could block a correct change on Linux when `.gitignore` said `node_modules/`; our first test run stopped there without opening a pull request.
 
-Tested with Claude Code Action v1.0.298, Claude Code 2.1.345, Claude Sonnet 5.5 and DiffCI 0.3.107 (the stop hook and MCP server on 0.3.106). These runs show that the setup works, not how often Claude calls DiffCI or how often DiffCI is right.
+Tested with Claude Code Action v1.0.298, Claude Code 2.1.345, Claude Sonnet 5.5 and DiffCI 0.3.107 (the stop hook and MCP server on 0.3.106). On 2027-01-01 we ran one more task with the commit pin above and DiffCI 0.3.109: Claude ran DiffCI before committing, and the check passed on [its pull request](https://github.com/adityankale190895/diffci-agent-gate-test/pull/8). It opened that pull request only after a second comment asked it to use `gh pr create`. These runs show that the setup works, not how often Claude calls DiffCI or how often DiffCI is right.
 
 ## Direct pushes to main
 

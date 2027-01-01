@@ -103,7 +103,7 @@ export function writeMcpConfig(repoPath: string, relativePath: string, version: 
 /** Kept identical to integrations/agent-plugin/skills/diffci-verify/SKILL.md (tested). */
 export const DIFFCI_VERIFY_SKILL = `---
 name: diffci-verify
-description: Verify an agent's change before reporting it ready, and set up tests before push and CI for a repository: run the tests and checks a change affects with DiffCI MCP tools or the DiffCI CLI, falling back to the full suite when unsure. Use when finishing a code change, or when asked to add CI/CD, GitHub Actions, a pre-push test check, or test verification to a project.
+description: Verify an agent's change before reporting it ready, and set up tests before push and CI for a repository. Runs the tests and checks a change affects with DiffCI MCP tools or the DiffCI CLI, falling back to the full suite when unsure. Use when finishing a code change, or when asked to add CI/CD, GitHub Actions, a pre-push test check, or test verification to a project.
 ---
 
 Pass the absolute path of the edited repository as \`repo\` on every tool call.

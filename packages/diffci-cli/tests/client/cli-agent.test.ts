@@ -6,6 +6,8 @@ import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { parse as parseYaml } from "yaml";
+
 import { npmCliPath } from "../helpers/npm-cli.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -162,6 +164,25 @@ describe("agent-facing CLI commands", () => {
       assert.match(JSON.parse(readFileSync(join(dir, ".cursor", "hooks.json"), "utf8")).hooks.stop[0].command, /agent-stop --agent cursor$/);
       assert.match(JSON.parse(readFileSync(join(dir, ".github", "hooks", "diffci.json"), "utf8")).hooks.agentStop[0].bash, /agent-stop --agent copilot$/);
       assert.equal(existsSync(join(dir, ".kiro", "hooks")), false, "Kiro's Stop hook cannot block, so init adds none");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("writes skill and rule headers that a strict YAML parser accepts", () => {
+    const dir = mkdtempSync(join(tmpdir(), "diffci-agent-frontmatter-"));
+    try {
+      execFileSync("git", ["init", "--quiet"], { cwd: dir });
+      assert.equal(runCli(["init", "--repo", dir, "--no-hook"], ROOT).status, 0);
+      const skills = [".claude", ".agents", ".kiro"].map((agentDir) => `${agentDir}/skills/diffci-verify/SKILL.md`);
+      for (const file of [...skills, ".cursor/rules/diffci.mdc"]) {
+        // An unquoted ": " inside a value is invalid YAML. Gemini CLI logged a parse error on it (#502).
+        const header = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(readFileSync(join(dir, file), "utf8"))?.[1];
+        assert.ok(header, `${file} has no header`);
+        const fields = parseYaml(header) as Record<string, unknown>;
+        assert.equal(typeof fields.description, "string", file);
+        if (skills.includes(file)) assert.equal(fields.name, "diffci-verify", file);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
