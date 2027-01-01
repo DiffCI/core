@@ -22,14 +22,15 @@ function isInside(parent: string, path: string): boolean {
 /**
  * The cache directory for this checkout, or undefined to parse every file:
  * - in CI, where the home directory is usually fresh, and on a kept runner would be shared with other jobs;
- * - for a checkout under the temporary directory (`verify --staged`, the pre-push hook). Core names the cache
- *   file after the checkout's path, so each of those would leave a file no later run reads.
+ * - for a repository under the temporary directory, whose cache file no later run would read. `identity` is the
+ *   path Core names the file after (importRefCacheIdentity): for a temporary worktree (`verify --staged`, the
+ *   pre-push hook) that is the repository it belongs to, so it shares that one's cache.
  */
-export function parseCacheDirectory(repoPath: string, env: ObservationEnvironment, temporaryRoot = tmpdir()): string | undefined {
+export function parseCacheDirectory(identity: string, env: ObservationEnvironment, temporaryRoot = tmpdir()): string | undefined {
   if (env.DIFFCI_PARSE_CACHE === "0") return undefined;
   if ((env.CI && env.CI !== "false") || env.TF_BUILD) return undefined;
   try {
-    if (isInside(realpathSync.native(temporaryRoot), realpathSync.native(repoPath))) return undefined;
+    if (isInside(realpathSync.native(temporaryRoot), realpathSync.native(identity))) return undefined;
     return join(dirname(preferencePath(env)), "cache");
   } catch { return undefined; }
 }

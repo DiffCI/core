@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { it } from "node:test";
+import * as importExtraction from "@diffci.com/core/repo/import-ref-extraction";
 import type { DependencyGraphResult } from "@diffci.com/core/repo/types";
 import { observe } from "../../src/client/observe.js";
 import { parseCacheDirectory, pruneParseCache } from "../../src/client/parse-cache.js";
@@ -70,9 +71,9 @@ it("reuses parsed imports between runs and builds the same graph", async () => {
     write("src/alpha.ts", "export const alpha = 2;\n");
     git("add", "-A"); git("commit", "--quiet", "-m", "alpha");
 
-    const run = async (extra: Record<string, string> = {}) => {
+    const run = async (extra: Record<string, string> = {}, checkout = repoPath) => {
       let graph: DependencyGraphResult | undefined;
-      const report = await observe({ repoPath, env: { DIFFCI_TELEMETRY_HOME: home, ...extra }, version: "test", baseOverride: base, headOverride: git("rev-parse", "HEAD"), onGraph: (result) => { graph = result; } });
+      const report = await observe({ repoPath: checkout, env: { DIFFCI_TELEMETRY_HOME: home, ...extra }, version: "test", baseOverride: base, headOverride: git("rev-parse", "HEAD"), onGraph: (result) => { graph = result; } });
       assert.equal(report.status, "OBSERVED", report.reason);
       const { performance, ...rest } = graph!;
       return { selected: report.result!.selectedTests, graph: JSON.stringify(rest), extraction: performance.importExtraction! };
@@ -84,6 +85,16 @@ it("reuses parsed imports between runs and builds the same graph", async () => {
     assert.deepEqual([off.extraction.cacheHits, cold.extraction.cacheHits, warm.extraction.cacheHits], [0, 0, 4]);
     assert.deepEqual([cold.graph, warm.graph], [off.graph, off.graph]);
     assert.deepEqual(warm.selected, ["test/alpha.test.ts"]);
+
+    // A temporary worktree, as verify --staged and the pre-push hook make, reads the repository's cache once the
+    // bundled Core names the file after the repository. Before that it goes without, and either way leaves no file.
+    const tree = join(temporary, "tree");
+    git("worktree", "add", "--quiet", "--detach", tree);
+    const isolated = await run({}, tree);
+    assert.equal(isolated.extraction.cacheHits, "importRefCacheIdentity" in importExtraction ? 4 : 0);
+    assert.deepEqual(isolated.selected, warm.selected);
+    assert.equal(readdirSync(join(home, "cache")).length, 1);
+    git("worktree", "remove", "--force", tree);
 
     const [file] = readdirSync(join(home, "cache"));
     writeFileSync(join(home, "cache", file!), "{damaged");

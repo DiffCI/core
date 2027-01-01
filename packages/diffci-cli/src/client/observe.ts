@@ -404,8 +404,8 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
       if (economics.decision === "BYPASS_FULL") return finish("REFUSED", "eligibility", { reason: `ECONOMICS_FULL_BYPASS: ${economics.reason}. No selective command is authorized.` });
     }
 
-    const [{ analyzeGitDelta }, graphEngine, { ImpactAnalyzer }, { runPathBaseline }, { commandSpecToString, planSelectiveTestCommands }, { repositoryFileReader }] = await Promise.all([
-      import("@diffci.com/core/git/git-diff"), import("@diffci.com/core/repo/graph"), import("@diffci.com/core/repo/impact"), import("@diffci.com/core/planner/path-baseline"), import("@diffci.com/core/planner/test-command"), import("@diffci.com/core/repo/file-references"),
+    const [{ analyzeGitDelta }, graphEngine, { ImpactAnalyzer }, { runPathBaseline }, { commandSpecToString, planSelectiveTestCommands }, { repositoryFileReader }, importExtraction] = await Promise.all([
+      import("@diffci.com/core/git/git-diff"), import("@diffci.com/core/repo/graph"), import("@diffci.com/core/repo/impact"), import("@diffci.com/core/planner/path-baseline"), import("@diffci.com/core/planner/test-command"), import("@diffci.com/core/repo/file-references"), import("@diffci.com/core/repo/import-ref-extraction"),
     ]);
     const { classifyRepositoryProject, hydrateDependencyGraph } = graphEngine;
     // Engines before 2026-11-06 do not explain their confidence; the report then omits the reasons.
@@ -444,7 +444,9 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     if (cachedGraph) {
       graphResult = cachedGraph;
     } else {
-      const parseCacheDir = parseCacheDirectory(repoPath, options.env);
+      // Engines before 2026-12-31 name the parse cache after the checkout's own path, so a temporary worktree goes without.
+      const cacheIdentity = (importExtraction as unknown as { importRefCacheIdentity?: (repoPath: string) => string }).importRefCacheIdentity;
+      const parseCacheDir = parseCacheDirectory(cacheIdentity?.(repoPath) ?? repoPath, options.env);
       const built = await buildGraphIsolated({
         repoPath,
         excludeDirs: EXCLUDE_DIRS,

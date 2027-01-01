@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
-import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import ts from "typescript";
@@ -151,6 +151,22 @@ function extractorFingerprint(): string {
   return digest(readFileSync(source, "utf8"));
 }
 
+/** The physical path a checkout's cache file is named after: its Git directory, which every linked worktree of a
+ * repository shares, so a temporary worktree reads what earlier ones parsed. Sharing is safe because entries are
+ * keyed by file text, never by path. Without a readable Git directory at its root, the checkout itself. */
+export function importRefCacheIdentity(repoPath: string): string {
+  const checkout = realpathSync.native(repoPath);
+  try {
+    const dotGit = join(checkout, ".git");
+    if (statSync(dotGit).isDirectory()) return realpathSync.native(dotGit);
+    const pointer = /^gitdir: (.+?)\r?\n?$/.exec(readFileSync(dotGit, "utf8"));
+    if (!pointer) return checkout;
+    // A linked worktree's Git directory names the shared one in `commondir`; a submodule's has no such file.
+    const gitDirectory = resolve(checkout, pointer[1]!);
+    return realpathSync.native(resolve(gitDirectory, readFileSync(join(gitDirectory, "commondir"), "utf8").trim()));
+  } catch { return checkout; }
+}
+
 interface CacheFile {
   path: string;
   namespace: string;
@@ -160,15 +176,19 @@ interface CacheFile {
 function openCache(options: ImportRefCacheOptions, repoPath: string): CacheFile | undefined {
   try {
     const directory = resolve(options.directory);
-    const physicalRepo = realpathSync(repoPath);
+    // `.native` gives the long form of a Windows 8.3 path, so the comparisons below see the same names.
+    const physicalRepo = realpathSync.native(repoPath);
     let physicalDirectory = directory;
     while (!existsSync(physicalDirectory) && dirname(physicalDirectory) !== physicalDirectory) physicalDirectory = dirname(physicalDirectory);
-    physicalDirectory = resolve(realpathSync(physicalDirectory), relative(physicalDirectory, directory));
-    // A cache inside the repository would change the files it describes.
-    const inside = relative(physicalRepo, physicalDirectory);
-    if (!inside || (!inside.startsWith("..") && !isAbsolute(inside))) return undefined;
+    physicalDirectory = resolve(realpathSync.native(physicalDirectory), relative(physicalDirectory, directory));
+    // A cache inside the repository would change the files it describes: this checkout, or the main one it belongs to.
+    const identity = importRefCacheIdentity(repoPath);
+    for (const checkout of [physicalRepo, basename(identity) === ".git" ? dirname(identity) : identity]) {
+      const inside = relative(checkout, physicalDirectory);
+      if (!inside || (!inside.startsWith("..") && !isAbsolute(inside))) return undefined;
+    }
     const namespace = digest(JSON.stringify(["import-refs-v2", options.version, ts.version, extractorFingerprint()]));
-    const path = join(directory, `import-refs-${digest(JSON.stringify([namespace, physicalRepo])).slice(0, 32)}.json`);
+    const path = join(directory, `import-refs-${digest(JSON.stringify([namespace, identity])).slice(0, 32)}.json`);
     const entries = new Map<string, ExtractedImports>();
     try {
       const envelope = JSON.parse(readFileSync(path, "utf8")) as { namespace?: unknown; payload?: unknown; sha256?: unknown };

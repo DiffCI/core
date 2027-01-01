@@ -1,10 +1,12 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
 import { buildDependencyGraph, graphToJson } from "../../src/repo/graph.js";
+import { importRefCacheIdentity } from "../../src/repo/import-ref-extraction.js";
 import {
   exportedLocals,
   extractFromSourceFile,
@@ -94,6 +96,42 @@ test("a cache directory inside the repository is not used", async () => {
 function parseFile(fileName: string, text: string): ts.SourceFile {
   return ts.createSourceFile(fileName, text, { languageVersion: ts.ScriptTarget.ES2022 });
 }
+
+test("linked worktrees share their repository's cache file; a submodule and a plain folder keep their own", async () => {
+  const { root, repo } = fixture();
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@diffci.local", "-c", "core.autocrlf=false", ...args], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    assert.equal(importRefCacheIdentity(repo), realpathSync.native(repo));
+    git(repo, "init", "--quiet"); git(repo, "add", "-A"); git(repo, "commit", "--quiet", "-m", "initial");
+    const tree = join(root, "tree"), cache = join(root, "cache");
+    git(repo, "worktree", "add", "--quiet", "--detach", tree);
+    assert.equal(importRefCacheIdentity(repo), realpathSync.native(join(repo, ".git")));
+    assert.equal(importRefCacheIdentity(tree), importRefCacheIdentity(repo));
+
+    const options = (repoPath: string, directory = cache) => ({ repoPath, importRefCache: { directory, version: "1" } });
+    const first = await buildDependencyGraph(options(repo));
+    const files = first.performance.importExtraction!.files;
+    const second = await buildDependencyGraph(options(tree));
+    assert.equal(second.performance.importExtraction!.cacheHits, files);
+    assert.equal(readdirSync(cache).length, 1);
+    assert.equal(identity(second), identity(await buildDependencyGraph({ repoPath: tree })));
+
+    // The same path with other text in the worktree is parsed, not answered from the main checkout's file.
+    writeFileSync(join(tree, "src/b.ts"), 'export const b = 2; import "./alias";');
+    const edited = await buildDependencyGraph(options(tree));
+    assert.equal(edited.performance.importExtraction!.cacheMisses, 1);
+    assert.equal(identity(edited), identity(await buildDependencyGraph({ repoPath: tree })));
+
+    // A cache in the main checkout would change files Git reports there.
+    await buildDependencyGraph(options(tree, join(repo, "cache")));
+    assert.equal(existsSync(join(repo, "cache")), false);
+
+    const submodule = join(root, "submodule");
+    mkdirSync(join(root, "modules")); mkdirSync(submodule);
+    writeFileSync(join(submodule, ".git"), "gitdir: ../modules\n");
+    assert.equal(importRefCacheIdentity(submodule), realpathSync.native(submodule));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 test("extractFromSourceFile handles require shadowing, createRequire, and Unicode escapes", () => {
   const source = [
