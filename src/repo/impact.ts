@@ -1373,7 +1373,7 @@ export class ImpactAnalyzer {
       }
     }
 
-    this.collectHelperDirectoryTests(changedPaths, graph, profile, affectedTests, evidence);
+    this.collectHelperDirectoryTests(changedPaths, graph, profile, affectedTests, evidence, fallbackReasons.length > 0);
     this.collectTestScriptAdditions(delta, graph, affectedTests, evidence, riskSignals, fallbackReasons);
     this.collectDependencyChangeTests(delta, graphResult, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, riskSignals, fallbackReasons);
     this.handleStructuralNextLayout(changedImpacts, profile, affectedEntryPoints, affectedSources, evidence);
@@ -2896,8 +2896,12 @@ export class ImpactAnalyzer {
     return result;
   }
 
-  /** Tests can observe a directory through a script they import or run without importing its entries. */
-  private collectHelperDirectoryTests(changes: readonly string[], graph: DependencyGraph, profile: RepositoryProfile, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[]): void {
+  /**
+   * Tests can observe a directory through a script they import or run without importing its entries, or by
+   * walking it themselves from a computed path (`sources(SRC)` with `const SRC = __dirname`), which names no
+   * directory for directoryWalkers to match.
+   */
+  private collectHelperDirectoryTests(changes: readonly string[], graph: DependencyGraph, profile: RepositoryProfile, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[], fullRun: boolean): void {
     const read = this.readRepositoryFile;
     if (!read || !changes.length) return;
     const eligible = changes.filter(path => !this.selectionNeutral.has(path) && !this.exclusivelyDeclared(path, profile, graph)
@@ -2914,9 +2918,18 @@ export class ImpactAnalyzer {
         seen.add(dependency);
         pending.push(dependency);
       }
-      if (tests.has(path) || !JS_TS_CODE.test(path)) continue;
+      // A run that is already full needs no more readers.
+      if (!JS_TS_CODE.test(path) || (fullRun && tests.has(path))) continue;
       const matched = helperDirectoryChanges(path, read(path), eligible);
       if (!matched.length) continue;
+      if (tests.has(path)) {
+        if (affectedTests.has(path)) continue;
+        for (const change of matched) {
+          evidence.push(makeEvidence("FILE_REFERENCE", change, `${path} lists a directory containing ${change}`, path));
+          this.addAffectedTest(change, path, graph, affectedTests, "FILE_REFERENCE", evidence);
+        }
+        continue;
+      }
       const dependents = graph.transitiveRuntimeDependentsOf?.(path, { reads: false }) ?? graph.transitiveDependentsOf(path, { reads: false });
       for (const test of dependents) {
         if (!tests.has(test)) continue;

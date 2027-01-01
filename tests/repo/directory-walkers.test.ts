@@ -249,3 +249,52 @@ describe("directories a test helper names through variables, loops and glob opti
     assert.deepEqual(selected(impact), Object.keys(listsSource).map((name) => `tests/${name}.test.ts`).sort());
   });
 });
+
+// Rowboat's kit.test.ts and theme.test.ts: source rules that read every file below the test's own directory.
+// Nothing imports them and the directory is never written as a literal, so 12 of 25 self-inflicted red agent
+// PRs in one count (2027-01-01) failed on a test DiffCI would have skipped.
+describe("tests that walk a directory computed from their own path", () => {
+  const sources = (root: string) => [
+    "import { readdirSync, readFileSync, statSync } from 'node:fs';",
+    "import { dirname, join } from 'node:path';",
+    "import { fileURLToPath } from 'node:url';",
+    `const SRC = ${root};`,
+    "function sources(dir: string): string[] {",
+    "  return readdirSync(dir).flatMap((name) => {",
+    "    const path = join(dir, name);",
+    "    if (statSync(path).isDirectory()) return sources(path);",
+    "    return /\\.tsx?$/.test(name) ? [path] : [];",
+    "  });",
+    "}",
+    "for (const file of sources(SRC)) readFileSync(file, 'utf8');",
+    "",
+  ].join("\n");
+  const files = {
+    "package.json": base["package.json"],
+    "tsconfig.json": base["tsconfig.json"],
+    "app/src/components/panel.ts": "export const panel = 1;\n",
+    "app/src/components/panel.test.ts": "import { panel } from './panel';\npanel;\n",
+    "app/src/kit.test.ts": sources("__dirname"),
+    "app/src/meta.test.ts": sources("import.meta.dirname"),
+    "app/test/parent.test.ts": sources("join(dirname(fileURLToPath(import.meta.url)), '..', 'src')"),
+    "app/src/comment.test.ts": "import { readdirSync } from 'node:fs';\n// readdirSync(__dirname)\nreaddirSync(process.env.DIR!);\n",
+    "app/src/temp.test.ts": "import { mkdtempSync, readdirSync } from 'node:fs';\nconst dir = mkdtempSync('x');\nreaddirSync(dir);\n",
+    "server/main.ts": "export const main = 1;\n",
+    "server/main.test.ts": "import { main } from './main';\nmain;\n",
+  };
+  const rules = ["app/src/kit.test.ts", "app/src/meta.test.ts", "app/test/parent.test.ts"];
+
+  it("are selected when a file below it changes or is added", async () => {
+    const edited = await analyzeChange({ "app/src/components/panel.ts": "export const panel = 2;\n" }, files);
+    assert.deepEqual(edited.fallbackReasons, []);
+    assert.deepEqual(selected(edited), ["app/src/components/panel.test.ts", ...rules]);
+    const added = await analyzeChange({ "app/src/components/extra.ts": "export const extra = 1;\n" }, files);
+    assert.deepEqual(selected(added), rules);
+  });
+
+  it("are not selected for a change elsewhere", async () => {
+    const impact = await analyzeChange({ "server/main.ts": "export const main = 2;\n" }, files);
+    assert.deepEqual(impact.fallbackReasons, []);
+    assert.deepEqual(selected(impact), ["server/main.test.ts"]);
+  });
+});
