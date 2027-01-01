@@ -1071,6 +1071,20 @@ _In progress ([#590](https://github.com/DiffCI/core/issues/590)): the Elixir ada
 | `Elixir …: unresolved project module … requires full validation` | Reference to a module under a project namespace (such as `App.Missing`) that no file defines | Define the module or fix the name |
 | `Elixir dependency analysis is not yet implemented; full validation required` | Any root Mix project until `mix test` commands and remaining fallback rules land | Not yet: later steps of #590 finish the adapter |
 
+### Dart and Flutter
+
+_In progress ([#588](https://github.com/DiffCI/core/issues/588)): the Dart adapter detects a single package (`pubspec.yaml`) and finds its test files (`test/**/*_test.dart`), but isn't registered yet, so Dart and Flutter repositories don't use it today. These are the reasons it will report. Dart, Flutter, pub and `build_runner` are never executed._
+
+| Reason | Example change | Narrow |
+| --- | --- | --- |
+| `Dart analysis found no pubspec.yaml` | A repository without a `pubspec.yaml` outside `.dart_tool/`, `build/`, or `.pub-cache/` | No |
+| `Dart package outside the repository root (…) is not yet supported; full validation required` | A package in a subdirectory such as `app/pubspec.yaml` beside a server in another language, with no root `pubspec.yaml` | Not yet: only a root `pubspec.yaml` is handled |
+| `Dart package below the repository root (…) is not yet supported; full validation required` | A root package with a nested one, such as `example/pubspec.yaml` or `packages/foo/pubspec.yaml` | Not yet: the root package is analyzed, the nested one is not |
+| `Dart package contains no test/**/*_test.dart test files; full validation required` | A root `pubspec.yaml` with no `test/**/*_test.dart` files | Add tests under `test/` |
+| `Dart dependency analysis is not yet implemented; full validation required` | Any root package until import linking and `dart test` / `flutter test` commands land | Not yet: later steps of #588 link imports |
+
+Tests under `integration_test/` need a device, so they are not selected and not counted as covered. A file under `test/` without the `_test.dart` suffix is a helper or fixture, not a suite. `.dart_tool/`, `build/` and `.pub-cache/` are skipped when looking for `pubspec.yaml` files; a `build/` directory inside `lib/` or `test/` is an ordinary source folder and its files are still selected.
+
 ### Python
 
 DiffCI recognises a Python project by a root `pyproject.toml`, `setup.py`, `setup.cfg`, `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `tox.ini` or `conftest.py`, or, when the root has no pytest configuration, a subdirectory that has one (such as `api/pytest.ini` beside a TypeScript app). A test under such a directory follows that directory's pytest settings, as pytest does when it is given the test's path. Parsing uses the `python3` on PATH, so an interpreter older than the project's `requires-python` can fail on newer syntax (`Python file could not be parsed`). A changed project file such as `pyproject.toml` or `requirements.txt` falls back under `Configuration file(s) changed`.
