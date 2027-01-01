@@ -112,8 +112,11 @@ describe("what the text cannot settle requires full validation, by name (#585)",
   });
 
   it("keeps known virtual modules narrow", async () => {
-    const [result] = await planChanges(shop({ "src/Card.svelte": svelte('import { registerSW } from "virtual:pwa-register";'), "src/Card.test.ts": test("./Card.svelte") }), OTHER);
-    assert.deepEqual(result, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] });
+    for (const specifier of ["virtual:pwa-register", "~icons/carbon/add"]) {
+      const [hit, miss] = await planChanges(shop({ "src/Card.svelte": svelte(`import known from "${specifier}";\nimport { price } from "./price";`), "src/Card.test.ts": test("./Card.svelte") }), PRICE, OTHER);
+      assert.deepEqual(hit, { mode: "SELECTIVE", tests: ["src/Card.test.ts"], reasons: [] }, specifier);
+      assert.deepEqual(miss, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] }, specifier);
+    }
   });
 });
 
@@ -174,6 +177,7 @@ describe("componentScript", () => {
   it("reads code rather than comments", () => {
     // SvelteKit's own template.
     assert.equal(configurationAddsImports('import { vitePreprocess } from "@sveltejs/vite-plugin-svelte";\n/** @type {import("@sveltejs/kit").Config} */\nconst config = {\n\t// for more information about preprocessors\n\tpreprocess: vitePreprocess(),\n\tkit: {}\n};\nexport default config;\n'), false);
+    assert.equal(configurationAddsImports('import { vitePreprocess } from "@astrojs/svelte";\nexport default { preprocess: vitePreprocess() };\n'), false);
     assert.equal(configurationAddsImports("export default { css: { preprocessorOptions: { scss: {} } } }", "vite.config.ts"), false);
     assert.equal(configurationAddsImports("export default defineConfig({ plugins: [svelte({ preprocess: mine() })] })", "vite.config.ts"), true);
   });

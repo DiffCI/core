@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /**
- * What SvelteKit does without an import naming it (#585): the aliases it writes to the gitignored
- * `.svelte-kit/tsconfig.json`, and the files its router loads for a page.
+ * What SvelteKit does without an import naming it (#585): the aliases it writes to a generated tsconfig that
+ * is not committed, and the files its router loads for a page.
  *
  * Configuration is read as text with the TypeScript parser and never executed. Anything that is not stated
  * literally gives a reason instead of a guess.
@@ -59,45 +59,61 @@ export interface SvelteKitAliases {
   unknown?: string;
 }
 
+/** Whether a Vite configuration uses SvelteKit's plugin. */
+export const usesSvelteKitPlugin = (text: string) => /\bsveltekit\s*\(/.test(text);
+
+/** The arguments of every `sveltekit()` call in a Vite configuration, which can be a function or build a list. */
+function pluginArguments(sourceFile: ts.SourceFile): ts.Expression[] {
+  const found: ts.Expression[] = [];
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "sveltekit") found.push(...node.arguments);
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found;
+}
+
 /**
- * The path aliases `svelte-kit sync` would write for a project: `$lib`, and the ones `kit.alias` states.
- * `configs` holds the project's own `svelte.config.*` and `vite.config.*` files and their text.
+ * The path aliases SvelteKit generates for a project: `$lib`, and the ones its `alias` option states. `configs`
+ * holds the project's own `svelte.config.*` and `vite.config.*` files and their text. SvelteKit 2 reads `kit` in
+ * `svelte.config.js`; SvelteKit 3 takes the same options, without `kit`, as the argument of its Vite plugin. It no
+ * longer defines `$lib`, and then nothing imports it.
  */
 export function svelteKitAliases(configs: readonly { path: string; text: string }[]): SvelteKitAliases {
   const aliases: Record<string, string> = { $lib: "src/lib" };
-  const unknown = (path: string, why: string): SvelteKitAliases => ({ paths: {}, unknown: `${path} ${why}` });
-  for (const { path, text } of configs) {
-    const sourceFile = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
-    if (!SVELTE_CONFIG.test(path)) {
-      // Newer versions also accept the configuration as an argument of the Vite plugin.
-      let configured = false;
-      const visit = (node: ts.Node): void => {
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "sveltekit" && node.arguments.length) configured = true;
-        ts.forEachChild(node, visit);
-      };
-      visit(sourceFile);
-      if (configured) return unknown(path, "passes options to the sveltekit() plugin");
-      continue;
-    }
-    const config = exportedConfigObject(sourceFile);
-    if (!config) return unknown(path, "does not export a plain object");
-    const kit = objectProperty(config, "kit");
-    if (!kit) continue;
-    if (kit === "unknown") return unknown(path, "computes its `kit` options");
-    const files = objectProperty(kit, "files"), alias = objectProperty(kit, "alias");
-    if (files === "unknown") return unknown(path, "computes `kit.files`");
-    if (alias === "unknown") return unknown(path, "computes `kit.alias`");
+  /** Reads `alias` and `files.lib`; returns why they are not known. */
+  const read = (options: ts.ObjectLiteralExpression): string | undefined => {
+    const files = objectProperty(options, "files"), alias = objectProperty(options, "alias");
+    if (files === "unknown") return "computes SvelteKit's `files`";
+    if (alias === "unknown") return "computes SvelteKit's `alias`";
     const lib = files?.properties.find((item) => nameOf(item) === "lib");
     if (lib) {
       const value = ts.isPropertyAssignment(lib) ? literalPath(lib.initializer) : undefined;
-      if (value === undefined) return unknown(path, "computes `kit.files.lib`");
+      if (value === undefined) return "computes SvelteKit's `files.lib`";
       aliases.$lib = value;
     }
     for (const item of alias?.properties ?? []) {
       const name = nameOf(item);
       const value = ts.isPropertyAssignment(item) ? literalPath(item.initializer) : undefined;
-      if (name === undefined || value === undefined) return unknown(path, "computes a `kit.alias` path");
+      if (name === undefined || value === undefined) return "computes a path in SvelteKit's `alias`";
       aliases[name] = value;
+    }
+    return undefined;
+  };
+  for (const { path, text } of configs) {
+    const sourceFile = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true);
+    const options: (ts.Expression | undefined)[] = [];
+    if (SVELTE_CONFIG.test(path)) {
+      const config = exportedConfigObject(sourceFile);
+      if (!config) return { paths: {}, unknown: `${path} does not export a plain object` };
+      const kit = objectProperty(config, "kit");
+      if (kit === "unknown") return { paths: {}, unknown: `${path} computes its \`kit\` options` };
+      options.push(kit);
+    } else options.push(...pluginArguments(sourceFile).map(unwrap));
+    for (const value of options) {
+      if (!value) continue;
+      const why = ts.isObjectLiteralExpression(value) ? read(value) : "computes the options of the sveltekit() plugin";
+      if (why) return { paths: {}, unknown: `${path} ${why}` };
     }
   }
   const paths: Record<string, string> = {};
@@ -108,11 +124,14 @@ export function svelteKitAliases(configs: readonly { path: string; text: string 
   return { paths };
 }
 
-/** Whether a tsconfig extends the file `svelte-kit sync` writes, and nothing else. */
+/** The generated configurations a SvelteKit 2 or 3 project extends, relative to the project. */
+export const GENERATED_CONFIGS = [".svelte-kit/tsconfig.json", "node_modules/$app/tsconfig.json"];
+
+/** Whether a tsconfig extends the configuration SvelteKit generates, and nothing else. */
 export function extendsSvelteKitConfig(config: unknown): boolean {
   const raw = (config as { extends?: unknown } | undefined)?.extends;
   const entries = Array.isArray(raw) ? raw : [raw];
-  return entries.length === 1 && typeof entries[0] === "string" && /(?:^|\/)\.svelte-kit\/tsconfig(?:\.json)?$/.test(entries[0]);
+  return entries.length === 1 && typeof entries[0] === "string" && /(?:^|\/)\.svelte-kit\/tsconfig(?:\.json)?$|^\$app\/tsconfig(?:\.json)?$/.test(entries[0]);
 }
 
 const ROUTE_FILE = /(?:^|\/)\+(page|layout|error)(?:@[^/]*)?(\.svelte|(?:\.server)?\.[jt]s)$/;

@@ -15,7 +15,7 @@ import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js"
 import { componentScript, configurationAddsImports, configurationAddsMarkdownImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
 import { componentMentions, isFrameworkModule, isUnknownVirtualModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
-import { extendsSvelteKitConfig, routeCompanions, routeFilesByDirectory, SVELTE_CONFIG, svelteKitAliases, type SvelteKitAliases } from "./sveltekit.js";
+import { extendsSvelteKitConfig, GENERATED_CONFIGS, routeCompanions, routeFilesByDirectory, SVELTE_CONFIG, svelteKitAliases, type SvelteKitAliases, usesSvelteKitPlugin } from "./sveltekit.js";
 import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
 import { declaredWorkspaceRoots } from "./workspaces.js";
@@ -1544,21 +1544,24 @@ export async function buildDependencyGraph(
     const prefix = directory ? `${directory}/` : "";
     const own = files.filter((path) => path.startsWith(prefix) && !path.slice(prefix.length).includes("/") && (SVELTE_CONFIG.test(path) || VITE_CONFIG_NAMES.includes(path.slice(prefix.length))));
     let project: SvelteKitAliases | undefined;
-    if (own.some((path) => SVELTE_CONFIG.test(path)) && declaresPackage(`${prefix}package.json`, "@sveltejs/kit")) {
-      try { project = svelteKitAliases(own.map((path) => ({ path, text: readFileSync(join(repoPath, path), "utf8") }))); }
-      catch { project = { paths: {}, unknown: `${own[0]} cannot be read` }; }
+    if (own.length && declaresPackage(`${prefix}package.json`, "@sveltejs/kit")) {
+      try {
+        const configs = own.map((path) => ({ path, text: readFileSync(join(repoPath, path), "utf8") }));
+        if (configs.some(({ path, text }) => SVELTE_CONFIG.test(path) || usesSvelteKitPlugin(text))) project = svelteKitAliases(configs);
+      } catch { project = { paths: {}, unknown: `${own[0]} cannot be read` }; }
     }
     svelteKitProjects.set(directory, project);
     return project;
   }
 
-  /** SvelteKit resolves `$lib` and `kit.alias` itself. TypeScript learns them from `.svelte-kit/tsconfig.json`,
+  /** SvelteKit resolves `$lib` and its `alias` option itself. TypeScript learns them from a generated tsconfig,
    * which a clean checkout does not have and a project without a tsconfig.json never uses (#585). */
   function withSvelteKitAliases(file: string, found: ts.CompilerOptions): ts.CompilerOptions {
     const importer = toRelativeInternal(repoPath, file);
     const directory = importer === undefined ? "" : packageScope(importer);
     const project = importer === undefined || found.paths?.$lib ? undefined : svelteKitProject(directory);
     if (!project) return found;
+    if (project.unknown && found.paths && GENERATED_CONFIGS.some((path) => existsSync(join(repoPath, directory, path)))) return found;
     if (project.unknown) {
       const reason = `SvelteKit path aliases are not known: ${project.unknown}; run \`svelte-kit sync\` before DiffCI, or full validation is required`;
       if (!adapterBlockers.includes(reason)) adapterBlockers.push(reason);
@@ -1583,10 +1586,10 @@ export async function buildDependencyGraph(
       if (held) {
         if (!projectOptions.has(config)) {
           const read = ts.readConfigFile(toPosix(config), ts.sys.readFile);
-          // The base `svelte-kit sync` writes is not committed. Its resolver options are fixed, and its aliases
+          // The base SvelteKit generates is not committed. Its resolver options are fixed, and its aliases
           // come from `withSvelteKitAliases`, so without the file the project's own options are enough (#585).
           const configPath = toRelativeInternal(repoPath, config);
-          if (!read.error && configPath && extendsSvelteKitConfig(read.config) && !existsSync(join(directory, ".svelte-kit/tsconfig.json")) && svelteKitProject(packageScope(configPath))) {
+          if (!read.error && configPath && extendsSvelteKitConfig(read.config) && !GENERATED_CONFIGS.some((path) => existsSync(join(directory, path))) && svelteKitProject(packageScope(configPath))) {
             const { extends: _generated, ...own } = read.config as { extends?: unknown; compilerOptions?: object };
             read.config = { ...own, compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "esnext", allowJs: true, verbatimModuleSyntax: true, ...own.compilerOptions } };
           }
@@ -1904,7 +1907,9 @@ export async function buildDependencyGraph(
       // A bundler loads the component a specifier names exactly. TypeScript prefers `Card.svelte.ts` or a
       // declaration file beside it, which hid the component (#585).
       if (READABLE_COMPONENT.test(resolvableSpecifier) && (pathAlias || specifierCategory !== "package")) {
-        const component = findAssetCandidate(sf.fileName, resolvableSpecifier, aliases, aliasRoot);
+        // SvelteKit 3 imports its library through the package's own `imports` (`#lib/Card.svelte`).
+        const component = findAssetCandidate(sf.fileName, resolvableSpecifier, aliases, aliasRoot)
+          ?? (resolvableSpecifier.startsWith("#") ? packageImportsTargets(packageScope(importerRel), resolvableSpecifier).map((path) => join(repoPath, path)).find((path) => existsSync(path)) : undefined);
         const componentRel = component && toRelativeInternal(repoPath, component);
         if (componentRel && !(!scope && isBuiltOutput(componentRel))) {
           recordAssetEdge(importerRel, componentRel, ref);
@@ -2273,6 +2278,7 @@ export async function buildDependencyGraph(
       const bases = [
         ...assetCandidates(importer, specifier, aliases, aliasRoot).map((path) => toRelativeInternal(repoPath, path)),
         svelteKitLibPath(specifier, packageScope(importerRel)),
+        ...(specifier.startsWith("#") ? packageImportsTargets(packageScope(importerRel), specifier) : []),
         // A path without a leading `./` in markup or a stylesheet is relative to the component.
         ...(classifySpecifier(specifier) === "package" ? [posix.normalize(posix.join(posix.dirname(importerRel), specifier))] : []),
       ];

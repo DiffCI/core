@@ -47,7 +47,7 @@ describe("SvelteKit aliases without the generated configuration", () => {
   it("requires full validation, and says what to run, when the aliases are computed", async () => {
     const [result] = await planChanges(app({ "svelte.config.js": CONFIG("{ alias: aliases() }", 'import { aliases } from "./aliases.js";\n'), "aliases.js": "export const aliases = () => ({});\n" }), PRICE);
     assert.equal(result!.mode, "FULL");
-    assert.ok(result!.reasons.includes("SvelteKit path aliases are not known: svelte.config.js computes `kit.alias`; run `svelte-kit sync` before DiffCI, or full validation is required"), JSON.stringify(result));
+    assert.ok(result!.reasons.includes("SvelteKit path aliases are not known: svelte.config.js computes SvelteKit's `alias`; run `svelte-kit sync` before DiffCI, or full validation is required"), JSON.stringify(result));
   });
 
   it("uses the generated configuration when it is there", async () => {
@@ -61,8 +61,48 @@ describe("SvelteKit aliases without the generated configuration", () => {
     assert.deepEqual(read("export default {};"), { paths: { $lib: "src/lib", "$lib/*": "src/lib/*" } });
     assert.deepEqual(read('/** @type {import("@sveltejs/kit").Config} */\nconst config = { kit: { files: { lib: "lib" } } };\nexport default config;').paths, { $lib: "lib", "$lib/*": "lib/*" });
     for (const text of ["export default make();", "export default { ...base };", "export default { kit };", "export default { kit: { ...base } };", "export default { kit: { alias: { ...more } } };", "export default { kit: { alias: { a: join('b') } } };", "export default { kit: { files: { lib: LIB } } };", "let config = {};\nexport default config;", "module.exports = {};"]) assert.ok(read(text).unknown, text);
-    assert.ok(read("export default { plugins: [sveltekit({ alias: {} })] };", "vite.config.ts").unknown);
+    const plugin = (options: string) => read(`export default defineConfig(async () => ({ plugins: [sveltekit(${options})] }));`, "vite.config.ts");
+    assert.equal(plugin('{ alias: { $shop: "src/shop" }, adapter: adapter() }').paths["$shop/*"], "src/shop/*");
+    for (const options of ["options", "{ ...base }", "{ alias }", "{ alias: make() }"]) assert.ok(plugin(options).unknown, options);
     assert.equal(read("export default { plugins: [sveltekit()] };", "vite.config.ts").unknown, undefined);
+  });
+});
+
+describe("SvelteKit 3 projects, configured in the Vite plugin", () => {
+  const kit3 = (specifier: string, options = "", extra: Record<string, string> = {}): Record<string, string> => ({
+    "package.json": JSON.stringify({ name: "app", private: true, type: "module", imports: { "#lib/*": "./src/lib/*" }, scripts: { test: "vitest run" }, devDependencies: { vitest: "5.0.0", svelte: "5.0.0", "@sveltejs/kit": "3.0.0", "@sveltejs/vite-plugin-svelte": "7.0.0" } }),
+    "tsconfig.json": JSON.stringify({ extends: "$app/tsconfig", compilerOptions: { strict: true }, include: ["src"] }),
+    "vite.config.ts": `import { sveltekit } from "@sveltejs/kit/vite";\nimport { vitePreprocess } from "@sveltejs/vite-plugin-svelte";\nimport { defineConfig } from "vitest/config";\nexport default defineConfig({ plugins: [sveltekit({ ${options} preprocess: vitePreprocess() })] });\n`,
+    [PRICE]: "export const price = 1;\n",
+    "src/lib/Card.svelte": `<script lang="ts">\nimport { price } from "${specifier}";\n</script>\n`,
+    [CARD_TEST]: test("#lib/Card.svelte"),
+    "src/use.ts": `import { price } from "${specifier}";\nexport const use = price;\n`,
+    "src/use.test.ts": test("./use"),
+    [OTHER]: "export const other = 1;\n",
+    [OTHER_TEST]: test("./other"),
+    ...extra,
+  });
+
+  for (const [name, specifier, options] of [["#lib from package.json", "#lib/price.js", ""], ["an alias option", "$shop/price", 'alias: { $shop: "src/lib" },']] as const) {
+    it(name, async () => {
+      const [hit, miss] = await planChanges(kit3(specifier, options), PRICE, OTHER);
+      assert.deepEqual(hit, narrow([CARD_TEST, "src/use.test.ts"]));
+      assert.deepEqual(miss, narrow([OTHER_TEST]));
+    });
+  }
+
+  it("requires full validation when the plugin's aliases are computed", async () => {
+    const [result] = await planChanges(kit3("$shop/price", "alias: aliases(),"), PRICE);
+    assert.equal(result!.mode, "FULL");
+    assert.ok(result!.reasons.some((reason) => reason.startsWith("SvelteKit path aliases are not known: vite.config.ts computes SvelteKit's `alias`")), JSON.stringify(result));
+  });
+
+  it("requires full validation for a custom preprocessor in the plugin", async () => {
+    const files = kit3("#lib/price.js");
+    files["vite.config.ts"] = files["vite.config.ts"]!.replace("preprocess: vitePreprocess()", "preprocess: [mine()]");
+    const [result] = await planChanges(files, OTHER);
+    assert.equal(result!.mode, "FULL");
+    assert.ok(result!.reasons[0]!.includes("vite.config.ts can add imports to it"), JSON.stringify(result));
   });
 });
 

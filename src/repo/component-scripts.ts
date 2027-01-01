@@ -121,7 +121,7 @@ export function componentScript(path: string, text: string): string | undefined 
   return scripts.join("\n;\n");
 }
 
-const PREPROCESSOR_PACKAGE = /^(?:@sveltejs\/vite-plugin-svelte|@sveltejs\/kit\/vite|svelte-preprocess|mdsvex)$/;
+const PREPROCESSOR_PACKAGE = /^(?:@sveltejs\/vite-plugin-svelte|@sveltejs\/kit\/vite|@astrojs\/svelte|svelte-preprocess|mdsvex)$/;
 
 /** Whether a bundler or Svelte configuration can add imports a component does not state: a preprocessor other
  * than the standard ones, or an auto-import plugin. A `svelte.config.*` that does not export a plain object may
@@ -172,7 +172,8 @@ export function configurationAddsMarkdownImports(text: string, path = "vite.conf
 }
 
 /** Framework modules that load no repository file. `astro:content`, `astro:actions` and `astro:db` do, and so
- * may any `virtual:` module whose plugin DiffCI does not know. */
-export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components)(?:\/|$)|(?:svelte|astro)(?:\/|$)|virtual:(?:pwa-|uno\.css$))/;
+ * may any `virtual:` module whose plugin DiffCI does not know. `~icons/` (unplugin-icons) serves installed icon
+ * sets; a repository's own icon is an asset no import names, which falls back by itself. */
+export const FRAMEWORK_MODULE = /^(?:\$app\/|\$env\/|\$service-worker$|astro:(?:assets|transitions|middleware|i18n|env|components)(?:\/|$)|(?:svelte|astro)(?:\/|$)|virtual:(?:pwa-|icons\/|uno\.css$)|~icons\/)/;
 /** SvelteKit and Astro write these type-only modules; they have no runtime code. */
 export const GENERATED_TYPES = /^\.{1,2}\/(?:\.\.\/)*\$types(?:\.js)?$/;
