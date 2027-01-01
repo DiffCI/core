@@ -179,8 +179,51 @@ function commandPackages(command: string, directories: readonly Directory[], sou
   return [...found.values()];
 }
 
-/** What running a command line means for the tests. "unread" is a script whose body cannot be found, which may run them. */
-type CommandTests = "tests" | "unread" | "none";
+const INSTALL_HOOKS = ["preinstall", "install", "postinstall", "preprepare", "prepare", "postprepare"];
+const PACK_HOOKS = ["prepack", "prepare", "postpack"];
+/** The package.json scripts a package manager's own command runs (#620). Over-inclusive across npm, pnpm, yarn
+ * and bun: a hook one of them skips is still read. */
+const COMMAND_HOOKS: Readonly<Record<string, readonly string[]>> = {
+  ...Object.fromEntries(["install", "i", "ci", "add", "link", "rebuild", "dedupe"].map((name) => [name, INSTALL_HOOKS])),
+  publish: ["prepublishOnly", ...PACK_HOOKS, "publish", "postpublish"],
+  pack: PACK_HOOKS,
+  version: ["preversion", "version", "postversion"],
+};
+/** Hooks that run on an install too. Nearly every workflow installs, and these often run a setup file, so they
+ * count only when they name a test runner or the test script, not because a file they run might hold tests. */
+const ON_INSTALL = new Set([...INSTALL_HOOKS, "prepublish"]);
+const IGNORES_HOOKS = /\s--ignore-scripts(?:=true)?(?=\s|$)/;
+/** `playwright install` and `cypress install` download browsers. */
+const BROWSER_INSTALL = /\b(?:playwright|cypress)\s+install(?:-deps)?\b/g;
+
+/** The hooks `command` runs through the package manager command `name`, with the package each belongs to. */
+function commandHooks(command: string, name: string, directories: readonly Directory[], source: ScriptSource): { entry: PackageScripts; hook: string }[] {
+  const hooks = COMMAND_HOOKS[name];
+  if (!hooks || IGNORES_HOOKS.test(command)) return [];
+  const installs = hooks === INSTALL_HOOKS;
+  if (installs && /\s(?:-g|--global)(?=\s|$)/.test(command)) return [];
+  const root: PackageScripts = { dir: ".", scripts: source.scripts };
+  // Without the other packages only the root's hooks can be read. Unlike a script a step names, a hook nobody
+  // declared is normal, and a package whose package.json cannot be parsed cannot be installed or published.
+  const packages = new Map((commandPackages(command, directories, source) ?? [root]).map((entry) => [entry.dir, entry]));
+  if (installs) {
+    // An install also runs the hooks of the workspace packages below it.
+    for (const entry of source.packages?.() ?? []) if ([...packages.keys()].some((dir) => dir === "." || entry.dir.startsWith(`${dir}/`))) packages.set(entry.dir, entry);
+  } else {
+    // `npm publish ./web` runs the hooks of `web`; a variable may name any package.
+    const words = (command.split(new RegExp(`\\s${name}(?=\\s|$)`))[1] ?? "").match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+    for (const word of words) for (const from of directories) {
+      const target = resolveDirectory(from, word);
+      for (const entry of source.packages?.() ?? []) if (target === null ? word.includes("$") : entry.dir === target) packages.set(entry.dir, entry);
+    }
+  }
+  return [...packages.values()].flatMap((entry) => [...hooks, ...(installs && entry.dir === "." ? ["prepublish"] : [])]
+    .filter((hook) => typeof entry.scripts?.[hook] === "string").map((hook) => ({ entry, hook })));
+}
+
+/** What running a command line means for the tests. "hook" is a package manager command whose hooks run them, and
+ * "unread" a script whose body cannot be found, which may run them. */
+type CommandTests = "tests" | "hook" | "unread" | "none";
 
 function commandTests(text: string, source: ScriptSource, directory: Directory = ".", seen: Set<string> = new Set()): CommandTests {
   text = text.replace(DIFFCI_NON_TEST_COMMAND, " ").replace(/\\\r?\n/g, " ");
@@ -189,7 +232,7 @@ function commandTests(text: string, source: ScriptSource, directory: Directory =
   if (DIFFCI_COMMAND.test(text)) return "tests";
   if (denoMayRunTests(text)) return "tests";
   if (TEST_RUNNERS.test(text) || (!source.strict && INTERPRETER_FILE.test(text))) return "tests";
-  let result: CommandTests = "none";
+  let result = "none" as CommandTests;
   let directories: Directory[] = [directory];
   for (const command of text.split(/&&|\|\||[;\n|&()]/)) {
     const cd = /(?:^|[\s"'])(?:cd|pushd)\s+("[^"]*"|'[^']*'|\S+)/.exec(command);
@@ -211,6 +254,8 @@ function commandTests(text: string, source: ScriptSource, directory: Directory =
       const name = word.replace(/^["']/, "").split(/[\s"']/)[0]!;
       if (/^[\w*!]/.test(name)) names.push({ name, explicit: true });
     }
+    // yarn on its own installs.
+    if (/^\s*yarn\s*$/.test(command)) names.push({ name: "install", manager: "yarn", explicit: false });
     if (names.length === 0) continue;
 
     const packages = commandPackages(command, directories, source);
@@ -221,11 +266,21 @@ function commandTests(text: string, source: ScriptSource, directory: Directory =
       // `npm run ci` is the script, `npm ci` the install. yarn has fewer commands of its own: it has no `ci`,
       // and a declared script is read whatever its name.
       const builtin = !explicit && PACKAGE_MANAGER_BUILTINS.has(name) && !(manager === "yarn" && (name === "ci" || declared.length > 0));
-      if (builtin) continue;
+      if (builtin) {
+        for (const { entry, hook } of commandHooks(command, name, directories, source)) {
+          const strict = source.strict || ON_INSTALL.has(hook);
+          const key = `${entry.dir}\0${hook}\0${strict}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const inner = commandTests(entry.scripts![hook]!.replace(BROWSER_INSTALL, " "), { ...source, strict }, entry.dir, seen);
+          if (inner === "tests" || inner === "hook" || (inner === "unread" && !ON_INSTALL.has(hook))) result = "hook";
+        }
+        continue;
+      }
       if (name === "test" || name === "t" || name.startsWith("test:")) return "tests";
-      if (!packages || declared.length === 0 || packages.some((entry) => !entry.scripts)) result = "unread";
+      if (result !== "hook" && (!packages || declared.length === 0 || packages.some((entry) => !entry.scripts))) result = "unread";
       for (const { entry, script } of declared) {
-        const key = `${entry.dir}\0${script}`;
+        const key = `${entry.dir}\0${script}\0${source.strict === true}`;
         if (seen.has(key)) continue;
         seen.add(key);
         if (script === "test" || script.startsWith("test:")) return "tests";
@@ -233,7 +288,7 @@ function commandTests(text: string, source: ScriptSource, directory: Directory =
           const body = entry.scripts?.[hook];
           const inner = body === undefined ? "none" : commandTests(body, source, entry.dir, seen);
           if (inner === "tests") return "tests";
-          if (inner === "unread") result = "unread";
+          if (inner === "hook" || (inner === "unread" && result === "none")) result = inner;
         }
       }
     }
@@ -412,6 +467,23 @@ function actionIsKnown(action: string, allowed: readonly string[]): boolean {
   return allowed.some((known) => known.endsWith("/") ? name.startsWith(known) : name === known);
 }
 
+/** Commands that release a package. DiffCI runs a planned test command, so a script that reaches one is never planned. */
+const RELEASE_COMMAND = /\bpublish\b|\b(?:npm|pnpm|yarn|bun|lerna)\s+(?:-\S+\s+)*version\b|\b(?:semantic-release|release-it)\b/;
+
+/** Does `command` release a package, itself or through a script or hook its scripts name? Any mention counts. */
+function mayRelease(command: string, scripts: Readonly<Record<string, string>>): boolean {
+  const names = Object.keys(scripts);
+  const seen = new Set<string>();
+  const queue = [command];
+  for (let body = queue.pop(); body !== undefined; body = queue.pop()) {
+    if (RELEASE_COMMAND.test(body)) return true;
+    const words = new Set(body.split(/[^\w:.-]+/).flatMap((word) => [word, `pre${word}`, `post${word}`]));
+    const glob = body.includes("*");
+    for (const name of names) if (!seen.has(name) && (glob || words.has(name))) { seen.add(name); queue.push(scripts[name]!); }
+  }
+  return false;
+}
+
 /** A workflow command we can reproduce as the test job's own test invocation, not a shell program. */
 function simpleTestCommand(command: string, scripts: Readonly<Record<string, string>>): string | undefined {
   const trimmed = command.trim();
@@ -419,7 +491,7 @@ function simpleTestCommand(command: string, scripts: Readonly<Record<string, str
   // DiffCI, so an opaque shell fragment must stay a full fallback rather than becoming report data.
   if (!/^[A-Za-z0-9_./:@=,+%?{}\[\]-]+(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*$/.test(trimmed)) return undefined;
   const match = /^(npm|pnpm|yarn|bun)\s+(?:(?:run|run-script)\s+)?([A-Za-z][\w:.-]*)(?:\s+--(?:\s+[A-Za-z0-9_./:@=,+%?{}\[\]-]+)*)?$/.exec(trimmed);
-  if (!match || commandTests(trimmed, { scripts, strict: true }) !== "tests") return undefined;
+  if (!match || commandTests(trimmed, { scripts, strict: true }) !== "tests" || mayRelease(trimmed, scripts)) return undefined;
   return trimmed;
 }
 
@@ -442,7 +514,7 @@ function runSegments(run: string): string[] | undefined {
   return segments.length > 0 ? segments : undefined;
 }
 
-function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, string>>): JobInspection {
+function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, string>>, packages?: () => readonly PackageScripts[]): JobInspection {
   if (!isRecord(value)) return { kind: "unknown", reason: "is not a mapping" };
   if (jobDisabled(value)) return { kind: "no-tests" };
   if (value.uses !== undefined) return { kind: "unknown", reason: "uses a reusable workflow" };
@@ -477,8 +549,10 @@ function inspectWorkflowJob(value: unknown, scripts: Readonly<Record<string, str
     for (const segment of segments) {
       const test = simpleTestCommand(segment, scripts);
       if (test) { commands.push(test); continue; }
-      const script = /^(?:npm|pnpm|yarn|bun)\s/.test(segment) && commandTests(segment, { scripts, strict: true }) === "unread";
-      if (script) return { kind: "unknown", reason: `runs \`${segment}\`, a package script whose body DiffCI cannot find` };
+      const found = /^(?:npm|pnpm|yarn|bun)(?:\s|$)/.test(segment) ? commandTests(segment, { scripts, packages, strict: true }) : "none";
+      if (found === "tests" && mayRelease(segment, scripts)) return { kind: "unknown", reason: `runs \`${segment}\`, which runs tests and releases a package` };
+      if (found === "hook") return { kind: "unknown", reason: `runs \`${segment}\`, whose package.json hooks run tests` };
+      if (found === "unread") return { kind: "unknown", reason: `runs \`${segment}\`, a package script whose body DiffCI cannot find` };
       if (!setupCommand(segment)) return { kind: "unknown", reason: `runs unsupported command \`${segment}\`` };
     }
   }
@@ -561,14 +635,14 @@ export function classifyWorkflowChange(
     const newJob = afterJobs?.[job];
     if (oldJob !== undefined && newJob !== undefined && sameYamlValue(oldJob, newJob)) continue;
     if (newJob === undefined) {
-      const previous = inspectWorkflowJob(oldJob, beforeScripts);
+      const previous = inspectWorkflowJob(oldJob, beforeScripts, beforePackages);
       if (previous.kind === "no-tests") continue;
       return { kind: "unknown", job, reason: previous.kind === "unknown" ? previous.reason : "removes a test job" };
     }
-    const next = inspectWorkflowJob(newJob, afterScripts);
+    const next = inspectWorkflowJob(newJob, afterScripts, afterPackages);
     if (next.kind === "unknown") return { kind: "unknown", job, reason: changedJobReason(oldJob, newJob, next) };
     if (oldJob !== undefined) {
-      const previous = inspectWorkflowJob(oldJob, beforeScripts);
+      const previous = inspectWorkflowJob(oldJob, beforeScripts, beforePackages);
       if (previous.kind === "unknown") return { kind: "unknown", job, reason: previous.reason };
       if (previous.kind === "test-jobs" && next.kind === "no-tests") return { kind: "unknown", job, reason: "stops a test job from running" };
     }

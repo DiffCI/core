@@ -830,6 +830,8 @@ For `Unknown changed file` and `Deleted source/asset`, `observe --json` also ret
 
 A changed workflow that runs no tests selects none. To decide, DiffCI reads the body of each package script a step runs, and the scripts that one runs, from the `package.json` of the package the step runs in (`working-directory`, `cd`, `--prefix`, `--workspace`). `npm run ci` with `"ci": "vitest run"` runs tests; the same step with `"ci": "eslint . && tsc"` doesn't. A change to that job runs the full suite when a script's body can't be found, or when the step runs tests in another package.
 
+The hooks a package manager runs by itself are read too: `prepublishOnly` and `prepack` for `npm publish`, `preversion` for `npm version`, `postinstall` and `prepare` for `npm ci`. If they run tests, a change to that job runs the full suite, unless the command has `--ignore-scripts`. An install hook counts only when it or a script it runs names a test runner or the test script: DiffCI doesn't assume that a setup file it runs (`node scripts/setup.mjs`) holds tests. DiffCI never plans a script that publishes or versions a package as a job's test command.
+
 _The named `Tool configuration changed` reasons, including the Mocha fallback, were contributed by [@tyza66](https://github.com/tyza66) in [#144](https://github.com/DiffCI/core/pull/144), [#155](https://github.com/DiffCI/core/pull/155) and [#156](https://github.com/DiffCI/core/pull/156)._
 
 ### Dependencies

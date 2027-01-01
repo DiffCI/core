@@ -429,6 +429,58 @@ describe("package scripts a workflow step runs (#619)", () => {
   });
 });
 
+describe("npm hooks a workflow step runs (#620)", () => {
+  const wf = (step: string, node = "20") => `on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${node}\n      - ${step}\n`;
+  const web = (scripts: Record<string, string>) => (): PackageScripts[] => [{ dir: "web", name: "@x/web", scripts }, { dir: "broken" }];
+  const runs = (run: string, scripts: Record<string, string>, packages = web({})) => workflowMayRunTests(wf(`run: ${run}`), { test: "vitest run", ...scripts }, packages);
+
+  it("counts a command whose own hooks run tests", () => {
+    for (const [run, hook] of [["npm publish", "prepublishOnly"], ["npm publish --access public", "prepack"], ["npm publish", "prepare"], ["pnpm publish", "postpublish"], ["bun publish", "prepublishOnly"], ["npm pack", "prepack"],
+      ["npm version patch", "preversion"], ["npm version patch", "version"], ["yarn version", "postversion"], ["npm ci", "postinstall"], ["npm ci", "prepublish"], ["npm install", "prepare"], ["pnpm i", "preinstall"], ["yarn install", "postinstall"], ["yarn", "postinstall"], ["bun install", "prepare"]] as const) {
+      assert.equal(runs(run, { [hook]: "npm test" }), true, `${run}: ${hook}`);
+      assert.equal(runs(run, { [hook]: "npm run verify", verify: "vitest run" }), true, `${run}: ${hook}, nested`);
+      assert.equal(runs(run, { [hook]: "tsc" }), false, `${run}: ${hook}, build only`);
+    }
+  });
+
+  it("does not count a hook the command does not run", () => {
+    for (const [run, hook] of [["npm ci", "prepublishOnly"], ["npm ci", "preversion"], ["npm publish", "postinstall"], ["npm publish", "prepublish"], ["npm pack", "prepublishOnly"], ["npm version patch", "prepublishOnly"], ["npm publish --ignore-scripts", "prepublishOnly"],
+      ["npm ci --ignore-scripts", "postinstall"], ["npm install -g npm", "postinstall"], ["npm view x", "prepare"]] as const) assert.equal(runs(run, { [hook]: "npm test" }), false, `${run}: ${hook}`);
+  });
+
+  it("counts a repository file run by a release hook, not by an install hook", () => {
+    for (const body of ["node scripts/setup.mjs", "husky", "patch-package", "playwright install --with-deps", "npm run missing"]) {
+      assert.equal(runs("npm ci", { postinstall: body }), false, body);
+      assert.equal(runs("npm publish", { prepare: body }), false, body);
+    }
+    assert.equal(runs("npm publish", { prepublishOnly: "node scripts/check.mjs" }), true);
+    assert.equal(runs("npm version patch", { preversion: "npm run missing" }), true);
+    // Read once as an install hook, the same script still counts when a step runs it.
+    assert.equal(runs("npm ci && npm run setup", { postinstall: "npm run setup", setup: "node scripts/setup.mjs" }), true);
+  });
+
+  it("reads the hooks of the package the command works on", () => {
+    const tests = { prepublishOnly: "vitest run", postinstall: "vitest run" };
+    for (const run of ["npm publish ./web", "npm publish -w @x/web", "cd web && npm publish", "npm --prefix web publish", "pnpm -r publish", "npm publish \"$PACKAGE\"", "npm ci", "npm ci --prefix web"]) assert.equal(runs(run, {}, web(tests)), true, run);
+    for (const run of ["npm publish", "npm publish --tag next"]) assert.equal(runs(run, {}, web(tests)), false, run);
+    assert.equal(workflowMayRunTests(wf("run: npm publish\n        working-directory: web"), {}, web(tests)), true);
+  });
+
+  it("runs the full suite, with the reason, and never plans the command itself", () => {
+    const change = (run: string, scripts: Record<string, string>, packages = web({})) => classifyWorkflowChange(wf(`run: ${run}`), wf(`run: ${run}`, "22"), scripts, scripts, packages, packages);
+    const hooked = (run: string) => ({ kind: "unknown", job: "j", reason: `runs \`${run}\`, whose package.json hooks run tests` });
+    for (const [run, hook] of [["npm publish", "prepublishOnly"], ["npm version patch", "preversion"], ["npm ci", "postinstall"]] as const) assert.deepEqual(change(run, { [hook]: "vitest run" }), hooked(run));
+    assert.deepEqual(change("npm ci", {}, web({ postinstall: "vitest run" })), hooked("npm ci"));
+    assert.deepEqual(change("npm run ship", { ship: "npm publish", prepublishOnly: "vitest run" }), hooked("npm run ship"));
+    // Planned as the job's test command before, which would have published.
+    const releases: Record<string, string>[] = [{ release: "vitest run && npm publish" }, { release: "npm test && npm run ship", test: "vitest run", ship: "npm publish" }, { release: "vitest run", postrelease: "npm version patch" }];
+    for (const scripts of releases) {
+      assert.deepEqual(change("npm run release", scripts), { kind: "unknown", job: "j", reason: "runs `npm run release`, which runs tests and releases a package" });
+    }
+    assert.deepEqual(change("npm test", { test: "vitest run", release: "npm publish" }), { kind: "test-jobs", jobs: [{ job: "j", command: "npm test" }] });
+  });
+});
+
 describe("workflow change classification", () => {
   it("reads a script named like a built-in command", () => {
     const wf = (run: string, node = "20") => `on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/setup-node@v4\n        with:\n          node-version: ${node}\n      - run: ${run}\n`;
