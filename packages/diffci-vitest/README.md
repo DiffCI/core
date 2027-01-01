@@ -4,7 +4,7 @@ A Vitest plugin that runs only the test files your uncommitted change affects, u
 [DiffCI](https://github.com/DiffCI/core)'s dependency graph. When DiffCI can't be sure, it runs everything and
 says why.
 
-> Early release, not on npm yet: the install command below works once the first version is published. Keep a full test run in CI: use the plugin for faster local runs, not as the only check before a
+> Early release. Keep a full test run in CI: use the plugin for faster local runs, not as the only check before a
 > merge. [How it was tested, and what was not](#tested).
 
 ## Install
@@ -56,8 +56,8 @@ The plugin never narrows a run on uncertain evidence:
 
 - **Full plan.** When DiffCI falls back to the full suite, for example after a Vitest config edit, every test
   runs, with the reason printed.
-- **Svelte, Astro and MDX.** DiffCI doesn't read the imports of `.svelte`, `.astro` and `.mdx` files, so a change that
-  tests can reach through one runs everything.
+- **Svelte, Astro and MDX.** DiffCI follows the imports of `.svelte` and `.astro` files. When it can't read one in
+  full, and for every `.mdx` file, a change that tests can reach through it runs everything.
 - **Unknown files.** It drops only the files the plan names as skipped. A test file DiffCI does not know about
   still runs.
 - **Errors.** If the plugin fails, for example outside a Git repository or with a base that doesn't exist, it
@@ -94,14 +94,8 @@ one failed ran again with the plugin:
 | [honojs/hono](https://github.com/honojs/hono)      | 88 of 100              | 88                         | 16 of 112                  |
 
 No misses in 170 bugs does not mean none are possible: it puts the miss rate for bugs like these below about 2%
-(95% confidence). The honojs/hono run was repeated on the packaged version 0.1.0 with the same result; the vuejs/core
-run used a slightly older build of the engine.
-
-**Known gaps:** these changes can still run no tests. Do a full run after making one. Both are fixed in DiffCI Core, but
-not yet in the engine version this plugin bundles.
-
-- Astro: a content file that tests read through `astro:content` ([#593](https://github.com/DiffCI/core/issues/593)).
-- Angular: a test setup file declared only in `angular.json` ([#592](https://github.com/DiffCI/core/issues/592)).
+(95% confidence). Both runs were repeated on the packaged version 0.1.0 on 1 January 2027, and every one of these bugs
+was caught again.
 
 **Not tested this way:** new, deleted or renamed files, configuration, non-TypeScript files a test reads, tests that
 read build output, several changes at once, and browser tests. If the plugin ever skips a test it should have run,
