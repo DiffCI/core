@@ -85,14 +85,18 @@ export interface TestRunnerConfig {
 const PATH_MODULES = new Set(["path", "node:path", "path/posix", "node:path/posix"]);
 const URL_MODULES = new Set(["url", "node:url"]);
 
-/** Recognises expressions that evaluate to the directory holding the config file, which discovery already
- * treats as the root (configs are read from the directory their globs are relative to): `__dirname`,
- * `import.meta.dirname`, `dirname(fileURLToPath(import.meta.url))`, `fileURLToPath(new URL(".", import.meta.url))`
- * and `resolve(<one of these>)`, possibly through a top-level `const`. `dirname`, `resolve` and
+/** Steps up and "here" only: `..`, `../../`, `.`. */
+const PARENT_STEPS = /^\.{1,2}(?:\/\.{1,2})*\/?$/;
+
+/** Resolves expressions built from the config file's own location to a directory, as a path relative to the one
+ * holding the config ("." is that directory, "../.." two above it): `__dirname`, `import.meta.dirname`,
+ * `dirname(fileURLToPath(import.meta.url))`, `fileURLToPath(new URL("../", import.meta.url))` and
+ * `resolve(<one of these>, "..")`, possibly through a top-level `const`. `dirname`, `resolve` and
  * `fileURLToPath` count only when imported from node:path / node:url (named, default or namespace), so a
  * local function of the same name stays unsupported. Paperclip's packages/tailscale-https-broker sets
- * `root` this way (2026-11-11), and every change in the repository planned FULL. */
-function configDirectoryMatcher(ast: ts.SourceFile): (node: ts.Expression) => boolean {
+ * `root` this way (2026-11-11), and every change in the repository planned FULL.
+ * A literal "." is the directory the runner starts in; `literals` says that is the config's own. */
+function configDirectoryResolver(ast: ts.SourceFile, literals: boolean): (node: ts.Expression) => string | undefined {
   const named = new Map<string, string>();   // local name -> "dirname" | "resolve" | "fileURLToPath"
   const namespaces = new Map<string, "path" | "url">();
   const constants = new Map<string, ts.Expression>();
@@ -158,43 +162,63 @@ function configDirectoryMatcher(ast: ts.SourceFile): (node: ts.Expression) => bo
     if (importMeta(node, "filename")) return true;
     return ts.isCallExpression(node) && callee(node.expression) === "fileURLToPath" && node.arguments.length === 1 && importMeta(unwrap(node.arguments[0]!), "url");
   };
-  const isDirectory = (node: ts.Expression, depth = 0): boolean => {
+  const steps = (node: ts.Expression): string | undefined => {
     node = unwrap(node);
-    if (depth > 4) return false;
-    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && [".", "./", "./."].includes(node.text)) return true;
+    return (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && PARENT_STEPS.test(node.text) ? node.text : undefined;
+  };
+  const directoryOf = (node: ts.Expression, depth = 0): string | undefined => {
+    node = unwrap(node);
+    if (depth > 4) return undefined;
+    if (literals && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && [".", "./", "./."].includes(node.text)) return ".";
     if (ts.isIdentifier(node)) {
-      if (node.text === "__dirname" && !declarations.has("__dirname")) return true;
+      if (node.text === "__dirname" && !declarations.has("__dirname")) return ".";
       const value = constants.get(node.text);
-      return value !== undefined && isDirectory(value, depth + 1);
+      return value === undefined ? undefined : directoryOf(value, depth + 1);
     }
-    if (importMeta(node, "dirname")) return true;
-    if (!ts.isCallExpression(node)) return false;
+    if (importMeta(node, "dirname")) return ".";
+    if (!ts.isCallExpression(node)) return undefined;
     const name = callee(node.expression);
     const args = node.arguments;
-    if (name === "dirname") return args.length === 1 && isFile(args[0]!);
-    if (name === "resolve") return args.length >= 1 && isDirectory(args[0]!, depth + 1)
-      && args.slice(1).every(arg => { const a = unwrap(arg); return (ts.isStringLiteral(a) || ts.isNoSubstitutionTemplateLiteral(a)) && [".", "./"].includes(a.text); });
+    if (name === "dirname") return args.length === 1 && isFile(args[0]!) ? "." : undefined;
+    if (name === "resolve" && args.length >= 1) {
+      const from = directoryOf(args[0]!, depth + 1);
+      const rest = args.slice(1).map(steps);
+      return from === undefined || rest.includes(undefined) ? undefined : posix.join(from, ...rest as string[]);
+    }
     if (name === "fileURLToPath" && args.length === 1) {
       const url = unwrap(args[0]!);
       return ts.isNewExpression(url) && ts.isIdentifier(url.expression) && url.expression.text === "URL" && url.arguments?.length === 2
-        && ts.isStringLiteral(unwrap(url.arguments[0]!)) && [".", "./"].includes((unwrap(url.arguments[0]!) as ts.StringLiteral).text)
-        && importMeta(unwrap(url.arguments[1]!), "url");
+        && importMeta(unwrap(url.arguments[1]!), "url") ? steps(url.arguments[0]!) : undefined;
     }
-    return false;
+    return undefined;
   };
-  return (node) => isDirectory(node);
+  return (node) => {
+    const directory = directoryOf(node);
+    return directory === undefined ? undefined : posix.join(directory, ".").replace(/\/$/, "");
+  };
+}
+
+/** Whether an expression names the directory holding the config file, which discovery already treats as the root. */
+function configDirectoryMatcher(ast: ts.SourceFile): (node: ts.Expression) => boolean {
+  const directoryOf = configDirectoryResolver(ast, true);
+  return (node) => directoryOf(node) === ".";
 }
 
 /** Root-relative patterns cannot be interpreted as repository-relative patterns. Keep
  * default roots supported, but require full validation for roots we do not resolve. */
-function unsupportedRoot(source: string, runner: "vitest" | "jest", projectRange?: readonly [number, number], nested = false): string | undefined {
+function unsupportedRoot(source: string, runner: "vitest" | "jest", projectRange?: readonly [number, number], nestedIn?: string): string | undefined {
   const key = runner === "jest" ? "rootDir" : "root";
   const ast = ts.createSourceFile("config.ts", source, ts.ScriptTarget.Latest, true);
-  // Vite resolves `root` against the directory it is run in, so in a config kept in another folder only a
-  // literal "." is the package itself; `__dirname` is that folder.
-  const isConfigDirectory = nested
-    ? (value: ts.Expression) => { const text = staticLiteralString(value, new Map()); return text === "." || text === "./"; }
-    : configDirectoryMatcher(ast);
+  // Vite resolves `root` against the directory it is run in, so in a config kept in another folder a literal "."
+  // is the package itself and `__dirname` is that folder. LobeHub's scripts/stylexMigration/verification config
+  // climbs back to the package with `new URL("../../../", import.meta.url)` (2027-01-01: 40 of 40 commits FULL).
+  const directoryOf = configDirectoryResolver(ast, false);
+  const isConfigDirectory = nestedIn === undefined ? configDirectoryMatcher(ast) : (value: ts.Expression) => {
+    const text = staticLiteralString(value, new Map());
+    if (text !== undefined) return text === "." || text === "./";
+    const directory = directoryOf(value);
+    return directory !== undefined && posix.join(nestedIn, directory).replace(/\/$/, "") === ".";
+  };
   let unsupported = false;
   const visit = (node: ts.Node): void => {
     // `root` inside a Vitest project governs that project only. The helper-project reader below
@@ -2100,7 +2124,8 @@ export function discoverTestRunnerConfigs(
     // A vite config's literal includes may still WIDEN the universe (never authoritative): its plugins
     // are build plugins, and a test file the runner would not execute only costs compute.
     const helperProjectDiscovery = runner === "vitest" && staticVitest?.hasProjects ? helperProjects(source) : undefined;
-    let discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range, runner === "vitest" && name.includes("/"));
+    let discoveryError = unsupportedRoot(source, runner, helperProjectDiscovery?.range,
+      runner === "vitest" && name.includes("/") ? posix.dirname(name) : undefined);
     // A Jest rootDir other than the config's own directory is modelled when it and every pattern that
     // depends on it is literal (#480); otherwise the blocker names what was not understood.
     const jestModel = runner === "jest" && (discoveryError || name.includes("/")) ? jestRootDirModel(repoPath, name, source) : undefined;

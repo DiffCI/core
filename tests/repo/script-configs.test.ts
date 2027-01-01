@@ -170,6 +170,41 @@ describe("Vitest configs only a script names", () => {
     assert.equal(discover("export default { test: { testTimeout: 5, coverage: { include: ['src/**'] } } }"), undefined, "names no tests");
   });
 
+  // LobeHub (2027-01-01, CLI 0.3.109): one such config, run only by `stylex:verify:test`, made 40 of 40 commits FULL.
+  it("accepts a root that climbs back to the package from the config's folder", () => {
+    const imports = "import { fileURLToPath } from 'node:url'; import path, { dirname, resolve } from 'node:path';";
+    const root = (expression: string, file = "scripts/a/b/vitest.config.ts", before = "") =>
+      discover(`${imports} ${before} export default { root: ${expression}, test: { include: ['scripts/a/b/**/*.test.ts'] } }`, file)!;
+    for (const expression of [
+      "fileURLToPath(new URL('../../../', import.meta.url))", "fileURLToPath(new URL('../../..', import.meta.url))",
+      "resolve(__dirname, '../../..')", "resolve(import.meta.dirname, '..', '../..')", "path.resolve(dirname(fileURLToPath(import.meta.url)), '../../../')",
+    ]) {
+      const config = discover(`${imports} export default { root: ${expression}, test: { include: ['scripts/a/b/**/*.test.ts'] } }`, "scripts/a/b/vitest.config.ts")!;
+      assert.deepEqual([config.discoveryError, config.includes, config.authoritative], [undefined, ["scripts/a/b/**/*.test.ts"], true], expression);
+    }
+    assert.equal(root("repo", undefined, "const repo = fileURLToPath(new URL('../../../', import.meta.url));").discoveryError, undefined);
+    for (const expression of [
+      // One folder short, one too far, and into a sibling.
+      "fileURLToPath(new URL('../../', import.meta.url))", "resolve(__dirname, '../../../..')", "resolve(__dirname, '../../../src')",
+      // The file itself, another base, a path relative to where Vitest starts, an argument only known at run time.
+      "fileURLToPath(new URL('', import.meta.url))", "fileURLToPath(new URL('../../../', base))", "resolve('.', '../../..')", "resolve(__dirname, process.env.UP)",
+    ]) assert.match(root(expression).discoveryError ?? "", /^Unsupported vitest root/, expression);
+    // The same expression in a config at the package root leaves the package.
+    assert.match(root("fileURLToPath(new URL('../', import.meta.url))", "vitest.config.ts").discoveryError ?? "", /^Unsupported vitest root/);
+  });
+
+  it("narrows beside such a config and still selects its own tests", async () => {
+    const files = {
+      "vitest.config.ts": "export default { test: { include: ['src/**/*.spec.ts'] } };\n",
+      "test/tools/vitest.config.ts": "import { fileURLToPath } from 'node:url';\nexport default { root: fileURLToPath(new URL('../../', import.meta.url)), test: { include: ['test/tools/**/*.check.ts'] } };\n",
+      "test/tools/a.check.ts": vitest(importsA.replace("../src", "../../src")), "test/tools/b.check.ts": vitest(importsB.replace("../src", "../../src")),
+      "src/a.spec.ts": vitest("import { a } from './a';\ntest('a', () => { expect(a).toBe(1); });\n"),
+      "src/b.spec.ts": vitest("import { b } from './b';\ntest('b', () => { expect(b).toBe(1); });\n"),
+    };
+    const result = await plan({ test: "vitest run", "test:tools": "vitest run --config test/tools/vitest.config.ts" }, files, undefined, "src/a.ts", "vitest");
+    assert.deepEqual([result.mode, [...result.selectedTests].sort()], ["SELECTIVE", ["src/a.spec.ts", "test/tools/a.check.ts"]], result.fallbackReasons.join("; "));
+  });
+
   it("applies a literal test.dir to include and exclude", () => {
     for (const file of ["vitest.config.ts", "unit.mts"]) {
       const config = discover("export default { test: { dir: './tests/', include: ['unit/**/*.ts'], exclude: ['unit/fixtures/**'] } }", file)!;
