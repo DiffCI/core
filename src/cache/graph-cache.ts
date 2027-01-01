@@ -39,7 +39,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 38: Deno projects have a graph; the profile carries denoProject (#589).
 // 39: SvelteKit aliases without the generated config, and edges from route components to what the router loads (#585).
 // 40: components a configuration or a virtual module can add imports to block their package (#585).
-export const GRAPH_CACHE_SCHEMA_VERSION = "40";
+// 41: MDX imports are edges (#585).
+export const GRAPH_CACHE_SCHEMA_VERSION = "41";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

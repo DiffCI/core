@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { componentScript, configurationAddsImports } from "../../src/repo/component-scripts.js";
+import { componentScript, configurationAddsImports, configurationAddsMarkdownImports } from "../../src/repo/component-scripts.js";
 import { planChanges, planCommit, test } from "./component-fixture.js";
 
 const shop = (extra: Record<string, string>): Record<string, string> => ({
@@ -114,6 +114,48 @@ describe("what the text cannot settle requires full validation, by name (#585)",
   it("keeps known virtual modules narrow", async () => {
     const [result] = await planChanges(shop({ "src/Card.svelte": svelte('import { registerSW } from "virtual:pwa-register";'), "src/Card.test.ts": test("./Card.svelte") }), OTHER);
     assert.deepEqual(result, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] });
+  });
+});
+
+describe("MDX imports (#585)", () => {
+  const page = (body: string, extra: Record<string, string> = {}) => shop({ "src/Post.mdx": body, "src/Post.test.ts": test("./Post.mdx"), ...extra });
+  const narrow = { mode: "SELECTIVE", tests: ["src/Post.test.ts"], reasons: [] };
+
+  it("narrows through imports, re-exports and JSX exports", async () => {
+    for (const body of ['import { price } from "./price"\n\n# Post {price}\n', '---\ntitle: Post\n---\n\nText.\n\nexport { price } from "./price"\n', 'import {\n  price,\n} from "./price"\nexport const Total = () => <b>{price}</b>\n\n<Total />\n']) {
+      const [hit, miss] = await planChanges(page(body), PRICE, OTHER);
+      assert.deepEqual(hit, narrow, body);
+      assert.deepEqual(miss, { mode: "SELECTIVE", tests: ["src/other.test.ts"], reasons: [] }, body);
+    }
+  });
+
+  it("plans a real commit that changes the page", async () => {
+    assert.deepEqual(await planCommit(page("# Post\n"), { "src/Post.mdx": "# Changed\n" }), narrow);
+  });
+
+  it("follows what a page's frontmatter layout loads", async () => {
+    const files = page("---\ntitle: Post\nlayout: ./Base.astro\n---\n\n# Post\n", { "src/Base.astro": '---\nimport { price } from "./price";\n---\n<slot />\n' });
+    for (const result of await planChanges(files, "src/Base.astro", PRICE)) assert.ok(result.mode === "FULL" || result.tests.includes("src/Post.test.ts"), JSON.stringify(result));
+  });
+
+  it("requires full validation when a plugin can add imports", async () => {
+    const [result] = await planChanges(page("# Post\n", { "vite.config.ts": 'import mdx from "@mdx-js/rollup";\nimport images from "remark-mdx-images";\nexport default { plugins: [mdx({ remarkPlugins: [images] })] };\n' }), OTHER);
+    assert.equal(result!.mode, "FULL");
+    assert.ok(result!.reasons[0]!.includes("src/Post.mdx (vite.config.ts can add imports to it)"), JSON.stringify(result));
+  });
+
+  it("does not take examples for imports, and refuses what it cannot be sure of", () => {
+    const read = (text: string) => componentScript("Post.mdx", text);
+    assert.equal(read("# Use\n\n```ts\nimport x from './x';\n```\n\nSee `import('./x')` and [more](./more.mdx).\n"), "");
+    assert.equal(read("import a from './a'\r\n\r\n# Hi\r\n"), "import a from './a'");
+    assert.equal(read("export const a = {\n\n  b: 1,\n}\n\n# Hi\n"), "export const a = {\n\n  b: 1,\n}");
+    for (const text of ["- ```\n  a\n  ```\n\nimport x from './x'\n", "```\nimport x from './x'\n", "{import('./x')}\n", "![a](./a.png)\n", "![a](a.png)\n", "![a][b]\n\n[b]: ./a.png\n", "import x from './x\n\n# Hi\n", "{`${import('./x')}`}\n", "---\nlayout: '@/Base.astro'\n---\n"]) assert.equal(read(text), undefined, text);
+  });
+
+  it("accepts only Markdown plugins that leave imports alone", () => {
+    const gfm = 'import gfm from "remark-gfm";\nimport slug from "rehype-slug";\n';
+    for (const config of ["export default {}", `${gfm}mdx({ remarkPlugins: [gfm], rehypePlugins: [[slug, { a: 1 }]] })`, "// providerImportSource\nmdx()", "mdsvex()", "mdsvex({ extensions: ['.svx'] })"]) assert.equal(configurationAddsMarkdownImports(config), false, config);
+    for (const config of [`${gfm}mdx({ remarkPlugins: [gfm, mine] })`, "mdx({ remarkPlugins: plugins })", "mdx({ remarkPlugins })", 'mdx({ providerImportSource: "@mdx-js/react" })', "mdsvex({ layout: './x.svelte' })", "mdsvex(options)"]) assert.equal(configurationAddsMarkdownImports(config), true, config);
   });
 });
 

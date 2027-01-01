@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /**
- * The script code of a Svelte or Astro component (#585).
+ * The script code of a Svelte or Astro component, or of an MDX page (#585).
  *
  * Reads the text only; no compiler and none of the project's configuration runs. A component is readable
  * when everything in it that can load another file is a script this returns. Anything else gives
@@ -12,7 +12,7 @@ import ts from "typescript";
 import { exportedConfigObject, SVELTE_CONFIG } from "./sveltekit.js";
 
 /** Component files whose imports DiffCI can read. */
-export const READABLE_COMPONENT = /\.(?:svelte|astro)$/i;
+export const READABLE_COMPONENT = /\.(?:svelte|astro|mdx)$/i;
 
 const ATTRIBUTES = String.raw`(?:[^>"'{}]|"[^"]*"|'[^']*'|\{[^{}]*\})*`;
 const SCRIPT_OPEN = new RegExp(String.raw`<script(?=[\s>/])(${ATTRIBUTES})>`, "iy");
@@ -58,8 +58,51 @@ function splitScripts(text: string): { scripts: string[]; rest: string } | undef
   return { scripts, rest: rest + text.slice(at) };
 }
 
+const parses = (code: string, kind: ts.ScriptKind) =>
+  !(ts.createSourceFile("component.tsx", code, ts.ScriptTarget.Latest, false, kind) as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length;
+
+/**
+ * The top-level `import` and `export` statements of an MDX file, or undefined when anything else in it may load
+ * a file. A statement starts at the margin and ends at the first blank line where it is complete, as in MDX.
+ */
+function mdxScript(text: string): string | undefined {
+  const frontmatter = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
+  // Astro wraps the page in the component `layout` names.
+  if (frontmatter && /^\s*["']?layout\b|\.{1,2}\//m.test(frontmatter[1]!)) return undefined;
+  const lines = (frontmatter ? text.slice(frontmatter[0].length) : text).split("\n");
+  const statements: string[] = [], rest: string[] = [];
+  for (let at = 0; at < lines.length; at++) {
+    const line = lines[at]!;
+    const fence = /^(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      // A code block is an example. Only a fence at the margin is certain to end where its mark says.
+      const close = new RegExp(`^ {0,3}\\${fence[0]}{${fence.length},}\\s*$`);
+      do at++; while (at < lines.length && !close.test(lines[at]!));
+      if (at >= lines.length) return undefined;
+    } else if (/^(?:import|export)\b/.test(line)) {
+      const start = at;
+      let code = "";
+      for (;; at++) {
+        while (at < lines.length && lines[at]!.trim()) at++;
+        code = lines.slice(start, at).join("\n");
+        if (parses(code, ts.ScriptKind.TSX)) break;
+        if (at >= lines.length) return undefined;
+      }
+      statements.push(code);
+    } else rest.push(line);
+  }
+  const prose = rest.join("\n")
+    // Inline code and links to other pages load nothing.
+    .replace(/(`+)[^`\n]+\1(?!`)/g, (span) => span.includes("${") ? span : "")
+    .replace(/(?<!!)\[[^\[\]!]*\]\([^()\n]*\)/g, "");
+  // A relative image becomes an import in Astro and with common plugins.
+  if (LOADS_FILE.test(prose) || /`{3}|~{3}|!\[[^\]]*\]\(\s*<?(?!https?:|\/|data:|#)|^\s*\[[^\]]+\]:\s*<?\.{1,2}\//m.test(prose)) return undefined;
+  return statements.join("\n;\n");
+}
+
 /** One TypeScript source holding the component's scripts, or undefined when it cannot be read in full. */
 export function componentScript(path: string, text: string): string | undefined {
+  if (/\.mdx$/i.test(path)) return mdxScript(text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n"));
   let markup = text.replace(/^\uFEFF/, "");
   const scripts: string[] = [];
   if (/\.astro$/i.test(path)) {
@@ -74,10 +117,7 @@ export function componentScript(path: string, text: string): string | undefined 
   scripts.push(...split.scripts);
   if (scripts.some((script) => /\bAstro\s*\.\s*glob\b/.test(script))) return undefined;
   // Each script is checked alone: joined, one could close a bracket another left open.
-  for (const script of scripts) {
-    const parsed = ts.createSourceFile("component.ts", script, ts.ScriptTarget.Latest, false, ts.ScriptKind.TS);
-    if ((parsed as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length) return undefined;
-  }
+  if (!scripts.every((script) => parses(script, ts.ScriptKind.TS))) return undefined;
   return scripts.join("\n;\n");
 }
 
@@ -115,6 +155,20 @@ export function configurationAddsImports(text: string, path = "svelte.config.js"
   };
   visit(source);
   return adds;
+}
+
+const MARKDOWN_PLUGINS = /^(?:remark-(?:gfm|frontmatter|mdx-frontmatter|math|breaks|emoji)|rehype-(?:slug|autolink-headings|katex|highlight|pretty-code))$/;
+
+/** Whether a configuration can add imports to the MDX or mdsvex pages it compiles: a provider module, a layout,
+ * or a Markdown plugin that is not known to leave imports alone. */
+export function configurationAddsMarkdownImports(text: string, path = "vite.config.ts"): boolean {
+  const code = ts.createPrinter({ removeComments: true }).printFile(ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true));
+  if (/\bproviderImportSource\b|\bmdsvex\s*\(\s*(?:\w+\s*\)|[^)]*\blayout\b)/.test(code)) return true;
+  if (!/\b(?:remark|rehype|recma)Plugins\b/.test(code)) return false;
+  const plugins = [...code.matchAll(/\bimport\s+(\w+)\s+from\s+["']([^"']+)["']/g)];
+  const known = new Set(plugins.filter(([, , from]) => MARKDOWN_PLUGINS.test(from!)).map(([, name]) => name));
+  return [...code.matchAll(/\b(?:remark|rehype|recma)Plugins\b(\s*:\s*\[((?:[^[\]]|\[[^[\]]*\])*)\])?/g)].some(([, list, items]) => !list
+    || items!.replace(/\[\s*(\w+)\s*,[^\]]*\]/g, "$1").split(",").map((item) => item.trim()).some((item) => item && !known.has(item)));
 }
 
 /** Framework modules that load no repository file. `astro:content`, `astro:actions` and `astro:db` do, and so

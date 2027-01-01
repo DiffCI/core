@@ -12,7 +12,7 @@ import { rustTestInvocation } from "./adapters/rust-invocation.js";
 import { pythonProjectKind } from "./adapters/python.js";
 import { gradleAdapter } from "./adapters/gradle.js";
 import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js";
-import { componentScript, configurationAddsImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
+import { componentScript, configurationAddsImports, configurationAddsMarkdownImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
 import { componentMentions, isFrameworkModule, isUnknownVirtualModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
 import { extendsSvelteKitConfig, routeCompanions, routeFilesByDirectory, SVELTE_CONFIG, svelteKitAliases, type SvelteKitAliases } from "./sveltekit.js";
@@ -1351,18 +1351,23 @@ export async function buildDependencyGraph(
   /** Svelte and Astro components whose scripts are resolved like any module's (component-scripts.ts, #585).
    * One not in here, or with an import that does not resolve, keeps the unread-component blocker (#584). */
   const readComponents = new Set<string>();
-  const componentConfigs = files.filter((file) => /(?:^|\/)(?:svelte|vite|vitest|astro)(?:\.[\w-]+)?\.config\.[cm]?[jt]s$/.test(file));
+  const componentConfigs = files.filter((file) => /(?:^|\/)(?:svelte|vite|vitest|astro|next|jest|webpack|rspack|rsbuild|rslib)(?:\.[\w-]+)?\.config\.[cm]?[jt]s$/.test(file));
   const configsAddingImports = new Map<string, boolean>();
   /** The configuration of this component's package, or of one around it, that can add imports the component
    * does not state; undefined when there is none. */
   function configAddingImports(rel: string): string | undefined {
+    const markdown = /\.(?:mdx|svx)$/.test(rel);
     return componentConfigs.find((config) => {
       const directory = packageScope(config);
       if (directory && !rel.startsWith(`${directory}/`)) return false;
-      let adds = configsAddingImports.get(config);
+      const key = `${markdown}:${config}`;
+      let adds = configsAddingImports.get(key);
       if (adds === undefined) {
-        try { adds = configurationAddsImports(readFileSync(join(repoPath, config), "utf8"), config); } catch { adds = true; }
-        configsAddingImports.set(config, adds);
+        try {
+          const text = readFileSync(join(repoPath, config), "utf8");
+          adds = markdown ? configurationAddsMarkdownImports(text, config) : configurationAddsImports(text, config);
+        } catch { adds = true; }
+        configsAddingImports.set(key, adds);
       }
       return adds;
     });
@@ -1373,7 +1378,7 @@ export async function buildDependencyGraph(
       if (configAddingImports(rel)) return;
       const script = componentScript(rel, readFileSync(join(repoPath, rel), "utf8"));
       if (script === undefined) return;
-      const parsed = parsedSourceFile(ts.createSourceFile(join(repoPath, rel), script, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS));
+      const parsed = parsedSourceFile(ts.createSourceFile(join(repoPath, rel), script, ts.ScriptTarget.Latest, true, rel.endsWith(".mdx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS));
       // The default export is the compiled component, which the script does not show.
       sourceFiles.push({ ...parsed, refs: parsed.refs.filter((ref) => !GENERATED_TYPES.test(ref.specifier)), opaque: true });
       readComponents.add(rel);
@@ -2309,7 +2314,7 @@ export async function buildDependencyGraph(
     // Code can name a component in a way the resolution above did not follow (`$lib/Card.svelte`).
     // So can code beside the components import a virtual module that is built from files it does not name.
     const unfollowedRefs = new Map<string, string[]>();
-    const componentPackages = new Set(files.filter((file) => READABLE_COMPONENT.test(file)).map(packageScope));
+    const componentPackages = new Set(files.filter((file) => /\.(?:svelte|astro)$/.test(file)).map(packageScope));
     for (const ref of references) {
       if (ref.resolution === "internal-asset" || ref.resolution === "internal-source") continue;
       const virtual = ref.kind !== "type-import" && isUnknownVirtualModule(ref.specifier) && componentPackages.has(packageScope(ref.importer));

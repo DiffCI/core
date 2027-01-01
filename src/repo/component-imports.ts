@@ -27,6 +27,9 @@ export function componentMentions(text: string, path: string): ComponentMentions
   for (const match of code.matchAll(/\b(?:from|import|(?:import|require) ?\()\s*(["'`])([^"'`\n]+)\1/g)) {
     if (!match[2]!.includes("${")) imports.add(match[2]!);
   }
+  // Astro wraps an MDX page in the component its frontmatter names.
+  const layout = path.endsWith(".mdx") ? /^---[^\S\n]*\r?\n(?:(?!---)[^\n]*\n)*?\s*layout:\s*["']?([^"'\s]+)/.exec(text)?.[1] : undefined;
+  if (layout) imports.add(layout);
   const paths = new Set<string>();
   for (const match of text.matchAll(/["'`(=]([^"'`()\s=<>{}]+)/g)) {
     if (!imports.has(match[1]!) && /[./]/.test(match[1]!)) paths.add(match[1]!);

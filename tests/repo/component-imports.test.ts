@@ -2,8 +2,8 @@
 /**
  * Tests that reach a change through a component whose imports DiffCI does not read (#584).
  *
- * `.svelte`, `.astro` and `.mdx` files are graph leaves: the test that imports one is known, what the
- * component imports is not. Without a fallback, such a test was left out of a SELECTIVE plan silently.
+ * A component DiffCI cannot read is a graph leaf: the test that imports one is known, what the component
+ * imports is not. Without a fallback, such a test was left out of a SELECTIVE plan silently.
  */
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -68,13 +68,9 @@ const narrow = (result: Result, tests: string[]) => assert.deepEqual(result, { m
 
 describe("tests that reach a change through an unread component", () => {
   for (const [extension, body] of Object.entries(BODIES)) {
-    it(`${extension === "mdx" ? "falls back for" : "selects the test for"} a file a .${extension} component imports, and narrows any other change`, async () => {
+    it(`selects the test for a file a .${extension} component imports, and narrows any other change`, async () => {
       const files = { [`src/lib/Card.${extension}`]: body, [CARD_TEST]: testOf(`./Card.${extension}`) };
-      const changed = await plan(files, PRICE);
-      if (extension === "mdx") {
-        full(changed);
-        assert.ok(changed.reasons[0]!.includes("src/lib/Card.mdx"));
-      } else narrow(changed, PRICE_TESTS);
+      narrow(await plan(files, PRICE), PRICE_TESTS);
       narrow(await plan(files, OTHER), [OTHER_TEST]);
     });
   }
@@ -84,9 +80,10 @@ describe("tests that reach a change through an unread component", () => {
     narrow(await plan(files, PRICE), [CARD_TEST, "src/lib/price.test.ts"]);
   });
 
-  it("selects the importing test when the component itself changes, and falls back for .mdx", async () => {
-    narrow(await plan({ "src/lib/Card.svelte": BODIES.svelte!, [CARD_TEST]: testOf("./Card.svelte") }, "src/lib/Card.svelte"), [CARD_TEST]);
-    full(await plan({ "src/lib/Card.mdx": BODIES.mdx!, [CARD_TEST]: testOf("./Card.mdx") }, "src/lib/Card.mdx"));
+  it("selects the importing test when the component itself changes", async () => {
+    for (const extension of ["svelte", "astro", "mdx"]) narrow(await plan({ [`src/lib/Card.${extension}`]: BODIES[extension]!, [CARD_TEST]: testOf(`./Card.${extension}`) }, `src/lib/Card.${extension}`), [CARD_TEST]);
+    // An MDX page DiffCI cannot read in full still falls back when it changes.
+    full(await plan({ "src/lib/Card.mdx": `${BODIES.mdx}\n![logo](./logo.png)\n`, [CARD_TEST]: testOf("./Card.mdx") }, "src/lib/Card.mdx"));
   });
 
   it("follows components and code a component imports", async () => {
