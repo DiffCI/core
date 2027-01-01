@@ -2431,8 +2431,18 @@ function globToRegex(pattern: string): RegExp {
  * analyzer discovery, graph node flags and impact classification all share ONE definition of a
  * match rather than the two near-identical copies that existed before Phase 01. */
 export function matchesGlob(path: string, pattern: string): boolean {
-  return expandBraces(pattern).some((p) => globToRegex(p).test(path));
+  let compiled = compiledGlobs.get(pattern);
+  if (!compiled) {
+    compiled = expandBraces(pattern).map(globToRegex);
+    // One analysis asks about few patterns; a long-lived process must not keep every one it ever saw.
+    if (compiledGlobs.size >= 2000) compiledGlobs.clear();
+    compiledGlobs.set(pattern, compiled);
+  }
+  return compiled.some((regex) => regex.test(path));
 }
+
+/** A glob is asked about for every file of a repository, and compiling it costs far more than matching. */
+const compiledGlobs = new Map<string, RegExp[]>();
 
 export interface TestFileMatcher {
   (repoRelativePath: string): boolean;

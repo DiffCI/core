@@ -22,6 +22,14 @@ describe("matchesGlob keeps regex metacharacters literal", () => {
     assert.equal(matchesGlob("a/x.ts", "^a/**"), false);
   });
 
+  it("answers each path by itself when a pattern is used again", () => {
+    for (let round = 0; round < 2; round += 1) {
+      assert.equal(matchesGlob("src/a.ts", "src/*.{ts,js}"), true);
+      assert.equal(matchesGlob("src/a.css", "src/*.{ts,js}"), false);
+      assert.equal(matchesGlob("src/a.js", "src/*.{ts,js}"), true);
+    }
+  });
+
   it("keeps `[^...]` classes, groups and extglobs", () => {
     assert.equal(matchesGlob("src/a.ts", "src/[^b].ts"), true);
     assert.equal(matchesGlob("src/b.ts", "src/[^b].ts"), false);

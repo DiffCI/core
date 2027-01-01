@@ -1117,6 +1117,9 @@ export async function buildDependencyGraph(
   });
   const extraction = await extractImportRefsForFiles(extractionInputs, { repoPath, workers: options.parseWorkers, cache: options.importRefCache });
   const extracted = new Map(extractionInputs.map((input, i) => [input.fileName, extraction.results[i]!]));
+  // Decided while the texts are at hand, so the spawned-entry search below reads only files that can spawn.
+  const neverSpawns = new Set<string>();
+  for (const { fileName, text } of rootTexts.values()) if (!maySpawnNode(text)) neverSpawns.add(fileName);
   rootTexts.clear();
   const sourceFiles: ParsedSourceFile[] = programFiles.map((fileName) => ({
     fileName,
@@ -1508,13 +1511,17 @@ export async function buildDependencyGraph(
     if (!options) { options = findOptionsFor(file); nearestConfig.set(key, options); }
     return options;
   }
+  // Sibling directories share every ancestor above them, so each directory is probed once.
+  const holdsConfig = new Map<string, boolean>();
   function findOptionsFor(file: string): ts.CompilerOptions {
     // Deno resolves through deno.json, not through a tsconfig an editor may keep beside it.
     if (deno) return compilerOptions;
     let directory = dirname(file);
     while (toRelativeInternal(repoPath, directory) !== undefined) {
       const config = join(directory, "tsconfig.json");
-      if (existsSync(config)) {
+      let held = holdsConfig.get(directory);
+      if (held === undefined) holdsConfig.set(directory, held = existsSync(config));
+      if (held) {
         if (!projectOptions.has(config)) {
           const read = ts.readConfigFile(toPosix(config), ts.sys.readFile);
           const parsed = read.error ? undefined : ts.parseJsonConfigFileContent(read.config, ts.sys, directory, undefined, config);
@@ -2070,7 +2077,7 @@ export async function buildDependencyGraph(
     for (const sf of [...sourceFiles]) {
       const rel = toRelativeInternal(repoPath, sf.fileName);
       if (!rel || !isSourceFileName(sf.fileName) || isExcludedPath(rel, options.excludeDirs ?? [])) continue;
-      if (!spawnTests.has(rel) && !testSupport.test(rel)) continue;
+      if (neverSpawns.has(sf.fileName) || (!spawnTests.has(rel) && !testSupport.test(rel))) continue;
       let content: string;
       try { content = readFileSync(join(repoPath, rel), "utf8"); } catch { continue; }
       if (!maySpawnNode(content)) continue;
@@ -2102,11 +2109,13 @@ export async function buildDependencyGraph(
     }
   }
 
+  let runnerSetup: ReturnType<typeof runnerSetupFiles> | undefined;
   /** Every file a test, or a setup file a runner configuration names, loads. Undefined when that is not known:
    * no tests, a setup key that could not be read, or a test or setup file whose imports were not parsed. */
   const filesTestsLoad = (): Set<string> | undefined => {
     if (!profile.testFilePaths.length) return undefined;
-    const setup = runnerSetupFiles(files, (path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
+    // Asked up to three times, as edges are added; the setup files themselves do not depend on the edges.
+    const setup = runnerSetup ??= runnerSetupFiles(files, (path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
     if (setup.unreadable.length) return undefined;
     const roots = [...new Set([...profile.testFilePaths, ...setup.named.keys()])].filter(isSourceFileName);
     const parsed = new Set(sourceFiles.map((file) => toRelativeInternal(repoPath, file.fileName)));

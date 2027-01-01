@@ -245,6 +245,7 @@ export class WorkspaceSources {
   private readonly outputs = new Map<string, OutputDirectories[]>();
   private readonly sourceDirectories = new Map<string, DeclaredSourceDirectory[]>();
   private readonly bundlerEntriesByRoot = new Map<string, BundlerEntry[]>();
+  private readonly subpathSources = new Map<string, string | undefined>();
 
   constructor(private readonly repoPath: string, workspaceRoots: Iterable<string>) {
     for (const root of workspaceRoots) {
@@ -278,8 +279,15 @@ export class WorkspaceSources {
     return { pkg, subpath: rest ? `./${rest}` : "." };
   }
 
-  /** Repository-relative source file for an import of `subpath`, from the package manifest. */
+  /** Repository-relative source file for an import of `subpath`, from the package manifest. Many files import
+   * the same few entries and each lookup probes the disk, so an answer is found once per build. */
   sourceForSubpath(pkg: WorkspacePackage, subpath: string): string | undefined {
+    const key = `${pkg.root}\0${subpath}`;
+    if (!this.subpathSources.has(key)) this.subpathSources.set(key, this.findSourceForSubpath(pkg, subpath));
+    return this.subpathSources.get(key);
+  }
+
+  private findSourceForSubpath(pkg: WorkspacePackage, subpath: string): string | undefined {
     const manifest = this.manifest(pkg.root);
     if (!manifest) return undefined;
     // A null export is an intentional denial, not an invitation to probe the package filesystem.

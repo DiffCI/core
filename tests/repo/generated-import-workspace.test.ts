@@ -152,6 +152,15 @@ describe("gitIgnoreMatcher", () => {
     assert.equal(ignored("packages/cli/generated/x.ts"), false);
   });
 
+  it("gives a path the same answer each time, whatever was asked before it", () => {
+    const ignored = gitIgnoreMatcher(read);
+    for (let round = 0; round < 2; round += 1) {
+      assert.equal(ignored("packages/cli/out"), true);
+      assert.equal(ignored("packages/web/out"), false);
+      assert.equal(ignored("packages/cli"), false);
+    }
+  });
+
   it("keeps the root-only reader root-only", () => {
     const ignored = rootGitIgnoreMatcher(read);
     assert.equal(ignored("packages/cli/src/generated/grammar.js"), false);

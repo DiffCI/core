@@ -58,7 +58,8 @@ export function rootGitIgnoreMatcher(read: (path: string) => string | undefined)
 /**
  * Matches repository-relative paths against the root `.gitignore` and every nested `.gitignore` on the
  * path's ancestor directories, deeper files taking precedence as in Git. A nested file's patterns are
- * relative to its own directory. Files are read at most once.
+ * relative to its own directory. Files are read at most once, and each path is matched at most once: the graph
+ * asks about every ancestor directory of every import target, which was half of Strapi's graph time.
  */
 export function gitIgnoreMatcher(read: (path: string) => string | undefined): (path: string) => boolean {
   const cache = new Map<string, IgnoreRules>();
@@ -70,7 +71,7 @@ export function gitIgnoreMatcher(read: (path: string) => string | undefined): (p
     }
     return found;
   };
-  return (path) => {
+  const match = (path: string): boolean => {
     const parts = path.split("/");
     let ignored = false;
     for (let depth = 0; depth < parts.length; depth += 1) {
@@ -80,6 +81,12 @@ export function gitIgnoreMatcher(read: (path: string) => string | undefined): (p
       const relativePath = parts.slice(depth).join("/");
       for (const rule of rules) if (rule.pattern.test(relativePath)) ignored = !rule.negated;
     }
+    return ignored;
+  };
+  const answers = new Map<string, boolean>();
+  return (path) => {
+    let ignored = answers.get(path);
+    if (ignored === undefined) answers.set(path, ignored = match(path));
     return ignored;
   };
 }
