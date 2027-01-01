@@ -1,7 +1,7 @@
 # Design: a Vitest plugin that runs only the affected tests
 
 Status: accepted (2026-12-22) on #331. The first slice is written: the Core pieces and the plugin package
-(`packages/diffci-vitest`) are marked **Done**. The plugin is not published to npm yet. The Vitest facts below were checked against
+(`packages/diffci-vitest`) are marked **Done**. Version 0.1.0 is on npm since 2027-01-01. The Vitest facts below were checked against
 vitest.dev on 2026-12-22, when Vitest 5.1.2 was current. A point the docs don't settle is marked **unconfirmed**.
 
 ## Goal
@@ -200,8 +200,8 @@ The plugin imports `@diffci.com/core`, which is MIT. It does not import the CLI.
 3. **Done.** Add the tests above. The synthetic ones run in CI on Linux and Windows; the vuejs/core and
    honojs/hono runs were made by hand.
 
-Next: a first npm release that states the limits above. `release-vitest.yml` packs and checks the tarball; version
-0.1.0 is published by hand, because npm accepts a trusted publisher only for a package that exists.
+Released: version 0.1.0 was published by hand on 2027-01-01, because npm accepts a trusted publisher only for a package
+that exists. Later versions are published by `release-vitest.yml` from a `vitest-v<version>` tag.
 
 Later: watch mode, using `onFilterWatchedSpecification`; coverage limited to the selected files; and a
 `--base` range for CI.
