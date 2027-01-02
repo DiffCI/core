@@ -1060,7 +1060,7 @@ DiffCI reads a script plugin applied from a literal path in the repository, such
 
 Custom `sourceSets` with literal directories inside the project, and JVM sources in other directories, require full validation only for changes in that project, in projects that depend on it and in projects it depends on (#544). They apply to every change when the project is the root project or has no recognised files, or when another build file names a path in its directory.
 
-**Android** ([#586](https://github.com/DiffCI/core/issues/586)): a project is an Android project when its own build file applies `com.android.application`, `com.android.library` or `com.android.dynamic-feature` by a literal id or a `libs.plugins` alias from `gradle/libs.versions.toml`. DiffCI then reads:
+**Android** ([#586](https://github.com/DiffCI/core/issues/586), [public replay](research/2027-01-02-android-replay.md)): a project is an Android project when its own build file applies `com.android.application`, `com.android.library` or `com.android.dynamic-feature` by a literal id or a `libs.plugins` alias from `gradle/libs.versions.toml`. DiffCI then reads:
 
 - **Source sets.** `src/debug`, `src/release`, and the build types and product flavours that the build file or a script it applies declares literally, alone or combined (`src/free`, `src/freeDebug`, `src/testFree`). A source set that no literal declaration explains requires full validation for its project.
 - **Resources.** A change to `res/`, `assets/`, `resources/`, `aidl/` or `AndroidManifest.xml` in one of those source sets, including a deletion, selects the tests of its project and of the projects that depend on it.
