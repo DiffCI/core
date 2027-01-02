@@ -218,6 +218,52 @@ describe("Gradle script plugins (#544)", () => {
   }
 });
 
+// #627: words such as `gradle` and `rootProject` reach other projects in some scripts only.
+describe("words in Gradle script plugins that reach no other project (#627)", () => {
+  const applied = (script: string) => plan({ ...build, "build.gradle.kts": "apply(from = \"gradle/x.gradle\")\n", "gradle/x.gradle": `${script}\n`, "config/x.xml": "<x/>\n" }, OTHER);
+  const whenReady = (body: string) => `gradle.taskGraph.whenReady { graph ->\n    graph.allTasks.each { task ->\n        ${body}\n    }\n}`;
+  for (const [name, script] of [
+    ["a plugin id", "apply plugin: \"org.jlleitschuh.gradle.ktlint\"\nktlint { version = \"1.8.0\" }"],
+    ["a plugin id in the Kotlin form", "apply(plugin = \"com.example.gradle.lint\")"],
+    ["a URL", "def REPOS = [\n    \"https://repo1.maven.org/maven2\",\n    'https://plugins.gradle.org/m2'\n]"],
+    ["an import", "import org.gradle.api.provider.ValueSourceParameters\nimport static org.gradle.api.JavaVersion.*;\next.sha = { 'x' }"],
+    ["a named task's configure", "tasks.named(\"dependencyUpdates\").configure {\n    rejectVersionIf { true }\n}"],
+    ["a configuration file at the root", "spotbugs {\n    excludeFilter = rootProject.file('config/x.xml')\n}"],
+    ["a task graph listener that reports", whenReady("if (task.name.contains('spotbugs')) { task.doLast { println(task.project.file(\"build/reports/x.xml\").exists()) } }")],
+  ] as const) {
+    test(`reads a script with ${name}`, async () => {
+      const { impact, tests } = await applied(script);
+      assert.equal(impact.fallbackRequired, false, impact.fallbackReasons.join("; "));
+      assert.deepEqual(tests, [OTHER_TEST]);
+    });
+  }
+
+  for (const [name, script] of [
+    ["the gradle object", "gradle.projectsEvaluated { }"],
+    ["gradle after an import", "import org.gradle.api.Project\ngradle.allprojects { }"],
+    ["a name from a computed URL", "apply plugin: 'java'\ndef u = \"https://example.com/${rootProject.name}\""],
+    ["other projects named by a string", "extensions.getByName('sourceSets').main { }"],
+    ["a compile task's configure", "tasks.named(\"compileJava\").configure { source = '../util/src/main/java' }"],
+    ["a computed task's configure", "tasks.named(name).configure { }"],
+    ["configure of several projects", "configure(subprojects) { }"],
+    ["source sets in a named task", "tasks.named(\"docs\").configure { sourceSets.main.java.srcDir 'gen' }"],
+    ["a folder at the root", "docs { from rootProject.file('shared/src') }"],
+    ["a computed root file", "docs { config = rootProject.file(\"config/${name}.xml\") }"],
+    ["a file outside the repository", "docs { config = rootProject.file('../x.xml') }"],
+    ["the root project itself", "rootProject.tasks.each { }"],
+    ["a task graph listener that adds sources", whenReady("task.source('../util/src/main/java')")],
+    ["a task graph listener that changes inputs", whenReady("task.classpath += files('x')")],
+    ["a task graph listener that reaches projects", whenReady("task.project.rootProject.allprojects { }")],
+    ["a task graph listener that isn't a block", "gradle.taskGraph.whenReady(listener)"],
+    ["another use of the task graph", "gradle.taskGraph.beforeTask { }"],
+  ] as const) {
+    test(`requires full validation for a script with ${name}`, async () => {
+      const { impact } = await applied(script);
+      assert.ok(impact.fallbackReasons.some(reason => /script plugins require full validation/.test(reason)), impact.fallbackReasons.join("; "));
+    });
+  }
+});
+
 // The shape of resilience4j's build, which planned 0 of 20 commits selectively (#544).
 test("a build with publishing scripts, a coverage loop, a BOM, jmh and Groovy tests plans selectively", async () => {
   const files: Record<string, string> = {

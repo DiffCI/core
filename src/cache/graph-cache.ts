@@ -57,7 +57,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 //     An import of a package's own directory (`require("..")`) has an edge to that package's source.
 // 56: `require.resolve` of a workspace package has an edge to that package's source (#625).
 // 57: with both a Maven and a Gradle build, only the one CI runs is analyzed (jvmBuild).
-export const GRAPH_CACHE_SCHEMA_VERSION = "57";
+// 58: a Gradle project depends on one whose test resources its `sourceSets` borrows, and more script plugins are read (#627).
+export const GRAPH_CACHE_SCHEMA_VERSION = "58";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

@@ -63,6 +63,7 @@ const android: Files = {
 const APP = "app/src/test/java/example/AppTest.kt";
 const LIB = "lib/src/test/java/example/LibTest.kt";
 const DEVICE = "lib/src/androidTest/java/example/LibDeviceTest.kt";
+const OTHER_TEST = "other/src/test/java/example/OtherTest.kt";
 const HELPER = "lib/src/common/java/example/Helper.kt";
 const THIRD = "lib/thirdparty/java/example/Third.java";
 /** The folders every Android case adds besides its own, so that no source is left unexplained. */
@@ -274,4 +275,42 @@ describe("literal sourceSets in plain JVM projects", () => {
     const result = await plan(jvm("    main { java.srcDir(\"gen\") }\n    create(\"integration\") { java.srcDir(\"it\") }"), "core/src/main/java/example/Core.java");
     assert.match(result.reasons.join("; "), /custom sourceSets/);
   });
+});
+
+// #627: AntennaPod's ui/chapters reads the media files that parser/media's tests use.
+describe("test resources borrowed from another project (#627)", () => {
+  const data = "other/src/test/resources/a.bin";
+  const borrowed = (sets: string, more: Files = {}): Files => ({ ...groovy(`        ${sets}`), [data]: "x\n", ...more });
+  const literal = "test.resources.srcDir '../other/src/test/resources'";
+
+  test("a change to them selects both projects' tests", async () => {
+    for (const change of ["modified", "added", "deleted"] as const) {
+      const result = await plan(borrowed(literal, { "other/src/test/resources/b.bin": "x\n" }), data, change);
+      assert.deepEqual(result.reasons, []);
+      for (const test of [LIB, OTHER_TEST]) assert.ok(result.tests.includes(test), `${change}: ${test}`);
+    }
+  });
+  test("the block forces nothing else, and the lending project does not depend on the borrower", async () => {
+    const result = await plan(borrowed(literal), "lib/src/main/java/example/Lib.kt");
+    assert.deepEqual(result.reasons, []);
+    assert.deepEqual(result.tests, [APP, HELPER, LIB]);
+  });
+  for (const [name, sets, more] of [
+    ["sources", "test.java.srcDir '../other/src/test/java'", {}],
+    ["assets", "test.assets.srcDir '../other/src/test/resources'", {}],
+    ["resources of the main source set", "main.resources.srcDir '../other/src/test/resources'", {}],
+    ["device test resources", "androidTest.resources.srcDir '../other/src/test/resources'", {}],
+    ["another project's device test resources", "test.resources.srcDir '../other/src/androidTest/resources'", { "other/src/androidTest/resources/a.bin": "x\n" }],
+    ["a folder below the resources", "test.resources.srcDir '../other/src/test/resources/sub'", { "other/src/test/resources/sub/a.bin": "x\n" }],
+    ["a folder above the resources", "test.resources.srcDir '../other/src/test'", {}],
+    ["a folder of no project", "test.resources.srcDir '../shared/src/test/resources'", { "shared/src/test/resources/a.bin": "x\n" }],
+    ["a folder outside the repository", "test.resources.srcDir '../../other/src/test/resources'", {}],
+    ["a folder that is not there", "test.resources.srcDir '../app/src/test/resources'", {}],
+    ["a computed folder", "test.resources.srcDir \"../${x}/src/test/resources\"", {}],
+  ] as const) {
+    test(`requires full validation for ${name}`, async () => {
+      const result = await plan(borrowed(sets, more), "other/src/main/java/example/Other.kt");
+      assert.ok(result.reasons.some((reason) => /custom sourceSets/.test(reason)), `${result.mode} ${result.reasons.join("; ")}`);
+    });
+  }
 });
