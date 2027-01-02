@@ -475,9 +475,11 @@ Some cases stay at file level or broaden the selection:
 - Namespace imports (`import * as x`), CommonJS modules and names DiffCI can't find count as the whole module.
 - A barrel still loads every module it re-exports, so an error thrown while a changed file loads would fail tests
   that never use it. When no selected test reaches the changed file by name, one of its importers is kept to load it.
-- A computed `import(name)` inside a function selects only the tests whose imports reach its module, since only
-  those can call it. One that runs when its module loads (at the top level, or in a function invoked at once)
-  selects every test that loads the module.
+- A computed `import(name)` or `require(name)` inside a function selects only the tests that can call that
+  function: DiffCI follows its name through the functions, classes, objects and exports that mention it. A module
+  that may call it while loading counts for every test that loads that module, and when DiffCI can't follow the
+  name, every test whose imports reach the function's module is selected. A computed load that runs when its own
+  module loads (at the top level, or in a function invoked at once) selects every test that loads the module.
 - Type tests are never dropped: `*.test-d.ts`, `*.tst.ts`, and the files tstyche's `testFileMatch` names. Where
   every test may be type-checked as it runs (Jest, ts-jest, `--typecheck`), a type import counts as the whole
   module.

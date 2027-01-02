@@ -1436,8 +1436,10 @@ export async function buildDependencyGraph(
   }
 
   /** Every repository file a bounded computed load can name, or undefined to keep it computed: the
-   * base directory does not resolve, nothing matches, or a match is neither analyzed source nor an
-   * asset. Alias directories resolve as in findAssetCandidate, and all candidates are unioned. */
+   * base directory does not resolve, nothing matches, or a match is neither an asset nor source that can
+   * be read. Source outside every tsconfig is followed as for a literal import (#617: Strapi's admin loads
+   * `./translations/${locale}.js`, and its one `.js` file is in no tsconfig). Alias directories resolve as in
+   * findAssetCandidate, and all candidates are unioned. */
   function resolvePatternTargets(importerAbs: string, patterns: NonNullable<ImportRef["patterns"]>, importerOptions: ts.CompilerOptions): string[] | undefined {
     const compilerAliases = Object.entries(importerOptions.paths ?? {}).map(([pattern, substitutions]) => ({ pattern, substitutions }));
     const aliasRoot = importerOptions.baseUrl ?? (importerOptions as { pathsBasePath?: string }).pathsBasePath ?? repoPath;
@@ -1459,12 +1461,19 @@ export async function buildDependencyGraph(
         for (const file of files) {
           if (file.startsWith(prefix) && matcher.test(file.slice(prefix.length))) (pattern.negated ? excluded : included).add(file);
         }
+        // `./x/${name}.js` also loads `x/name.ts` where TypeScript is resolved by its output name.
+        if (!pattern.negated && !pattern.viteRoot && !pattern.astroContentBase && [...included].some((file) => /\.[cm]?js$/.test(file))) {
+          for (const file of files) {
+            if (/\.[cm]?tsx?$/.test(file) && file.startsWith(prefix) && matcher.test(file.slice(prefix.length).replace(/\.([cm]?)tsx?$/, ".$1js"))) included.add(file);
+          }
+        }
       }
     }
     const importerRel = toRelativeInternal(repoPath, importerAbs);
     const targets = [...included].filter((file) => !excluded.has(file) && file !== importerRel).sort();
     // An Astro loader reads any match as data, `.mdx` and `.mdoc` included.
-    if (!targets.length || !patterns.some((pattern) => pattern.astroContentBase) && targets.some((file) => !internalSourcePaths.has(file) && !isAssetFileName(file))) return undefined;
+    if (!targets.length || !patterns.some((pattern) => pattern.astroContentBase) && targets.some((file) => !internalSourcePaths.has(file) && !isAssetFileName(file)
+      && (scope !== undefined || !isSourceFileName(file) || infrastructureRole(file) === "code" || !followImplementation(join(repoPath, file), file, true)))) return undefined;
     return targets;
   }
 
@@ -1725,7 +1734,7 @@ export async function buildDependencyGraph(
 
   /** Parses an implementation file an import reaches outside the initial walk, rather than silently dropping
    * the edge or loading every TypeScript declaration library again; false, with a blocker, past the budget. */
-  function followImplementation(absolute: string, rel: string): boolean {
+  function followImplementation(absolute: string, rel: string, optional = false): boolean {
     if (internalSourcePaths.has(rel)) return true;
     try {
       if (isExcludedPath(rel, options.excludeDirs ?? []) || followedImplementationFiles >= followBudget || statSync(absolute).size > 5 * 1024 * 1024) throw new Error("excluded or exceeds parse budget");
@@ -1734,7 +1743,7 @@ export async function buildDependencyGraph(
       sourceFiles.push(parsedSourceFile(followed));
       followedImplementationFiles++;
     } catch {
-      adapterBlockers.push(`Resolved implementation cannot be included in the scoped source inventory: ${rel}`);
+      if (!optional) adapterBlockers.push(`Resolved implementation cannot be included in the scoped source inventory: ${rel}`);
       return false;
     }
     internalSourcePaths.add(rel);
@@ -1846,7 +1855,7 @@ export async function buildDependencyGraph(
           ref,
           ref.astroContentGlob
             ? "Astro content glob pattern or base could not be resolved statically"
-            : "computed module specifier requires full validation",
+            : COMPUTED_SPECIFIER_REASON,
         );
         recordReference("unresolved", importerRel, ref);
         continue;
@@ -3275,6 +3284,9 @@ function rustLanguageFileScope(contributions: readonly AdapterContribution[]): (
     return crate ?? (file.includes("/") ? file.slice(0, file.indexOf("/")) : "");
   };
 }
+
+/** The reason recorded for an `import(x)` or `require(x)` whose target is unknown. */
+export const COMPUTED_SPECIFIER_REASON = "computed module specifier requires full validation";
 
 const UNMODELED_LANGUAGES = "Unmodeled languages alongside an adapter require full validation";
 

@@ -6,7 +6,7 @@ import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
-import { explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
+import { COMPUTED_SPECIFIER_REASON, explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
 import { READABLE_COMPONENT } from "./component-scripts.js";
 import { routeDependents } from "./sveltekit.js";
 import { mayReadGitignore } from "./gitignore.js";
@@ -18,6 +18,7 @@ import { nestedPackageScripts, workflowFeedsTests, type PackageScripts } from ".
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
 import { isPlaywrightSpec, nextAppRoute, routeMatches, visitedRoutes } from "./route-visits.js";
+import { callReach } from "./call-reach.js";
 import { exportLevelReach, wholeModuleReachers } from "./export-reach.js";
 import { namesAnyKey, readDispatchRegistry, specifierCandidates, usesWholeRegistry, type DispatchRegistry } from "./dispatch-registry.js";
 import { LOCKFILE } from "./lockfiles.js";
@@ -524,6 +525,8 @@ export class ImpactAnalyzer {
   private bindings: DependencyGraphResult["bindings"];
   private runtimeForward = new Map<string, string[]>();
   private runtimeImporters: Map<string, string[]> | undefined;
+  private edgeKindsByPair: Map<string, Set<string>> | undefined;
+  private externalImports: Set<string> | undefined;
   private exportReach = new Map<string, Set<string>>();
   /** Declared dispatch registries (dispatch-registry.ts), read once per analysis, and the walks they need. */
   private dispatchRegistries: DispatchRegistry[] | undefined;
@@ -818,12 +821,57 @@ export class ImpactAnalyzer {
     return selected;
   }
 
-  /** Tests among `loaders` whose code reaches `importer` by name, or all of them when the walk does not apply. */
-  private computedLoadRunners(importer: string, loaders: string[]): string[] {
+  /** Tests among `loaders` whose code reaches `importer` by name and can call the functions holding its computed
+   * loads, or all of them when neither walk applies. */
+  private computedLoadRunners(importer: string, loaders: string[], refs: readonly UnresolvedDependency[], graphResult: DependencyGraphResult): string[] {
+    const { graph } = graphResult;
     const bindings = this.bindings;
     if (!bindings || bindings[importer]?.computedAtLoad || !bindings[importer]) return loaders;
     const certain = wholeModuleReachers(importer, bindings, this.runtimeReverse());
-    return loaders.filter((test) => test === importer || this.isTypeTest(test) || certain.has(test) || this.reachOf(test, bindings).has(importer));
+    // A specifier only known at run time has type `any`, so type-checking a test (Jest may, in a package that
+    // uses it) says nothing about what is loaded: such a test counts only when it can run the load, as any other.
+    const typed = refs.some((ref) => ref.generated || ref.reason !== COMPUTED_SPECIFIER_REASON);
+    const reaching = loaders.filter((test) => test === importer || (typed && this.isTypeTest(test)) || certain.has(test) || this.reachOf(test, bindings).has(importer));
+    const read = this.readRepositoryFile;
+    if (!read || !reaching.length || typed) return reaching;
+    const running = callReach(importer, refs.map((ref) => ref.specifier), {
+      bindings, read,
+      importersOf: (path) => this.runtimeReverse().get(path) ?? [],
+      importsOf: (path) => this.runtimeForward.get(path) ?? [],
+      isExternal: (from, specifier) => this.externalSpecifiers(graphResult).has(`${from}\0${specifier}`),
+      edgeKinds: (from, to) => this.runtimeEdgeKinds(graph).get(`${from}\0${to}`) ?? new Set(),
+      isTest: (path) => this.isTestFile(path),
+    });
+    if (!running) return reaching;
+    const called = new Set<string>([importer, ...running]);
+    for (const path of running) for (const test of this.testDependents(graph, path, graph.transitiveDependentsOf(path))) called.add(test);
+    return reaching.filter((test) => called.has(test));
+  }
+
+  /** `importer\0specifier` pairs that only ever resolve to a package from outside the repository or a Node module. */
+  private externalSpecifiers(graphResult: DependencyGraphResult): ReadonlySet<string> {
+    if (!this.externalImports) {
+      this.externalImports = new Set();
+      const inside = new Set<string>();
+      for (const { importer, specifier, resolution } of graphResult.references) {
+        (resolution === "external-package" || resolution === "platform-builtin" ? this.externalImports : inside).add(`${importer}\0${specifier}`);
+      }
+      for (const pair of inside) this.externalImports.delete(pair);
+    }
+    return this.externalImports;
+  }
+
+  /** The kinds of edge between two files, for the whole graph. */
+  private runtimeEdgeKinds(graph: DependencyGraph): ReadonlyMap<string, ReadonlySet<string>> {
+    if (!this.edgeKindsByPair) {
+      this.edgeKindsByPair = new Map();
+      for (const { from, to, kind } of graph.edges) {
+        const key = `${from}\0${to}`;
+        const kinds = this.edgeKindsByPair.get(key);
+        if (kinds) kinds.add(kind); else this.edgeKindsByPair.set(key, new Set([kind]));
+      }
+    }
+    return this.edgeKindsByPair;
   }
 
   private runtimeReverse(): ReadonlyMap<string, readonly string[]> {
@@ -1030,6 +1078,8 @@ export class ImpactAnalyzer {
     this.outsideRegistryClosures = new Map();
     this.runtimeForward = new Map();
     this.runtimeImporters = undefined;
+    this.edgeKindsByPair = undefined;
+    this.externalImports = undefined;
     // Where tests may be type-checked as they run (no runtime test selection: Jest, ts-jest, tstyche, tsd,
     // --typecheck), a type import can fail a test too, so the walk follows it as a whole-module edge.
     if (this.bindings) for (const edge of graph.edges) {
@@ -3109,14 +3159,15 @@ export class ImpactAnalyzer {
         const outsideDependent = importerDependents.some((path) => !inWorkspace(path));
         if (!changeInWorkspace && !changeReachesImporter && !outsideDependent) continue;
       }
-      // A load inside a function runs only when that function's module runs in the test (export-reach.ts):
-      // a test that imports other names from the importer's barrel never calls it. A load at module load
-      // time runs for every test that loads the module, so those keep every dependent.
-      const runners = this.computedLoadRunners(importer, loaders);
+      // A load inside a function runs only in a test that can call the function (export-reach.ts, call-reach.ts):
+      // a test that imports other names from the importer's barrel, or loads a module that only mentions the
+      // function inside one the test never names, does not. A load at module load time runs for every test that
+      // loads the module, so those keep every dependent.
+      const runners = this.computedLoadRunners(importer, loaders, refs, graphResult);
       for (const test of runners) this.addAffectedTest(importer, test, graph, affectedTests, "COMPUTED_IMPORT", evidence);
       const skipped = loaders.length - runners.length;
       const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot || "the repository's single package"}, generated before tests run)` : "loads a computed module specifier";
-      evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that only load its package through re-exports are not)` : ""}`));
+      evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that load it but cannot call it are not)` : ""}`));
     }
   }
 

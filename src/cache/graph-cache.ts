@@ -44,7 +44,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 43: leafDirectories also cover Svelte and Astro apps (#613).
 // 44: leafDirectories cover apps holding any unmodeled language (#613).
 // 45: Astro components with a script filled through `set:html` are read (#618).
-export const GRAPH_CACHE_SCHEMA_VERSION = "45";
+// 46: a bounded computed load follows matching source outside every tsconfig, and TypeScript a `.js` name resolves to (#617).
+export const GRAPH_CACHE_SCHEMA_VERSION = "46";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
