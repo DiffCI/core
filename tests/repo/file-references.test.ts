@@ -662,6 +662,51 @@ describe("end to end on a temporary repository", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  describe("changelog notes without a file extension (#624)", () => {
+    const note = "changelog/unreleased/5069";
+    const text = "Bugfix: Crash on start\n\nThe app no longer crashes.\n\nhttps://example.com/pull/5069\n";
+    const files = { ...base, [note]: text, "changelog/0.9.0_2024-02-12/issue-12": text };
+    async function inRepo(extra: Record<string, string>, change: Record<string, string>, removed: string[] = []) {
+      const dir = repo({ ...files, ...extra });
+      try {
+        for (const path of removed) rmSync(join(dir, path));
+        const impact = await analyze(dir, change);
+        return { reasons: impact.fallbackReasons, tests: impact.affectedTests.map((test) => test.path) };
+      } finally { rmSync(dir, { recursive: true, force: true }); }
+    }
+    const none = { reasons: [], tests: [] };
+
+    it("selects no test when nothing reads the note", async () => {
+      assert.deepEqual(await inRepo({}, { [note]: `${text}2\n` }), none);
+      assert.deepEqual(await inRepo({}, { "changelog/unreleased/fix-login": text }), none);
+      assert.deepEqual(await inRepo({}, { "changelog/0.9.0_2024-02-12/issue-12": `${text}2\n` }), none);
+    });
+    it("covers a deleted note and one a release moves to its version", async () => {
+      assert.deepEqual(await inRepo({}, {}, [note]), none);
+      assert.deepEqual(await inRepo({}, { "changelog/1.0.0_2024-07-01/5069": text }, [note]), none);
+    });
+    it("still selects a test that names the note or lists its folder", async () => {
+      const reader = (call: string) => ({ "tests/notes.test.js": `import { readFileSync, readdirSync } from "node:fs";\nimport test from "node:test";\ntest("notes", () => ${call});\n` });
+      const found = { reasons: [], tests: ["tests/notes.test.js"] };
+      assert.deepEqual(await inRepo(reader(`readFileSync("${note}", "utf8")`), { [note]: `${text}2\n` }), found);
+      assert.deepEqual(await inRepo(reader(`readdirSync("changelog/unreleased")`), { [note]: `${text}2\n` }), found);
+      assert.deepEqual(await inRepo(reader(`readdirSync("changelog/unreleased")`), {}, [note]), found);
+    });
+    it("keeps the full suite for anything else in a changelog folder", async () => {
+      for (const path of ["changelog/unreleased/data.bin", "changelog/unreleased/.config", "changelog/generate", "changelog/tools/generate", "changelog/unreleased/nested/5069", "src/changelog/unreleased/5069"]) {
+        assert.deepEqual((await inRepo({ [path]: "a\n" }, { [path]: "b\n" })).reasons, [`Unknown changed file: ${path}`], path);
+      }
+    });
+    it("keeps the full suite for a program stored as a note", async () => {
+      assert.deepEqual((await inRepo({ [note]: "#!/bin/sh\nexit 0\n" }, { [note]: "#!/bin/sh\nexit 1\n" })).reasons, [`Unknown changed file: ${note}`]);
+    });
+    it("does not clear another unknown file renamed to or from a note", async () => {
+      const long = text.repeat(20);
+      assert.deepEqual((await inRepo({ "data/blob": long }, { "changelog/unreleased/blob": long }, ["data/blob"])).reasons, ["Unknown changed file: data/blob"]);
+      assert.deepEqual((await inRepo({ "changelog/unreleased/blob": long }, { "data/blob": long }, ["changelog/unreleased/blob"])).reasons, ["Unknown changed file: data/blob"]);
+    });
+  });
+
   it("narrows deploy workflows and understood test-job changes, but names unsupported job changes", async () => {
     const dir = repo(base);
     try {

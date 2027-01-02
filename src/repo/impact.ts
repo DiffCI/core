@@ -90,6 +90,13 @@ function isAppPublicLlmDocument(filePath: string): boolean {
   const publicIndex = parts.lastIndexOf("public");
   return publicIndex === appIndex + 2 && publicIndex === parts.length - 2 && /^llms(?:-[\w-]+)?\.txt$/.test(base);
 }
+/**
+ * A changelog note of a project that builds its changelog with Calens (restic, ownCloud): prose named after an
+ * issue, often with no extension (`changelog/unreleased/5069`, `changelog/0.10.0_2020-09-19/issue-1570`). Its
+ * readers are still searched; only finding none is an answer here and not a gap (#624). Any other file in such
+ * a folder stays unknown.
+ */
+const CHANGELOG_NOTE = /^changelogs?\/(?:unreleased|v?\d+\.\d[^/]*)\/[^/.]+$/i;
 function isGoReaderFile(filePath: string): boolean { return filePath.endsWith(".go"); }
 /**
  * Reads a go reader's references without its import clauses: an import names the package, not any
@@ -2395,7 +2402,7 @@ export class ImpactAnalyzer {
       // file could notice it, and finding none is not a gap (2026-12-31).
       const options = specifiersOnly ? { allowNoReaders: true, implicitReadersUnresolvable: true }
         : component ? { allowNoReaders: true, targetIsModule: true }
-        : this.metadataOnlyManifests.has(changedPath) ? { allowNoReaders: true } : {};
+        : this.metadataOnlyManifests.has(changedPath) || this.isChangelogNote(changedPath) ? { allowNoReaders: true } : {};
       // A tool configuration we recognise by name gets a reason that says what it controls, whether or
       // not some file happens to reference it: a reader of `.mocharc.json` cannot prove which tests
       // notice a change to the runner's settings, so this is still a full run (issue #142).
@@ -2731,6 +2738,11 @@ export class ImpactAnalyzer {
     const read = this.readRepositoryFile;
     if (!read) return true;
     return this.sortedRepositoryFiles.some((file) => this.isTestFile(file) && mayReadGitignore(file, read(file) ?? "", path));
+  }
+
+  /** A deleted note has no content to check; its name and folder decide. */
+  private isChangelogNote(path: string): boolean {
+    return CHANGELOG_NOTE.test(path) && !this.readRepositoryFile?.(path)?.startsWith("#!");
   }
 
   private resolveByReference(
