@@ -661,3 +661,45 @@ export function scopedConfigDirectory(config: string, files: readonly string[], 
   if (directory === "." || directory === "") return undefined;
   return configWidensScope(config, files, read) ? undefined : directory;
 }
+
+const ALIAS_KEYS = new Set(["alias", "aliases", "moduleNameMapper"]);
+
+/**
+ * Path strings the code at `path` gives only as module aliases (`alias: { "@/server": resolve(__dirname, "./src/server") }`),
+ * in place or through a variable of the same file. A configuration does not load an alias target: a test that
+ * imports the alias does. A string that is also written anywhere else is left out.
+ */
+export function aliasOnlyPaths(path: string, content: string): string[] {
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true);
+  const variables = new Map<string, ts.Expression | undefined>();
+  const regions = new Set<ts.Node>();
+  const pending: ts.Expression[] = [];
+  const keyOf = (name: ts.PropertyName) => ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : "";
+  const scan = (node: ts.Node): void => {
+    // Two variables of one name are not told apart, so neither is followed.
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) variables.set(node.name.text, variables.has(node.name.text) ? undefined : node.initializer);
+    if (ts.isPropertyAssignment(node) && ALIAS_KEYS.has(keyOf(node.name))) pending.push(node.initializer);
+    if (ts.isShorthandPropertyAssignment(node) && ALIAS_KEYS.has(node.name.text)) pending.push(node.name);
+    ts.forEachChild(node, scan);
+  };
+  scan(source);
+  for (let region = pending.pop(); region; region = pending.pop()) {
+    if (ts.isIdentifier(region)) {
+      const value = variables.get(region.text);
+      if (value && !regions.has(value)) pending.push(value);
+      continue;
+    }
+    if (regions.has(region)) continue;
+    regions.add(region);
+    if (ts.isObjectLiteralExpression(region)) for (const property of region.properties) if (ts.isSpreadAssignment(property)) pending.push(property.expression);
+  }
+  const inside = new Set<string>();
+  const elsewhere = new Set<string>();
+  const collect = (node: ts.Node, aliased: boolean): void => {
+    const within = aliased || regions.has(node);
+    if (ts.isStringLiteralLike(node)) (within ? inside : elsewhere).add(node.text);
+    ts.forEachChild(node, (child) => collect(child, within));
+  };
+  collect(source, false);
+  return [...inside].filter((text) => !elsewhere.has(text));
+}

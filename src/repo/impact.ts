@@ -4,7 +4,7 @@ import { djangoSettingsImpact } from "./django-settings.js";
 import { outsideRustPackages } from "./adapters/rust.js";
 import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
-import type { DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
+import type { DependencyEdge, DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
 import { COMPUTED_SPECIFIER_REASON, explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
 import { READABLE_COMPONENT } from "./component-scripts.js";
@@ -25,7 +25,7 @@ import { LOCKFILE } from "./lockfiles.js";
 import { denoVersionUse, isDenoGlobalFile } from "./deno.js";
 import { binNames, commandUse, EXECUTABLE_OWNERS, findPackageUse, packageUseMatcher, pnpmHoistsPublicly } from "./package-uses.js";
 import { pnpmInstalledManifests } from "./pnpm-lockfile.js";
-import { runnerSetupFiles, scopedConfigDirectory, type SetupOwner } from "./runner-setup-files.js";
+import { aliasOnlyPaths, runnerSetupFiles, scopedConfigDirectory, type SetupOwner } from "./runner-setup-files.js";
 
 const SOURCE_EXTENSIONS = new Set([".ts",".tsx",".js",".jsx",".mjs",".cjs",".mts",".cts",".vue",".go",".java",".kt"]);
 const ASSET_EXTENSIONS = new Set([".css",".scss",".sass",".less",".json",".jsonc",".yml",".yaml",".svg",".png",".jpg",".jpeg",".gif",".webp",".ico",".bmp",".woff",".woff2",".ttf",".otf",".eot",".wasm",".md",".adoc",".asciidoc",".txt"]);
@@ -1170,9 +1170,11 @@ export class ImpactAnalyzer {
     // A setup file reached only by one package's or Angular project's configuration runs around that directory's
     // tests alone, so the change selects those tests instead of the repository (#438); collected here, selected with the others.
     const setupScopes = new Map<string, { config: string; path: string }>();
+    let setupFiles: ReadonlyMap<string, unknown> = new Map();
     if (this.readRepositoryFile && this.sortedRepositoryFiles.length > 0) {
       const changedPaths = [...new Set(delta.files.flatMap(allChangePaths))];
       const setup = runnerSetupFiles([...new Set([...this.sortedRepositoryFiles, ...changedPaths])], this.readRepositoryFile);
+      setupFiles = setup.owners;
       if (changedPaths.length > 0) {
         for (const detail of setup.errors) {
           const message = `Angular test configuration could not be read (${detail}); full validation required`;
@@ -1484,7 +1486,7 @@ export class ImpactAnalyzer {
       }
     }
 
-    const readingConfigs = this.collectReadingConfigSuites(profile, graph, new Set(changedPaths), affectedSources, affectedTests, evidence, fallbackReasons);
+    const readingConfigs = this.collectReadingConfigSuites(profile, graph, new Set(changedPaths), setupFiles, affectedSources, affectedTests, evidence, fallbackReasons);
     this.collectWholePackageSuites(profile, graph, [...changedPaths, ...affectedSources.keys(), ...affectedAssets.keys(), ...affectedTests.keys()], affectedTests, evidence);
 
     // Changed-test self-selection invariant (2026-08-24): every executable directly-changed test
@@ -3367,15 +3369,18 @@ export class ImpactAnalyzer {
    * here, and one split over several files (`inputs`) ran the whole repository: Vercel AI's release commits bump
    * `packages/ai/package.json`, whose version its Vitest configuration passes to the tests. A configuration that
    * names tests outside its package keeps the full run, and so does a split one not read completely or at the root.
-   * Returns the `inputs` covered this way.
+   * Returns the `inputs` covered this way, and those no change can alter.
    */
-  private collectReadingConfigSuites(profile: RepositoryProfile, graph: DependencyGraph, changed: ReadonlySet<string>, affectedSources: ReadonlyMap<string, unknown>, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[], fallbackReasons: string[]): Set<string> {
+  private collectReadingConfigSuites(profile: RepositoryProfile, graph: DependencyGraph, changed: ReadonlySet<string>, setupFiles: ReadonlyMap<string, unknown>, affectedSources: ReadonlyMap<string, ImpactEvidence[]>, affectedTests: Map<string, TestImpact>, evidence: ImpactEvidence[], fallbackReasons: string[]): Set<string> {
+    const loads = this.configurationLoads(graph, setupFiles, affectedSources);
     const covered = new Set<string>();
     const outside = (path: string) => posix.isAbsolute(path) || posix.normalize(path).split("/").includes("..");
     for (const { packageRoot, profile: child } of [{ packageRoot: "", profile }, ...(profile.workspaceTestPackages ?? [])]) {
       const prefix = packageRoot === "" ? "" : `${packageRoot}/`;
       const configs = child.testRunnerConfigs ?? [];
-      const reads = (file: string) => affectedSources.has(prefix + file) && !changed.has(prefix + file);
+      const marked = (file: string) => affectedSources.has(prefix + file) && !changed.has(prefix + file);
+      const reads = (file: string) => marked(file) && loads(prefix + file);
+      for (const input of configs.flatMap((config) => config.inputs ?? [])) if (marked(input) && !reads(input)) covered.add(prefix + input);
       const select = (path: string, tests: readonly string[]) => {
         for (const test of tests) this.addAffectedTest(path, test, graph, affectedTests, "SETUP_FILE_SCOPE", evidence);
         evidence.push(makeEvidence("SETUP_FILE_SCOPE", path, `${path} did not change but reads a changed file; the ${tests.length} test(s) it runs are selected`));
@@ -3402,6 +3407,56 @@ export class ImpactAnalyzer {
       }
     }
     return covered;
+  }
+
+  /**
+   * Whether the change that marked a configuration affected can alter what the configuration does. The graph links a
+   * file to every path it names, but a configuration does not run the modules it names as aliases or setup files: the
+   * tests do, and they are selected through their own imports or the setup rule. Such a target counts only when it
+   * changed itself. 2027-01-02 LobeHub replay k113: its Vitest configuration aliases `./src/utils/server`, so a change
+   * to anything behind that file selected all 3,643 tests. Evidence that is not from an edge always counts.
+   */
+  private configurationLoads(graph: DependencyGraph, setupFiles: ReadonlyMap<string, unknown>, affectedSources: ReadonlyMap<string, ImpactEvidence[]>): (config: string) => boolean {
+    const read = this.readRepositoryFile;
+    if (!read) return () => true;
+    let outgoing: Map<string, DependencyEdge[]> | undefined;
+    const stem = (path: string) => path.replace(/\.[cm]?[jt]sx?$/, "").replace(/\/index$/, "");
+    /** What `config` loads, with the targets it only names; undefined when edges cannot show it. */
+    const reach = (config: string): Set<string> | undefined => {
+      if (!outgoing) {
+        outgoing = new Map();
+        for (const edge of graph.edges) {
+          const edges = outgoing.get(edge.from);
+          if (edges) edges.push(edge); else outgoing.set(edge.from, [edge]);
+        }
+      }
+      const named = new Set<string>();
+      const loaded = new Set([config]);
+      for (const file of loaded) {
+        let aliases: Set<string> | undefined;
+        for (const { to, kind } of outgoing.get(file) ?? []) {
+          // A reader of a directory is reached from any file in it, which no walk from the reader shows.
+          if (kind === "reads" || kind === "test-reads") return undefined;
+          if (kind === "type-import" && this.runtimeTestSelection) continue;
+          if (kind === "path-literal") {
+            if (!aliases) {
+              const source = read(file);
+              const directory = posix.dirname(file);
+              aliases = new Set(source === undefined ? [] : aliasOnlyPaths(file, source).map((text) => stem(posix.normalize(posix.join(directory, text)))));
+            }
+            if (setupFiles.has(to) || aliases.has(stem(to))) { named.add(to); continue; }
+          }
+          loaded.add(to);
+        }
+      }
+      return new Set([...loaded, ...named]);
+    };
+    return (config) => {
+      const marks = affectedSources.get(config) ?? [];
+      if (marks.some(({ reason }) => reason !== "DEPENDENCY" && reason !== "ASSET_DEPENDENCY")) return true;
+      const reached = reach(config);
+      return !reached || marks.some(({ changedFile }) => reached.has(changedFile) || !hasNode(graph, changedFile));
+    };
   }
 
   /** A config whose setup loads its whole package (`loadsWholePackage`, #610): any change that reaches the package selects all its tests. */

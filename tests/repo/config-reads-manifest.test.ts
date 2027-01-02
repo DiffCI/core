@@ -4,7 +4,7 @@
 import { strict as assert } from "node:assert";
 import { describe, it } from "node:test";
 
-import { planCommit, test } from "./component-fixture.js";
+import { planChanges, planCommit, test } from "./component-fixture.js";
 
 const SCRIPTS = { test: "pnpm test:node && pnpm test:edge", "test:node": "vitest --config vitest.node.config.js --run", "test:edge": "vitest --config vitest.edge.config.js --run" };
 const manifest = (name: string, version: string, more: object = {}) => JSON.stringify({ name: `@x/${name}`, version, type: "module", scripts: SCRIPTS, devDependencies: { vitest: "4.1.11" }, ...more });
@@ -87,4 +87,58 @@ describe("A package's Vitest configuration that reads a changed file", () => {
     const plan = await planCommit({ ...FILES, "packages/ai/vitest.config.js": factory("version.startsWith('1') ? ['src/a.test.ts'] : ['src/b.test.ts']") }, { "packages/ai/package.json": manifest("ai", "1.0.1") });
     assert.equal(plan.mode, "FULL");
   });
+});
+
+// 2027-01-02 LobeHub replay k113: the root Vitest configuration is in tsconfig.json and aliases source files, so a
+// change to anything behind an alias target counted as read by the configuration and selected all 3,643 tests.
+describe("A Vitest configuration that names source files", () => {
+  const files = (config: string, more: Record<string, string> = {}) => ({
+    "package.json": JSON.stringify({ name: "one", private: true, type: "module", scripts: { test: "vitest run" }, devDependencies: { vitest: "4.1.11" } }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "es2022" }, include: ["src", "build", "*.mts"] }),
+    "vitest.config.mts": `import { resolve } from 'node:path';\nimport { defineConfig } from 'vitest/config';\n${config}`,
+    "src/server.ts": "import { dep } from './dep';\nexport const server = dep;\n", "src/server.test.ts": test("./server"),
+    "src/dep.ts": "export const dep = 1;\n", "src/other.ts": "export const other = 1;\n", "src/other.test.ts": test("./other"),
+    ...more,
+  });
+  const ONE = { mode: "SELECTIVE", tests: ["src/server.test.ts"], reasons: [] };
+  const ALL = { mode: "SELECTIVE", tests: ["src/other.test.ts", "src/server.test.ts"], reasons: [] };
+  const target = "resolve(__dirname, './src/server')";
+
+  for (const [name, config] of [
+    ["an alias", `export default defineConfig({ resolve: { alias: { '@/server': ${target} } } });\n`],
+    ["an alias with its extension", "export default defineConfig({ resolve: { alias: { '@/server': resolve(__dirname, './src/server.ts') } } });\n"],
+    ["a shared alias variable", `const alias = { '@/server': ${target} };\nexport default defineConfig({ resolve: { alias }, test: { alias } });\n`],
+    ["aliases spread from a variable", `const shared = { '@/server': ${target} };\nexport default defineConfig({ resolve: { alias: { ...shared } } });\n`],
+    ["an alias list", `export default defineConfig({ resolve: { alias: [{ find: '@/server', replacement: ${target} }] } });\n`],
+  ] as const) {
+    it(`selects only the tests behind the target of ${name}`, async () => {
+      const [dep, direct] = await planChanges(files(config), "src/dep.ts", "src/server.ts");
+      assert.deepEqual(dep, ONE);
+      assert.deepEqual(direct, ALL, "the alias target itself changed");
+    });
+  }
+
+  it("selects only the tests behind a module its setup file replaces with a mock", async () => {
+    const [dep] = await planChanges(files("export default defineConfig({ test: { setupFiles: [resolve(__dirname, './src/setup.ts')] } });\n",
+      { "src/setup.ts": "import { vi } from 'vitest';\nvi.mock('./server', () => ({ server: 1 }));\n" }), "src/dep.ts");
+    assert.deepEqual(dep, ONE);
+  });
+
+  it("does not count a type-only import of the configuration", async () => {
+    const [dep] = await planChanges(files("import type { server } from './src/server';\nexport default defineConfig({ define: {} as Record<string, typeof server> });\n"), "src/dep.ts");
+    assert.deepEqual(dep, ONE);
+  });
+
+  for (const [name, config, more] of [
+    ["imports", "import { server } from './src/server';\nexport default defineConfig({ define: { __S__: server } });\n", {}],
+    ["imports and aliases", `import { server } from './src/server';\nexport default defineConfig({ define: { __S__: server }, resolve: { alias: { '@/server': ${target} } } });\n`, {}],
+    ["names outside an alias", "export default defineConfig({ plugins: [load('./src/server.ts')] });\n", {}],
+    ["names both in an alias and elsewhere", "export default defineConfig({ plugins: [load('./src/server.ts')], resolve: { alias: { '@/server': resolve(__dirname, './src/server.ts') } } });\n", {}],
+    ["reaches through a helper it imports", "import { server } from './build/helper';\nexport default defineConfig({ define: { __S__: server } });\n", { "build/helper.ts": "export { server } from '../src/server';\n" }],
+  ] as const) {
+    it(`still selects every test when a module it ${name} depends on the change`, async () => {
+      const [dep] = await planChanges(files(config, more), "src/dep.ts");
+      assert.deepEqual(dep, ALL);
+    });
+  }
 });
