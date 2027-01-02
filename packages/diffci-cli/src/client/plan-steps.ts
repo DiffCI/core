@@ -7,6 +7,7 @@ import { parse } from "yaml";
 import { onPath, type PlannedCheck } from "./gate-checks.js";
 import type { GatePlan } from "./gate.js";
 import { formatPipelinePlan } from "./pipeline-plan.js";
+import { MAX_PLANNED_SHARDS, shardMatrix, type ShardPlan, shardsNeeded } from "./test-shards.js";
 
 /**
  * `diffci plan --steps` (2026-11-28, DiffCI/core#349, docs/design/pipeline-impact.md phase 2).
@@ -33,6 +34,10 @@ import { formatPipelinePlan } from "./pipeline-plan.js";
  * package `diffci.json` declares in `standalonePackages`: then its package scripts are skipped when the change
  * touches neither the folder nor the files the declaration says it reads (standalonePackages below).
  *
+ * JOB COUNTS (2027-01-02, DentalPresence's D1 suites: always 3 jobs). A job whose matrix splits its tests is told how
+ * many of its shards the narrowed step needs, from that step's own files: `plan --shards` and the Action's `max-shards`
+ * measure the package's test command, which leaves such suites out (1 job for 126 of 215 D1 files). See jobShards.
+ *
  * GROUND RULES (#349). A step DiffCI does not recognise makes its job run. Security jobs always run. A job
  * another running job needs always runs, because GitHub skips the jobs that need a skipped job. When the
  * change cannot be analysed, every job runs. The default mode is observe: the outputs say what DiffCI would
@@ -51,7 +56,11 @@ export interface PlannedStep {
   reason: string;
   /** What the step should run instead, when DiffCI narrowed it (absent when it runs as written). */
   narrowed_command?: string;
+  /** The test files the narrowed command runs, of those the step runs as written, when DiffCI counted them. */
+  test_files?: TestFileCount;
 }
+
+export interface TestFileCount { selected: number; available: number }
 
 export interface PlannedJob {
   workflow: string;
@@ -63,6 +72,8 @@ export interface PlannedJob {
   /** Observe mode: always true. Enforce: false only when the decision is skip. */
   should_run: boolean;
   steps: PlannedStep[];
+  /** How many of the job's test shards this change needs, for the jobs `--shards` names. */
+  shards?: ShardPlan;
 }
 
 export interface StepPlan {
@@ -87,6 +98,8 @@ export interface StepPlanOptions {
   checksFor: (extraRoots?: readonly string[]) => PlannedCheck[];
   /** Every path the range changes, a rename as both its paths. Without it no standalone package is skipped. */
   changedPaths?: readonly string[];
+  /** The most shards each job's matrix uses, by job id (`--shards d1-tests=3`). */
+  shards?: ReadonlyMap<string, number>;
 }
 
 /** Steps that prepare a job and decide nothing about whether its work is needed. */
@@ -139,7 +152,7 @@ function runLines(run: string): string[] | undefined {
   return lines;
 }
 
-interface LineDecision { decision: StepDecision; reason: string; command?: string }
+interface LineDecision { decision: StepDecision; reason: string; command?: string; testFiles?: TestFileCount }
 
 export function planSteps(options: StepPlanOptions): StepPlan {
   const { plan } = options;
@@ -180,7 +193,7 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     const tests = plan.tests;
     if (tests.selection === "selected" && tests.tests_selected === 0) return { decision: "skip", reason: `${label}: no test is affected by this change` };
     if (tests.selection === "selected" && tests.selected_commands?.length) {
-      return { decision: "narrowed", reason: `${label}: ${tests.tests_selected}/${tests.tests_available} test files selected`, command: tests.selected_commands.join(" && ") };
+      return { decision: "narrowed", reason: `${label}: ${tests.tests_selected}/${tests.tests_available} test files selected`, command: tests.selected_commands.join(" && "), testFiles: { selected: tests.tests_selected, available: tests.tests_available } };
     }
     return { decision: "run", reason: `${label}: ${tests.reason}` };
   };
@@ -204,6 +217,7 @@ export function planSteps(options: StepPlanOptions): StepPlan {
       decision: "narrowed",
       reason: `${line}: ${chosen.length}/${matched.length} test files ${globs} matches are affected`,
       command: [runner.program === "node" ? "node" : "npx --no-install tsx", ...[...runner.options, ...chosen].map(shellWord)].join(" "),
+      testFiles: { selected: chosen.length, available: matched.length },
     };
   };
 
@@ -307,10 +321,12 @@ export function planSteps(options: StepPlanOptions): StepPlan {
         if (decided.length === 0) { planned({ decision: "setup", reason: "installs or prints only" }); return; }
         work += 1;
         const stepDecision = decided.reduce<StepDecision>((worst, line) => (rank[line.decision] > rank[worst] ? line.decision : worst), "skip");
+        const working = decided.filter((line) => line.decision !== "skip");
         planned({
           decision: stepDecision,
           reason: decided.map((line) => line.reason).join("; "),
           ...(stepDecision === "narrowed" ? { narrowed_command: replaced.join("\n") } : {}),
+          ...(stepDecision === "narrowed" && working.length === 1 && working[0]!.testFiles ? { test_files: working[0]!.testFiles } : {}),
         });
         if (rank[stepDecision] > rank[decision]) decision = stepDecision;
         if (stepDecision !== "skip" && !reason) reason = decided.find((line) => line.decision === stepDecision)!.reason;
@@ -323,6 +339,7 @@ export function planSteps(options: StepPlanOptions): StepPlan {
         for (const step of steps) {
           if (step.narrowed_command === undefined) continue;
           delete step.narrowed_command;
+          delete step.test_files;
           step.decision = "run";
           step.reason = `global risk signal ${globalRiskSignals.join(", ")} requires the full step (${step.reason})`;
         }
@@ -344,11 +361,43 @@ export function planSteps(options: StepPlanOptions): StepPlan {
     }
     jobs.push(...fileJobs);
   }
-  for (const job of jobs) job.should_run = options.mode === "observe" || job.decision !== "skip";
+  for (const job of jobs) {
+    job.should_run = options.mode === "observe" || job.decision !== "skip";
+    const max = options.shards?.get(job.job);
+    if (max !== undefined) job.shards = jobShards(job, max, options.mode);
+  }
   return {
     schema: STEP_PLAN_SCHEMA, mode: options.mode, ...(plan.range ? { range: plan.range } : {}), analysis: plan.analysis, jobs,
     ...(plan.build?.length ? { build: plan.build } : {}), ...(plan.deploy?.targets.length ? { deploy: plan.deploy } : {}),
   };
+}
+
+/**
+ * How many of at most `max` shards a job needs: the largest need of its steps, so none gets more files than in a full
+ * run split `max` ways. Every shard is kept unless DiffCI counted the files of everything the job will run, and in
+ * observe mode, where the job runs in full. The count never chooses a test: the job's runner splits what it is given.
+ */
+function jobShards(job: PlannedJob, max: number, mode: StepPlan["mode"]): ShardPlan {
+  const every = (reason: string): ShardPlan => ({ shards: max, max, reason });
+  if (mode === "observe") return every("observe mode runs the job in full");
+  if (job.decision !== "narrowed") return every(job.decision === "skip" ? "the job is skipped" : "the job runs in full");
+  const working = job.steps.filter((step) => step.decision !== "setup" && step.decision !== "skip");
+  const counts = working.flatMap((step) => step.test_files ?? []);
+  if (counts.length === 0 || counts.length < working.length) return every("a narrowed step is not a test run DiffCI can count");
+  const shards = Math.max(...counts.map(({ selected, available }) => shardsNeeded(max, selected, selected / Math.max(available, selected, 1))));
+  return { shards, max, reason: counts.map(({ selected, available }) => `${selected} of ${available} test files`).join(", ") };
+}
+
+/** `--shards d1-tests=3,unit=6` as job id to most shards, or undefined when it is written any other way. */
+export function parseJobShards(value: string): Map<string, number> | undefined {
+  const result = new Map<string, number>();
+  for (const entry of value.split(",")) {
+    const match = /^\s*([A-Za-z_][\w-]*)=(\d+)\s*$/.exec(entry);
+    const max = Number(match?.[2]);
+    if (!match || max < 1 || max > MAX_PLANNED_SHARDS || result.has(match[1]!)) return undefined;
+    result.set(match[1]!, max);
+  }
+  return result;
 }
 
 function packageScripts(repoPath: string): Record<string, string> {
@@ -492,6 +541,7 @@ function isGateRoot(repoPath: string, script: string): boolean {
  * The GitHub Actions output lines (`name=value`, multi-line values in heredoc form). Per job: `<key>` is the
  * decision and `<key>_should_run` the condition to use in `if:`; per narrowed step, `<key>_step_<n>` holds the
  * command to run. In observe mode a narrowed step's output is left out, so `run:` falls back to the original.
+ * A job `--shards` names also gets `<key>_shards`, a JSON array for its matrix, and `<key>_shard_total`.
  */
 export function githubOutput(plan: StepPlan): string {
   const lines: string[] = [`diffci_mode=${plan.mode}`, `diffci_analysis=${plan.analysis.status}`];
@@ -500,6 +550,7 @@ export function githubOutput(plan: StepPlan): string {
     if (seen.has(job.key)) continue; // The first workflow's job wins; pass --workflow to choose.
     seen.add(job.key);
     lines.push(`${job.key}=${job.decision}`, `${job.key}_should_run=${job.should_run}`);
+    if (job.shards) lines.push(`${job.key}_shards=${shardMatrix(job.shards.shards)}`, `${job.key}_shard_total=${job.shards.shards}`);
     if (plan.mode !== "enforce" || job.decision === "skip") continue;
     for (const step of job.steps) {
       if (!step.narrowed_command) continue;
@@ -513,7 +564,10 @@ export function githubOutput(plan: StepPlan): string {
 /** One line per job, for a person reading the plan step's log. */
 export function formatStepPlan(plan: StepPlan): string {
   const lines = [`DiffCI step plan (${plan.mode}${plan.mode === "observe" ? ": every job still runs" : ""}):`];
-  for (const job of plan.jobs) lines.push(`  ${job.workflow}#${job.job}: ${job.decision} - ${job.reason}`);
+  for (const job of plan.jobs) {
+    lines.push(`  ${job.workflow}#${job.job}: ${job.decision} - ${job.reason}`);
+    if (job.shards) lines.push(`    ${job.shards.shards} of ${job.shards.max} shards: ${job.shards.reason}`);
+  }
   for (const finding of plan.analysis.ci_config_findings ?? []) {
     lines.push(`  ${finding.message}`);
     if (finding.dispatch_command) lines.push(`    proof run: ${finding.dispatch_command}`);

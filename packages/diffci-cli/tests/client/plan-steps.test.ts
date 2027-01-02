@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import type { PlannedCheck } from "../../src/client/gate-checks.js";
 import { GATE_PLAN_SCHEMA, type GatePlan } from "../../src/client/gate.js";
-import { declaredTestScripts, formatStepPlan, githubOutput, nodeTestRunner, outputKey, planSteps, standalonePackages, type StepPlan } from "../../src/client/plan-steps.js";
+import { declaredTestScripts, formatStepPlan, githubOutput, nodeTestRunner, outputKey, parseJobShards, planSteps, standalonePackages, type StepPlan } from "../../src/client/plan-steps.js";
 
 function write(root: string, path: string, contents: string): void {
   mkdirSync(dirname(join(root, path)), { recursive: true });
@@ -98,9 +98,10 @@ function gatePlan(fields: Partial<GatePlan> = {}): GatePlan {
   };
 }
 
-function plan(dir: string, options: { checks: PlannedCheck[]; gate?: GatePlan; mode?: "observe" | "enforce"; workflow?: string; changed?: string[] }): StepPlan {
+function plan(dir: string, options: { checks: PlannedCheck[]; gate?: GatePlan; mode?: "observe" | "enforce"; workflow?: string; changed?: string[]; shards?: Record<string, number> }): StepPlan {
   return planSteps({
     repoPath: dir, plan: options.gate ?? gatePlan(), mode: options.mode ?? "observe", ...(options.workflow ? { workflow: options.workflow } : {}), ...(options.changed ? { changedPaths: options.changed } : {}),
+    ...(options.shards ? { shards: new Map(Object.entries(options.shards)) } : {}),
     checksFor: () => options.checks,
   });
 }
@@ -459,6 +460,54 @@ describe("planSteps", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+  it("counts the shards a job needs from the files its own step runs, not the package's test command", () => {
+    const dir = wrappedRepo(true);
+    try {
+      const d1 = (n: number) => `scripts/d1-${String(n).padStart(2, "0")}.test.ts`;
+      rmSync(join(dir, "scripts/d1-a.test.ts"));
+      rmSync(join(dir, "scripts/d1-b.test.ts"));
+      for (let n = 1; n <= 30; n += 1) write(dir, d1(n), "");
+      // The package's test command selects 1 of 100 files, which alone would be one shard.
+      const counted = (affected: number, mode: "observe" | "enforce" = "enforce") => job(plan(dir, {
+        checks: [], workflow: "ci.yml", mode, shards: { d1: 3 },
+        gate: gatePlan({ tests: { selection: "selected", reason: "dependency impact", tests_selected: 1, tests_available: 100, selected_commands: ["node --test test/a.test.js"], affected_tests: Array.from({ length: affected }, (_, index) => d1(index + 1)) } }),
+      }), "d1").shards!;
+      assert.deepEqual([1, 10, 11, 20, 21, 29].map((affected) => counted(affected).shards), [1, 1, 2, 2, 3, 3]);
+      assert.equal(counted(11).reason, "11 of 30 test files");
+      assert.deepEqual(counted(30), { shards: 3, max: 3, reason: "the job runs in full" });
+      assert.equal(counted(0).shards, 3, "a skipped job that starts anyway runs in full");
+      assert.deepEqual(counted(1, "observe"), { shards: 3, max: 3, reason: "observe mode runs the job in full" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("keeps every shard when the change cannot be analysed or a narrowed step is not a counted test run", () => {
+    const dir = wrappedRepo(true);
+    try {
+      write(dir, ".github/workflows/mixed.yml", "jobs:\n  mixed:\n    steps:\n      - run: npm run lint\n      - run: npm test\n  tests:\n    steps:\n      - run: npm test\n");
+      const lint: PlannedCheck = { id: "lint", command: "npm run lint", decision: "NARROWED", reason: "changed files only" } as PlannedCheck;
+      const tests: GatePlan["tests"] = { selection: "selected", reason: "dependency impact", tests_selected: 2, tests_available: 10, selected_commands: ["node --test test/a.test.js test/b.test.js"] };
+      const mixed = plan(dir, { checks: [lint], workflow: "mixed.yml", mode: "enforce", shards: { mixed: 4, tests: 4 }, gate: gatePlan({ tests }) });
+      assert.equal(job(mixed, "mixed").decision, "narrowed");
+      assert.deepEqual(job(mixed, "mixed").shards, { shards: 4, max: 4, reason: "a narrowed step is not a test run DiffCI can count" });
+      assert.deepEqual(job(mixed, "tests").shards, { shards: 1, max: 4, reason: "2 of 10 test files" });
+      const output = githubOutput(mixed);
+      assert.match(output, /^mixed_shards=\[1,2,3,4\]\nmixed_shard_total=4$/m);
+      assert.match(output, /^tests_shards=\[1\]\ntests_shard_total=1$/m);
+      assert.match(formatStepPlan(mixed), /#tests: narrowed .*\n    1 of 4 shards: 2 of 10 test files/);
+      const unread = plan(dir, { checks: [], workflow: "mixed.yml", mode: "enforce", shards: { tests: 4 }, gate: gatePlan({ analysis: { status: "ERROR", reason: "x", fallback_reasons: [] } }) });
+      assert.equal(job(unread, "tests").shards!.shards, 4);
+      const risky = plan(dir, { checks: [], workflow: "mixed.yml", mode: "enforce", shards: { tests: 4 }, gate: gatePlan({ analysis: { status: "OBSERVED", mode: "SELECTIVE", fallback_reasons: [], global_risk_signals: ["INFRASTRUCTURE_GLOBAL"] }, tests }) });
+      assert.equal(job(risky, "tests").shards!.shards, 4);
+      assert.equal(job(risky, "mixed").shards, undefined, "only the jobs that were named");
+      assert.doesNotMatch(githubOutput(risky), /^mixed_shard/m);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("reads --shards as job=max pairs only", () => {
+    assert.deepEqual([...parseJobShards("d1-tests=3, unit=6")!], [["d1-tests", 3], ["unit", 6]]);
+    for (const wrong of ["", "3", "d1", "d1=", "d1=0", "d1=257", "d1=1.5", "d1=3,d1=4", "d1=3,"]) assert.equal(parseJobShards(wrong), undefined, wrong);
+  });
+
   it("reads only plain node/tsx --test calls over test-file globs", () => {
     assert.deepEqual(nodeTestRunner("node --test --test-reporter spec 'test/**/*.test.mjs'"), { program: "node", options: ["--test", "--test-reporter", "spec"], patterns: ["test/**/*.test.mjs"] });
     assert.equal(nodeTestRunner("node --test test/"), undefined, "a directory is not a test-file glob");
@@ -504,6 +553,16 @@ describe("diffci plan --steps", () => {
       assert.match(output, /^test_step_3<<DIFFCI_EOF_test_3\nnode --test test\/a\.test\.js\nDIFFCI_EOF_test_3$/m);
       assert.match(output, /^build=run$/m);
       assert.match(run.stderr, /#build: run - step 1 runs `npm run build`, which DiffCI does not plan/);
+
+      // The same plan with the test job's shard count, in both spellings, and a wrong one.
+      for (const flag of [["--shards", "test=2"], ["--shards=test=2"]]) {
+        const sharded = cli(["--repo", dir, "--base", base, "--format", "github-output", "--mode", "enforce", "--out", out, ...flag]);
+        assert.equal(sharded.status, 0, sharded.stderr);
+        assert.match(readFileSync(out, "utf8"), /^test_shards=\[1\]\ntest_shard_total=1$/m);
+        rmSync(out, { force: true });
+      }
+      assert.match(cli(["--repo", dir, "--base", base, "--shards", "tset=2"]).stderr, /the workflow has no job tset/);
+      assert.equal(cli(["--repo", dir, "--base", base, "--shards", "2"]).status, 2);
 
       // plan --shards, on the same change: one of the two test files is selected.
       const shards = (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(ROOT, "src", "client", "cli.ts"), "plan", "--shards", ...args, "--repo", dir], { cwd: ROOT, encoding: "utf8", env });

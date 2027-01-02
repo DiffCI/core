@@ -102,6 +102,16 @@ export interface ShardPlan {
   reason: string;
 }
 
+/** Jobs for `files` test files that are `share` of the suite: never more than files, and one for none (GitHub refuses an empty matrix). */
+export function shardsNeeded(max: number, files: number, share: number): number {
+  return Math.max(1, Math.min(max, files, Math.ceil(share * max - 1e-9)));
+}
+
+/** `[1,2]`, for `matrix: { shard: ${{ fromJSON(...) }} }`. */
+export function shardMatrix(shards: number): string {
+  return JSON.stringify(Array.from({ length: shards }, (_, index) => index + 1));
+}
+
 /**
  * How many of at most `max` jobs a change needs (`plan --shards`, 2027-01-02). A matrix of a fixed size starts every
  * job for a change that selects two test files. The jobs are kept in proportion to the selection's share of the
@@ -129,12 +139,10 @@ export function planShards(max: number, tests: { selection: "selected" | "full" 
       measure += `, ${Math.round(share * 100)}% of the suite's time`;
     }
   }
-  // Never more jobs than files, and one job for none: GitHub refuses an empty matrix.
-  const shards = Math.max(1, Math.min(max, selected.size, Math.ceil(share * max - 1e-9)));
-  return { shards, max, reason: measure };
+  return { shards: shardsNeeded(max, selected.size, share), max, reason: measure };
 }
 
 /** `shards=[1,2]` for a matrix and `shard_total=2` for `verify --shard`. */
 export function shardGithubOutput(plan: ShardPlan): string {
-  return `shards=${JSON.stringify(Array.from({ length: plan.shards }, (_, index) => index + 1))}\nshard_total=${plan.shards}\n`;
+  return `shards=${shardMatrix(plan.shards)}\nshard_total=${plan.shards}\n`;
 }

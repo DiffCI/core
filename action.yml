@@ -133,7 +133,7 @@ inputs:
   max-shards:
     description: >-
       The most jobs your test matrix may use, from 1 to 256. Sets the shards and shard-total outputs to the number of
-      jobs this change needs, in proportion to the affected test files. Changes no job by itself. Empty by default,
+      jobs this change needs, in proportion to the affected test files of the main test command (total-test-count). Changes no job by itself. Empty by default,
       which leaves both outputs empty.
     required: false
     default: ""

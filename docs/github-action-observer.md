@@ -305,7 +305,15 @@ If a matrix splits your tests, set `max-shards` to its size. The Action then
 says how many of those jobs this change needs, in proportion to the affected
 test files: with `max-shards: "6"`, a change that affects a third of them gets 2.
 It keeps all 6 when the full suite is required, so no job gets more files than
-in a full run:
+in a full run.
+
+`max-shards` counts the test files of your main test command, the ones in
+`total-test-count`. Use it only for the matrix that runs that command. For tests
+CI runs with another script, such as a separate integration suite, the count
+would be wrong, usually too low: use
+[`diffci plan --steps --shards`](using-diffci.md#skip-or-narrow-whole-ci-jobs),
+which counts the files of each job's own script.
+
 
 ```yaml
   diffci:

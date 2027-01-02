@@ -73,7 +73,7 @@ import { captureWorkingTreeSnapshot } from "./working-tree.js";
 import { decideStop, HOOK_AGENTS, maxAttempts, parseStopPayload, sessionAttempts, stopRepoPath, type HookAgent } from "./agent-stop.js";
 import { formatGateSummary, gateExitCode, planGate, runGate } from "./gate.js";
 import { plannedChecks } from "./gate-checks.js";
-import { formatStepPlan, formatStepReport, githubOutput, planSteps, STEP_PLAN_SCHEMA, stepReport, type StepPlan } from "./plan-steps.js";
+import { formatStepPlan, formatStepReport, githubOutput, parseJobShards, planSteps, STEP_PLAN_SCHEMA, stepReport, type StepPlan } from "./plan-steps.js";
 import { wireWorkflow } from "./wire-steps.js";
 import { formatGrowthPrompt, formatVerifySavingsSummary, measureCommand, runVerifySavings, writeVerifySavingsReport, type VerifySavingsOptions } from "./verify-savings.js";
 import { auditEnforceWorkflows, auditWorkflows, isNonInterfering } from "./workflow-guard.js";
@@ -216,12 +216,15 @@ async function runPlanCommand(args: readonly string[]): Promise<number> {
 
 const STEP_PLAN_USAGE = `Usage: diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
                    [--base <sha>] [--head <sha>] [--repo <path>] [--out <file>] [--deploy-environment production|preview]
+                   [--shards <job>=<max>[,<job>=<max>]]
 Decides, per GitHub Actions job, whether DiffCI would run, narrow or skip it for this change (DiffCI/core#349).
 A step DiffCI does not recognise, a security job, and a job another running job needs always run; a change it
 cannot analyse runs every job. --mode observe (the default) keeps every <job>_should_run output true, so the
 workflow still runs everything while the plan records what would have been skipped. github-output writes
 <job>=run|narrowed|skip, <job>_should_run and, in enforce mode, <job>_step_<n> narrowed commands to
-$GITHUB_OUTPUT (or --out). --workflow defaults to the running workflow (GITHUB_WORKFLOW_REF). Never fails the build:
+$GITHUB_OUTPUT (or --out). --shards d1-tests=3 also writes <job>_shards (a JSON array for that job's matrix) and
+<job>_shard_total: how many of at most 3 shards its narrowed tests need, and all 3 when it runs in full or in
+observe mode. --workflow defaults to the running workflow (GITHUB_WORKFLOW_REF). Never fails the build:
 an error prints the reason and plans every job as run.
 --report (in a last job with if: always()) reads toJSON(needs) from DIFFCI_NEEDS or --needs <file> and says,
 per job, whether a job DiffCI would have skipped or narrowed then failed; it writes the job summary, and
@@ -253,7 +256,7 @@ function runStepReport(flags: Record<string, string | boolean>): number {
 async function runStepPlanCommand(args: readonly string[]): Promise<number> {
   const { flags } = parseArgs(["node", "diffci", ...args]);
   if (flags.help === true || flags.h === true) { console.log(STEP_PLAN_USAGE); return 0; }
-  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out", "report", "needs", "deploy-environment"]);
+  const known = new Set(["steps", "format", "mode", "workflow", "base", "head", "repo", "out", "report", "needs", "deploy-environment", "shards"]);
   const unknown = Object.keys(flags).find((name) => !known.has(name));
   if (unknown) { console.error(`Unsupported plan --steps argument: --${unknown}\n${STEP_PLAN_USAGE}`); return 2; }
   if (flags.report === true) return runStepReport(flags);
@@ -262,6 +265,11 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
   const deployEnvironment = stringFlag(flags, "deploy-environment") ?? "production";
   if (!["text", "json", "github-output"].includes(format) || !["observe", "enforce"].includes(mode) || !["production", "preview"].includes(deployEnvironment)) {
     console.error(STEP_PLAN_USAGE);
+    return 2;
+  }
+  const shards = flags.shards === undefined ? undefined : parseJobShards(stringFlag(flags, "shards") ?? "");
+  if (flags.shards !== undefined && !shards) {
+    console.error(`diffci plan --steps --shards takes <job>=<max>, with max from 1 to ${MAX_PLANNED_SHARDS}, for example --shards d1-tests=3\n${STEP_PLAN_USAGE}`);
     return 2;
   }
   const repoPath = resolve(stringFlag(flags, "repo") ?? process.cwd());
@@ -278,7 +286,7 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
     });
     const range = gatePlan.range ? { baseSha: gatePlan.range.base_sha, headSha: gatePlan.range.head_sha } : undefined;
     plan = planSteps({
-      repoPath, plan: gatePlan, mode: mode as "observe" | "enforce", ...(workflow ? { workflow } : {}), ...changedPaths(repoPath, range),
+      repoPath, plan: gatePlan, mode: mode as "observe" | "enforce", ...(workflow ? { workflow } : {}), ...(shards ? { shards } : {}), ...changedPaths(repoPath, range),
       checksFor: (extraRoots) => plannedChecks(repoPath, range, {
         ...(extraRoots ? { extraRoots } : {}),
         ...(gatePlan.analysis.global_risk_signals?.length ? { globalRiskSignals: gatePlan.analysis.global_risk_signals } : {}),
@@ -289,6 +297,9 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
     const reason = error instanceof Error ? error.message : String(error);
     console.error(`diffci plan --steps: ${reason}; every job runs.`);
     plan = { schema: STEP_PLAN_SCHEMA, mode: mode as "observe" | "enforce", analysis: { status: "ERROR", reason, fallback_reasons: [] }, jobs: [] };
+  }
+  for (const id of plan.jobs.length ? shards?.keys() ?? [] : []) {
+    if (!plan.jobs.some((job) => job.job === id)) console.error(`diffci plan --steps --shards: the workflow has no job ${id}`);
   }
   if (format === "json") {
     const text = `${JSON.stringify(plan, null, 2)}\n`;
@@ -2101,7 +2112,7 @@ Usage:
   diffci check [--repo <path>] [--out <file>] [--base <sha> --head <sha>]
                [--redact-paths] [--json] [--quiet] [--fail-on-error] [--timeout-ms <ms>]
   diffci plan --base <sha> [--head <sha>] [--repo <path>] [--format json|rust-selection]
-  diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
+  diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>] [--shards <job>=<max>]
               [--base <sha> [--head <sha>]] [--repo <path>] [--out <file>]
   diffci plan --shards <max> [--timings <file>] [--format text|json|github-output] [--base <sha> [--head <sha>]]
   diffci impact <file...> [--repo <path>] [--json]   (tests an edit to these files would reach; runs nothing)

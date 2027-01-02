@@ -174,6 +174,29 @@ Two kinds of test script are planned like the test command (from 0.3.78):
 
 [`examples/github-actions-step-plan.yml`](../examples/github-actions-step-plan.yml) shows the wiring. Jobs run unless their output is exactly `'false'`, so a failed plan runs everything. A narrowable step keeps its original `run:` line and is followed by one that runs DiffCI's narrowed command. Measure in observe mode before turning on enforce.
 
+When a job's matrix splits its tests, `--shards <job>=<max>` (from 0.3.115) also says how many of its shards the change needs, in proportion to the test files that job's own step runs. Separate jobs with commas: `--shards d1-tests=3,unit=6`. The plan writes `<job>_shards`, a JSON array for the matrix, and `<job>_shard_total`:
+
+```yaml
+  diffci:
+    outputs:
+      d1_tests: ${{ steps.plan.outputs.d1_tests_should_run }}
+      d1_tests_step_4: ${{ steps.plan.outputs.d1_tests_step_4 }}
+      d1_tests_shards: ${{ steps.plan.outputs.d1_tests_shards }}
+      d1_tests_shard_total: ${{ steps.plan.outputs.d1_tests_shard_total }}
+    # ... the plan step: plan --steps --mode enforce --shards d1-tests=3 --format github-output ...
+
+  d1-tests:
+    needs: diffci
+    if: ${{ !cancelled() && needs.diffci.outputs.d1_tests != 'false' }}
+    strategy:
+      matrix:
+        shard: ${{ fromJSON(needs.diffci.outputs.d1_tests_shards || '[1,2,3]') }}
+    env:
+      SHARD: ${{ matrix.shard }}/${{ needs.diffci.outputs.d1_tests_shard_total || 3 }}
+```
+
+Pass `SHARD` to your test runner in both the original step and the narrowed one. The plan keeps every shard when the job runs in full, in observe mode, and when a narrowed step in the job is not a test run it can count. The count never decides which tests run, and the job names change with it, so do not require one of them in branch protection.
+
 `diffci verify-workflow --wire-steps --workflow ci.yml` writes that wiring into an existing workflow (it prints the result; `--write` replaces the file). It plans `HEAD~1..HEAD` (or `--base`) to read the steps, so that range must be analysable. It adds the `diffci` plan job in observe mode, makes each job DiffCI can decide need it, adds a narrowed-command step after each step DiffCI plans, and keeps comments and the rest of the file. A wired job that already had `needs` still requires them to succeed. It leaves these jobs as written, and they always run: security jobs, reusable-workflow calls, jobs with a step DiffCI does not recognise, jobs whose own `if:` calls a status function such as `always()` or `failure()` (wire those by hand), and any job that an unwired job needs. It prints each one with its reason. Any other `if:` is kept and combined with the plan's condition: GitHub runs such a job only after its needs succeed, and the wired condition says the same. When every wired job shares one condition, such as a switch that turns CI off, the plan and report jobs get it too, so they don't run when those jobs are off.
 
 The wiring also adds a last job, `diffci-report`, which runs whatever happened (`if: always()`) and calls `diffci plan --steps --report` on the jobs' results (`toJSON(needs)`). In observe mode every job runs, so the report can say what enforce mode would have cost: a job planned `skip` that failed is a **miss**, and a job planned `narrowed` that failed in full is a **possible miss**, because the narrowed command may or may not have failed too. The report goes to the job summary, misses become warning annotations, and it never fails the build. Switch the plan step to `--mode enforce` only after these reports show no misses over a run of pull requests.
