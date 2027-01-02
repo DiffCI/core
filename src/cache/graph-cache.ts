@@ -53,7 +53,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 52: literal folders that a Gradle `sourceSets` block adds are read (#623).
 // 53: a folder that `sourceSets` names and the repository does not hold can count as empty (#623).
 // 54: platform files include out-of-tree platforms and the names `haste.platforms` adds (#597).
-export const GRAPH_CACHE_SCHEMA_VERSION = "54";
+// 55: a followed file with a syntax error is a node whose imports are unknown (#621).
+export const GRAPH_CACHE_SCHEMA_VERSION = "55";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

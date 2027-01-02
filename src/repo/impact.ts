@@ -6,7 +6,7 @@ import { inVuePackage } from "./vue-scope.js";
 import type { ChangedFile, GitDelta } from "../git/types.js";
 import type { DependencyEdge, DependencyGraph, DependencyGraphNode, DependencyGraphResult, DependentsOptions, EntryPoint, RepositoryProfile, UnresolvedDependency } from "./types.js";
 import { impactReasonSource, type ChangedImpact, type EntryPointImpact, type ImpactEvidence, type ImpactEvidencePath, type ImpactReason, type ImpactResult, type ImpactRiskSignal, type TestImpact } from "./impact-types.js";
-import { COMPUTED_SPECIFIER_REASON, explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON } from "./graph.js";
+import { COMPUTED_SPECIFIER_REASON, explainUnsafeConfidenceForDelta, PYTHON_COMPUTED_IMPORT_REASON, refineConfidenceForDelta, relevantScopedAdapterBlockers, SPAWNED_ENTRY_REASON, UNPARSED_FILE_REASON } from "./graph.js";
 import { READABLE_COMPONENT } from "./component-scripts.js";
 import { routeDependents } from "./sveltekit.js";
 import { mayReadGitignore } from "./gitignore.js";
@@ -3215,7 +3215,8 @@ export class ImpactAnalyzer {
       const anyGenerated = generated || refs.some((ref) => ref.generated);
       // follow-path-literals describes computed specifiers; a generated file names no path string.
       // A spawned entry point DiffCI cannot name is a program run, not a module specifier: the declaration does not cover it.
-      if (!anyGenerated && graphResult.profile.diffciConfig?.computedImports === "follow-path-literals" && !refs.some((ref) => ref.reason === SPAWNED_ENTRY_REASON)) {
+      // Nor does it cover a file DiffCI cannot parse, whose imports may be plain ones.
+      if (!anyGenerated && graphResult.profile.diffciConfig?.computedImports === "follow-path-literals" && !refs.some((ref) => ref.reason === SPAWNED_ENTRY_REASON || ref.reason === UNPARSED_FILE_REASON)) {
         evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} loads a computed module specifier; the repository declares (diffci.json computedImports: follow-path-literals) that such loads reach only files named by path strings, which are already dependencies`));
         continue;
       }
@@ -3244,7 +3245,8 @@ export class ImpactAnalyzer {
       const runners = this.computedLoadRunners(importer, loaders, refs, graphResult);
       for (const test of runners) this.addAffectedTest(importer, test, graph, affectedTests, "COMPUTED_IMPORT", evidence);
       const skipped = loaders.length - runners.length;
-      const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot || "the repository's single package"}, generated before tests run)` : "loads a computed module specifier";
+      const what = generated ? `imports a file its package gitignores (${refs[0]!.workspaceRoot || "the repository's single package"}, generated before tests run)`
+        : refs.some((ref) => ref.reason === UNPARSED_FILE_REASON) ? "has a syntax error, so what it imports is unknown" : "loads a computed module specifier";
       evidence.push(makeEvidence("COMPUTED_IMPORT", importer, `${importer} ${what}; the ${runners.length} test(s) that run it are selected${skipped ? ` (${skipped} that load it but cannot call it are not)` : ""}`));
     }
   }

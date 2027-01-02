@@ -1230,6 +1230,9 @@ export async function buildDependencyGraph(
     edges.push(edge);
   }
 
+  /** Followed files with a syntax error (#621). */
+  const unparsedFiles = new Set<string>();
+
   function recordUnresolved(
     importerRel: string,
     ref: ImportRef,
@@ -1237,7 +1240,9 @@ export async function buildDependencyGraph(
     generatedIn?: string,
     targetRoot?: string,
   ): void {
-    if (ref.mock) return;
+    // An unparsed file's own record already selects every test that loads it, and an import recovered from
+    // broken text may be one it does not have.
+    if (ref.mock || unparsedFiles.has(importerRel)) return;
     // A nested workspace package can safely confine a computed load only when impact analysis can
     // also prove that every known caller remains in that package. Root and unowned files deliberately
     // carry no scope, so they retain the repository-wide conservative behavior.
@@ -1791,8 +1796,15 @@ export async function buildDependencyGraph(
     try {
       if (isExcludedPath(rel, options.excludeDirs ?? []) || followedImplementationFiles >= followBudget || statSync(absolute).size > 5 * 1024 * 1024) throw new Error("excluded or exceeds parse budget");
       const followed = ts.createSourceFile(absolute, readFileSync(absolute, "utf8"), ts.ScriptTarget.Latest, true);
-      if ((followed as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length) throw new Error("invalid implementation syntax");
-      sourceFiles.push(parsedSourceFile(followed));
+      if ((followed as unknown as { parseDiagnostics?: unknown[] }).parseDiagnostics?.length) {
+        if (scope) throw new Error("invalid implementation syntax");
+        // Jest commits broken fixtures to test its own errors, and each one made every change run everything.
+        // Imports TypeScript still recovers become edges; the rest may load any file, as the module loads.
+        sourceFiles.push({ ...parsedSourceFile(followed), opaque: true });
+        unparsedFiles.add(rel);
+        Object.assign(bindingsOf(rel), { opaque: true, computedAtLoad: true });
+        unresolved.push({ importer: rel, specifier: "<syntax error>", reason: UNPARSED_FILE_REASON, dynamic: false, computed: true, typeOnly: false });
+      } else sourceFiles.push(parsedSourceFile(followed));
       followedImplementationFiles++;
     } catch {
       if (!optional) adapterBlockers.push(`Resolved implementation cannot be included in the scoped source inventory: ${rel}`);
@@ -3196,6 +3208,8 @@ export function relevantScopedAdapterBlockers(result: DependencyGraphResult, cha
 
 /** The `reason` of the unresolved record a spawned Node entry point DiffCI cannot resolve becomes (#363). */
 export const SPAWNED_ENTRY_REASON = "spawned Node entry point DiffCI cannot resolve";
+/** The `reason` of the record a file with a syntax error becomes: what it imports is unknown (#621). */
+export const UNPARSED_FILE_REASON = "file DiffCI cannot parse";
 /** The `reason` of the unresolved record a Python adapter's computed import becomes (#382); #461 keys on it. */
 export const PYTHON_COMPUTED_IMPORT_REASON = "computed Python import";
 

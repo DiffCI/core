@@ -1187,7 +1187,7 @@ These appear only for Vue and Nuxt repositories, most of them only after `vue` i
 | `Vue suite configuration or shared setup dependency changed; full validation required` | Edit `web/vitest.setup.ts` | No |
 | `Vue dependency crosses the declared package boundary: … -> …` | `web/` imports `../shared/x.ts` | No |
 | `Vue asset or macro dependency crosses the declared package boundary` | A component loads an asset from outside `web/` | No |
-| `Resolved implementation cannot be included in the scoped source inventory: …` | An alias resolves to a file DiffCI cannot read | No |
+| `Resolved implementation cannot be included in the scoped source inventory: …` | An import resolves to a file DiffCI cannot read: in an excluded folder, over 5 MB or past the parse budget. A file with a syntax error, such as a fixture broken on purpose, does not count: the tests that load it run on every code change, and other changes still narrow (with `vue` set it still counts) | No |
 | `Unresolved Vue dependencies require full validation: …` | `import X from "@/missing.vue"` in a file some test loads. When every importer sits inside nested package directories, only changes that reach those packages fall back | No |
 | `Unresolved dependencies in the declared Vue suite require full validation` | The same, with `vue` set | No |
 | `Triple-slash file references in the scoped suite require full validation: …` | `/// <reference path="./globals.d.ts" />` in the suite | No |
