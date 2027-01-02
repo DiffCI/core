@@ -50,13 +50,26 @@ function addedFolders(statement: string, defaultFolder: string): string[] | unde
   return dirs?.includes(defaultFolder) ? dirs : undefined;
 }
 
+/** The `sourceSets` blocks of a build file, in the place its kind of project declares them. */
+function sourceSetBlocks(text: string, android: boolean): string[] {
+  const top = outerBlocks(text).blocks;
+  return (android
+    ? [...top.filter(({ header }) => header === "android.sourceSets"), ...top.filter(({ header }) => ANDROID_BLOCK.test(header)).flatMap(({ body }) => outerBlocks(body).blocks.filter(({ header }) => header === "sourceSets"))]
+    : top.filter(({ header }) => header === "sourceSets")).map(({ body }) => body);
+}
+
+/** A build file without the `sourceSets` blocks that only add literal folders: what else it says. */
+export function withoutSourceSets(text: string): string {
+  for (const android of [true, false]) {
+    if (readSourceSetFolders(text, android)) return sourceSetBlocks(text, android).reduce((rest, body) => rest.replace(body, () => ""), text);
+  }
+  return text;
+}
+
 /** The folders added, and every source set the block names: naming one may create it, even with an empty body.
  * `text` has its comments removed. Android projects declare source sets inside `android`, others at the top level. */
 export function readSourceSetFolders(text: string, android: boolean): { sets: Set<string>; added: AddedFolder[] } | undefined {
-  const top = outerBlocks(text).blocks;
-  const bodies = android
-    ? [...top.filter(({ header }) => header === "android.sourceSets"), ...top.filter(({ header }) => ANDROID_BLOCK.test(header)).flatMap(({ body }) => outerBlocks(body).blocks.filter(({ header }) => header === "sourceSets"))]
-    : top.filter(({ header }) => header === "sourceSets");
+  const bodies = sourceSetBlocks(text, android);
   if (withoutStrings(text).match(/\bsourceSets\b/g)?.length !== bodies.length) return undefined;
 
   const added: AddedFolder[] = [];
@@ -78,7 +91,7 @@ export function readSourceSetFolders(text: string, android: boolean): { sets: Se
       return !content.blocks.length && content.statements.every((statement) => readKind(set, header, statement));
     });
   };
-  for (const { body } of bodies) {
+  for (const body of bodies) {
     const { blocks, statements } = outerBlocks(body);
     for (const statement of statements) {
       const match = /^(\w+)\s*\.\s*([\s\S]+)$/.exec(statement);

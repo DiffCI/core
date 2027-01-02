@@ -51,7 +51,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 50: a Vite config whose plugins are known to leave test discovery alone is read (#610).
 // 51: Gradle and Maven profiles name a file of each project, for removed sources.
 // 52: literal folders that a Gradle `sourceSets` block adds are read (#623).
-export const GRAPH_CACHE_SCHEMA_VERSION = "52";
+// 53: a folder that `sourceSets` names and the repository does not hold can count as empty (#623).
+export const GRAPH_CACHE_SCHEMA_VERSION = "53";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

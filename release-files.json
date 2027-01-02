@@ -266,6 +266,7 @@
     "src/repo/adapters/index.ts",
     "src/repo/adapters/maven.ts",
     "src/repo/adapters/android.ts",
+    "src/repo/adapters/gradle-missing-folders.ts",
     "src/repo/adapters/gradle-source-sets.ts",
     "src/repo/adapters/gradle.ts",
     "src/repo/adapters/python.ts",

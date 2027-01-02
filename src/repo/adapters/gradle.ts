@@ -1,6 +1,8 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { androidPlugins, androidSourceSet, catalogPlugins, gradleUnitTestTasks, readAndroidLayout, testTargetProject, type AndroidLayout, type AndroidSourceSet } from "./android.js";
+import { gitIgnoreMatcher } from "../gitignore.js";
+import { missingFolderIsEmpty } from "./gradle-missing-folders.js";
 import { readSourceSetFolders, type SourceKind } from "./gradle-source-sets.js";
 import { contribution, namesPathInside, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
@@ -28,6 +30,7 @@ interface GradleProject {
 
 const SETTINGS_FILES = ["settings.gradle.kts", "settings.gradle"];
 const BUILD_FILES = ["build.gradle.kts", "build.gradle"];
+const GRADLE_TEXT = /\.gradle(?:\.kts)?$/;
 const JVM_SOURCE = /\.(?:java|kt|groovy|scala)$/;
 
 /** Removes `//` and `/* *\/` comments outside string literals, so commented-out includes don't count. */
@@ -348,18 +351,26 @@ function sourceSetRole(name: string, layout: AndroidLayout | undefined, device: 
 }
 
 /** Folders a build file's `sourceSets` adds, or undefined when one can't be followed: its source set is unknown,
- * it reaches into another project, or it holds no committed file, so that a task may generate what is in it. */
-function addedSourceFolders(text: string, project: GradleProject, projects: GradleProject[], files: readonly string[], layout: AndroidLayout | undefined, device: boolean): SourceFolder[] | undefined {
+ * it reaches into another project, or it holds no committed file and a task may generate what is in it. */
+function addedSourceFolders(repoPath: string, text: string, project: GradleProject, projects: GradleProject[], files: readonly string[], layout: AndroidLayout | undefined, device: boolean): SourceFolder[] | undefined {
   const prefix = project.dir ? `${project.dir}/` : "";
   const written = readSourceSetFolders(text.replace(SOURCE_SET_READ, ""), layout !== undefined);
   if (!written || [...written.sets].some(set => !sourceSetRole(set, layout, device))) return undefined;
   const folders: SourceFolder[] = [];
+  const ignores = gitIgnoreMatcher(file => files.includes(file) ? readFileSync(posix.join(repoPath, file), "utf8") : undefined);
+  // `files` is what is on disk: after a local build that includes generated files, which Git ignores.
+  const isIgnored = (file: string) => file.split("/").some((_, index, parts) => ignores(parts.slice(0, index + 1).join("/")));
   for (const { set, kind, dir } of written.added) {
     const role = sourceSetRole(set, layout, device)!;
     if (!layout && (kind === "res" || kind === "assets")) return undefined;
     const path = `${prefix}${dir}/`;
     if (projects.some(other => other !== project && (path.startsWith(`${other.dir}/`) && other.dir.length > project.dir.length || `${other.dir}/`.startsWith(path)))) return undefined;
-    if (dir !== `src/${set}/${kind}` && !files.some(file => file.startsWith(path))) return undefined;
+    if (dir !== `src/${set}/${kind}` && !files.some(file => file.startsWith(path) && !isIgnored(file))) {
+      // Git may ignore a generated asset by its type alone, which says nothing about the folder.
+      if (kind !== "java" && kind !== "kotlin") return undefined;
+      const at = (file: string) => posix.join(repoPath, file);
+      if (!missingFolderIsEmpty(prefix + dir, dir, files, file => GRADLE_TEXT.test(file) ? stripGradleComments(readFileSync(at(file), "utf8")) : readFileSync(at(file), "utf8"), file => existsSync(at(file)))) return undefined;
+    }
     folders.push({ dir, kind, role, set });
   }
   return folders;
@@ -427,7 +438,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
         if (/\b(?:externalNativeBuild|ndkBuild)\b/.test([text, ...scripts ?? []].join("\n"))) native.add(project);
       }
       if (customSourceSets(text)) {
-        const folders = buildFiles.length === 1 ? addedSourceFolders(text, project, projects, context.files, android.get(project), deviceProjects.has(project)) : undefined;
+        const folders = buildFiles.length === 1 ? addedSourceFolders(context.repoPath, text, project, projects, context.files, android.get(project), deviceProjects.has(project)) : undefined;
         const reason = `Gradle ${path}: custom sourceSets require full validation`;
         if (folders) added.set(project, folders);
         else if (sourceSetsStayInside(text)) projectBlockers.push({ project, reason });
@@ -598,7 +609,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Registered in REPOSITORY_ADAPTERS (#68 step 4). */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "9", kind: "language",
+  id: "gradle", version: "10", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };

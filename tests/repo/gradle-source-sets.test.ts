@@ -194,6 +194,59 @@ describe("literal sourceSets in Android projects", () => {
   });
 });
 
+describe("a sourceSets folder that is not in the repository", () => {
+  // ownCloud's three modules still name `src/test-common/java`, whose last file was removed in 2019.
+  const leftover = (extra: Files = {}, sets = "test.java.srcDirs += 'src/test-common/java'\nandroidTest.java.srcDirs += 'src/test-common/java'"): Files => ({ ...groovy(sets), ...extra });
+  const source = "lib/src/main/java/example/Lib.kt";
+
+  test("counts as empty when nothing suggests that a build fills it", async () => {
+    const ignored = { ".gitignore": "# output\n/build\n.gradle\n*.iml\n*.sw[op]\nlib/src/main/gen/*\n!/.idea/codeStyles/\n", "lib/.gitignore": "build\n" };
+    for (const files of [leftover(), leftover(ignored), leftover({ ".gitmodules": "[submodule \"x\"]\n\tpath = vendor/x\n" })]) {
+      const result = await plan(files, source);
+      assert.deepEqual([result.reasons, result.tests], [[], [APP, HELPER, LIB]]);
+    }
+  });
+
+  test("a rule with a slash holds from its own .gitignore only", async () => {
+    assert.deepEqual((await plan(leftover({ ".gitignore": "test-common/*\n/src/\n" }), source)).reasons, []);
+  });
+
+  test("another project that names the same folder of its own is no sign of a generator", async () => {
+    const other = { "other/build.gradle": "plugins {\n    id 'com.android.library'\n}\nandroid {\n    sourceSets { test.java.srcDirs += 'src/test-common/java' }\n}\n" };
+    assert.deepEqual((await plan(leftover(other), source)).reasons, []);
+  });
+
+  test("its removed last file still selects the project's tests", async () => {
+    const result = await plan(leftover(), "lib/src/test-common/java/example/Gone.kt", "deleted");
+    assert.deepEqual([result.reasons, result.tests], [[], [APP, HELPER, LIB]]);
+  });
+
+  for (const [name, files] of [
+    ["ignored by Git", leftover({ ".gitignore": "lib/src/test-common/\n" })],
+    ["with ignored contents", leftover({ ".gitignore": "/lib/src/test-common/java/*\n" })],
+    ["below an ignored folder", leftover({ "lib/.gitignore": "test-common\n" })],
+    ["ignored by a wildcard", leftover({ ".gitignore": "**/src/*-common/**\n" })],
+    ["ignored by a character class", leftover({ ".gitignore": "[Tt]est-common/\n" })],
+    ["ignored, then partly re-included", leftover({ ".gitignore": "lib/src/test-common/*\n!lib/src/test-common/java\n" })],
+    ["with ignored sources", leftover({ ".gitignore": "*.java\n" })],
+    ["with an ignore rule that can't be read", leftover({ ".gitignore": "odd\\ name\n" })],
+    ["that is a submodule", leftover({ ".gitmodules": "[submodule \"x\"]\n\tpath = lib/src/test-common\n\turl = ../x\n" })],
+    ["that the same build file also uses", ((files) => ({ ...files, "lib/build.gradle": `${files["lib/build.gradle"]}ksp { arg("out", "src/test-common/java") }\n` }))(leftover())],
+    ["that a script writes", leftover({ "tools/gen.sh": "cp -r templates lib/src/test-common/java\n" })],
+    ["that a workflow fills", leftover({ ".github/workflows/ci.yml": "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: unzip x.zip -d lib/src/test-common\n" })],
+    ["whose name says it is generated", leftover({}, "test.java.srcDirs += 'src/gen/java'")],
+    ["named `generated`", leftover({}, "test.java.srcDirs += 'src/generated/java'")],
+    ["that only a local build has filled", leftover({ ".gitignore": "test-common\n", "lib/src/test-common/java/example/Made.java": "package example;\nclass Made {}\n" })],
+    ["of resources that only a local build has filled", leftover({ ".gitignore": "/lib/made/\n", "lib/made/a.txt": "a\n" }, "main.assets.srcDirs += 'made'")],
+    ["outside src", leftover({}, "test.java.srcDirs += 'extra/java'")],
+    ["of assets, which Git may ignore by file type", leftover({}, "main.assets.srcDirs += 'src/extra/assets'")],
+  ] as Array<[string, Files]>) {
+    test(`a folder ${name} still runs everything`, async () => {
+      assert.match((await plan(files, source)).reasons.join("; "), /Gradle lib\/build\.gradle: custom sourceSets require full validation/);
+    });
+  }
+});
+
 describe("literal sourceSets in plain JVM projects", () => {
   const jvm = (sets: string): Files => ({
     "settings.gradle.kts": "include(\":app\", \":core\", \":other\")\n",
