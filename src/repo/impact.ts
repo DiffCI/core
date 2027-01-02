@@ -1170,6 +1170,8 @@ export class ImpactAnalyzer {
       // Where an `import type` edge cannot change a test's outcome (runtimeTestSelection), it cannot change
       // what a setup file does either. 2026-12-01 LobeHub replay h75: types-only files that vitest.config.mts's
       // setup reached through type imports put 8 of 19 commits on the full suite (CLI 0.3.31 had narrowed them).
+      // A module a setup file only replaces (`vi.mock("@/auth", () => ({}))`) is not loaded by it either. 2027-01-02
+      // LobeHub replay k111: that one mock put 10 of 40 commits on the full suite. Tests that import it keep their edges.
       const runtimeOnly = this.runtimeTestSelection && typeof graph.transitiveRuntimeDependentsOf === "function";
       const dedupeOwners = (list: readonly SetupOwner[]): SetupOwner[] => {
         const seen = new Set<string>();
@@ -1186,7 +1188,7 @@ export class ImpactAnalyzer {
         if (runtimeOnly) {
           const found: SetupOwner[] = [...(setup.runtimeOwners.get(path) ?? [])];
           if (setup.owners.has(path) || importedBySetup().has(path)) {
-            for (const dependent of graph.transitiveRuntimeDependentsOf!(path)) {
+            for (const dependent of graph.transitiveRuntimeDependentsOf!(path, { replacedMocks: false })) {
               const depOwners = setup.runtimeOwners.get(dependent);
               if (depOwners) found.push(...depOwners);
             }

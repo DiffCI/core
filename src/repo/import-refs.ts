@@ -29,6 +29,9 @@ export interface ImportRef {
   /** A `vi.mock("./x")` / `jest.mock("./x")` target. Vitest counts these as dependencies of the test;
    * an unresolvable one (a virtual or aliased module) is dropped rather than made unsafe. */
   mock?: boolean;
+  /** A mock whose inline factory takes no parameter (`vi.mock("./x", () => ({}))`): the runner never loads the
+   * real module for it. A factory that asks for the original by name has its own reference (`importActual`). */
+  mockReplaced?: boolean;
   /** Runtime names an `import` statement binds (`default` for a default import); absent means the whole
    * module (namespace and side-effect imports, dynamic imports, require, mocks). */
   names?: string[];
@@ -110,6 +113,15 @@ function isMockModuleCall(expression: ts.Expression): boolean {
   const receiver = (access.expression as ts.Identifier).text;
   return (receiver === "vi" && VI_MOCK_CALLS.has(access.name.text))
     || (receiver === "jest" && JEST_MOCK_CALLS.has(access.name.text));
+}
+
+/** `vi.mock(path, () => ({...}))`: without `importOriginal`, an automock or `{ spy: true }`, nothing loads `path`. */
+function replacesModule(call: ts.CallExpression, sourceFile: ts.SourceFile): boolean {
+  const method = (call.expression as ts.PropertyAccessExpression).name.text;
+  if (method !== "mock" && method !== "doMock") return false;
+  const factory = call.arguments[1];
+  if (!factory || !(ts.isArrowFunction(factory) || ts.isFunctionExpression(factory)) || factory.parameters.length > 0) return false;
+  return ts.isArrowFunction(factory) || !/\barguments\b|\\u/.test(factory.getText(sourceFile));
 }
 
 function isCommonJsExportsAccess(node: ts.PropertyAccessExpression): boolean {
@@ -712,7 +724,7 @@ export function extractFromSourceFile(sourceFile: ts.SourceFile): ExtractedImpor
               });
             }
           } else if (isMock && syntaxLiteral) {
-            refs.push({ specifier: (firstArg as ts.StringLiteralLike).text, kind: "import", dynamic: false, mock: true });
+            refs.push({ specifier: (firstArg as ts.StringLiteralLike).text, kind: "import", dynamic: false, mock: true, ...(replacesModule(call, sourceFile) ? { mockReplaced: true } : {}) });
           } else if (isImportMetaGlob(expr)) {
             // Vite expands these at build time; without them a file loaded only through a glob had no edge.
             const items = ts.isArrayLiteralExpression(firstArg) ? [...firstArg.elements] : [firstArg];

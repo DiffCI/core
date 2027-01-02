@@ -363,3 +363,45 @@ test("a change that reaches a package with the @workflow/vitest plugin selects t
   }
   assert.ok(!(await select("packages/w/README.md", "# w2\n")).includes(integration));
 });
+
+// 2027-01-02 LobeHub replay k111: tests/setup.ts has `vi.mock('@/auth', () => ({ ... }))`. Vitest never loads the real
+// module for that, but the mock counted as an import, so a change to anything the auth module imports ran the whole suite.
+const mockingSetup = (setup: string) => ({
+  "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "es2022" }, include: ["src", "test"] }),
+  "vitest.config.ts": "export default { test: { setupFiles: ['./test/setup.ts'] } };\n",
+  "test/setup.ts": `import { vi } from 'vitest';\n${setup}`,
+  "src/auth.ts": "import { limit } from './limits';\nexport const auth = { limit };\n",
+  "src/limits.ts": "export const limit = 1;\n",
+  "src/limits.test.ts": "import { expect, test } from 'vitest';\nimport { auth } from './auth';\ntest('limit', () => expect(auth.limit).toBeGreaterThan(0));\n",
+});
+const planForLimits = (setup: string) => planForChange(project("vitest", mockingSetup(setup)), "src/limits.ts", "export const limit = 2;\n");
+
+for (const [name, setup] of [
+  ["an arrow factory", "vi.mock('../src/auth', () => ({ auth: {} }));\n"],
+  ["an async arrow factory", "vi.mock('../src/auth', async () => ({ auth: {} }));\n"],
+  ["a function factory", "vi.doMock('../src/auth', function () { return { auth: {} }; });\n"],
+] as const) {
+  test(`a module the setup only replaces through ${name} selects the tests that import it, not every test`, async () => {
+    const plan = await planForLimits(setup);
+    assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
+    assert.deepEqual([...plan.selectedTests], ["src/limits.test.ts"]);
+  });
+}
+
+for (const [name, setup] of [
+  ["an automock", "vi.mock('../src/auth');\n"],
+  ["a spy", "vi.mock('../src/auth', { spy: true });\n"],
+  ["a factory that takes importOriginal", "vi.mock('../src/auth', async (importOriginal) => ({ ...(await importOriginal<object>()) }));\n"],
+  ["a factory that calls vi.importActual", "vi.mock('../src/auth', async () => ({ ...(await vi.importActual<object>('../src/auth')) }));\n"],
+  ["a factory that imports the module", "vi.mock('../src/auth', async () => ({ ...(await import('../src/auth')) }));\n"],
+  ["a function factory that reads arguments", "vi.mock('../src/auth', function () { return arguments[0](); });\n"],
+  ["a factory defined elsewhere", "const factory = async (original: () => Promise<object>) => original();\nvi.mock('../src/auth', factory);\n"],
+  ["a replacing mock beside an import", "import { auth } from '../src/auth';\nvi.mock('../src/auth', () => ({ auth: {} }));\n(globalThis as any).auth = auth;\n"],
+  ["a replacing mock before an automock", "vi.mock('../src/auth', () => ({ auth: {} }));\nvi.doMock('../src/auth');\n"],
+] as const) {
+  test(`a module the setup loads through ${name} still runs every test`, async () => {
+    const plan = await planForLimits(setup);
+    assert.equal(plan.mode, "FULL");
+    assert.ok(plan.fallbackReasons.some((reason) => reason.includes("Test setup file") && reason.includes("src/limits.ts")), plan.fallbackReasons.join("; "));
+  });
+}

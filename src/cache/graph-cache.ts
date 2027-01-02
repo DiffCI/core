@@ -45,7 +45,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 44: leafDirectories cover apps holding any unmodeled language (#613).
 // 45: Astro components with a script filled through `set:html` are read (#618).
 // 46: a bounded computed load follows matching source outside every tsconfig, and TypeScript a `.js` name resolves to (#617).
-export const GRAPH_CACHE_SCHEMA_VERSION = "46";
+// 47: mocks whose factory replaces the module mark their edge `replacedMock`.
+export const GRAPH_CACHE_SCHEMA_VERSION = "47";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

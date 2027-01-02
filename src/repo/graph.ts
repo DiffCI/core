@@ -176,6 +176,8 @@ class DependencyGraphImpl implements DependencyGraph {
   /** `reverse` and `reverseRuntime` without `reads` and `test-reads` edges, which the walks apply only from the changed path. */
   private readonly reverseCode: Record<string, string[]> = {};
   private readonly reverseRuntimeCode: Record<string, string[]> = {};
+  /** `reverseRuntimeCode` without `replacedMock` edges, built on first use. */
+  private reverseRuntimeLoaded: Record<string, string[]> | undefined;
   /** Readers by the directory whose files they read ("" for the repository root). */
   private readonly readersByDirectory = new Map<string, Array<{ reader: string; terminal: boolean }>>();
   private readonly normalizedQueries = new Map<string, string>();
@@ -269,7 +271,20 @@ class DependencyGraphImpl implements DependencyGraph {
   }
 
   transitiveRuntimeDependentsOf(filePath: string, options?: DependentsOptions): string[] {
-    return this.dependentsWalk(filePath, this.reverseRuntimeCode, options);
+    return this.dependentsWalk(filePath, options?.replacedMocks === false ? this.runtimeLoaded() : this.reverseRuntimeCode, options);
+  }
+
+  private runtimeLoaded(): Record<string, string[]> {
+    if (this.reverseRuntimeLoaded) return this.reverseRuntimeLoaded;
+    const mocked = new Set(this.edges.filter((edge) => edge.replacedMock).map((edge) => edge.to));
+    if (mocked.size === 0) return (this.reverseRuntimeLoaded = this.reverseRuntimeCode);
+    const loaded = { ...this.reverseRuntimeCode };
+    for (const path of mocked) if (loaded[path]) loaded[path] = [];
+    for (const edge of this.edges) {
+      if (!mocked.has(edge.to) || edge.replacedMock || edge.kind === "type-import" || edge.kind === "reads" || edge.kind === "test-reads") continue;
+      loaded[edge.to]?.push(edge.from);
+    }
+    return (this.reverseRuntimeLoaded = loaded);
   }
 
   /** Dependents through code edges, plus what reads the files of `filePath`'s directories. A reader is
@@ -1173,6 +1188,7 @@ export async function buildDependencyGraph(
     }
   }
   const edgeKeys = new Set<string>(edges.map((edge) => `${edge.from}|${edge.to}|${edge.kind}`));
+  const replacedMockEdges = new Map<string, DependencyEdge>();
   const bindings: Record<string, ModuleBindings> = {};
   const bindingsOf = (path: string): ModuleBindings => (bindings[path] ??= { locals: [], imports: {}, reexports: {} });
 
@@ -1199,9 +1215,15 @@ export async function buildDependencyGraph(
   function addEdge(from: string, to: string, kind: DependencyEdgeKind, ref?: ImportRef): void {
     recordBinding(from, to, kind, ref);
     const key = `${from}|${to}|${kind}`;
-    if (edgeKeys.has(key)) return;
+    if (edgeKeys.has(key)) {
+      // A second statement that loads the module (an import, an automock) makes this a real dependency.
+      if (!ref?.mockReplaced) delete replacedMockEdges.get(key)?.replacedMock;
+      return;
+    }
     edgeKeys.add(key);
-    edges.push({ from, to, kind });
+    const edge: DependencyEdge = { from, to, kind, ...(ref?.mockReplaced ? { replacedMock: true } : {}) };
+    if (edge.replacedMock) replacedMockEdges.set(key, edge);
+    edges.push(edge);
   }
 
   function recordUnresolved(

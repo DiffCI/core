@@ -244,10 +244,14 @@ export interface DependencyEdge {
   from: string;
   to: string;
   kind: DependencyEdgeKind;
+  /** Every statement behind this edge mocks `to` with a factory that never loads it. */
+  replacedMock?: boolean;
 }
 
 export interface DependentsOptions {
   reads?: boolean;
+  /** `false` leaves out edges that only mock their target with a replacement (`replacedMock`). */
+  replacedMocks?: boolean;
 }
 
 export interface DependencyGraphNode {
