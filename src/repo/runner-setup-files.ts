@@ -663,11 +663,15 @@ export function scopedConfigDirectory(config: string, files: readonly string[], 
 }
 
 const ALIAS_KEYS = new Set(["alias", "aliases", "moduleNameMapper"]);
+/** Objects whose `include` and `exclude` choose files by path. A plugin's own options are not among them. */
+const PATTERN_OWNERS = new Set(["test", "coverage", "typecheck", "benchmark"]);
 
 /**
  * Path strings the code at `path` gives only as module aliases (`alias: { "@/server": resolve(__dirname, "./src/server") }`),
  * in place or through a variable of the same file. A configuration does not load an alias target: a test that
- * imports the alias does. A string that is also written anywhere else is left out.
+ * imports the alias does. The patterns of a test or coverage `include` and `exclude` are the same: they pick files and
+ * load none (vuejs/core keeps `packages/runtime-core/src/profiling.ts` out of its coverage, and since CLI 0.3.112 every
+ * change behind that file ran all 198 tests). A string that is also written anywhere else is left out.
  */
 export function aliasOnlyPaths(path: string, content: string): string[] {
   const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true);
@@ -675,10 +679,12 @@ export function aliasOnlyPaths(path: string, content: string): string[] {
   const regions = new Set<ts.Node>();
   const pending: ts.Expression[] = [];
   const keyOf = (name: ts.PropertyName) => ts.isIdentifier(name) || ts.isStringLiteralLike(name) ? name.text : "";
+  const ownerOf = (node: ts.Node): string => ts.isObjectLiteralExpression(node.parent) && ts.isPropertyAssignment(node.parent.parent) ? keyOf(node.parent.parent.name) : "";
   const scan = (node: ts.Node): void => {
     // Two variables of one name are not told apart, so neither is followed.
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) variables.set(node.name.text, variables.has(node.name.text) ? undefined : node.initializer);
     if (ts.isPropertyAssignment(node) && ALIAS_KEYS.has(keyOf(node.name))) pending.push(node.initializer);
+    if (ts.isPropertyAssignment(node) && /^(?:include|exclude)$/.test(keyOf(node.name)) && PATTERN_OWNERS.has(ownerOf(node))) pending.push(node.initializer);
     if (ts.isShorthandPropertyAssignment(node) && ALIAS_KEYS.has(node.name.text)) pending.push(node.name);
     ts.forEachChild(node, scan);
   };

@@ -118,6 +118,25 @@ describe("A Vitest configuration that names source files", () => {
     });
   }
 
+  // vuejs/core: since CLI 0.3.112 every change behind a file its configuration keeps out of coverage ran all 198 tests.
+  const HELPER = "import { readdirSync, statSync } from 'node:fs';\nimport path from 'node:path';\nimport { fileURLToPath } from 'node:url';\nconst entry = (p) => path.resolve(fileURLToPath(import.meta.url), `../../packages/${p}/src/index.ts`);\nconst entries = { one: entry('one') };\nfor (const dir of readdirSync(new URL('../packages', import.meta.url))) {\n  if (statSync(new URL(`../packages/${dir}`, import.meta.url)).isDirectory()) entries[`@x/${dir}`] = entry(dir);\n}\nexport { entries };\n";
+  for (const [name, config, more] of [
+    ["a coverage list", "export default defineConfig({ test: { coverage: { include: ['src/**'], exclude: ['src/server.ts'] } } });\n", {}],
+    ["a project's test list", "export default defineConfig({ test: { projects: [{ test: { exclude: ['src/server.test.ts'] } }, { test: { include: ['src/server.test.ts'] } }] } });\n", {}],
+    ["an alias helper that lists the packages", "import { entries } from './scripts/aliases.js';\nexport default defineConfig({ resolve: { alias: entries }, test: { coverage: { exclude: ['src/server.ts'] } } });\n", { "scripts/aliases.js": HELPER, "packages/one/src/index.ts": "export const one = 1;\n" }],
+  ] as const) {
+    it(`selects only the tests behind a file named in ${name}`, async () => {
+      const [dep] = await planChanges(files(config, more), "src/dep.ts");
+      assert.deepEqual(dep, ONE);
+    });
+  }
+
+  it("selects only the tests behind a package whose directory an alias helper lists", async () => {
+    const [index] = await planChanges(files("import { entries } from './scripts/aliases.js';\nexport default defineConfig({ resolve: { alias: entries } });\n",
+      { "scripts/aliases.js": HELPER, "packages/one/src/index.ts": "import { inner } from './inner';\nexport const one = inner;\n", "packages/one/src/inner.ts": "export const inner = 1;\n", "packages/one/src/one.test.ts": test("./index") }), "packages/one/src/inner.ts");
+    assert.deepEqual(index, { mode: "SELECTIVE", tests: ["packages/one/src/one.test.ts"], reasons: [] });
+  });
+
   it("selects only the tests behind a module its setup file replaces with a mock", async () => {
     const [dep] = await planChanges(files("export default defineConfig({ test: { setupFiles: [resolve(__dirname, './src/setup.ts')] } });\n",
       { "src/setup.ts": "import { vi } from 'vitest';\nvi.mock('./server', () => ({ server: 1 }));\n" }), "src/dep.ts");
@@ -133,6 +152,8 @@ describe("A Vitest configuration that names source files", () => {
     ["imports", "import { server } from './src/server';\nexport default defineConfig({ define: { __S__: server } });\n", {}],
     ["imports and aliases", `import { server } from './src/server';\nexport default defineConfig({ define: { __S__: server }, resolve: { alias: { '@/server': ${target} } } });\n`, {}],
     ["names outside an alias", "export default defineConfig({ plugins: [load('./src/server.ts')] });\n", {}],
+    ["names in a plugin's own include", "export default defineConfig({ plugins: [load({ include: ['./src/server.ts'] })] });\n", {}],
+    ["names both in a coverage list and elsewhere", "export default defineConfig({ plugins: [load('src/server.ts')], test: { coverage: { exclude: ['src/server.ts'] } } });\n", {}],
     ["names both in an alias and elsewhere", "export default defineConfig({ plugins: [load('./src/server.ts')], resolve: { alias: { '@/server': resolve(__dirname, './src/server.ts') } } });\n", {}],
     ["reaches through a helper it imports", "import { server } from './build/helper';\nexport default defineConfig({ define: { __S__: server } });\n", { "build/helper.ts": "export { server } from '../src/server';\n" }],
   ] as const) {
