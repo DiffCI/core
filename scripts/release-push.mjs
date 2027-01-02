@@ -80,7 +80,16 @@ function hasReleasedEngine(sha) {
     try { execFileSync("git", ["diff", "--quiet", from, sha, "--", ...paths], { stdio: "ignore" }); return true; }
     catch { return false; } // also when this clone lacks the commit, such as a deleted branch's
   };
-  return same(pin, "src") && same("HEAD", "packages/diffci-cli/src", "scripts/selection-baseline.json", "scripts/selection-regression.mjs");
+  return same(pin, "src") && same("HEAD", "packages/diffci-cli/src", "scripts/selection-baseline.json", "scripts/selection-regression.mjs", ".github/workflows/selection-regression.yml");
+}
+
+/** Throws unless a passing run planned the released engine. Also the publishing workflow's check (--check-selection). */
+function requireSelectionRun() {
+  // A run that replayed an older published CLI (workflow_dispatch with cli-version) is titled so, and does not count.
+  const passed = execFileSync("gh", ["api", "repos/DiffCI/core/actions/workflows/selection-regression.yml/runs?status=success&per_page=100",
+    "--jq", '.workflow_runs[] | select(.display_title | startswith("Published CLI") | not) | .head_sha'], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const gateProblem = selectionGateProblem(passed, hasReleasedEngine);
+  if (gateProblem) throw new Error(gateProblem);
 }
 
 function main() {
@@ -97,14 +106,13 @@ function main() {
   });
   if (problem) throw new Error(problem);
   execFileSync(process.execPath, ["scripts/check-agent-packaging.mjs"], { stdio: "inherit" });
-  // A run that replayed an older published CLI (workflow_dispatch with cli-version) is titled so, and does not count.
-  const passed = execFileSync("gh", ["api", "repos/DiffCI/core/actions/workflows/selection-regression.yml/runs?status=success&per_page=50",
-    "--jq", '.workflow_runs[] | select(.display_title | startswith("Published CLI") | not) | .head_sha'], { encoding: "utf8" }).split("\n").filter(Boolean);
-  const gateProblem = selectionGateProblem(passed, hasReleasedEngine);
-  if (gateProblem) throw new Error(gateProblem);
+  requireSelectionRun();
   console.log(`Pushing Release CLI ${version} without the local verify: Core CI runs the full suite and gates publishing.`);
   execFileSync("git", ["push", "--no-verify", "origin", "HEAD:refs/heads/main"], { stdio: "inherit" });
   execFileSync(process.execPath, ["scripts/release-tags.mjs"], { stdio: "inherit" });
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv.includes("--check-selection")) requireSelectionRun();
+  else main();
+}

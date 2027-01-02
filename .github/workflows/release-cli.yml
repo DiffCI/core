@@ -62,6 +62,23 @@ jobs:
           echo "::error::Core CI on $GITHUB_SHA did not finish within 50 minutes." >&2
           exit 1
 
+  # npm run release:push checks this before it pushes anything; this job covers a release tagged any other way.
+  require-selection-check:
+    name: Require a passing Selection regression run for the released engine
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find a passing run of this engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-push.mjs --check-selection
+
   verify-muse-plugin-integrity:
     name: Verify Muse marketplace package integrity
     runs-on: ubuntu-26.04
@@ -251,7 +268,7 @@ jobs:
 
   publish:
     name: Publish @diffci.com/diffci
-    needs: [approve-release, require-green-ci, build, require-product-dispatch, require-gitlab-catalog-key, verify-muse-plugin-integrity]
+    needs: [approve-release, require-green-ci, require-selection-check, build, require-product-dispatch, require-gitlab-catalog-key, verify-muse-plugin-integrity]
     runs-on: ubuntu-26.04
     permissions:
       # Only the OIDC token npm trusted publishing exchanges. No checkout, no dependency install and no lifecycle

@@ -309,6 +309,288 @@
      "total": 893
     }
    ]
+  },
+  {
+   "repo": "airbnb/lottie-android",
+   "branch": "master",
+   "commits": [
+    {
+     "sha": "05ea92e90381eb8a8ae06855ea2b74f322bebbec",
+     "base": "c8addcb776f6cd940abaf55ae6b471e55b626eb9",
+     "mode": "SELECTIVE",
+     "selected": 24,
+     "total": 24
+    },
+    {
+     "sha": "05ee1c167c79090276b2519165649977ef14d76f",
+     "base": "90f9f0361a7fd7b1884fc2ed8455d6ce6ad19a77",
+     "mode": "SELECTIVE",
+     "selected": 24,
+     "total": 24
+    }
+   ]
+  },
+  {
+   "repo": "oakserver/oak",
+   "branch": "main",
+   "commits": [
+    {
+     "sha": "9e2ca3c581cba68b5a200e7389dcd3622f684f62",
+     "base": "d86d5464bb5cd221679177677ccafa77d8e00006",
+     "mode": "SELECTIVE",
+     "selected": 0,
+     "total": 21
+    },
+    {
+     "sha": "185baef02551a84798000f25d3bd01c2fdfcb1ce",
+     "base": "18cdfde11df7aa0e6be7f7e0b6cd4e1a67b94f61",
+     "mode": "SELECTIVE",
+     "selected": 16,
+     "total": 21
+    },
+    {
+     "sha": "be44d901005924051e677fc75d39772f77f5c099",
+     "base": "a766bcfc07662fdf9e24898f9580088fba9e9bfc",
+     "mode": "SELECTIVE",
+     "selected": 16,
+     "total": 21
+    },
+    {
+     "sha": "9f650d01dd55d88878790db7471cb0007ebaa9f8",
+     "base": "51cc817b3b638a4e2a1c23f7be5edd0be5bbd6b8",
+     "mode": "SELECTIVE",
+     "selected": 16,
+     "total": 21
+    }
+   ]
+  },
+  {
+   "repo": "NASA-AMMOS/plandev-ui",
+   "branch": "develop",
+   "commits": [
+    {
+     "sha": "0e9830d833cdbbf5af80c7e99d443aac3ec38e8c",
+     "base": "6c0c635fac5069c84ed18727d7abaac08dc2f833",
+     "mode": "SELECTIVE",
+     "selected": 92,
+     "total": 118
+    },
+    {
+     "sha": "c25d914e3f8d8e51a0d33f274e72db7e4616ec31",
+     "base": "c042497374c648310217a1b9f73b9677abf13741",
+     "mode": "SELECTIVE",
+     "selected": 94,
+     "total": 118
+    },
+    {
+     "sha": "21bf7f8b0031108f35e4a8de58a9cb6876e0b828",
+     "base": "61125831967da21507b876f9de66747ad805f926",
+     "mode": "SELECTIVE",
+     "selected": 52,
+     "total": 118
+    },
+    {
+     "sha": "61125831967da21507b876f9de66747ad805f926",
+     "base": "4f08775de5c2ef34f8610d5a348d811c68d0e0cc",
+     "mode": "SELECTIVE",
+     "selected": 52,
+     "total": 118
+    },
+    {
+     "sha": "604042e00d864fbd244704d207069f1c7dc13904",
+     "base": "4678115e8e8bc78cc4634f24ae96164797edab4a",
+     "mode": "SELECTIVE",
+     "selected": 91,
+     "total": 118
+    },
+    {
+     "sha": "fcdb27a05612b510e3737fc8ee73cd442ec0c6fc",
+     "base": "236299eeeb038fc652af4fe3f5b9bd50e735a024",
+     "mode": "SELECTIVE",
+     "selected": 93,
+     "total": 119
+    },
+    {
+     "sha": "ee7d7156ff40e0ec87a014f44382938b98aa6d5d",
+     "base": "bd8312fde8ea722a56870e592c8420e013abae02",
+     "mode": "SELECTIVE",
+     "selected": 90,
+     "total": 118
+    }
+   ]
+  },
+  {
+   "repo": "digitalservicebund/zfl-website",
+   "branch": "main",
+   "commits": [
+    {
+     "sha": "05a5c02b1b52012a849abb324ffa76e12e91ae3d",
+     "base": "3d0125e4f9472eed5d7b7dc813f2198122096ceb",
+     "mode": "SELECTIVE",
+     "selected": 14,
+     "total": 38
+    },
+    {
+     "sha": "3d0125e4f9472eed5d7b7dc813f2198122096ceb",
+     "base": "8a911fe729a7289989e5e971dfa4db17650f4610",
+     "mode": "SELECTIVE",
+     "selected": 14,
+     "total": 38
+    },
+    {
+     "sha": "8a911fe729a7289989e5e971dfa4db17650f4610",
+     "base": "00d611c66ce550da5be4986b6ac9c2a3190a9248",
+     "mode": "SELECTIVE",
+     "selected": 14,
+     "total": 38
+    },
+    {
+     "sha": "00d611c66ce550da5be4986b6ac9c2a3190a9248",
+     "base": "a6d6d6a189fdaa3d98ef6eb465f176d996dcbd2a",
+     "mode": "SELECTIVE",
+     "selected": 15,
+     "total": 38
+    },
+    {
+     "sha": "a6d6d6a189fdaa3d98ef6eb465f176d996dcbd2a",
+     "base": "819026d15ff136b9724e68a7691510cec2a8c097",
+     "mode": "SELECTIVE",
+     "selected": 14,
+     "total": 38
+    }
+   ]
+  },
+  {
+   "repo": "gin-gonic/gin",
+   "branch": "master",
+   "prepare": [
+    "go",
+    "mod",
+    "download"
+   ],
+   "commits": [
+    {
+     "sha": "fb52af1a7028ed3e483b040be97dcf8668eece4b",
+     "base": "0a0fadc01c5925fb9984c7f2a88e38c7b7991cfd",
+     "mode": "SELECTIVE",
+     "selected": 42,
+     "total": 48
+    },
+    {
+     "sha": "0a0fadc01c5925fb9984c7f2a88e38c7b7991cfd",
+     "base": "41f4cb0fc60cb7c5722eab08122ab3e0fe66fb2d",
+     "mode": "SELECTIVE",
+     "selected": 27,
+     "total": 47
+    },
+    {
+     "sha": "171bf345bd0145f2dcf933f02daba80b57139519",
+     "base": "00e310d44603b75e24c867a12c508bc8ad8df45f",
+     "mode": "SELECTIVE",
+     "selected": 25,
+     "total": 45
+    },
+    {
+     "sha": "00e310d44603b75e24c867a12c508bc8ad8df45f",
+     "base": "f6616a55aec28619a7e0ec6f24c887a50e4275c5",
+     "mode": "SELECTIVE",
+     "selected": 25,
+     "total": 45
+    }
+   ]
+  },
+  {
+   "repo": "resilience4j/resilience4j",
+   "branch": "master",
+   "commits": [
+    {
+     "sha": "41544fc1b014ac49f5417ac53c5a51f027ff9a69",
+     "base": "ec79f4a66d0890b3ea64b47ca6b48e7e1f98841d",
+     "mode": "SELECTIVE",
+     "selected": 10,
+     "total": 545
+    },
+    {
+     "sha": "2671d78c7b9852f9947199a932b26e050c0c6d65",
+     "base": "87b88b1bcc26f3b89b9804fdf838c0eb42c2158d",
+     "mode": "SELECTIVE",
+     "selected": 23,
+     "total": 548
+    },
+    {
+     "sha": "6892690e2b52dce442128ded8a09ece44b3db900",
+     "base": "8d4193d853d173c7037a7241997cbbbad7a169ca",
+     "mode": "SELECTIVE",
+     "selected": 65,
+     "total": 545
+    },
+    {
+     "sha": "ef71d8e651af813c12049f4f94a9e68e219ef0bf",
+     "base": "41544fc1b014ac49f5417ac53c5a51f027ff9a69",
+     "mode": "SELECTIVE",
+     "selected": 131,
+     "total": 545
+    },
+    {
+     "sha": "fc5636b379e5d94247fe1ad8d7521241eb26e9ea",
+     "base": "cec580d01b3fc33dcb501043463f18ca881b9779",
+     "mode": "SELECTIVE",
+     "selected": 401,
+     "total": 547
+    },
+    {
+     "sha": "cec580d01b3fc33dcb501043463f18ca881b9779",
+     "base": "158b64c235ecec44791923e4155d7e74e1217c30",
+     "mode": "SELECTIVE",
+     "selected": 449,
+     "total": 547
+    },
+    {
+     "sha": "bdae34ae66a4f2d5d548b8e1c03d52358ce05f34",
+     "base": "7333ba1a28cd53869f115a45ee669b76442df9bb",
+     "mode": "SELECTIVE",
+     "selected": 449,
+     "total": 546
+    },
+    {
+     "sha": "7e3ab5252ed380b596e25240f19376a4435570b8",
+     "base": "fc5636b379e5d94247fe1ad8d7521241eb26e9ea",
+     "mode": "SELECTIVE",
+     "selected": 450,
+     "total": 548
+    }
+   ]
+  },
+  {
+   "repo": "rust-cli/anstyle",
+   "branch": "main",
+   "prepare": [
+    "cargo",
+    "fetch"
+   ],
+   "commits": [
+    {
+     "sha": "f9639e70cb43f456ab15f04446f4c80e2163f452",
+     "base": "5a4a67f7b8358564fb9337f2955553f166ad57bd",
+     "mode": "SELECTIVE",
+     "selected": 1,
+     "total": 25
+    },
+    {
+     "sha": "1c4609a7b3ac7cbe0fd60e3fb2b410db877758e0",
+     "base": "d234fa36798244f2f68c0b8d0f831d554d8cdc6d",
+     "mode": "SELECTIVE",
+     "selected": 2,
+     "total": 25
+    },
+    {
+     "sha": "4e584086dc7bff99f20506999509af6f1add7440",
+     "base": "25e9c043e8b4af3c404df9f13a98b3366fdc4045",
+     "mode": "SELECTIVE",
+     "selected": 1,
+     "total": 25
+    }
+   ]
   }
  ]
 }

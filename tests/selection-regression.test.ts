@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { acceptResults, comparePlan, planOf, shardMatrix, workspaceLinks } from "../scripts/selection-regression.mjs";
 
 interface Commit { sha: string; base: string; mode: string; selected: number; total: number; because?: string }
-const baseline: { repositories: { repo: string; branch: string; commits: Commit[] }[] } = JSON.parse(readFileSync("scripts/selection-baseline.json", "utf8"));
+const baseline: { repositories: { repo: string; branch: string; prepare?: string[]; commits: Commit[] }[] } = JSON.parse(readFileSync("scripts/selection-baseline.json", "utf8"));
 const plan = (mode: string, selected: number, total = 100) => ({ mode, selected, total, reasons: [] });
 
 test("a commit that stops narrowing is a regression", () => {
@@ -55,6 +55,15 @@ test("only the root's workspace packages are linked", () => {
   const manifests = [{ name: "root", folder: "" }, { name: "@o/shell", folder: "packages/shell" }, { name: "@o/unused", folder: "packages/unused" }];
   const root = { dependencies: { "@o/shell": "workspace:*", "@o/gone": "workspace:*", react: "^19.0.0" } };
   assert.deepEqual(workspaceLinks(root, manifests), [{ name: "@o/shell", folder: "packages/shell" }]);
+});
+
+test("preparing a target only downloads modules", () => {
+  const allowed = ["go mod download", "cargo fetch"];
+  for (const { repo, prepare } of baseline.repositories) if (prepare) assert.ok(allowed.includes(prepare.join(" ")), repo);
+});
+
+test("the publishing workflow needs the selection check", () => {
+  assert.match(readFileSync(".github/workflows/release-cli.yml", "utf8"), /publish:\r?\n(?:.*\r?\n)*?\s+needs: \[[^\]]*require-selection-check/);
 });
 
 test("the shards cover every pinned commit", () => {

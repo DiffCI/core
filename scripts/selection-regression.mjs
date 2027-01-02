@@ -4,7 +4,7 @@
 // LobeHub went from 38 of 40 commits narrowed (CLI 0.3.31) to 19, 11 and then 0 (0.3.109) while every test here
 // passed: each release was correct on its own fixtures, and nobody replayed the repository in between. This script
 // plans the pinned public commits in scripts/selection-baseline.json with the engine in this checkout and compares
-// every plan with the recorded one. It clones, reads and plans; it installs nothing and runs no code from a target.
+// every plan with the recorded one. It clones, reads and plans. It runs no code from a target; `prepare` only downloads Go or Cargo modules.
 //
 // A regression is a commit that was SELECTIVE and now runs everything, a plan that selects clearly more tests, or an
 // observation that fails. A safety fix may widen a plan on purpose: record that with `accept`, which needs a reason.
@@ -116,6 +116,8 @@ function run() {
     git("fetch", "-q", "--filter=blob:none", "origin", commit.sha, commit.base);
     git("checkout", "-q", "--force", "--detach", commit.sha);
     linkWorkspacePackages(checkout);
+    // Go and Cargo metadata resolve offline, so their modules must be present. Downloading them runs no target code.
+    if (target.prepare) execFileSync(target.prepare[0], target.prepare.slice(1), { cwd: checkout, stdio: ["ignore", "ignore", "inherit"] });
     const started = Date.now();
     const observed = spawnSync(process.execPath, [cli, "observe", "--no-send", "--repo", checkout, "--base", commit.base, "--head", commit.sha, "--json"],
       { encoding: "utf8", maxBuffer: 512 * 1024 * 1024, stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, DO_NOT_TRACK: "1" } });
