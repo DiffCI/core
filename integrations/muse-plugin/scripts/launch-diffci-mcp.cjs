@@ -22,7 +22,7 @@ const { delimiter, dirname, join, resolve } = require("node:path");
 const npxArgs = [
   "--yes",
   "--package",
-  "@diffci.com/diffci@0.3.112",
+  "@diffci.com/diffci@0.3.113",
   "diffci-mcp",
 ];
 

@@ -1,6 +1,6 @@
 {
   "name": "@diffci.com/diffci",
-  "version": "0.3.112",
+  "version": "0.3.113",
   "description": "Verification for AI coding agents: runs the tests and checks a change affects, with full fallback and a receipt",
   "keywords": [
     "ci",
@@ -81,7 +81,7 @@
     "test": "node scripts/run-tests.mjs"
   },
   "dependencies": {
-    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#df1134db9d33315e07fd55c99065f103e823644c",
+    "@diffci.com/core": "git+https://github.com/DiffCI/core.git#10875dc32763e9d1398b346cdc061e70414a6e02",
     "saxes": "6.0.0",
     "yaml": "^2.9.0"
   },
