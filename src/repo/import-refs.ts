@@ -32,6 +32,9 @@ export interface ImportRef {
   /** A mock whose inline factory takes no parameter (`vi.mock("./x", () => ({}))`): the runner never loads the
    * real module for it. A factory that asks for the original by name has its own reference (`importActual`). */
   mockReplaced?: boolean;
+  /** `require.resolve("x")` or `import.meta.resolve("x")`: the file is named, not loaded. Whoever gets the path
+   * usually loads it, so one in a workspace package is a dependency; any other name is left alone (#625). */
+  resolveOnly?: boolean;
   /** Runtime names an `import` statement binds (`default` for a default import); absent means the whole
    * module (namespace and side-effect imports, dynamic imports, require, mocks). */
   names?: string[];
@@ -299,6 +302,15 @@ function isImportMetaGlob(expression: ts.Expression): boolean {
   if (access.expression.kind !== META_PROPERTY || (access.expression as ts.MetaProperty).keywordToken !== IMPORT_KEYWORD) return false;
   const name = access.name.text;
   return name === "glob" || name === "globEager";
+}
+
+/** `require.resolve` (not a local `require`, which the caller checks) or `import.meta.resolve`. */
+function isResolveCall(expression: ts.Expression, requireShadowed: boolean): boolean {
+  if (expression.kind !== PROPERTY_ACCESS_EXPRESSION) return false;
+  const access = expression as ts.PropertyAccessExpression;
+  if (access.name.text !== "resolve") return false;
+  if (access.expression.kind === IDENTIFIER) return !requireShadowed && (access.expression as ts.Identifier).text === "require";
+  return access.expression.kind === META_PROPERTY && (access.expression as ts.MetaProperty).keywordToken === IMPORT_KEYWORD;
 }
 
 /** Where Astro looks for the content config, under `src/` or the directory a project's `srcDir` names. */
@@ -725,6 +737,9 @@ export function extractFromSourceFile(sourceFile: ts.SourceFile): ExtractedImpor
             }
           } else if (isMock && syntaxLiteral) {
             refs.push({ specifier: (firstArg as ts.StringLiteralLike).text, kind: "import", dynamic: false, mock: true, ...(replacesModule(call, sourceFile) ? { mockReplaced: true } : {}) });
+          } else if (syntaxLiteral && isResolveCall(expr, shadowDepth > 0)) {
+            // The literal is still visited as a path, which is what links `require.resolve("./local.js")`.
+            refs.push({ specifier: (firstArg as ts.StringLiteralLike).text, kind: "require", dynamic: false, resolveOnly: true });
           } else if (isImportMetaGlob(expr)) {
             // Vite expands these at build time; without them a file loaded only through a glob had no edge.
             const items = ts.isArrayLiteralExpression(firstArg) ? [...firstArg.elements] : [firstArg];

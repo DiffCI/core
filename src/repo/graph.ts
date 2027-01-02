@@ -1910,6 +1910,17 @@ export async function buildDependencyGraph(
     if (scope && sf.referencedFiles) adapterBlockers.push(`Triple-slash file references in the scoped suite require full validation: ${importerRel}`);
     if (deno) followDenoReferences(importerRel);
     for (const ref of refs) {
+      // A path asked for by name matters when it is in a workspace package: a change there reaches whoever loads
+      // it (#625). An installed package is found through the lockfile change, and a name nothing answers to is
+      // usually probed inside a `try`.
+      if (ref.resolveOnly) {
+        const named = scope || deno || !inWorkspace(importerRel) ? undefined : workspaceSources.packageFor(ref.specifier);
+        if (named?.subpath === "./package.json") {
+          recordAssetEdge(importerRel, `${named.pkg.root}/package.json`, ref);
+          continue;
+        }
+        if (named ? !workspaceSources.names(named.pkg, named.subpath) || workspaceSources.blocksSubpath(named.pkg, named.subpath) : !/^\.\.?(?:\/|$)/.test(ref.specifier) || !importedPackageDirectory(importerRel, ref.specifier)) continue;
+      }
       // Expression text is not a module name. In particular, import(name) must
       // not be classified as an external package called "name".
       if (ref.computed && ref.atLoad) bindingsOf(importerRel).computedAtLoad = true;

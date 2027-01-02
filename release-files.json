@@ -661,6 +661,7 @@
     "src/repo/spawned-entries.ts",
     "tests/repo/spawned-entries.test.ts",
     "tests/repo/repository-listing.test.ts",
+    "tests/repo/resolve-call.test.ts",
     "tests/repo/python-adapter.test.ts",
     "tests/repo/python-declared-inputs.test.ts",
     "tests/repo/python-django-assets.test.ts",

@@ -55,7 +55,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 54: platform files include out-of-tree platforms and the names `haste.platforms` adds (#597).
 // 55: a followed file with a syntax error is a node whose imports are unknown (#621).
 //     An import of a package's own directory (`require("..")`) has an edge to that package's source.
-export const GRAPH_CACHE_SCHEMA_VERSION = "55";
+// 56: `require.resolve` of a workspace package has an edge to that package's source (#625).
+export const GRAPH_CACHE_SCHEMA_VERSION = "56";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;
