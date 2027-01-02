@@ -858,6 +858,11 @@ export function planSelectiveTestCommands(
     return { commands: [...jsPlan.commands, ...groups.map(group => group.commandSpec)], groups: [...jsPlan.groups, ...groups], unroutedPaths: [] };
   }
   const javaPaths = selectedPaths.filter((path) => path.endsWith(".java") || path.endsWith(".kt") || (path.endsWith(".groovy") && Object.hasOwn(profile.gradleTestProjects ?? {}, path)));
+  const instrumented = new Set(profile.instrumentedTests ?? []);
+  const device = selectedPaths.filter((path) => instrumented.has(path));
+  if (device.length) {
+    return { commands: [], groups: [], unroutedPaths: device, refusalReason: "Android instrumented tests need a device or emulator; run their connected task, such as connectedDebugAndroidTest" };
+  }
   // Gradle (#68 step 3): one `./gradlew :project:test` task per selected project, through the wrapper the
   // repository commits. Selection is per project: Gradle finds test classes by scanning, not by file name.
   const gradleProjects = profile.gradleTestProjects ?? {};
@@ -869,7 +874,10 @@ export function planSelectiveTestCommands(
     if (!profile.gradleWrapper) return refuse("Gradle test commands require the Gradle wrapper (gradlew) at the repository root");
     const projects = [...new Set(javaPaths.map((path) => gradleProjects[path]!))].sort();
     if (projects.some((project) => !/^:(?:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)*)?$/.test(project))) return refuse("Invalid Gradle project target");
-    const commandSpec: CommandSpec = { executable: "./gradlew", args: [...projects.map((project) => project === ":" ? ":test" : `${project}:test`), "--continue"] };
+    // An Android project runs the variant tasks its CI runs, when they are known (#586).
+    const tasks = (project: string): string[] => Object.hasOwn(profile.gradleTestTasks ?? {}, project) ? profile.gradleTestTasks![project]! : ["test"];
+    if (projects.some((project) => !tasks(project).length || tasks(project).some((task) => !/^test\w*$/.test(task)))) return refuse("Invalid Gradle test task");
+    const commandSpec: CommandSpec = { executable: "./gradlew", args: [...projects.flatMap((project) => tasks(project).map((task) => project === ":" ? `:${task}` : `${project}:${task}`)), "--continue"] };
     const group: SelectiveTestCommandGroup = { runnerId: "gradle:test", label: "Gradle project tests", paths: [...javaPaths].sort(), commandSpec };
     return { commands: [commandSpec], groups: [group], unroutedPaths: [] };
   }

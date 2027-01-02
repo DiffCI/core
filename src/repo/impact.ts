@@ -477,6 +477,13 @@ function alwaysRunChecksFromProfile(profile: RepositoryProfile): AlwaysRunCheck[
   ];
 }
 
+/** The project file standing for an Android resource, asset or manifest, present or deleted (#586). */
+function androidResourceOwner(path: string, profile: RepositoryProfile): string | undefined {
+  const roots = profile.androidResourceRoots ?? {};
+  const root = Object.keys(roots).find((root) => root.endsWith("/") ? path.startsWith(root) : path === root);
+  return root === undefined ? undefined : roots[root];
+}
+
 export class ImpactAnalyzer {
   private alwaysRunChecks: AlwaysRunCheck[];
   private isTestFile: IsTestFile = DEFAULT_TEST_FILE_MATCHER;
@@ -1363,6 +1370,11 @@ export class ImpactAnalyzer {
     // reaches Rust only through the sources naming it, which are selected above (#463). Asset routing
     // covers named ones; changed files of other kinds still reach their folder's blockers.
     const blockerPaths = changedPaths.filter((path) => !this.rustOutsideFiles.has(path));
+    // A deleted Android resource has no node: its project's file stands for it, so blockers it reaches still apply.
+    for (const path of changedPaths) {
+      const owner = hasNode(graph, path) ? undefined : androidResourceOwner(path, profile);
+      if (owner) blockerPaths.push(owner);
+    }
     const reachedScopedBlockers = relevantScopedAdapterBlockers(graphResult, blockerPaths);
     for (const blocker of reachedScopedBlockers) {
       if (!fallbackReasons.includes(blocker.reason)) fallbackReasons.push(blocker.reason);
@@ -1504,6 +1516,15 @@ export class ImpactAnalyzer {
       }
     }
 
+    // Android instrumented tests need a device, so no unit-test command covers them either (#586).
+    const instrumented = new Set(profile.instrumentedTests ?? []);
+    for (const [path, impact] of affectedTests) {
+      if (!instrumented.has(path)) continue;
+      testsOutsideFullSuite.push(impact);
+      affectedTests.delete(path);
+      evidence.push(makeEvidence("OUTSIDE_FULL_SUITE", path, `${path} is an Android instrumented test and needs a device or emulator; reported outside the unit tests`));
+    }
+
     if (this.readersNotSearched.size > 0) {
       const paths = [...this.readersNotSearched].sort();
       riskSignals.push({ level: "info", reason: "READERS_NOT_SEARCHED", message: `Readers of ${paths.length} changed file(s) were not searched because full validation was already required`, paths: paths.slice(0, 20) });
@@ -1519,8 +1540,8 @@ export class ImpactAnalyzer {
       affectedSourceFiles: Array.from(affectedSources.keys()).sort(),
       affectedAssets: Array.from(affectedAssets.keys()).sort(),
       affectedTests: Array.from(affectedTests.values()).sort((a, b) => a.path.localeCompare(b.path)),
-      ...(fullSuite?.complete ? {
-        fullSuiteTestCount: fullSuite.tests.length,
+      ...(fullSuite?.complete || instrumented.size ? {
+        fullSuiteTestCount: (fullSuite?.complete ? fullSuite.tests : profile.testFilePaths).filter((path) => !instrumented.has(path)).length,
         testsOutsideFullSuite: testsOutsideFullSuite.sort((a, b) => a.path.localeCompare(b.path)),
       } : {}),
       ...(this.testPhases.size ? { testPhases: [...this.testPhases].sort() } : {}),
@@ -2220,6 +2241,16 @@ export class ImpactAnalyzer {
         this.processSourceChange(component, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { reads: false }, changedPath);
       }
     }
+    // Android packages these files whatever their extension, so a licence text or a deleted layout counts too (#586).
+    const androidOwner = androidResourceOwner(changedPath, profile);
+    if (androidOwner) {
+      this.processAssetChange(androidOwner, graph, profile, affectedAssets, affectedEntryPoints, affectedTests, affectedSources, evidence, changedPath);
+      if (this.isTestFile(androidOwner)) this.addAffectedTest(changedPath, androidOwner, graph, affectedTests, "ASSET_DEPENDENCY", evidence);
+      // Tests in another language reach the file only by naming it. When its readers can't be settled, the generic
+      // rules below decide.
+      const jvmOnly = profile.testFilePaths.every((path) => /\.(?:java|kt|groovy)$/.test(path));
+      if (jvmOnly || this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true })) return;
+    }
     // Go's embed metadata is ownership evidence regardless of suffix or documentation naming.
     // Traverse it before generic unknown/docs classification can discard the dependency.
     if (this.goEmbedPaths.has(changedPath)) {
@@ -2752,23 +2783,25 @@ export class ImpactAnalyzer {
     affectedTests: Map<string, TestImpact>,
     affectedSources: Map<string, ImpactEvidence[]>,
     evidence: ImpactEvidence[],
+    /** The file that changed, when `assetPath` only stands for it in the graph. */
+    changedFile: string = assetPath,
   ): void {
-    if (!affectedAssets.has(assetPath)) affectedAssets.set(assetPath, []);
-    affectedAssets.get(assetPath)!.push(makeEvidence("ASSET_DEPENDENCY", assetPath, `Changed asset: ${assetPath}`));
+    if (!affectedAssets.has(changedFile)) affectedAssets.set(changedFile, []);
+    affectedAssets.get(changedFile)!.push(makeEvidence("ASSET_DEPENDENCY", changedFile, `Changed asset: ${changedFile}`));
     if (!hasNode(graph, assetPath)) return;
     const dependents = graph.transitiveDependentsOf(assetPath);
     const testDependents = this.testDependents(graph, assetPath, dependents);
     for (const dependent of dependents) {
       const node = nodeByPath(graph, dependent);
       if (node?.isEntryPoint) {
-        this.addAffectedEntryPoint(dependent, profile, affectedEntryPoints, "ASSET_DEPENDENCY", assetPath, evidence);
+        this.addAffectedEntryPoint(dependent, profile, affectedEntryPoints, "ASSET_DEPENDENCY", changedFile, evidence);
       }
       if (this.isTestFile(dependent) && testDependents.has(dependent)) {
-        this.addAffectedTest(assetPath, dependent, graph, affectedTests, "ASSET_DEPENDENCY", evidence);
+        this.addAffectedTest(changedFile, dependent, graph, affectedTests, "ASSET_DEPENDENCY", evidence);
       }
       if ((isSourceFilePath(dependent) || (node?.isSource && dependent.endsWith(".py"))) && !this.isTestFile(dependent)) {
         if (!affectedSources.has(dependent)) affectedSources.set(dependent, []);
-        affectedSources.get(dependent)!.push(makeEvidence("ASSET_DEPENDENCY", assetPath, `Asset ${assetPath} affects source ${dependent}`, dependent));
+        affectedSources.get(dependent)!.push(makeEvidence("ASSET_DEPENDENCY", changedFile, `Asset ${changedFile} affects source ${dependent}`, dependent));
       }
     }
   }

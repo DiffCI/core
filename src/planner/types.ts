@@ -63,6 +63,9 @@ export interface ExecutionPlan {
   tasks: TaskDecision[];
   selectedTests: string[];
   skippedTests: string[];
+  /** Affected tests the full test command never runs, such as Android instrumented tests: neither selected nor
+   * skipped, and no command here covers them. In FULL mode, every instrumented test. */
+  testsOutsideFullSuite?: string[];
   alwaysRunTasks: string[];
   fallbackReasons: string[];
   evidence: PlanEvidence[];

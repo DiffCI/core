@@ -46,7 +46,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 45: Astro components with a script filled through `set:html` are read (#618).
 // 46: a bounded computed load follows matching source outside every tsconfig, and TypeScript a `.js` name resolves to (#617).
 // 47: mocks whose factory replaces the module mark their edge `replacedMock`.
-export const GRAPH_CACHE_SCHEMA_VERSION = "47";
+// 48: Android source sets, resources, instrumented tests and variant tasks in Gradle builds (#586).
+export const GRAPH_CACHE_SCHEMA_VERSION = "48";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

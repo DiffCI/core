@@ -159,7 +159,8 @@ export class DefaultCIPlanner implements CIPlanner {
     }
     const advisory = fallbackRequired && profile.djangoTestLabels ? djangoAdvisory(profile, impact) : undefined;
     const selectedTests = fallbackRequired ? allTestPaths : impact.affectedTests.map((t) => t.path);
-    const skippedTests = fallbackRequired ? [] : allTestPaths.filter((p) => !selectedTests.includes(p));
+    const outsideTests = [...new Set([...(impact.testsOutsideFullSuite ?? []).map((t) => t.path), ...(fallbackRequired ? profile.instrumentedTests ?? [] : [])])].sort();
+    const skippedTests = fallbackRequired ? [] : allTestPaths.filter((p) => !selectedTests.includes(p) && !outsideTests.includes(p));
     const tasks = this.buildTasks(fallbackRequired, fallbackReasons, changedPaths, impact, selectedTests, allTestPaths);
     const alwaysRunTasks = tasks.filter((t) => t.status === "ALWAYS_RUN").map((t) => t.id);
 
@@ -211,6 +212,7 @@ export class DefaultCIPlanner implements CIPlanner {
       tasks,
       selectedTests,
       skippedTests,
+      ...(outsideTests.length ? { testsOutsideFullSuite: outsideTests } : {}),
       alwaysRunTasks,
       fallbackReasons,
       evidence: this.collectEvidence(impact),
@@ -239,7 +241,8 @@ export class DefaultCIPlanner implements CIPlanner {
     // Real individual test file paths, not the glob patterns in profile.tests (those are
     // aggregate glob+count summaries, e.g. "**/*.test.ts" - comparing them against real
     // file paths elsewhere, as selectedTests/skippedTests do, would never match).
-    return Array.from(new Set(profile.testFilePaths)).sort();
+    const instrumented = new Set(profile.instrumentedTests ?? []);
+    return Array.from(new Set(profile.testFilePaths)).filter((path) => !instrumented.has(path)).sort();
   }
 
   private collectEvidence(impact: ImpactResult): PlanEvidence[] {

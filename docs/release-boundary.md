@@ -4,7 +4,7 @@ The initial extraction includes these engine directories:
 
 - `src/git`: change analysis and repository inventory.
 - `src/repo`: discovery, dependency graph and impact/safety analysis.
-- `src/repo/adapters`: supported Vue component, root Go module and simple in-repository Go workspace, Maven module, Python (pytest), experimentally, Cargo workspace (crate-level Rust) and Gradle multi-project build (project-level Java/Kotlin) analysis, and root Zig packages read statically from literal `build.zig` statements (module- and step-level), and, experimentally, root Blood workspaces and packages (package-level). Incomplete adapter evidence forces conservative fallback.
+- `src/repo/adapters`: supported Vue component, root Go module and simple in-repository Go workspace, Maven module, Python (pytest), experimentally, Cargo workspace (crate-level Rust) and Gradle multi-project build (project-level Java/Kotlin, including Android unit tests) analysis, and root Zig packages read statically from literal `build.zig` statements (module- and step-level), and, experimentally, root Blood workspaces and packages (package-level). Incomplete adapter evidence forces conservative fallback.
 - `src/planner`: task registry, test command synthesis and advisory planning.
 - `src/ci-inference`: local evidence and GitHub Actions graph inference.
 - `src/cache`: local graph cache.

@@ -50,6 +50,10 @@ export interface AdapterContribution {
   executionEnv?: Record<string, string>;
   /** Gradle: whether the repository commits the wrapper script `gradlew` at its root. */
   gradleWrapper?: boolean;
+  /** Gradle: see the RepositoryProfile fields of the same names (#586). */
+  gradleTestTasks?: Record<string, string[]>;
+  instrumentedTests?: string[];
+  androidResourceRoots?: Record<string, string>;
   goModuleDependencies?: RepositoryProfile["goModuleDependencies"];
   goTestModules?: RepositoryProfile["goTestModules"];
   goTestTagSets?: RepositoryProfile["goTestTagSets"];

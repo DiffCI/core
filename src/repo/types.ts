@@ -79,6 +79,13 @@ export interface RepositoryProfile {
   gradleTestProjects?: Record<string, string>;
   /** Whether the repository commits the Gradle wrapper (`gradlew`), which runs its pinned Gradle version. */
   gradleWrapper?: boolean;
+  /** Gradle project path to the Android unit-test tasks CI runs for it (`testDebugUnitTest`). Absent: `test` (#586). */
+  gradleTestTasks?: Record<string, string[]>;
+  /** Android tests in `src/androidTest`, which need a device or emulator: no unit-test command runs them (#586). */
+  instrumentedTests?: string[];
+  /** Android `res/`, `assets/` and similar directories (ending in `/`) and manifests, to a file of the project that
+   * packages them. A path under one, present or deleted, affects what that file affects (#586). */
+  androidResourceRoots?: Record<string, string>;
   /** Cargo target source to owning package name and target, verified by metadata. */
   rustTestPackages?: Record<string, string>;
   rustTestTargets?: Record<string, { name: string; kind: "lib" | "bin" | "test" | "bench" | "example"; requiredFeatures?: string[] }>;

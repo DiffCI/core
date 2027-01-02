@@ -1057,6 +1057,15 @@ DiffCI reads a script plugin applied from a literal path in the repository, such
 
 Custom `sourceSets` with literal directories inside the project, and JVM sources in other directories, require full validation only for changes in that project, in projects that depend on it and in projects it depends on (#544). They apply to every change when the project is the root project or has no recognised files, or when another build file names a path in its directory.
 
+**Android** ([#586](https://github.com/DiffCI/core/issues/586)): a project is an Android project when its own build file applies `com.android.application`, `com.android.library` or `com.android.dynamic-feature` by a literal id or a `libs.plugins` alias from `gradle/libs.versions.toml`. DiffCI then reads:
+
+- **Source sets.** `src/debug`, `src/release`, and the build types and product flavours that the build file or a script it applies declares literally, alone or combined (`src/free`, `src/freeDebug`, `src/testFree`). A source set that no literal declaration explains requires full validation for its project.
+- **Resources.** A change to `res/`, `assets/`, `resources/`, `aidl/` or `AndroidManifest.xml` in one of those source sets, including a deletion, selects the tests of its project and of the projects that depend on it.
+- **Instrumented tests.** `src/androidTest` needs a device or emulator. DiffCI reports affected ones outside the unit tests (`testsOutsideFullSuite`), never as selected, skipped or covered, and plans no command for them. Keep their CI job running.
+- **The test task.** When the GitHub workflows run a variant task such as `testDebugUnitTest` or `:app:testFreeDebugUnitTest`, DiffCI runs the same task for that project. It uses `test`, which runs every variant, when CI also runs `test`, `check` or `build`, when the variant is computed (`test${{ matrix.variant }}UnitTest`), when a build file turns variants off, or when a project has test sources that the variant task doesn't compile. Scripts that a workflow calls are not read.
+
+Kotlin Multiplatform projects are not modelled, and DiffCI doesn't choose between instrumented tests.
+
 A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core/issues/68#issuecomment-7951733664) produced Gradle test commands for all six source-only ranges. Five of those plans selected a subset of test projects. The file counts include helper classes under `src/test`, which accounted for 11 of the 32 files in the largest plan. A [12-range SpotBugs replay](https://github.com/DiffCI/core/issues/68#issuecomment-7951441919) required full validation throughout because the build uses convention plugins and custom source sets. Both replays measured plans only. Check your own plans before relying on the adapter.
 
 | Reason | Example change | Narrow |
@@ -1070,6 +1079,9 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 | `Gradle …: unsupported project name … requires full validation` | `include("../core")` | Use a `:`-separated project path |
 | `Gradle buildSrc or build-logic convention plugins require full validation` | A `buildSrc/` or `build-logic/` directory | No |
 | `Gradle …: custom sourceSets require full validation` | `sourceSets { main { java.srcDir("gen") } }`. Confined to the project and the projects connected to it when every directory is a literal inside the project. Reading a source set (`from sourceSets.main.allSource`) is not custom | Use string literals inside the project |
+| `Gradle …: computed Android product flavours require full validation` | `productFlavors` filled by a loop or with a computed name. Confined like custom `sourceSets` | Declare each flavour with a literal name |
+| `Gradle …: native code (NDK or CMake) requires full validation` | `externalNativeBuild`, a `CMakeLists.txt` or an `Android.mk` in an Android project. Confined like custom `sourceSets` | No |
+| `Gradle …: com.android.test projects require full validation` | A project that applies `com.android.test`, such as a macrobenchmark. Confined like custom `sourceSets` | No |
 | `Gradle …: script plugins require full validation` | `apply from:` with a computed or remote path, a relative path inside `subprojects {}` or `configure(...)`, or a script that names source sets, projects or another script | Apply a committed script by a literal path, and keep source sets and project dependencies in build files |
 | `Gradle …: a project reference outside a plain dependencies declaration requires full validation` | `project(":x")` in `subprojects {}`, `allprojects {}` or `configure(...)`, under a condition, spread over several lines, or two on one line | Declare each project dependency on its own line in the project's own top-level `dependencies { }` block |
 | `Gradle …: dependency on a project settings does not include requires full validation` | `implementation(project(":missing"))` or an accessor such as `projects.missing` that matches no included project | Include the project in settings, or fix the path |
@@ -1327,6 +1339,8 @@ Sometimes DiffCI selects tests but can't write a command that runs only those te
 | `Gradle test files require verified subproject metadata` | Selected `.java`/`.kt` tests where only some have a Gradle project recorded by the Gradle adapter | Run the full suite |
 | `Mixed Gradle/JavaScript selective execution requires separate CI jobs` | Selected Gradle tests and JavaScript tests in one change | Run each toolchain's tests in its own job, or run the full suite |
 | `Gradle test commands require the Gradle wrapper (gradlew) at the repository root` | A Gradle build without a committed `gradlew` | Commit the wrapper (`gradle wrapper`), or run the full suite |
+| `Android instrumented tests need a device or emulator; run their connected task, such as connectedDebugAndroidTest` | A selection that holds files from `src/androidTest` | Run that task on a device or emulator |
+| `Invalid Gradle test task` | A recorded Gradle test task that isn't a plain `test…` name | Run the full suite |
 | `Invalid Gradle project target` | A recorded project path that isn't `:` or `:name(:name)*` | Run the full suite |
 | `Non-isolated or ambiguous Vitest isolation requires full validation` | `test: { isolate: false }`, `poolOptions.threads.isolate: false`, or an `isolate` value that isn't the literal `true` | Run the full suite. Test files share state, so a subset isn't safe |
 | `Selected test has no declared Vitest project` | A selected file that no inline Vitest project includes | Run the full suite, or add the file's glob to a project |

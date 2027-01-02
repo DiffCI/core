@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
+import { androidPlugins, androidSourceSet, catalogPlugins, gradleUnitTestTasks, readAndroidLayout, type AndroidLayout } from "./android.js";
 import { contribution, namesPathInside, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 /**
@@ -11,6 +12,9 @@ import { contribution, namesPathInside, type AdapterContext, type AdapterContrib
  * Step 2 follows project dependencies (`implementation project(":core")`, `api(projects.core)`) declared
  * in a build file's own top-level `dependencies` block; any other project reference is a blocker, so an
  * unfollowed edge never reads as "nothing affected".
+ *
+ * Android projects (#586) add the source sets of their build types and flavours, resources, assets and manifests.
+ * Instrumented tests (`src/androidTest`) need a device: they are reported apart from the unit tests.
  */
 
 interface GradleProject {
@@ -178,7 +182,7 @@ function dependencyLines(text: string): Array<{ line: string; within: string[] }
 /** One declaration: `implementation project(':core')`, `api(project(":core"))`,
  * `testImplementation(testFixtures(project(":core")))`, `implementation(projects.services.api)`, or the
  * `project(path: ':core', configuration: 'x')` form. A trailing `{ exclude(...) }` may follow. */
-const PROJECT_DEPENDENCY = /^\s*[A-Za-z_]\w*\s*\(?\s*(?:(?:testFixtures|platform|enforcedPlatform)\s*\(\s*)?(?:project\s*\(\s*(?:path\s*[:=]\s*)?(["'])([A-Za-z0-9_.:-]+)\1\s*(?:,\s*(?:configuration\s*[:=]\s*)?(["'])[^"'$]*\3\s*)?\)|projects((?:\s*\.\s*[A-Za-z_]\w*)+))\s*\)*\s*(?:\{.*)?$/;
+const PROJECT_DEPENDENCY = /^\s*(?:[A-Za-z_]\w*|"[A-Za-z_]\w*")\s*\(?\s*(?:(?:testFixtures|platform|enforcedPlatform)\s*\(\s*)?(?:project\s*\(\s*(?:path\s*[:=]\s*)?(["'])([A-Za-z0-9_.:-]+)\1\s*(?:,\s*(?:configuration\s*[:=]\s*)?(["'])[^"'$]*\3\s*)?\)|projects((?:\s*\.\s*[A-Za-z_]\w*)+))\s*\)*\s*(?:\{.*)?$/;
 const PROJECT_REFERENCE = /\bproject\s*\(|\bprojects\s*\./g;
 /** One declaration on a project whose path is computed: `jacocoAggregation(project(":${it.name}"))`. */
 const COMPUTED_DEPENDENCY = /^\s*[A-Za-z_]\w*\s*\(?\s*(?:(?:testFixtures|platform|enforcedPlatform)\s*\(\s*)?project\s*\((?:[^{}$]|\$\{[^{}]*\}|\$(?!\{))*\)\s*$/;
@@ -353,10 +357,14 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const dependsOn = new Map<GradleProject, string[]>();
   const constrains = new Map<GradleProject, string[]>();
   const fixtureProjects = new Set<GradleProject>();
+  const native = new Set<GradleProject>();
   const groovyProjects = new Set<GradleProject>();
   const buildTexts: Array<{ project: GradleProject; text: string }> = [];
   // Blockers whose hidden inputs belong to one project (#544); confined to it below when its edges allow.
   const projectBlockers: Array<{ project: GradleProject; reason: string }> = [];
+  const label = (project: GradleProject) => project.path === ":" ? "root project" : `project ${project.path}`;
+  const catalog = tracked.has("gradle/libs.versions.toml") ? catalogPlugins(read("gradle/libs.versions.toml")) : new Map<string, string>();
+  const android = new Map<GradleProject, AndroidLayout>();
   for (const project of projects) {
     const buildFiles = BUILD_FILES.map(name => project.dir ? `${project.dir}/${name}` : name).filter(path => context.files.includes(path));
     for (const path of buildFiles) {
@@ -375,6 +383,15 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       const scripts = scriptPlugins(text, project, tracked)?.map(script => stripGradleComments(read(script)));
       if (!scripts || scripts.some(scriptChangesLayout)) result.blockers.push(`Gradle ${path}: script plugins require full validation`);
       for (const script of scripts ?? []) buildTexts.push({ project, text: script });
+      const plugins = buildFiles.length === 1 ? androidPlugins(text, catalog) : new Set<string>();
+      if (plugins.has("com.android.test")) {
+        projectBlockers.push({ project, reason: `Gradle ${label(project)}: com.android.test projects require full validation` });
+      } else if (["com.android.application", "com.android.library", "com.android.dynamic-feature"].some(id => plugins.has(id))) {
+        const { computed, ...layout } = readAndroidLayout([text, ...scripts ?? []]);
+        android.set(project, layout);
+        if (computed) projectBlockers.push({ project, reason: `Gradle ${path}: computed Android product flavours require full validation` });
+        if (/\b(?:externalNativeBuild|ndkBuild)\b/.test([text, ...scripts ?? []].join("\n"))) native.add(project);
+      }
       const dependencies = gradleProjectDependencies(path, source, project, projects);
       result.blockers.push(...dependencies.blockers);
       dependsOn.set(project, [...(dependsOn.get(project) ?? []), ...dependencies.targets]);
@@ -385,8 +402,40 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const members = new Map<GradleProject, string[]>();
   const resources = new Map<GradleProject, string[]>();
   const outside = new Set<GradleProject>();
+  const instrumented = new Map<GradleProject, string[]>();
+  const testSourceSets = new Map<GradleProject, Set<string>>();
+  /** Directories and manifests that Android packages into a project, whatever the files' names. */
+  const androidResources = new Map<string, { project: GradleProject; device: boolean }>();
   for (const file of context.files) {
     const project = owningProject(projects, file);
+    const layout = android.get(project);
+    if (layout) {
+      const local = project.dir ? file.slice(project.dir.length + 1) : file;
+      if (/(?:^|\/)(?:CMakeLists\.txt|Android\.mk|Application\.mk)$/.test(local)) native.add(project);
+      const [, root, name, directory] = /^(src\/([^/]+)\/(?:(java|kotlin)\/|(?:res|assets|resources|aidl)\/|AndroidManifest\.xml$))/.exec(local) ?? [];
+      const set = name === undefined ? undefined : androidSourceSet(name, layout);
+      if (set && directory && /\.(?:java|kt)$/.test(file)) {
+        result.sourcePaths.push(file);
+        if (set === "androidTest") {
+          instrumented.set(project, [...(instrumented.get(project) ?? []), file]);
+          result.testFiles.push(file);
+          continue;
+        }
+        members.set(project, [...(members.get(project) ?? []), file]);
+        if (set === "test") {
+          result.testFiles.push(file);
+          result.testPackages[file] = project.path;
+          testSourceSets.set(project, (testSourceSets.get(project) ?? new Set()).add(name!));
+        }
+        continue;
+      }
+      if (set && !directory && !JVM_SOURCE.test(file)) {
+        androidResources.set(project.dir ? `${project.dir}/${root}` : root!, { project, device: set === "androidTest" });
+        if (set !== "androidTest") resources.set(project, [...(resources.get(project) ?? []), file]);
+        result.assetPaths.push(file);
+        continue;
+      }
+    }
     if (JVM_SOURCE.test(file)) {
       if (/^(?:buildSrc|build-logic)\//.test(file)) continue;
       // Benchmark and stress sources (`src/jmh`, `src/jcstress`) are compiled by their own tasks, never by `test`.
@@ -413,9 +462,10 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
     }
   }
   for (const project of [...outside].sort((a, b) => a.path < b.path ? -1 : 1)) {
-    const label = project.path === ":" ? "root project" : `project ${project.path}`;
-    projectBlockers.push({ project, reason: `Gradle ${label}: JVM sources outside src/{main,test}/{java,kotlin} require full validation` });
+    projectBlockers.push({ project, reason: `Gradle ${label(project)}: JVM sources outside src/{main,test}/{java,kotlin} require full validation` });
   }
+
+  for (const project of native) projectBlockers.push({ project, reason: `Gradle ${label(project)}: native code (NDK or CMake) requires full validation` });
 
   // Selection is per subproject: every file of a project reaches every other, as the compiler sees them.
   // A resource-only project still gets an anchor, so a change to it reaches the projects that depend on it.
@@ -432,6 +482,28 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       if (file !== anchor) result.edges.push({ from: anchor, to: file, kind: "asset" });
     }
   }
+  // Instrumented tests see their own project, but no other file sees them.
+  const deviceAnchors = new Map<GradleProject, string>();
+  for (const [project, files] of instrumented) {
+    const first = files[0]!;
+    deviceAnchors.set(project, first);
+    const anchor = anchors.get(project.path);
+    if (anchor) result.edges.push({ from: first, to: anchor, kind: "import" });
+    for (const file of files.slice(1)) result.edges.push({ from: first, to: file, kind: "import" }, { from: file, to: first, kind: "import" });
+  }
+  for (const [root, { project, device }] of androidResources) {
+    const anchor = (device ? deviceAnchors.get(project) : undefined) ?? anchors.get(project.path);
+    if (anchor) (result.androidResourceRoots ??= {})[root] = anchor;
+  }
+  if (instrumented.size) result.instrumentedTests = [...instrumented.values()].flat().sort();
+  // A build that turns variants off may not have CI's variant task in every project; `test` always exists.
+  if (android.size && !buildTexts.some(({ text }) => /\b(?:variantFilter|beforeVariants|enableUnitTest|unitTestVariants)\b/.test(text))) {
+    const workflows = context.files.filter(file => /^\.github\/(?:workflows\/[^/]+|actions\/.+\/action)\.ya?ml$/.test(file)).map(read);
+    for (const [project, layout] of android) {
+      const tasks = gradleUnitTestTasks(workflows, project.path, layout, [...testSourceSets.get(project) ?? []]);
+      if (tasks) (result.gradleTestTasks ??= {})[project.path] = tasks;
+    }
+  }
   // A project without files (it only bundles dependencies) still passes its own dependencies on, so an edge to it
   // leads to the nearest projects with files behind it.
   const byPath = new Map(projects.map(project => [project.path, project]));
@@ -442,7 +514,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
     return anchor ? [anchor] : (dependsOn.get(byPath.get(path)!) ?? []).flatMap(target => behind(target, seen));
   };
   for (const project of projects) {
-    const anchor = anchors.get(project.path);
+    const anchor = anchors.get(project.path) ?? deviceAnchors.get(project);
     if (!anchor) continue;
     const seen = new Set<string>();
     const targets = [...(dependsOn.get(project) ?? []).flatMap(target => behind(target, seen)),
@@ -468,7 +540,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Registered in REPOSITORY_ADAPTERS (#68 step 4). */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "6", kind: "language",
+  id: "gradle", version: "7", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };

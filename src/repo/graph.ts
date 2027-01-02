@@ -1062,6 +1062,9 @@ export async function buildDependencyGraph(
   if (gradleContribution) {
     profile.gradleTestProjects = { ...gradleContribution.testPackages };
     profile.gradleWrapper = gradleContribution.gradleWrapper === true;
+    if (gradleContribution.gradleTestTasks) profile.gradleTestTasks = gradleContribution.gradleTestTasks;
+    if (gradleContribution.instrumentedTests) profile.instrumentedTests = gradleContribution.instrumentedTests;
+    if (gradleContribution.androidResourceRoots) profile.androidResourceRoots = gradleContribution.androidResourceRoots;
   }
   const rustContribution = contributions.find(item => item.id === "rust");
   if (rustContribution) {
