@@ -91,3 +91,50 @@ export function assignShards(tests: readonly string[], total: number, timings?: 
   }
   return members.map((set) => tests.filter((test) => set.has(test)));
 }
+
+/** GitHub runs at most 256 jobs from one matrix. */
+export const MAX_PLANNED_SHARDS = 256;
+
+export interface ShardPlan {
+  /** Jobs to start: each runs `verify --shard i/shards`. */
+  shards: number;
+  max: number;
+  reason: string;
+}
+
+/**
+ * How many of at most `max` jobs a change needs (`plan --shards`, 2027-01-02). A matrix of a fixed size starts every
+ * job for a change that selects two test files. The jobs are kept in proportion to the selection's share of the
+ * suite, so none gets more work than its part of a whole suite split `max` ways, and no threshold has to be tuned.
+ *
+ * Any count is safe: `verify --shard i/N` splits the selection over whatever N it is given, so a wrong one costs
+ * time, never a test. What `verify` runs in shard 1 alone (the full suite, a command it cannot split) needs one job.
+ * A change that could not be planned keeps all of them, as a matrix without this does.
+ */
+export function planShards(max: number, tests: { selection: "selected" | "full" | "unavailable"; reason: string; tests_available: number; splittable?: string[] }, timings?: TimingsFile): ShardPlan {
+  if (tests.selection === "unavailable") return { shards: max, max, reason: `the change could not be planned (${tests.reason})` };
+  if (tests.selection === "full") return { shards: 1, max, reason: "the full suite runs in shard 1" };
+  const files = tests.splittable;
+  if (!files) return { shards: 1, max, reason: "the selected command cannot be split" };
+  const selected = new Set(files);
+  let share = selected.size / Math.max(tests.tests_available, selected.size, 1);
+  let measure = `${selected.size} of ${tests.tests_available} test files`;
+  const known = [...selected].map((file) => timings?.files[file]).filter((ms): ms is number => ms !== undefined).sort((a, b) => a - b);
+  if (timings && known.length) {
+    const median = known[Math.floor(known.length / 2)]!;
+    const time = (names: Iterable<string>) => [...names].reduce((sum, file) => sum + (timings.files[file] ?? median), 0);
+    const suite = time(new Set([...Object.keys(timings.files), ...selected]));
+    if (suite > 0) {
+      share = time(selected) / suite;
+      measure += `, ${Math.round(share * 100)}% of the suite's time`;
+    }
+  }
+  // Never more jobs than files, and one job for none: GitHub refuses an empty matrix.
+  const shards = Math.max(1, Math.min(max, selected.size, Math.ceil(share * max - 1e-9)));
+  return { shards, max, reason: measure };
+}
+
+/** `shards=[1,2]` for a matrix and `shard_total=2` for `verify --shard`. */
+export function shardGithubOutput(plan: ShardPlan): string {
+  return `shards=${JSON.stringify(Array.from({ length: plan.shards }, (_, index) => index + 1))}\nshard_total=${plan.shards}\n`;
+}

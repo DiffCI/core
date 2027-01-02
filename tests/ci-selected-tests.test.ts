@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 // @ts-expect-error plain ESM script without type declarations
-import { decide, notSelected, shardArgs } from "../scripts/ci-selected-tests.mjs";
+import { decide, notSelected, shardArgs, testMatrix } from "../scripts/ci-selected-tests.mjs";
 
 const always = () => true;
 const tests = (files: unknown) => JSON.stringify(files);
@@ -67,5 +67,36 @@ describe("Core CI test shards", () => {
     assert.deepEqual(shardArgs({ CI_TEST_SHARD: "" }), []);
     assert.deepEqual(shardArgs({ CI_TEST_SHARD: "2/3" }), ["--test-shard=2/3"]);
     for (const bad of ["0/3", "4/3", "2-3", "two/3", "1/3 "]) assert.throws(() => shardArgs({ CI_TEST_SHARD: bad }), /CI_TEST_SHARD/);
+  });
+});
+
+describe("Core CI test jobs", () => {
+  type Job = { os: string; node: number; shard: number; shards: number };
+  type Decision = { mode: string; files?: string[]; skipped?: string[]; reason?: string };
+  const matrix = (decision: Decision, total: number): Job[] => testMatrix(decision, total);
+  const files = (count: number) => ({ mode: "selected", files: Array.from({ length: count }, (_, index) => `tests/${index}.test.ts`), skipped: [] });
+  const windows = (decision: Decision) => matrix(decision, 210).filter((job) => job.os === "windows-latest");
+
+  it("starts one Windows job per Node version for a small selection and three for a large one", () => {
+    assert.deepEqual([0, 1, 70, 71, 140, 141, 210].map((count) => windows(files(count)).length), [2, 2, 2, 4, 4, 6, 6]);
+    assert.equal(windows({ mode: "full", reason: "unsure" }).length, 6);
+    assert.ok(matrix(files(1), 0).length === 10, "an unreadable listing keeps every job");
+  });
+
+  it("covers every shard of every entry, and always all of Linux", () => {
+    for (const count of [0, 50, 100, 210]) {
+      const jobs = matrix(files(count), 210);
+      for (const [os, node] of [["ubuntu-26.04", 22], ["ubuntu-26.04", 24], ["windows-latest", 22], ["windows-latest", 26]]) {
+        const entry = jobs.filter((job) => job.os === os && job.node === node);
+        assert.deepEqual(entry.map((job) => job.shard), Array.from({ length: entry[0]!.shards }, (_, index) => index + 1));
+        if (os === "ubuntu-26.04") assert.equal(entry.length, 2);
+      }
+    }
+  });
+
+  it("falls back to the full matrix in ci.yml", () => {
+    const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+    const fallback = /needs\.plan\.outputs\.matrix \|\| '([^']+)'/.exec(ci);
+    assert.deepEqual(JSON.parse(fallback![1]!), matrix({ mode: "full", reason: "" }, 210));
   });
 });

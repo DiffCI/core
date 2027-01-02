@@ -94,7 +94,7 @@ import { runGpuGateCommand } from "./gpu-gate.js";
 import { buildCoverageMap, formatCoverageRun } from "./coverage-map.js";
 import { formatSlowTests, runSlowTests, slowTestsHint, slowTestsPath } from "./slow-tests.js";
 import { confidenceCurve, formatConfidenceCurve } from "./test-ranking.js";
-import { parseShard, readTimings, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
+import { MAX_PLANNED_SHARDS, parseShard, planShards, readTimings, shardGithubOutput, type ShardPlan, timingsFromOutcomes, type TimingsFile } from "./test-shards.js";
 import { analyzePlanIsolated, planAnalysisFailure } from "./plan-analysis.js";
 import { checkRustSelection, rustSelectionHandoff } from "./rust-selection.js";
 import {
@@ -174,6 +174,7 @@ const PLAN_USAGE = "Usage: diffci plan --base <commit> [--head HEAD] [--repo <cl
 /** Same output and exit codes as Core's own `plan` command, so saved plans stay interchangeable. */
 async function runPlanCommand(args: readonly string[]): Promise<number> {
   if (args.some((arg) => arg === "--steps" || arg.startsWith("--steps="))) return runStepPlanCommand(args);
+  if (args.some((arg) => arg === "--shards" || arg.startsWith("--shards="))) return runShardPlanCommand(args);
   let repoPath: string | undefined;
   try {
     if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
@@ -302,6 +303,54 @@ async function runStepPlanCommand(args: readonly string[]): Promise<number> {
     console.log(formatStepPlan(plan));
   }
   await recordUsage("plan", plan.jobs.some((job) => job.decision !== "run") ? "selective" : "full", identity.version, {}, process.env, repoPath);
+  return 0;
+}
+
+const SHARD_PLAN_USAGE = `Usage: diffci plan --shards <max> [--timings <file>] [--format text|json|github-output]
+                   [--base <sha>] [--head <sha>] [--repo <path>] [--out <file>]
+Says how many of at most <max> CI jobs this change needs for verify --shard: in proportion to the selected tests'
+share of the suite, by file count or by --timings (a file from diffci outcomes --timings). The full suite and a
+command that cannot be split need one job, because verify runs them in shard 1. github-output writes shards (a JSON
+list for a matrix) and shard_total to $GITHUB_OUTPUT (or --out). Every job must pass the same total to verify --shard;
+any total runs every selected test. Never fails the build: a change it cannot plan gets <max> jobs.`;
+
+async function runShardPlanCommand(args: readonly string[]): Promise<number> {
+  const { flags } = parseArgs(["node", "diffci", ...args]);
+  if (flags.help === true || flags.h === true) { console.log(SHARD_PLAN_USAGE); return 0; }
+  const known = new Set(["shards", "timings", "format", "base", "head", "repo", "out"]);
+  const unknown = Object.keys(flags).find((name) => !known.has(name));
+  if (unknown) { console.error(`Unsupported plan --shards argument: --${unknown}\n${SHARD_PLAN_USAGE}`); return 2; }
+  const wanted = stringFlag(flags, "shards") ?? "";
+  const max = Number(wanted);
+  const format = stringFlag(flags, "format") ?? "text";
+  if (!/^\d+$/.test(wanted) || max < 1 || max > MAX_PLANNED_SHARDS || !["text", "json", "github-output"].includes(format)) {
+    console.error(`diffci plan --shards takes the most jobs to use, from 1 to ${MAX_PLANNED_SHARDS}\n${SHARD_PLAN_USAGE}`);
+    return 2;
+  }
+  const repoPath = resolve(stringFlag(flags, "repo") ?? process.cwd());
+  const identity = observerIdentity();
+  let plan: ShardPlan;
+  let selective = false;
+  try {
+    const timingsFlag = stringFlag(flags, "timings");
+    const timings = timingsFlag === undefined ? undefined : readTimings(resolve(timingsFlag));
+    const gatePlan = await planGate({
+      repoPath, env: process.env as Record<string, string | undefined>, version: identity.version, engineSha: identity.sha,
+      baseOverride: stringFlag(flags, "base"),
+      headOverride: stringFlag(flags, "head") ?? (stringFlag(flags, "base") ? execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoPath, encoding: "utf8" }).trim() : undefined),
+    });
+    selective = gatePlan.tests.selection === "selected";
+    plan = planShards(max, gatePlan.tests, timings);
+  } catch (error) {
+    plan = { shards: max, max, reason: `the change could not be planned (${error instanceof Error ? error.message : String(error)})` };
+  }
+  const text = format === "json" ? `${JSON.stringify(plan, null, 2)}\n`
+    : format === "github-output" ? shardGithubOutput(plan)
+    : `${plan.shards} of ${plan.max} jobs: ${plan.reason}\n`;
+  const out = stringFlag(flags, "out") ?? (format === "github-output" ? process.env.GITHUB_OUTPUT : undefined);
+  if (out) writeFileSync(resolve(out), text, { encoding: "utf8", flag: format === "github-output" ? "a" : "w" }); else process.stdout.write(text);
+  if (format === "github-output") console.error(`DiffCI: ${plan.shards} of ${plan.max} jobs: ${plan.reason}`);
+  await recordUsage("plan", selective ? "selective" : "full", identity.version, {}, process.env, repoPath);
   return 0;
 }
 
@@ -2054,6 +2103,7 @@ Usage:
   diffci plan --base <sha> [--head <sha>] [--repo <path>] [--format json|rust-selection]
   diffci plan --steps [--format text|json|github-output] [--mode observe|enforce] [--workflow <file>]
               [--base <sha> [--head <sha>]] [--repo <path>] [--out <file>]
+  diffci plan --shards <max> [--timings <file>] [--format text|json|github-output] [--base <sha> [--head <sha>]]
   diffci impact <file...> [--repo <path>] [--json]   (tests an edit to these files would reach; runs nothing)
   diffci explain <test> [--paths <file...>] [--repo <path>] [--json]
   diffci deploy-plan [--repo <path>] [--base <sha> [--head <sha>]] [--environment production|preview]
@@ -2126,6 +2176,7 @@ verifies the head commit in a temporary worktree instead, leaving those changes 
 check analyzes the change, runs inferred full and selected commands, and shows measured savings.
 plan --steps decides, per GitHub Actions job, whether DiffCI would run, narrow or skip it for the change; observe
 mode (the default) still runs every job. See diffci plan --steps --help and examples/github-actions-step-plan.yml.
+plan --shards says how many CI jobs the change needs for verify --shard, at most <max>. See diffci plan --shards --help.
 plan prints Core's advisory JSON plan for a clean checkout at --head; save it before the full suite runs.
 It exits 1 with a RUN_FULL_CI error when it cannot plan. It runs no tests and uploads
 no code, paths or reports; the run is counted (see usage counting below).

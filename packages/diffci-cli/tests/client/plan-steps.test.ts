@@ -472,10 +472,8 @@ describe("planSteps", () => {
 describe("diffci plan --steps", () => {
   const ROOT = join(dirname(fileURLToPath(import.meta.url)), "../..");
   const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
-  const cli = (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(ROOT, "src", "client", "cli.ts"), "plan", "--steps", ...args], {
-    cwd: ROOT, encoding: "utf8",
-    env: { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_") && name !== "CI")), DO_NOT_TRACK: "1" },
-  });
+  const env = { ...Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("GITHUB_") && name !== "CI")), DO_NOT_TRACK: "1" };
+  const cli = (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(ROOT, "src", "client", "cli.ts"), "plan", "--steps", ...args], { cwd: ROOT, encoding: "utf8", env });
 
   it("writes job decisions and a narrowed test command to the output file, and never fails the build", { timeout: 300_000 }, () => {
     const dir = mkdtempSync(join(tmpdir(), "diffci-plan-steps-cli-"));
@@ -506,6 +504,18 @@ describe("diffci plan --steps", () => {
       assert.match(output, /^test_step_3<<DIFFCI_EOF_test_3\nnode --test test\/a\.test\.js\nDIFFCI_EOF_test_3$/m);
       assert.match(output, /^build=run$/m);
       assert.match(run.stderr, /#build: run - step 1 runs `npm run build`, which DiffCI does not plan/);
+
+      // plan --shards, on the same change: one of the two test files is selected.
+      const shards = (args: string[]) => spawnSync(process.execPath, ["--import", "tsx", join(ROOT, "src", "client", "cli.ts"), "plan", "--shards", ...args, "--repo", dir], { cwd: ROOT, encoding: "utf8", env });
+      const counted = shards(["4", "--base", base, "--format", "github-output", "--out", out]);
+      assert.equal(counted.status, 0, counted.stderr);
+      assert.equal(readFileSync(out, "utf8"), "shards=[1]\nshard_total=1\n");
+      rmSync(out, { force: true });
+      assert.match(counted.stderr, /1 of 4 jobs: 1 of 2 test files/);
+      const unplanned = shards(["4", "--base", "no-such-commit", "--format", "json"]);
+      assert.equal(unplanned.status, 0, unplanned.stderr);
+      assert.equal(JSON.parse(unplanned.stdout).shards, 4);
+      assert.equal(shards(["0"]).status, 2);
 
       const refused = cli(["--repo", dir, "--base", "no-such-commit", "--format", "json"]);
       assert.equal(refused.status, 0, refused.stderr);

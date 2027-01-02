@@ -216,6 +216,8 @@ export interface GatePlan {
      * the full test command does not run (ObservationResult.testsOutsideFullSuite). `plan --steps` narrows a
      * separate `node --test` / `tsx --test` script to the ones it runs, or skips it (DiffCI/core#349). */
     affected_tests?: string[];
+    /** The selected test files when `verify --shard` can split them between jobs (test-shards.ts, planShards). */
+    splittable?: string[];
   };
   /** Per build target (Next.js, Vite, Wrangler, Dockerfile): `build` or `reuse`, with the build key and why
    * (DiffCI/core#346). Added within v1: absent when the repository has no build target (and in plans from
@@ -251,6 +253,9 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
   const checks = range ? plannedChecks(repoPath, { baseSha: range.baseSha, headSha: range.headSha }, { extraRoots: options.scripts ?? [], globalRiskSignals }) : [];
   const selected = result ? executableSelection(repoPath, result) : undefined;
   const selection = !selected || !selected.command ? "unavailable" : selected.selection;
+  const cut = result && selection === "selected"
+    ? executableSelection(repoPath, result, undefined, { tests: new Set(result.selectedTests.slice(0, 1)), first: true }) : undefined;
+  const splittable = cut !== undefined && !("unshardable" in cut && cut.unshardable);
   let enforcement: GatePlan["enforcement"];
   if (options.mode === "enforce") {
     if (!observation) enforcement = { allowed: false, fired_fallback: "analysis-failure", detail: unanalysed };
@@ -291,6 +296,7 @@ export async function planGate(options: Omit<GateOptions, "plan" | "expectHead" 
       tests_selected: selection === "selected" ? result?.selectedTests.length ?? 0 : result?.totalTestCount ?? 0,
       tests_available: result?.totalTestCount ?? 0,
       ...(selection === "selected" ? { selected_commands: selected!.commands } : {}),
+      ...(result && splittable ? { splittable: result.selectedTests } : {}),
       ...(selection === "selected" && result?.selectionReasons ? { selection_reasons: result.selectionReasons } : {}),
       ...(result?.mode === "SELECTIVE" ? { affected_tests: [...new Set([...result.selectedTests, ...(result.testsOutsideFullSuite ?? [])])] } : {}),
     },

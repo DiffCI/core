@@ -100,6 +100,47 @@ jobs:
 
 Without `--timings`, files are split by count. With it, they are split by time: `diffci outcomes --timings > .diffci/timings.json` writes each test file's typical duration from your local outcome log, and every job must read the same copy, for example a committed file. The jobs' own outcome logs are never used for the split, because they differ between jobs. When the change needs the full suite, or the selected command cannot be split, shard 1 runs everything and the other shards pass without running anything. Test-script phases and affected tests outside the full suite also run in shard 1.
 
+### Start only the jobs a change needs
+
+A fixed matrix starts every job even when the change selects two test files. `diffci plan --shards <max>` chooses the number of jobs first, in proportion to the selection's share of the suite: with a maximum of 6, a change that selects a third of the test files gets 2 jobs. No job gets more work than its part of the whole suite split `<max>` ways.
+
+```yaml
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      shard_total: ${{ steps.plan.outputs.shard_total }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: npm ci
+      - id: plan
+        continue-on-error: true
+        run: npx @diffci.com/diffci@latest plan --shards 6 --format github-output --base ${{ github.event.pull_request.base.sha }} --head ${{ github.sha }}
+
+  verify:
+    needs: plan
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards || '[1,2,3,4,5,6]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: npm ci
+      - run: npx @diffci.com/diffci@latest verify --base ${{ github.event.pull_request.base.sha }} --head ${{ github.sha }} --shard ${{ matrix.shard }}/${{ needs.plan.outputs.shard_total || 6 }}
+```
+
+- **The count never decides which tests run.** `verify --shard` splits the selection over whatever total it is given, so a poor count costs time, not a test. A change that cannot be planned gets every job.
+- **The full suite gets one job**, because `verify --shard` runs it in shard 1. So does a command that cannot be split.
+- **Pass the same `--timings` file to both commands** to count and split by time instead of by file.
+- **Required checks:** the job names change with the count, so do not require `verify (6)` in branch protection. Require one last job that `needs: verify`, runs with `if: always()` and fails unless `needs.verify.result` is `success`.
+- The planning job costs a job of its own. It pays off when the tests take minutes and most changes select few of them.
+
 ## Skip or narrow whole CI jobs
 
 `diffci plan --steps` decides, for each GitHub Actions job, whether DiffCI would run it, narrow it, or skip it for the change. It matches each step to a decision DiffCI already makes: a gate check such as `npm run lint` (run, narrowed to the changed files, or skipped) or the test command (the selected test files, or the full suite). A job is `skip` when every step that does work is one DiffCI would skip, and `narrowed` when nothing in it runs in full. Anything else runs:
