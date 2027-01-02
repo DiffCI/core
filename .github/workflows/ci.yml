@@ -101,6 +101,7 @@ jobs:
           cli-version: ${{ steps.published_cli.outputs.version }}
           upload-artifact: "false"
           update-notice: "false"
+          max-shards: "3"
       - name: Choose the test jobs
         id: matrix
         shell: bash
@@ -108,6 +109,7 @@ jobs:
           DIFFCI_FULL: ${{ steps.observe.outputs.full-suite-required }}
           DIFFCI_TESTS: ${{ steps.observe.outputs.affected-tests }}
           DIFFCI_REASON: ${{ steps.observe.outputs.reason }}
+          DIFFCI_SHARD_TOTAL: ${{ steps.observe.outputs.shard-total }}
         run: node scripts/ci-selected-tests.mjs --matrix | tee -a "$GITHUB_OUTPUT"
 
   check:

@@ -66,12 +66,11 @@ const WINDOWS_SHARDS = 3;
 
 /**
  * The jobs of the `check` matrix. Linux always runs every test in two jobs. Windows runs only the selected files, so
- * each Node version gets jobs in proportion to them (the rule of `diffci plan --shards`): a small change starts 2
- * Windows jobs, not 6, and no job gets more files than in a full run.
+ * each Node version gets as many jobs as the Action's `shard-total` says (`max-shards: "3"` in ci.yml): a small
+ * change starts 2 Windows jobs, not 6. A full run, or a missing or unexpected count, keeps them all.
  */
-export function testMatrix(decision, total) {
-  const share = decision.mode === 'selected' && total > 0 ? decision.files.length / total : 1;
-  const windows = Math.max(1, Math.min(WINDOWS_SHARDS, Math.ceil(share * WINDOWS_SHARDS)));
+export function testMatrix(decision, shardTotal) {
+  const windows = decision.mode === 'selected' && /^[1-3]$/.test(shardTotal ?? '') ? Number(shardTotal) : WINDOWS_SHARDS;
   return [['ubuntu-26.04', 22, 2], ['ubuntu-26.04', 24, 2], ['windows-latest', 22, windows], ['windows-latest', 26, windows]]
     .flatMap(([os, node, shards]) => Array.from({ length: shards }, (_, index) => ({ os, node, shard: index + 1, shards })));
 }
@@ -87,8 +86,7 @@ function main() {
   const decision = decide(process.env, (file) => existsSync(join(root, file)));
   const total = process.env.DIFFCI_TOTAL || '?';
   if (process.argv[2] === '--matrix') {
-    const files = notSelected([], readdirSync(join(root, 'tests'), { recursive: true }));
-    console.log(`matrix=${JSON.stringify(testMatrix(decision, files.length))}`);
+    console.log(`matrix=${JSON.stringify(testMatrix(decision, process.env.DIFFCI_SHARD_TOTAL))}`);
     return 0;
   }
   const everyTest = process.env.CI_EVERY_TEST === '1';

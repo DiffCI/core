@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 // @ts-expect-error - plain ESM shipped with the Action, deliberately untyped and dependency-free.
-import { commentMarker, formatComment, formatUpdateSummary, impactOutputs, isNewer, main, updateNotice, upsertComment } from "../action/impact.mjs";
+import { commentMarker, formatComment, formatUpdateSummary, impactOutputs, isNewer, main, shardOutputs, updateNotice, upsertComment } from "../action/impact.mjs";
 
 function report(overrides: Record<string, unknown> = {}, result: Record<string, unknown> = {}) {
   return {
@@ -259,4 +259,46 @@ test("attribution minimal drops the star request and keeps the link", () => {
   const minimal = formatComment(report(), { marker: "<!-- m -->", attribution: "minimal" });
   assert.doesNotMatch(minimal, /Star DiffCI/);
   assert.match(minimal, /Via \[DiffCI\]\(https:\/\/github\.com\/DiffCI\/core\), open source \(MIT\)\./);
+});
+
+function shardsFor(selected: number, total: number, max: string): Record<string, string> {
+  const selectedTests = Array.from({ length: selected }, (_, index) => `tests/${index}.test.ts`);
+  return shardOutputs(impactOutputs(report({}, { selectedTests, totalTestCount: total })), max);
+}
+
+test("max-shards gives jobs in proportion to the affected tests", () => {
+  assert.deepEqual([0, 1, 10, 11, 20, 21, 60].map((count) => shardsFor(count, 60, "6")["shard-total"]), ["1", "1", "1", "2", "2", "3", "6"]);
+  assert.deepEqual(shardsFor(20, 60, "6"), { shards: "[1,2]", "shard-total": "2" });
+  assert.equal(shardsFor(2, 2, "6")["shard-total"], "2", "never more jobs than files");
+  for (let max = 1; max <= 12; max += 1) for (let count = 1; count <= 60; count += 1) {
+    const jobs = Number(shardsFor(count, 60, String(max))["shard-total"]);
+    assert.ok(Math.ceil(count / jobs) <= Math.ceil(60 / max), `${count} files, at most ${max} jobs, got ${jobs}`);
+  }
+});
+
+test("max-shards keeps every job whenever the workflow cannot narrow", () => {
+  const oversized = Array.from({ length: 20_000 }, (_, index) => `tests/very/long/path/number-${index}.test.ts`);
+  for (const unsure of [
+    report({}, { mode: "FULL" }),
+    report({}, { blindSpot: true }),
+    report({ payload: { includesFilePaths: true, pathRedaction: "sha256-12" } }),
+    report({}, { selectedTests: oversized, totalTestCount: 100_000 }),
+    report({}, { totalTestCount: undefined }),
+    undefined,
+  ]) assert.deepEqual(shardOutputs(impactOutputs(unsure), "3"), { shards: "[1,2,3]", "shard-total": "3" });
+});
+
+test("max-shards writes nothing when unset or invalid, and the step still passes", async () => {
+  for (const value of [undefined, "", "0", "-1", "2.5", "257", "many"]) assert.deepEqual(shardOutputs(impactOutputs(report()), value), {}, String(value));
+  const dir = mkdtempSync(join(tmpdir(), "diffci-action-shards-"));
+  const reportPath = join(dir, "report.json");
+  writeFileSync(reportPath, JSON.stringify(report()));
+  const written = async (name: string, max: string | undefined): Promise<string> => {
+    const output = join(dir, name);
+    await main({ DIFFCI_REPORT: reportPath, GITHUB_OUTPUT: output, DIFFCI_MAX_SHARDS: max }, { checkUpdate: async () => undefined });
+    return readFileSync(output, "utf8");
+  };
+  assert.match(await written("four", "4"), /^shards=\[1\]\nshard-total=1$/m);
+  assert.match(await written("bad", "many"), /^full-suite-required=false$/m);
+  assert.doesNotMatch(await written("unset", undefined), /shard/);
 });

@@ -267,6 +267,8 @@ outputs:
 | `agent` | With `check-run`: the detected agents, such as `claude` or `claude+codex`, or `none detected`. |
 | `tests-to-run` | Experimental, with `experimental-receipt-skip`: `affected-tests` minus the tests a trusted signed receipt passed. |
 | `receipt-skipped-count` | Experimental, with `experimental-receipt-skip`: how many affected tests that receipt covered. |
+| `shards` | With `max-shards`: a JSON array for a job matrix, such as `[1,2]`. |
+| `shard-total` | With `max-shards`: the number of jobs in `shards`. |
 
 The Action itself still runs and skips nothing. If you choose to narrow a test
 job on these outputs, branch on `full-suite-required` and run the full suite
@@ -296,6 +298,59 @@ the full suite is required, so `fromJSON` fails instead of running nothing:
           TESTS: ${{ join(fromJSON(needs.diffci.outputs.tests), ' ') }}
         run: npx vitest run $TESTS
 ```
+
+### Start only the test jobs a change needs
+
+If a matrix splits your tests, set `max-shards` to its size. The Action then
+says how many of those jobs this change needs, in proportion to the affected
+test files: with `max-shards: "6"`, a change that affects a third of them gets 2.
+It keeps all 6 when the full suite is required, so no job gets more files than
+in a full run:
+
+```yaml
+  diffci:
+    runs-on: ubuntu-24.04
+    outputs:
+      full: ${{ steps.diffci.outputs.full-suite-required }}
+      tests: ${{ steps.diffci.outputs.affected-tests }}
+      shards: ${{ steps.diffci.outputs.shards }}
+      total: ${{ steps.diffci.outputs.shard-total }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: diffci
+        uses: DiffCI/core@<reviewed-core-release-or-commit>
+        with:
+          max-shards: "6"
+
+  test:
+    needs: diffci
+    if: ${{ !cancelled() }}
+    strategy:
+      matrix:
+        shard: ${{ fromJSON(needs.diffci.outputs.shards || '[1,2,3,4,5,6]') }}
+    runs-on: ubuntu-24.04
+    env:
+      SHARD: ${{ matrix.shard }}/${{ needs.diffci.outputs.total || 6 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: npm ci
+      - if: ${{ needs.diffci.outputs.full != 'false' || needs.diffci.outputs.tests == '' }}
+        run: npx vitest run --shard="$SHARD"
+      - if: ${{ needs.diffci.outputs.full == 'false' && needs.diffci.outputs.tests != '' && needs.diffci.outputs.tests != '[]' }}
+        env:
+          TESTS: ${{ needs.diffci.outputs.tests }}
+        run: jq -r '.[]' <<< "$TESTS" | xargs -d '\n' npx vitest run --shard="$SHARD"
+```
+
+The count never decides which tests run: your runner splits whatever list it is
+given over that many jobs. Every job must use the same total. The job names
+change with the count, so do not require one of them in branch protection;
+require one last job that `needs: test`, runs with `if: always()` and fails
+unless `needs.test.result` is `success`.
+
+If your jobs run `diffci verify --shard` instead of your own runner, use
+[`diffci plan --shards`](using-diffci.md#start-only-the-jobs-a-change-needs): it
+gives a full suite one job, because `verify` runs it in shard 1.
 
 Keep the full suite on your default branch and in required checks until you
 have compared DiffCI's selections with full runs on your own repository

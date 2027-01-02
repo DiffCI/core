@@ -20,6 +20,8 @@ const MAX_LISTED_TESTS = 10;
 /** GitHub caps all of a job's outputs at 1 MB; a selection bigger than this is left out, not cut short. */
 const MAX_TESTS_OUTPUT_BYTES = 512 * 1024;
 const MAX_COMMENT_PAGES = 20;
+/** GitHub runs at most 256 jobs from one matrix. */
+const MAX_SHARDS = 256;
 
 function plural(count, one, many = `${one}s`) {
   return `${count} ${count === 1 ? one : many}`;
@@ -73,6 +75,24 @@ export function impactOutputs(report) {
     "total-test-count": result ? String(result.totalTestCount ?? "") : "",
     reason: prose(reason),
   };
+}
+
+/**
+ * The `shards` and `shard-total` outputs for `max-shards`: how many jobs to split the tests over, in proportion to the
+ * affected files' share of the suite, so no job gets more files than in a full run split `max` ways. The rule of
+ * `diffci plan --shards`, except that a full suite keeps every job: here the repository's own runner splits it, while
+ * `verify --shard` runs it in one. Nothing without a valid `max-shards`.
+ */
+export function shardOutputs(outputs, maxShards) {
+  if (!/^\d+$/.test(maxShards ?? "")) return {};
+  const max = Number(maxShards);
+  if (max < 1 || max > MAX_SHARDS) return {};
+  const selected = Number(outputs["affected-test-count"]);
+  const total = Number(outputs["total-test-count"]);
+  const narrowed = outputs["full-suite-required"] === "false" && outputs["affected-tests"] !== "" && total > 0;
+  // Never more jobs than files, and one job for none: GitHub refuses an empty matrix.
+  const count = narrowed ? Math.max(1, Math.min(max, selected, Math.ceil((selected * max) / total))) : max;
+  return { shards: JSON.stringify(Array.from({ length: count }, (_, index) => index + 1)), "shard-total": String(count) };
 }
 
 /**
@@ -308,7 +328,14 @@ export async function main(env = process.env, { checkUpdate = updateNotice } = {
     }
   }
   try {
-    writeOutputs(impactOutputs(report), env.GITHUB_OUTPUT);
+    const outputs = impactOutputs(report);
+    const shards = shardOutputs(outputs, env.DIFFCI_MAX_SHARDS);
+    writeOutputs({ ...outputs, ...shards }, env.GITHUB_OUTPUT);
+    if (env.DIFFCI_MAX_SHARDS) {
+      console.log(shards.shards
+        ? `DiffCI: ${shards["shard-total"]} of at most ${env.DIFFCI_MAX_SHARDS} test jobs`
+        : `::warning title=DiffCI::max-shards must be a whole number from 1 to ${MAX_SHARDS}; the shards output is empty.`);
+    }
   } catch {
     // Outputs are a convenience; the report artifact is the record.
   }

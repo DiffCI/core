@@ -102,6 +102,9 @@ Without `--timings`, files are split by count. With it, they are split by time: 
 
 ### Start only the jobs a change needs
 
+If your jobs run your own test runner instead of `diffci verify --shard`, use the
+Action's [`max-shards` input](github-action-observer.md#start-only-the-test-jobs-a-change-needs).
+
 A fixed matrix starts every job even when the change selects two test files. `diffci plan --shards <max>` chooses the number of jobs first, in proportion to the selection's share of the suite: with a maximum of 6, a change that selects a third of the test files gets 2 jobs. No job gets more work than its part of the whole suite split `<max>` ways.
 
 ```yaml

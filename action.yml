@@ -130,6 +130,13 @@ inputs:
       SKIP or RUN line per test. node-version must be the Node your tests run on. See docs/receipt.md.
     required: false
     default: "false"
+  max-shards:
+    description: >-
+      The most jobs your test matrix may use, from 1 to 256. Sets the shards and shard-total outputs to the number of
+      jobs this change needs, in proportion to the affected test files. Changes no job by itself. Empty by default,
+      which leaves both outputs empty.
+    required: false
+    default: ""
 
 outputs:
   report-path:
@@ -178,6 +185,14 @@ outputs:
   receipt-skipped-count:
     description: With experimental-receipt-skip, how many affected tests a trusted receipt covered. Empty otherwise.
     value: ${{ steps.receipts.outputs.skipped-count }}
+  shards:
+    description: >-
+      With max-shards, a JSON array for a job matrix, such as [1,2]. Every job up to max-shards when the full suite is
+      required or affected-tests is empty for another reason. Empty without max-shards.
+    value: ${{ steps.impact.outputs.shards }}
+  shard-total:
+    description: With max-shards, the number of jobs in shards. Pass the same total to every job. Empty without max-shards.
+    value: ${{ steps.impact.outputs.shard-total }}
 
 runs:
   using: composite
@@ -253,6 +268,7 @@ runs:
         DIFFCI_UPDATE_NOTICE: ${{ inputs.update-notice }}
         DIFFCI_ATTRIBUTION: ${{ inputs.attribution }}
         DIFFCI_VERIFY_ENABLED: ${{ inputs.verify }}
+        DIFFCI_MAX_SHARDS: ${{ inputs.max-shards }}
       run: node "$GITHUB_ACTION_PATH/action/impact.mjs"
 
     # EXPERIMENTAL, opt-in. Reads the written report and the receipt ref for the checked-out tree; writes outputs and

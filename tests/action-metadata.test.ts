@@ -70,8 +70,10 @@ test("public observer Action preserves the reviewed observer contract", async ()
     "verify-timeout-minutes",
     "check-run",
     "check-run-name",
-    "experimental-receipt-skip"
+    "experimental-receipt-skip",
+    "max-shards"
   ]);
+  assert.equal(action.inputs["max-shards"]?.default, "", "choosing a job count is opt-in");
   assert.equal(action.inputs.comment?.default, "false", "commenting is opt-in");
   assert.equal(action.inputs.verify?.default, "false", "running repository code is opt-in");
   assert.equal(action.inputs["check-run"]?.default, "false", "posting a check run is opt-in");
@@ -89,7 +91,9 @@ test("public observer Action preserves the reviewed observer contract", async ()
     "gate-conclusion",
     "agent",
     "tests-to-run",
-    "receipt-skipped-count"
+    "receipt-skipped-count",
+    "shards",
+    "shard-total"
   ]);
   assert.match(raw, /cd "\$RUNNER_TEMP"/);
   assert.match(raw, /uses: actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce/);
