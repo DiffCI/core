@@ -7,7 +7,7 @@ Say which tests a pull request affects and why, or that the full suite is needed
 Add the following snippet to the script section of your `bitbucket-pipelines.yml` file:
 
 ```yaml
-- pipe: diffci/diffci:0.3.113
+- pipe: diffci/diffci:0.3.114
   variables:
     # DEFAULT_BRANCH: '<string>' # Optional
     # OUTPUT_DIR: '<string>' # Optional
@@ -58,7 +58,7 @@ pipelines:
       - step:
           name: DiffCI change impact
           script:
-            - pipe: diffci/diffci:0.3.113
+            - pipe: diffci/diffci:0.3.114
 ```
 
 Advanced example. Another default branch, and the reports kept as artifacts:
@@ -70,7 +70,7 @@ pipelines:
       - step:
           name: DiffCI change impact
           script:
-            - pipe: diffci/diffci:0.3.113
+            - pipe: diffci/diffci:0.3.114
               variables:
                 DEFAULT_BRANCH: develop
                 OUTPUT_DIR: diffci-report
