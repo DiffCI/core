@@ -15,6 +15,7 @@ import { analyzeRepository, type AnalyzeRepositoryOptions } from "./analyzer.js"
 import { componentScript, configurationAddsImports, configurationAddsMarkdownImports, FRAMEWORK_MODULE, GENERATED_TYPES, READABLE_COMPONENT } from "./component-scripts.js";
 import { componentMentions, isFrameworkModule, isUnknownVirtualModule, svelteKitLibPath, UNREAD_COMPONENT } from "./component-imports.js";
 import { applyVueScope, inVuePackage } from "./vue-scope.js";
+import { platformFilePattern } from "./platform-suffixes.js";
 import { extendsSvelteKitConfig, GENERATED_CONFIGS, routeCompanions, routeFilesByDirectory, SVELTE_CONFIG, svelteKitAliases, type SvelteKitAliases, usesSvelteKitPlugin } from "./sveltekit.js";
 import { ASTRO_CONTENT_CONFIG, extractFromSourceFile, type ExtractedImports, type ImportRef, type ParseOptions } from "./import-refs.js";
 import { extractImportRefsForFiles, type ExtractionInput, type ImportRefCacheOptions } from "./import-ref-extraction.js";
@@ -108,14 +109,6 @@ function isSourceFileName(fileName: string): boolean {
 function isAssetFileName(fileName: string): boolean {
   return ASSET_EXTENSIONS.has(extname(fileName).toLowerCase());
 }
-
-/** The platform suffixes a React Native project resolves an import through (`index.native.js` beside
- * `index.js`). Jest and Metro try them for every module, so a change to one of them reaches the importer
- * that names the module without the suffix (#597). */
-const PLATFORM_SUFFIXES = ["android", "ios", "macos", "native", "web", "windows"];
-/** A file named for a platform suffix and a source extension, and the module it is a variant of:
- * `src/size.native.js` is `src/size`. Compiled once, never per import (#597). */
-const PLATFORM_VARIANT_FILE = new RegExp(`^(.*)\\.(?:${PLATFORM_SUFFIXES.join("|")})(\\.[^./]+)$`);
 
 function isNodeBuiltin(specifier: string): boolean {
   return isBuiltin(specifier);
@@ -1726,12 +1719,16 @@ export async function buildDependencyGraph(
   function platformFiles(module: string): string[] {
     if (!platformFilesByModule) {
       platformFilesByModule = new Map();
+      const pattern = platformFilePattern(files, (path) => {
+        try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; }
+      });
       for (const file of files) {
-        const match = PLATFORM_VARIANT_FILE.exec(file);
-        if (!match || !SOURCE_EXTENSIONS.has(match[2]!)) continue;
-        const variants = platformFilesByModule.get(match[1]!);
+        const match = pattern.exec(file);
+        if (!match || !SOURCE_EXTENSIONS.has(match[1]!)) continue;
+        const module = file.slice(0, match.index);
+        const variants = platformFilesByModule.get(module);
         if (variants) variants.push(file);
-        else platformFilesByModule.set(match[1]!, [file]);
+        else platformFilesByModule.set(module, [file]);
       }
     }
     return platformFilesByModule.get(module) ?? [];

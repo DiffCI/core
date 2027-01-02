@@ -52,7 +52,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 51: Gradle and Maven profiles name a file of each project, for removed sources.
 // 52: literal folders that a Gradle `sourceSets` block adds are read (#623).
 // 53: a folder that `sourceSets` names and the repository does not hold can count as empty (#623).
-export const GRAPH_CACHE_SCHEMA_VERSION = "53";
+// 54: platform files include out-of-tree platforms and the names `haste.platforms` adds (#597).
+export const GRAPH_CACHE_SCHEMA_VERSION = "54";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

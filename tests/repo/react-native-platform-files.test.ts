@@ -183,3 +183,31 @@ test("a change to a platform file in the repository root selects the tests that 
   const result = await plan({ "App.native.js": "export const App = () => 2;\n" });
   assert.deepEqual(result, { tests: ["app.test.js"], fallback: [] });
 });
+
+const tv: Record<string, string> = {
+  ...fixture,
+  "jest.config.js": `module.exports = { haste: { platforms: ["ios", "tizen"] } };\n`,
+  "src/tv.js": "export const tv = () => 1;\n",
+  "src/tv.tizen.js": "export const tv = () => 2;\n",
+  "src/tv.tvos.js": "export const tv = () => 3;\n",
+  "src/tv.config.js": "export const config = 1;\n",
+  "src/tv.test.js": "import { tv } from './tv';\ntest('tv', () => expect(tv()).toBe(1));\n",
+};
+
+test("a platform that only haste.platforms names, or an out-of-tree one, selects the tests that load the module", async () => {
+  for (const path of ["src/tv.tizen.js", "src/tv.tvos.js"]) {
+    assert.deepEqual(await plan({ [path]: "export const tv = () => 4;\n" }, tv), { tests: ["src/tv.test.js"], fallback: [] }, path);
+  }
+});
+
+test("a suffix no configuration names is not a platform", async () => {
+  const { tests } = await plan({ "src/tv.config.js": "export const config = 2;\n" }, tv);
+  assert.ok(!tests.includes("src/tv.test.js"), tests.join(", "));
+});
+
+test("deleting a file of a configured platform runs the tests that loaded it", async () => {
+  assert.deepEqual(await plan({ "src/tv.tizen.js": null }, tv), { tests: ["src/tv.test.js"], fallback: [] });
+  const { "src/tv.js": _plain, "src/tv.tvos.js": _tvos, ...lone } = tv;
+  const only = await plan({ "src/tv.tizen.js": null }, lone);
+  assert.ok(only.fallback.length > 0, `selected ${only.tests.join(", ") || "nothing"}`);
+});

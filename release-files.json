@@ -588,6 +588,7 @@
     "packages/diffci-cli/tests/helpers/npm-cli.ts",
     "src/repo/npm-lockfile.ts",
     "src/repo/package-uses.ts",
+    "src/repo/platform-suffixes.ts",
     "src/repo/pnpm-lockfile.ts",
     "src/repo/yarn-berry-lockfile.ts",
     "src/repo/yarn-lockfile.ts",
