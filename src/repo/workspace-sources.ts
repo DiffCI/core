@@ -316,6 +316,15 @@ export class WorkspaceSources {
       ?? this.bundledSource(pkg, subpath, target);
   }
 
+  /** Repository-relative source file for an import of the package's directory (`require("..")` in its `bin/`), which
+   * loads `main`, or the index file without one, whatever `exports` says. */
+  sourceForDirectory(pkg: WorkspacePackage): string | undefined {
+    const main = this.manifest(pkg.root)?.main;
+    const target = posix.normalize(posix.join(pkg.root, typeof main === "string" && main ? main : "index"));
+    if (target !== pkg.root && !target.startsWith(`${pkg.root}/`)) return undefined;
+    return this.toSource(pkg, target) ?? this.sourceForLoadedPath(pkg, target) ?? this.bundledSource(pkg, ".", target);
+  }
+
   /** The source of a path written without its extension (`"main": "src/index"`, `pkg/src/util`), in Node's order:
    * the file with an extension, then the directory's index. Two different files at one step stay unmapped, because
    * which one loads depends on the runner. `exports` targets are exact in Node and never come here. */

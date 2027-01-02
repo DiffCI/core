@@ -723,7 +723,8 @@ function memoizedResolutionHost(system: ts.System): ts.ModuleResolutionHost {
 
 function classifySpecifier(specifier: string): "relative" | "absolute" | "alias" | "package" {
   if (specifier.startsWith("`./") || specifier.startsWith("`../")) return "relative";
-  if (specifier.startsWith("./") || specifier.startsWith("../")) return "relative";
+  // `require("..")`, which a package's bin file often uses to load the package itself.
+  if (specifier === "." || specifier === ".." || specifier.startsWith("./") || specifier.startsWith("../")) return "relative";
   if (specifier.startsWith("`/")) return "absolute";
   if (specifier.startsWith("/")) return "absolute";
   if (specifier.startsWith("`@/")) return "alias";
@@ -1283,7 +1284,17 @@ export async function buildDependencyGraph(
   // only affect a test that loads the importer. Tests that never load the importer stay unselected,
   // which is the whole gain over a full run.
   const singlePackageRoot = workspaceRoots.size === 0 && existsSync(join(repoPath, "package.json"));
+  /** The directory a relative import names when it holds a package.json: Node loads that package's `main`. */
+  function importedPackageDirectory(importerRel: string, specifier: string): string | undefined {
+    const target = posix.join(posix.dirname(importerRel), specifier).replace(/\/+$/, "");
+    const directory = target === "." ? "" : target;
+    return directory !== ".." && !directory.startsWith("../") && existsSync(join(repoPath, directory, "package.json")) ? directory : undefined;
+  }
+
   function generatedTargetPackage(importerRel: string, specifier: string): string | undefined {
+    // The root package's own entry, missing until a build: nothing says which source it is made from, so the
+    // tests that load it run on every code change.
+    if (specifier.startsWith(".") && importedPackageDirectory(importerRel, specifier) === "") return "";
     const pkg = workspaceSources.packageContaining(importerRel)
       ?? (singlePackageRoot && packageScope(importerRel) === "" ? { root: "" } : undefined);
     if (!pkg) return undefined;
@@ -2025,15 +2036,19 @@ export async function buildDependencyGraph(
       // resolves to nothing before a build and to build/types/index.d.ts after one). Map the import to the
       // package's source file, or keep the missing edge on its importer so only a delta that reaches that
       // importer falls back (#389).
-      const workspaceImport = !scope && specifierCategory === "package" && workspaceSources.size && inWorkspace(importerRel)
-        ? workspaceSources.packageFor(resolvableSpecifier)
-        : undefined;
+      // `bin/jest.js` loads its own package with `require("..")`: the directory's `main`, never its `exports`.
+      const importedDirectory = !scope && specifierCategory === "relative" && workspaceSources.size ? importedPackageDirectory(importerRel, resolvableSpecifier) : undefined;
+      const directoryPackage = importedDirectory ? workspaceSources.packageContaining(`${importedDirectory}/package.json`) : undefined;
+      const workspaceImport = directoryPackage && directoryPackage.root === importedDirectory ? { pkg: directoryPackage, subpath: "." }
+        : !scope && specifierCategory === "package" && workspaceSources.size && inWorkspace(importerRel)
+          ? workspaceSources.packageFor(resolvableSpecifier)
+          : undefined;
       if (workspaceImport) {
         const { pkg, subpath } = workspaceImport;
         // An explicit `exports: { "./internal/*": null }` is a deliberately unavailable
         // module, not an unmappable package interface. Keep its uncertainty on this importer;
         // otherwise one stale/internal import makes every change to the package fall back (#389).
-        if (workspaceSources.blocksSubpath(pkg, subpath)) {
+        if (importedDirectory === undefined && workspaceSources.blocksSubpath(pkg, subpath)) {
           recordUnresolved(importerRel, ref, "workspace package export explicitly blocks this subpath");
           recordReference("unresolved", importerRel, ref);
           continue;
@@ -2044,8 +2059,8 @@ export async function buildDependencyGraph(
         const resolvedRel = resolvedFile ? physicalRelative(resolvedFile) : undefined;
         const insidePackage = resolvedRel !== undefined && resolvedRel.startsWith(`${pkg.root}/`);
         if (!resolvedFile || (insidePackage && (/\.d\.[mc]?ts$/.test(resolvedRel!) || !internalSourcePaths.has(resolvedRel!)))) {
-          const source = (insidePackage ? workspaceSources.sourceForFile(pkg, resolvedRel!) : undefined) ?? workspaceSources.sourceForSubpath(pkg, subpath);
-          const asset = source ? undefined : workspaceSources.assetForSubpath(pkg, subpath);
+          const source = (insidePackage ? workspaceSources.sourceForFile(pkg, resolvedRel!) : undefined) ?? (importedDirectory === undefined ? workspaceSources.sourceForSubpath(pkg, subpath) : workspaceSources.sourceForDirectory(pkg));
+          const asset = source || importedDirectory !== undefined ? undefined : workspaceSources.assetForSubpath(pkg, subpath);
           if (asset) {
             recordAssetEdge(importerRel, asset, ref);
             recordReference("internal-asset", importerRel, ref);

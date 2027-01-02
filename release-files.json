@@ -403,6 +403,7 @@
     "src/repo/sveltekit.ts",
     "tests/repo/component-fixture.ts",
     "tests/repo/unparsed-files.test.ts",
+    "tests/repo/package-directory-import.test.ts",
     "tests/repo/config-reads-manifest.test.ts",
     "tests/repo/sveltekit.test.ts",
     "tests/repo/declared-inputs-adapter-tests.test.ts",

@@ -54,6 +54,7 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 53: a folder that `sourceSets` names and the repository does not hold can count as empty (#623).
 // 54: platform files include out-of-tree platforms and the names `haste.platforms` adds (#597).
 // 55: a followed file with a syntax error is a node whose imports are unknown (#621).
+//     An import of a package's own directory (`require("..")`) has an edge to that package's source.
 export const GRAPH_CACHE_SCHEMA_VERSION = "55";
 
 export interface GraphCacheKeyInputs {
