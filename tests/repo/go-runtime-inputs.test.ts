@@ -7,6 +7,7 @@ import { GraphCache, buildGraphCacheKey } from "../../src/cache/graph-cache.js";
 import type { ChangedFile, GitDelta } from "../../src/git/types.js";
 import { DefaultCIPlanner } from "../../src/planner/planner.js";
 import { createTaskRegistry } from "../../src/planner/task-registry.js";
+import { mayListGoRepository } from "../../src/repo/adapters/go-root-listing.js";
 import { analyzeGoMetadata, goAdapter } from "../../src/repo/adapters/go.js";
 import { analyzePythonRepository, pythonAdapter, type PythonFileImports } from "../../src/repo/adapters/python.js";
 import { repositoryFileReader } from "../../src/repo/file-references.js";
@@ -494,5 +495,77 @@ test("several changed files under one testdata tree all keep the selective route
         `no GO_TESTDATA evidence for ${path}`);
     }
     assert.deepEqual([...new Set(impact.affectedTests.filter(t => t.reasons.includes("GO_TESTDATA")).map(t => t.path))], ["p/value_test.go"]);
+  });
+});
+
+// #626: nothing in a test reads a changelog note, but the Go rule ran everything for it.
+const note = "changelog/unreleased/issue-22294";
+const noteFiles = (extra: Record<string, string> = {}) => ({ [note]: "Bugfix: Retry uploads\n\nhttps://example.com/22294\n", ...extra });
+const goTest = (body: string) => `package service\nimport "testing"\nfunc TestNotes(t *testing.T) { ${body} }\n`;
+
+test("a changelog note selects no Go test when nothing reads it", async t => {
+  // Parent paths that are data, as in restic's archiver tests, list nothing.
+  const files = noteFiles({ "service/table_test.go": goTest('for _, c := range []struct{ target string }{{target: "../"}, {target: ".."}} { _ = c }') });
+  await fixture(files, async (graph, root, all) => {
+    const changes: ChangedFile[] = [
+      { path: note, changeType: "modified" },
+      { path: "changelog/0.18.0_2026-01-02/issue-1", oldPath: "changelog/unreleased/issue-1", changeType: "renamed" },
+      { path: "changelog/unreleased/pull-9", changeType: "deleted" },
+    ];
+    for (const change of changes) await t.test(`${change.changeType} ${change.path}`, () => {
+      const { impact, plan } = planChange(graph, change, { repoPath: root, fileContents: all });
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.equal(plan.mode, "SELECTIVE");
+      assert.deepEqual(plan.selectedTests, []);
+    });
+  }, {}, "table_test.go");
+});
+
+test("parent paths that list nothing do not count as listing the repository", () => {
+  // All from restic.
+  for (const code of [
+    'var datafile = filepath.Join("..", "..", "internal", "testdata", "repo.tar.gz")', 'if strings.HasPrefix(s, "../") || strings.TrimPrefix(s, "..") == s { return }',
+    'var nodes = map[string]Node{\n"a": File{},\n"..": Dir{} }', 'func position() { _, file, line, _ := runtime.Caller(2); log(filepath.Base(filepath.Dir(file)), line) }',
+    'func (f *fake) Readdirnames(int) ([]string, error) { return nil, nil }\nvar c = Case{target: "../.."}',
+  ]) assert.equal(mayListGoRepository("cmd/tool/x_test.go", `package main\n${code}\n`), false, code);
+  for (const code of [
+    'var root = filepath.Join("..", "..")', 'var root = filepath.Join(base(), "..", "..")', 'var root = filepath.Join("..", "..", name)',
+    "_, file, _, _ := runtime.Caller(0); root := filepath.Dir(filepath.Dir(file))", "_, file, _, _ := runtime.Caller(0); checkAll(filepath.Dir(filepath.Dir(file)), t)", "_, file, _, _ := runtime.Caller(0); os.ReadDir(filepath.Dir(file))",
+  ]) assert.equal(mayListGoRepository("cmd/tool/x_test.go", `package main\n${code}\n`), true, code);
+});
+
+test("a Go test that names a changelog note or its folder is selected for it", async t => {
+  for (const body of [`os.ReadFile("../${note}")`, 'os.ReadDir("../changelog/unreleased")', 'filepath.WalkDir(filepath.Join("..", "changelog"), nil)']) {
+    await t.test(body, () => fixture(noteFiles({ "service/notes_test.go": goTest(body) }), (graph, root, all) => {
+      const { impact, plan } = planChange(graph, { path: note, changeType: "modified" }, { repoPath: root, fileContents: all });
+      assert.deepEqual(impact.fallbackReasons, []);
+      assert.deepEqual(plan.selectedTests, ["service/notes_test.go"]);
+    }, {}, "notes_test.go"));
+  }
+});
+
+test("a changelog note keeps the full Go suite when Go code may list the whole repository", async t => {
+  const bodies = [
+    'filepath.WalkDir("..", nil)', 'os.ReadDir("../")', "fs.WalkDir(os.DirFS(`..`), `x`, nil)", 'filepath.Glob("../*/*/*")', 'checkAll(t, "..")',
+    'root := ".."; checkAll(t, root)', 'for _, dir := range []string{".."} { filepath.Walk(dir, nil) }', 'filepath.Join(filepath.Dir(file), "..")',
+    'exec.Command("git", "ls-files")', 'exec.Command("git", "rev-parse", "--show-toplevel")', "_, file, _, _ := runtime.Caller(0); filepath.Walk(filepath.Dir(file), nil)",
+    'dir, _ := os.Getwd(); os.Stat(filepath.Join(dir, "go.mod"))',
+  ];
+  for (const body of bodies) {
+    await t.test(body, () => fixture(noteFiles({ "service/all_test.go": goTest(body) }), (graph, root, all) => {
+      assertFullRuntimeFallback(graph, { path: note, changeType: "modified" }, note, [...allTests, "service/all_test.go"], { repoPath: root, fileContents: all });
+    }, {}, "all_test.go"));
+  }
+  await t.test("a helper package", () => fixture(noteFiles({ "testutil/walk.go": 'package testutil\nimport "path/filepath"\nfunc All() { filepath.WalkDir("..", nil) }\n' }), (graph, root, all) => {
+    assertFullRuntimeFallback(graph, { path: note, changeType: "modified" }, note, allTests, { repoPath: root, fileContents: all });
+  }));
+});
+
+test("only changelog notes pass the Go runtime-input rule", async t => {
+  const paths = ["changelog/unreleased/data.json", "changelog/generate", "docs/guide.md", "README.md", "config/settings"];
+  await fixture({ ...noteFiles(), ...Object.fromEntries(paths.map(path => [path, "x"])) }, async (graph, root, all) => {
+    for (const path of paths) await t.test(path, () => assertFullRuntimeFallback(graph, { path, changeType: "modified" }, path, allTests, { repoPath: root, fileContents: all }));
+    // Without the repository's contents, no reader can be ruled out.
+    await t.test("unreadable repository", () => assertFullRuntimeFallback(graph, { path: note, changeType: "modified" }));
   });
 });

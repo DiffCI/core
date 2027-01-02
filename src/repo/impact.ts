@@ -13,6 +13,7 @@ import { mayReadGitignore } from "./gitignore.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
+import { goFilesTestsMayRun, mayListGoRepository } from "./adapters/go-root-listing.js";
 import { MAX_SEARCH_BYTES, compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, helperDirectoryChanges, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
 import { nestedPackageScripts, workflowFeedsTests, type PackageScripts } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
@@ -529,6 +530,7 @@ export class ImpactAnalyzer {
   private exportsRemaps: ReadonlyMap<string, { targets: readonly string[]; dataChanged: boolean }> = new Map();
   private readRepositoryFile: ((path: string) => string | undefined) | undefined;
   private readLargeFile: ((path: string) => string | undefined) | undefined;
+  private goListsRepository: boolean | undefined;
   private sortedRepositoryFiles: string[] = [];
   /** Read only when a workflow step runs a script outside the root package. */
   private packageScripts: () => readonly PackageScripts[] = () => [];
@@ -1128,6 +1130,7 @@ export class ImpactAnalyzer {
     this.unresolved = graphResult.unresolved ?? [];
     this.referenceBlockers = new Map();
     this.fallbackSoFar = [];
+    this.goListsRepository = undefined;
     this.readersNotSearched = new Set();
     this.sortedRepositoryFiles = options.repositoryFiles ? [...options.repositoryFiles].sort() : [];
     this.packageScripts = nestedPackageScripts(() => this.sortedRepositoryFiles, (paths) => paths.map((path) => this.readRepositoryFile?.(path)));
@@ -1355,7 +1358,9 @@ export class ImpactAnalyzer {
         if (jsSources.has(path)) evidence.push(makeEvidence("DECLARED_INPUT", path, `${path} reaches Go only through declared inputs: ${crossLanguage!.because} (diffci.json go.crossLanguage)`));
       }
       const unmodeledPaths = goChangedPaths
-        .filter(path => !this.goModules?.paths.has(path) && !modeledPaths.has(path) && !goPackageTestDataOwner.has(path) && !jsSources.has(path));
+        .filter(path => !this.goModules?.paths.has(path) && !modeledPaths.has(path) && !goPackageTestDataOwner.has(path) && !jsSources.has(path)
+          // Its readers are searched with the other changed files below (#626).
+          && !(this.isChangelogNote(path) && !this.goMayListRepository()));
       if (unmodeledPaths.length) fallbackReasons.push(`Go runtime inputs outside source/embed metadata require full validation: ${unmodeledPaths.slice(0, 20).join(", ")}`);
       goCrossLanguageSources = jsSources;
     }
@@ -2740,6 +2745,14 @@ export class ImpactAnalyzer {
     const read = this.readRepositoryFile;
     if (!read) return true;
     return this.sortedRepositoryFiles.some((file) => this.isTestFile(file) && mayReadGitignore(file, read(file) ?? "", path));
+  }
+
+  /** Whether Go code a test can run may read any file of the repository without naming it. */
+  private goMayListRepository(): boolean {
+    const read = this.readRepositoryFile;
+    if (!read || this.sortedRepositoryFiles.length === 0) return true;
+    return this.goListsRepository ??= goFilesTestsMayRun(this.sortedRepositoryFiles, read)
+      .some((path) => { const content = read(path); return content === undefined || mayListGoRepository(path, content); });
   }
 
   /** A deleted note has no content to check; its name and folder decide. */

@@ -261,6 +261,7 @@
     "src/planner/companion-checks.ts",
     "src/repo/adapters/blood.ts",
     "src/repo/adapters/elixir.ts",
+    "src/repo/adapters/go-root-listing.ts",
     "src/repo/adapters/go-test.ts",
     "src/repo/adapters/go.ts",
     "src/repo/adapters/index.ts",
