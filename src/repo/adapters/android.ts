@@ -15,12 +15,12 @@ export type AndroidSourceSet = "main" | "test" | "androidTest";
 const capital = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
 
 /** The text with string contents blanked, at the same length, so braces and words inside strings don't count. */
-function withoutStrings(text: string): string {
+export function withoutStrings(text: string): string {
   return text.replace(/"""[\s\S]*?"""|'''[\s\S]*?'''|(["'])(?:\\.|(?!\1)[^\\\n])*\1/g, (quoted) => quoted[0] + quoted.slice(1, -1).replace(/[^\n]/g, " ") + quoted.at(-1));
 }
 
 /** The blocks directly inside `text` with the statement that opens each, and the statements without a block. */
-function outerBlocks(text: string): { blocks: Array<{ header: string; body: string }>; statements: string[] } {
+export function outerBlocks(text: string): { blocks: Array<{ header: string; body: string }>; statements: string[] } {
   const code = withoutStrings(text);
   const blocks: Array<{ header: string; body: string }> = [];
   const statements: string[] = [];
@@ -82,7 +82,7 @@ export function testTargetProject(text: string): string | undefined {
 }
 
 /** The literal name an element of `productFlavors` or `buildTypes` declares; "" when it configures all of them. */
-function elementName(header: string): string | undefined {
+export function elementName(header: string): string | undefined {
   const named = /^(?:(?:create|register|maybeCreate|getByName|named)\s*\(\s*(["'])(\w+)\1\s*\)|(["'])(\w+)\3|val\s+(\w+)\s+by\s+(?:creating|registering|getting)|([A-Za-z_]\w*))$/.exec(header);
   const name = named ? named[2] ?? named[4] ?? named[5] ?? named[6]! : undefined;
   if (name === undefined || named![6] === undefined) return name;

@@ -83,7 +83,8 @@ export interface RepositoryProfile {
   gradleTestTasks?: Record<string, string[]>;
   /** Android tests in `src/androidTest`, which need a device or emulator: no unit-test command runs them (#586). */
   instrumentedTests?: string[];
-  /** Android `res/`, `assets/` and similar directories (ending in `/`) and manifests, to a file of the project that
+  /** Android `res/`, `assets/` and similar directories (ending in `/`) and manifests, and resource folders that a
+   * Gradle `sourceSets` block adds (#623), to a file of the project that
    * packages them. A path under one, present or deleted, affects what that file affects (#586). */
   androidResourceRoots?: Record<string, string>;
   /** Gradle project and Maven module directories ("" for the root), to a file of each, or "" when it has none.

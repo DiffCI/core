@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
-import { androidPlugins, androidSourceSet, catalogPlugins, gradleUnitTestTasks, readAndroidLayout, testTargetProject, type AndroidLayout } from "./android.js";
+import { androidPlugins, androidSourceSet, catalogPlugins, gradleUnitTestTasks, readAndroidLayout, testTargetProject, type AndroidLayout, type AndroidSourceSet } from "./android.js";
+import { readSourceSetFolders, type SourceKind } from "./gradle-source-sets.js";
 import { contribution, namesPathInside, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 /**
@@ -15,6 +16,7 @@ import { contribution, namesPathInside, type AdapterContext, type AdapterContrib
  *
  * Android projects (#586) add the source sets of their build types and flavours, resources, assets and manifests.
  * Instrumented tests (`src/androidTest`) need a device: they are reported apart from the unit tests.
+ * Folders that a `sourceSets` block adds as plain literals belong to that source set (#623).
  */
 
 interface GradleProject {
@@ -334,6 +336,35 @@ function scriptChangesLayout(text: string): boolean {
   return customSourceSets(text) || /\b(?:srcDirs?|setSrcDirs|allprojects|subprojects|childProjects|rootProject|gradle|configure|evaluationDependsOn|findProject|suites|JvmTestSuite|buildscript)\b|\bprojects?\s*[(]|\bprojects\s*\.|\bapply\s*\(?\s*(?:from|to)\b|\bapply\s*[{<]|\bapply\s*\(?\s*plugin\s*[:=](?!\s*["'])|\bsource\s*[(+]/.test(text);
 }
 
+/** A folder that `sourceSets` adds: the role of its source set, and the name the build file gives the set. */
+interface SourceFolder { dir: string; kind: SourceKind; role: AndroidSourceSet; set: string }
+
+/** The source set a name stands for in its project, or undefined when the project declares no such set. */
+function sourceSetRole(name: string, layout: AndroidLayout | undefined, device: boolean): AndroidSourceSet | undefined {
+  if (!layout) return name === "main" || name === "test" ? name : undefined;
+  const role = androidSourceSet(name, layout);
+  // A com.android.test project has no unit tests, so `src/test` there is not explained.
+  return !device ? role : role === "main" ? "androidTest" : undefined;
+}
+
+/** Folders a build file's `sourceSets` adds, or undefined when one can't be followed: its source set is unknown,
+ * it reaches into another project, or it holds no committed file, so that a task may generate what is in it. */
+function addedSourceFolders(text: string, project: GradleProject, projects: GradleProject[], files: readonly string[], layout: AndroidLayout | undefined, device: boolean): SourceFolder[] | undefined {
+  const prefix = project.dir ? `${project.dir}/` : "";
+  const written = readSourceSetFolders(text.replace(SOURCE_SET_READ, ""), layout !== undefined);
+  if (!written || [...written.sets].some(set => !sourceSetRole(set, layout, device))) return undefined;
+  const folders: SourceFolder[] = [];
+  for (const { set, kind, dir } of written.added) {
+    const role = sourceSetRole(set, layout, device)!;
+    if (!layout && (kind === "res" || kind === "assets")) return undefined;
+    const path = `${prefix}${dir}/`;
+    if (projects.some(other => other !== project && (path.startsWith(`${other.dir}/`) && other.dir.length > project.dir.length || `${other.dir}/`.startsWith(path)))) return undefined;
+    if (dir !== `src/${set}/${kind}` && !files.some(file => file.startsWith(path))) return undefined;
+    folders.push({ dir, kind, role, set });
+  }
+  return folders;
+}
+
 export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const result = contribution(gradleAdapter);
   const settingsFile = SETTINGS_FILES.find(file => context.files.includes(file));
@@ -367,6 +398,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const label = (project: GradleProject) => project.path === ":" ? "root project" : `project ${project.path}`;
   const catalog = tracked.has("gradle/libs.versions.toml") ? catalogPlugins(read("gradle/libs.versions.toml")) : new Map<string, string>();
   const android = new Map<GradleProject, AndroidLayout>();
+  const added = new Map<GradleProject, SourceFolder[]>();
   for (const project of projects) {
     const buildFiles = BUILD_FILES.map(name => project.dir ? `${project.dir}/${name}` : name).filter(path => context.files.includes(path));
     for (const path of buildFiles) {
@@ -375,11 +407,6 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       buildTexts.push({ project, text });
       if (buildFiles.length === 1 && appliesPlugin(text, "java-test-fixtures")) fixtureProjects.add(project);
       if (buildFiles.length === 1 && appliesPlugin(text, "groovy")) groovyProjects.add(project);
-      if (customSourceSets(text)) {
-        const reason = `Gradle ${path}: custom sourceSets require full validation`;
-        if (sourceSetsStayInside(text)) projectBlockers.push({ project, reason });
-        else result.blockers.push(reason);
-      }
       // A committed script that only configures publishing, signing or the like changes no edge or source set.
       // A change to the script itself requires full validation, like any build file.
       const scripts = scriptPlugins(text, project, tracked)?.map(script => stripGradleComments(read(script)));
@@ -399,6 +426,13 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
         if (computed) projectBlockers.push({ project, reason: `Gradle ${path}: computed Android product flavours require full validation` });
         if (/\b(?:externalNativeBuild|ndkBuild)\b/.test([text, ...scripts ?? []].join("\n"))) native.add(project);
       }
+      if (customSourceSets(text)) {
+        const folders = buildFiles.length === 1 ? addedSourceFolders(text, project, projects, context.files, android.get(project), deviceProjects.has(project)) : undefined;
+        const reason = `Gradle ${path}: custom sourceSets require full validation`;
+        if (folders) added.set(project, folders);
+        else if (sourceSetsStayInside(text)) projectBlockers.push({ project, reason });
+        else result.blockers.push(reason);
+      }
       const dependencies = gradleProjectDependencies(path, source, project, projects);
       result.blockers.push(...dependencies.blockers);
       dependsOn.set(project, [...(dependsOn.get(project) ?? []), ...dependencies.targets, ...(testTargets.has(project) ? [testTargets.get(project)!] : [])]);
@@ -413,38 +447,49 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const testSourceSets = new Map<GradleProject, Set<string>>();
   /** Directories and manifests that Android packages into a project, whatever the files' names. */
   const androidResources = new Map<string, { project: GradleProject; device: boolean }>();
+  const addSource = (project: GradleProject, file: string, sets: Array<{ role: AndroidSourceSet; set: string }>) => {
+    result.sourcePaths.push(file);
+    const tests = sets.filter(({ role }) => role === "test");
+    if (tests.length || sets.some(({ role }) => role === "androidTest")) result.testFiles.push(file);
+    // A file that unit and device tests share is a unit test file, and device tests see the project's files.
+    if (sets.every(({ role }) => role === "androidTest")) {
+      instrumented.set(project, [...(instrumented.get(project) ?? []), file]);
+      return;
+    }
+    members.set(project, [...(members.get(project) ?? []), file]);
+    if (!tests.length) return;
+    result.testPackages[file] = project.path;
+    for (const { set } of tests) testSourceSets.set(project, (testSourceSets.get(project) ?? new Set()).add(set));
+  };
+  const addResource = (project: GradleProject, file: string, roots: Array<{ root: string; role: AndroidSourceSet }>) => {
+    for (const { root, role } of roots) {
+      const path = project.dir ? `${project.dir}/${root}` : root;
+      androidResources.set(path, { project, device: role === "androidTest" && androidResources.get(path)?.device !== false });
+    }
+    if (roots.some(({ role }) => role !== "androidTest")) resources.set(project, [...(resources.get(project) ?? []), file]);
+    result.assetPaths.push(file);
+  };
   for (const file of context.files) {
     const project = owningProject(projects, file);
     const layout = android.get(project);
+    const folders = (added.get(project) ?? []).filter(({ dir }) => file.startsWith(project.dir ? `${project.dir}/${dir}/` : `${dir}/`));
+    const sourceFolders = /\.(?:java|kt)$/.test(file) ? folders.filter(({ kind }) => kind === "java" || kind === "kotlin") : [];
+    const resourceFolders = JVM_SOURCE.test(file) ? [] : folders.filter(({ kind }) => kind !== "java" && kind !== "kotlin").map(({ dir, role }) => ({ root: `${dir}/`, role }));
     if (layout) {
       const local = project.dir ? file.slice(project.dir.length + 1) : file;
       if (/(?:^|\/)(?:CMakeLists\.txt|Android\.mk|Application\.mk)$/.test(local)) native.add(project);
       const [, root, name, directory] = /^(src\/([^/]+)\/(?:(java|kotlin)\/|(?:res|assets|resources|aidl)\/|AndroidManifest\.xml$))/.exec(local) ?? [];
-      const declared = name === undefined ? undefined : androidSourceSet(name, layout);
-      // A com.android.test project has no unit tests, so `src/test` there is not explained.
-      const set = !deviceProjects.has(project) ? declared : declared === "main" ? "androidTest" : undefined;
-      if (set && directory && /\.(?:java|kt)$/.test(file)) {
-        result.sourcePaths.push(file);
-        if (set === "androidTest") {
-          instrumented.set(project, [...(instrumented.get(project) ?? []), file]);
-          result.testFiles.push(file);
-          continue;
-        }
-        members.set(project, [...(members.get(project) ?? []), file]);
-        if (set === "test") {
-          result.testFiles.push(file);
-          result.testPackages[file] = project.path;
-          testSourceSets.set(project, (testSourceSets.get(project) ?? new Set()).add(name!));
-        }
-        continue;
-      }
-      if (set && !directory && !JVM_SOURCE.test(file)) {
-        androidResources.set(project.dir ? `${project.dir}/${root}` : root!, { project, device: set === "androidTest" });
-        if (set !== "androidTest") resources.set(project, [...(resources.get(project) ?? []), file]);
-        result.assetPaths.push(file);
-        continue;
-      }
+      const role = name === undefined ? undefined : sourceSetRole(name, layout, deviceProjects.has(project));
+      if (role && directory && /\.(?:java|kt)$/.test(file)) sourceFolders.push({ dir: root!, kind: "java", role, set: name! });
+      if (role && !directory && !JVM_SOURCE.test(file)) resourceFolders.push({ root: root!, role });
+    } else if (folders.length) {
+      const name = /^src\/(main|test)\/(?:(?:java|kotlin)|(resources))\//.exec(project.dir ? file.slice(project.dir.length + 1) : file);
+      const role = name?.[1] as AndroidSourceSet | undefined;
+      if (role && !name![2] && /\.(?:java|kt)$/.test(file)) sourceFolders.push({ dir: "", kind: "java", role, set: role });
+      if (role && name![2] && !JVM_SOURCE.test(file)) resourceFolders.push({ root: `src/${role}/resources/`, role });
     }
+    if (sourceFolders.length) { addSource(project, file, sourceFolders); continue; }
+    if (resourceFolders.length) { addResource(project, file, resourceFolders); continue; }
     if (JVM_SOURCE.test(file)) {
       if (/^(?:buildSrc|build-logic)\//.test(file)) continue;
       // Benchmark and stress sources (`src/jmh`, `src/jcstress`) are compiled by their own tasks, never by `test`.
@@ -501,7 +546,10 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
     for (const file of files.slice(1)) result.edges.push({ from: first, to: file, kind: "import" }, { from: file, to: first, kind: "import" });
   }
   for (const [root, { project, device }] of androidResources) {
-    const anchor = (device ? deviceAnchors.get(project) : undefined) ?? anchors.get(project.path);
+    // A folder only device tests package may hold, or lie in, one that other files of the project use.
+    const shared = members.get(project)?.some(file => file.startsWith(root))
+      || [...androidResources].some(([other, { device }]) => !device && (other.startsWith(root) || root.startsWith(other)));
+    const anchor = (device && !shared ? deviceAnchors.get(project) : undefined) ?? anchors.get(project.path);
     if (anchor) (result.androidResourceRoots ??= {})[root] = anchor;
   }
   if (instrumented.size) result.instrumentedTests = [...instrumented.values()].flat().sort();
@@ -550,7 +598,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Registered in REPOSITORY_ADAPTERS (#68 step 4). */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "8", kind: "language",
+  id: "gradle", version: "9", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };
