@@ -1,6 +1,6 @@
 # Bitbucket Pipelines Pipe: DiffCI change impact
 
-Say which tests a pull request affects and why, or that the full suite is needed and why. It is the Bitbucket version of the [DiffCI change impact Action](https://github.com/DiffCI/core/blob/main/docs/github-action-observer.md) and only observes: it runs no tests, skips no steps and never fails the step unless you ask it to.
+Say which tests a pull request affects and why, or that the full suite is needed and why. It is the Bitbucket version of the [DiffCI change impact Action](https://github.com/DiffCI/core/blob/main/docs/github-action-observer.md) and only observes: it runs no tests, skips no steps and never fails the step unless you ask it to. Learn more at [diffci.com](https://diffci.com/), or see [every way to run DiffCI](https://diffci.com/integrations).
 
 ## YAML Definition
 
