@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 // @ts-expect-error plain ESM script without type declarations
-import { RELEASE_BUMP_FILES, releasePushProblem } from "../scripts/release-push.mjs";
+import { RELEASE_BUMP_FILES, releasePushProblem, selectionGateProblem } from "../scripts/release-push.mjs";
 
 const base = {
   subject: "Release CLI 1.2.3",
@@ -24,6 +24,12 @@ test("anything else needs a normal, verified push", () => {
   assert.match(releasePushProblem({ ...base, originMain: "b".repeat(40) }), /parent is not origin\/main/);
   assert.match(releasePushProblem({ ...base, files: ["server.json"] }), /does not change packages\/diffci-cli\/package.json/);
   assert.match(releasePushProblem({ ...base, files: [...base.files, "src/repo/impact.ts"] }), /src\/repo\/impact.ts/);
+});
+
+test("an engine without a passing Selection regression run is not released", () => {
+  assert.equal(selectionGateProblem(["old", "same"], (sha: string) => sha === "same"), undefined);
+  assert.match(selectionGateProblem(["old"], (sha: string) => sha === "same"), /No passing Selection regression run/);
+  assert.match(selectionGateProblem([], () => true), /No passing Selection regression run/);
 });
 
 test("no source, test, script or workflow file is on the version-bump list", () => {

@@ -1,0 +1,314 @@
+{
+ "repositories": [
+  {
+   "repo": "lobehub/lobehub",
+   "branch": "canary",
+   "commits": [
+    {
+     "sha": "0de0f5216a3ef64fb45a5bd1e31e45682634dca1",
+     "base": "0b74730468a7490f09669cd3da12a46b6129644d",
+     "mode": "SELECTIVE",
+     "selected": 51,
+     "total": 5816
+    },
+    {
+     "sha": "1c4fccaae705467ea0b3f192d435dda65c7653f6",
+     "base": "3ecdafcc3e71df08edf53a86fdfc6ccdc14b109b",
+     "mode": "SELECTIVE",
+     "selected": 28,
+     "total": 5853
+    },
+    {
+     "sha": "29a0a1c72fd634e25eec0fbdc3033570beaa85ac",
+     "base": "817898e1fa4a427daedbb3b06a4a2534cabf7b9c",
+     "mode": "SELECTIVE",
+     "selected": 136,
+     "total": 5836
+    },
+    {
+     "sha": "2b7b63c894388d2ffc0b05dfdfb747e3a2bd347e",
+     "base": "ff5391f8687e1699a2ae65f4e370d7aebc2250d7",
+     "mode": "SELECTIVE",
+     "selected": 1769,
+     "total": 5820
+    },
+    {
+     "sha": "34cfcb0ac76ccb35258e20e4f84c2b53a58fa2b0",
+     "base": "9b15ab34402fa5cb3f85175edf7f92e6d5bfbb7b",
+     "mode": "SELECTIVE",
+     "selected": 742,
+     "total": 5853
+    },
+    {
+     "sha": "433a0a860157d640f85e104a8b398c40410b9a60",
+     "base": "8c09fdb14957f18f6501c11ce7b17d8f203da857",
+     "mode": "SELECTIVE",
+     "selected": 82,
+     "total": 5846
+    },
+    {
+     "sha": "467cfac3bbb21522a67e5e4090145d7d71e7f228",
+     "base": "b4f618570088dd8174f6b176b0a98de97a21db58",
+     "mode": "SELECTIVE",
+     "selected": 86,
+     "total": 5837
+    },
+    {
+     "sha": "48f063b8ae3aeeabcf1250d6554def56e10f62dc",
+     "base": "8db4223bbb2e7cadff1d7ad5325dc406abf861f2",
+     "mode": "SELECTIVE",
+     "selected": 1940,
+     "total": 5824
+    },
+    {
+     "sha": "8db4223bbb2e7cadff1d7ad5325dc406abf861f2",
+     "base": "e8108d0fe296dfb1e5044f3ea20ded4bcbae88c8",
+     "mode": "SELECTIVE",
+     "selected": 1198,
+     "total": 5823
+    },
+    {
+     "sha": "dcea9807a0464d0f414c9a7f47864d5a6da60233",
+     "base": "48f063b8ae3aeeabcf1250d6554def56e10f62dc",
+     "mode": "SELECTIVE",
+     "selected": 64,
+     "total": 5824
+    },
+    {
+     "sha": "e8fb953cc3ee5a676da43c88718d284cd4987de6",
+     "base": "e8653d941f5b9a4b77033de9095723da6efa9c11",
+     "mode": "SELECTIVE",
+     "selected": 461,
+     "total": 5818
+    },
+    {
+     "sha": "cc3d7a85ad4bcfc3926e1ad52d299e80b41d8b05",
+     "base": "67c00bdff5047f85336164d416441e78995b79ca",
+     "mode": "SELECTIVE",
+     "selected": 3290,
+     "total": 5844
+    },
+    {
+     "sha": "9fd5130c9079ce7a0fe49dc8290e722a00a19ad7",
+     "base": "467cfac3bbb21522a67e5e4090145d7d71e7f228",
+     "mode": "SELECTIVE",
+     "selected": 3301,
+     "total": 5839
+    },
+    {
+     "sha": "0b74730468a7490f09669cd3da12a46b6129644d",
+     "base": "a07301840e8000381601bba66f1deae3a2e16405",
+     "mode": "SELECTIVE",
+     "selected": 3124,
+     "total": 5802
+    },
+    {
+     "sha": "51247c9152611cf1ee07b479a26de525f2677f7c",
+     "base": "9fd5130c9079ce7a0fe49dc8290e722a00a19ad7",
+     "mode": "FULL",
+     "selected": 5840,
+     "total": 5840,
+     "because": "It changes a default locale file that the Vitest setup file loads for every test."
+    }
+   ]
+  },
+  {
+   "repo": "backstage/backstage",
+   "branch": "master",
+   "commits": [
+    {
+     "sha": "0ef6b9173c4ee05522cd4916ea2cb0b110b6c605",
+     "base": "cd1d10d10791da5d1894886009b0dc7aa675fcfb",
+     "mode": "SELECTIVE",
+     "selected": 6,
+     "total": 1956
+    },
+    {
+     "sha": "38fefdd670c9898433f31644cfd5815d856402fa",
+     "base": "5bf43afcf5bbd3929172fc631be009bd5ac064f4",
+     "mode": "SELECTIVE",
+     "selected": 11,
+     "total": 1955
+    },
+    {
+     "sha": "5b78dd2a27ee2f346735224b19f5b672c5940037",
+     "base": "ecbec098837c7e544bcda19ed28a44394a12b7c7",
+     "mode": "SELECTIVE",
+     "selected": 148,
+     "total": 1955
+    },
+    {
+     "sha": "0afb56a428bcea3c9494dcc6743e6ccc19cc0ea0",
+     "base": "3e7b88dd5439be33672b146831f49c8d5a98b3da",
+     "mode": "SELECTIVE",
+     "selected": 757,
+     "total": 1958
+    }
+   ]
+  },
+  {
+   "repo": "getsentry/dotagents",
+   "branch": "main",
+   "commits": [
+    {
+     "sha": "e42112b111b4761a4f9e6ac3aa074db1331594bf",
+     "base": "aaae95c04b0b805e3c3fdb9bd02b66d57e5a832d",
+     "mode": "SELECTIVE",
+     "selected": 5,
+     "total": 52
+    },
+    {
+     "sha": "4906ce6b6a67ccda77513bcc562af9ff6df26af6",
+     "base": "66328123de1af461692b77b2aa51f74c8d5c3c60",
+     "mode": "SELECTIVE",
+     "selected": 15,
+     "total": 54
+    },
+    {
+     "sha": "517964ba4fe1a9376cece9b2a0d8a7981970b8d8",
+     "base": "7de553b8d1aede386099edc79245cbe49ceb7a2b",
+     "mode": "SELECTIVE",
+     "selected": 23,
+     "total": 52
+    },
+    {
+     "sha": "1b6da09cc13f890611811e2a589fe03f23e4faa8",
+     "base": "b0e16767e5110a6907181aaaa88e70a8ac7cb7c6",
+     "mode": "SELECTIVE",
+     "selected": 46,
+     "total": 54
+    }
+   ]
+  },
+  {
+   "repo": "GitbookIO/gitbook",
+   "branch": "main",
+   "commits": [
+    {
+     "sha": "17c116933eed7e1c5ec67d877a985a3552a6253d",
+     "base": "36cde8779fe2f45cddce05c259e5b246f1fc06bc",
+     "mode": "SELECTIVE",
+     "selected": 23,
+     "total": 144
+    },
+    {
+     "sha": "348a04d1ebc322fd5e2021518fc0b625dfb39065",
+     "base": "5b326bf04030b1860885ee920b8b9ce5b52427fa",
+     "mode": "SELECTIVE",
+     "selected": 26,
+     "total": 148
+    },
+    {
+     "sha": "36cde8779fe2f45cddce05c259e5b246f1fc06bc",
+     "base": "b1cfef2862c08eaa038b1b1f326761400325dcb0",
+     "mode": "SELECTIVE",
+     "selected": 29,
+     "total": 144
+    },
+    {
+     "sha": "f648e55ed69dbc1babc80ed0646e24d65519e0d4",
+     "base": "5f16a3576501cad8b2cb1a23d08eae8acd322896",
+     "mode": "SELECTIVE",
+     "selected": 51,
+     "total": 149
+    }
+   ]
+  },
+  {
+   "repo": "inngest/inngest-js",
+   "branch": "main",
+   "commits": [
+    {
+     "sha": "2e9fe212ac05254105325c416fb91f6cea270188",
+     "base": "e624d103c8d75791a7c27e7cff048c9acc74eb77",
+     "mode": "SELECTIVE",
+     "selected": 198,
+     "total": 216
+    },
+    {
+     "sha": "ad7c20d57eedae9671311fd2cdf709b863e98a81",
+     "base": "4c4e4e432efc8daa70d3411d8b4226dc9ddf2bf4",
+     "mode": "SELECTIVE",
+     "selected": 200,
+     "total": 218
+    },
+    {
+     "sha": "204e05e1aed3340f9991e72b60680e8375678703",
+     "base": "6193fc27bd2b1a6dd865b4ee20be82e7519e1b1b",
+     "mode": "SELECTIVE",
+     "selected": 211,
+     "total": 227
+    },
+    {
+     "sha": "02af6bb72b5708faba1ba70b1923e80cfb8972f2",
+     "base": "c7aec43395f378015c5dba7e3e96f00d8be43b4f",
+     "mode": "SELECTIVE",
+     "selected": 226,
+     "total": 243
+    }
+   ]
+  },
+  {
+   "repo": "getsentry/sentry-wizard",
+   "branch": "master",
+   "commits": [
+    {
+     "sha": "84bd0a59aad5b5e0f3fb3f8eb4e88bc6ca21cce8",
+     "base": "608f1719ef0c32f1abe22bbfa9663c67e7a99a0b",
+     "mode": "SELECTIVE",
+     "selected": 46,
+     "total": 79,
+     "because": "Only a nested pnpm-lock.yaml changes. Until CLI 0.3.107 such a change was not traced (Core 41b7843d); now the tests that may read it run."
+    },
+    {
+     "sha": "dfa1a7df1267d2b0d8d5f669f17d470dc235ab5b",
+     "base": "d283fcdf6fd954821e839578c59e8d22fd40b3b0",
+     "mode": "SELECTIVE",
+     "selected": 4,
+     "total": 79
+    },
+    {
+     "sha": "b262ed0194ccb279b718c827a4d28696ab167b34",
+     "base": "3c5774714a6a4f1a02fececbabc5c8648ecba684",
+     "mode": "SELECTIVE",
+     "selected": 5,
+     "total": 80
+    },
+    {
+     "sha": "7859a177676bed6a06656d0e831e2b79fa03a308",
+     "base": "c77fcf14d2fb8d09628e160769fd48a581d8ed7b",
+     "mode": "SELECTIVE",
+     "selected": 45,
+     "total": 78
+    }
+   ]
+  },
+  {
+   "repo": "PrefectHQ/prefect",
+   "branch": "main",
+   "commits": [
+    {
+     "sha": "5851dd12219db045ddf2b647ad6613376d07add8",
+     "base": "b5b1a77f7a86e2d7f4adc27ea613e0cf350a34ea",
+     "mode": "SELECTIVE",
+     "selected": 487,
+     "total": 893
+    },
+    {
+     "sha": "5f7d879aa1636e42ca6697548c5c0065dafbff7a",
+     "base": "0778e660eb86ba049f2ca6c738f6d05dbe601eae",
+     "mode": "SELECTIVE",
+     "selected": 496,
+     "total": 893
+    },
+    {
+     "sha": "0778e660eb86ba049f2ca6c738f6d05dbe601eae",
+     "base": "034f0e56de5f8014242c1a4f2c9bc8dec214357a",
+     "mode": "SELECTIVE",
+     "selected": 499,
+     "total": 893
+    }
+   ]
+  }
+ ]
+}
