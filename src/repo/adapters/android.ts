@@ -75,6 +75,12 @@ export function androidPlugins(text: string, catalog: ReadonlyMap<string, string
   return found;
 }
 
+/** The project a `com.android.test` project tests, from a literal `targetProjectPath`. */
+export function testTargetProject(text: string): string | undefined {
+  const named = text.match(/\btargetProjectPath\b/g)?.length === 1 ? /\btargetProjectPath\s*=?\s*(["'])(:[\w.:-]+)\1\s*$/m.exec(text) : null;
+  return named?.[2];
+}
+
 /** The literal name an element of `productFlavors` or `buildTypes` declares; "" when it configures all of them. */
 function elementName(header: string): string | undefined {
   const named = /^(?:(?:create|register|maybeCreate|getByName|named)\s*\(\s*(["'])(\w+)\1\s*\)|(["'])(\w+)\3|val\s+(\w+)\s+by\s+(?:creating|registering|getting)|([A-Za-z_]\w*))$/.exec(header);

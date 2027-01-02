@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { posix } from "node:path";
-import { androidPlugins, androidSourceSet, catalogPlugins, gradleUnitTestTasks, readAndroidLayout, type AndroidLayout } from "./android.js";
+import { androidPlugins, androidSourceSet, catalogPlugins, gradleUnitTestTasks, readAndroidLayout, testTargetProject, type AndroidLayout } from "./android.js";
 import { contribution, namesPathInside, type AdapterContext, type AdapterContribution, type RepositoryAdapter } from "./types.js";
 
 /**
@@ -358,6 +358,8 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   const constrains = new Map<GradleProject, string[]>();
   const fixtureProjects = new Set<GradleProject>();
   const native = new Set<GradleProject>();
+  const deviceProjects = new Set<GradleProject>();
+  const testTargets = new Map<GradleProject, string>();
   const groovyProjects = new Set<GradleProject>();
   const buildTexts: Array<{ project: GradleProject; text: string }> = [];
   // Blockers whose hidden inputs belong to one project (#544); confined to it below when its edges allow.
@@ -384,17 +386,22 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       if (!scripts || scripts.some(scriptChangesLayout)) result.blockers.push(`Gradle ${path}: script plugins require full validation`);
       for (const script of scripts ?? []) buildTexts.push({ project, text: script });
       const plugins = buildFiles.length === 1 ? androidPlugins(text, catalog) : new Set<string>();
-      if (plugins.has("com.android.test")) {
-        projectBlockers.push({ project, reason: `Gradle ${label(project)}: com.android.test projects require full validation` });
-      } else if (["com.android.application", "com.android.library", "com.android.dynamic-feature"].some(id => plugins.has(id))) {
+      if (["com.android.test", "com.android.application", "com.android.library", "com.android.dynamic-feature"].some(id => plugins.has(id))) {
         const { computed, ...layout } = readAndroidLayout([text, ...scripts ?? []]);
         android.set(project, layout);
+        if (plugins.has("com.android.test")) {
+          // All its code is device tests of another project, which no `dependencies` line has to name.
+          deviceProjects.add(project);
+          const target = testTargetProject(text);
+          if (target && projects.some(other => other.path === target)) testTargets.set(project, target);
+          else projectBlockers.push({ project, reason: `Gradle ${path}: a computed com.android.test targetProjectPath requires full validation` });
+        }
         if (computed) projectBlockers.push({ project, reason: `Gradle ${path}: computed Android product flavours require full validation` });
         if (/\b(?:externalNativeBuild|ndkBuild)\b/.test([text, ...scripts ?? []].join("\n"))) native.add(project);
       }
       const dependencies = gradleProjectDependencies(path, source, project, projects);
       result.blockers.push(...dependencies.blockers);
-      dependsOn.set(project, [...(dependsOn.get(project) ?? []), ...dependencies.targets]);
+      dependsOn.set(project, [...(dependsOn.get(project) ?? []), ...dependencies.targets, ...(testTargets.has(project) ? [testTargets.get(project)!] : [])]);
       constrains.set(project, [...(constrains.get(project) ?? []), ...dependencies.constraints]);
     }
   }
@@ -413,7 +420,9 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       const local = project.dir ? file.slice(project.dir.length + 1) : file;
       if (/(?:^|\/)(?:CMakeLists\.txt|Android\.mk|Application\.mk)$/.test(local)) native.add(project);
       const [, root, name, directory] = /^(src\/([^/]+)\/(?:(java|kotlin)\/|(?:res|assets|resources|aidl)\/|AndroidManifest\.xml$))/.exec(local) ?? [];
-      const set = name === undefined ? undefined : androidSourceSet(name, layout);
+      const declared = name === undefined ? undefined : androidSourceSet(name, layout);
+      // A com.android.test project has no unit tests, so `src/test` there is not explained.
+      const set = !deviceProjects.has(project) ? declared : declared === "main" ? "androidTest" : undefined;
       if (set && directory && /\.(?:java|kt)$/.test(file)) {
         result.sourcePaths.push(file);
         if (set === "androidTest") {

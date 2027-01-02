@@ -170,6 +170,24 @@ describe("Android instrumented tests (#586)", () => {
     assert.deepEqual(result.outside, []);
   });
 
+  for (const [dsl, target] of [["Kotlin", "targetProjectPath = \":app\""], ["Groovy", "targetProjectPath ':app'"]]) {
+    test(`a com.android.test project holds device tests of its target (${dsl})`, async () => {
+      const benchmark = "benchmark/src/main/java/example/Benchmark.kt";
+      const files: Record<string, string> = { ...build, "settings.gradle.kts": "include(\":app\", \":lib\", \":other\", \":jvm\", \":benchmark\")\n",
+        "benchmark/build.gradle": `plugins {\n    id 'com.android.test'\n}\nandroid {\n    ${target}\n}\n`, [benchmark]: kotlin("Benchmark") };
+      for (const changed of ["app/src/main/java/example/App.kt", "lib/src/main/res/values/strings.xml"]) {
+        const result = await plan(files, changed);
+        selective(result);
+        assert.deepEqual(result.outside, [APP_DEVICE, benchmark]);
+        assert.ok(result.tests.includes(APP_TEST));
+      }
+      const own = await plan(files, benchmark);
+      selective(own);
+      assert.deepEqual([own.tests, own.outside], [[], [benchmark]]);
+      assert.deepEqual((await plan(files, OTHER)).outside, []);
+    });
+  }
+
   test("a project with only instrumented tests still follows its dependencies", async () => {
     const files: Record<string, string> = { ...build, "settings.gradle.kts": "include(\":app\", \":lib\", \":other\", \":jvm\", \":device\")\n",
       "device/build.gradle": "plugins {\n    id 'com.android.library'\n}\ndependencies {\n    androidTestImplementation project(':other')\n}\n",
@@ -277,7 +295,7 @@ describe("Android builds that keep full validation (#586)", () => {
   for (const [label, files, reason] of [
     ["a native build block", { "app/build.gradle.kts": appBuild("android {\n    externalNativeBuild { cmake { path = file(\"src/main/cpp/CMakeLists.txt\") } }\n}\n") }, /Gradle project :app: native code \(NDK or CMake\)/],
     ["a CMake file", { "app/src/main/cpp/CMakeLists.txt": "project(app)\n" }, /Gradle project :app: native code \(NDK or CMake\)/],
-    ["a com.android.test project", { "app/build.gradle.kts": appBuild("").replace("alias(libs.plugins.android.application)", "id(\"com.android.test\")") }, /Gradle project :app: com\.android\.test projects/],
+    ["a com.android.test project with a computed target", { "app/build.gradle.kts": appBuild("android {\n    targetProjectPath = target\n}\n").replace("alias(libs.plugins.android.application)", "id(\"com.android.test\")") }, /app\/build\.gradle\.kts: a computed com\.android\.test targetProjectPath/],
     ["a custom source set", { "app/build.gradle.kts": appBuild("android {\n    sourceSets { getByName(\"main\") { java.srcDir(\"gen\") } }\n}\n") }, /custom sourceSets/],
   ] as const) {
     test(`${label}: its own changes and those that reach it, not others`, async () => {
