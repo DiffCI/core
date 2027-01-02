@@ -4,13 +4,13 @@
   "plugins": [
     {
       "name": "diffci",
-      "version": "0.3.111",
+      "version": "0.3.112",
       "install": {
         "transport": "local-path",
         "source": "integrations/muse-plugin"
       },
       "integrity": {
-        "digest": "sha256:f948d756925c28a099ebb2fdb9acee21f11ca3b01007eedbe209c0a98722fc23"
+        "digest": "sha256:871c8f4ccce29ac241799c588befae54e8e7134c263fa64a433a1041f7951cbc"
       },
       "availability": {
         "status": "available"
