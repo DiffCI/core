@@ -87,6 +87,9 @@ export interface RepositoryProfile {
    * Gradle `sourceSets` block adds (#623), to a file of the project that
    * packages them. A path under one, present or deleted, affects what that file affects (#586). */
   androidResourceRoots?: Record<string, string>;
+  /** In a repository with both a root `pom.xml` and Gradle settings, the one build whose tests the GitHub workflows
+   * run. Absent when they run both, neither, or can't be read: every change then runs everything. */
+  jvmBuild?: "maven" | "gradle";
   /** Gradle project and Maven module directories ("" for the root), to a file of each, or "" when it has none.
    * A removed source or resource affects what that file affects. */
   jvmProjects?: Record<string, string>;

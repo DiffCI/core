@@ -56,7 +56,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 55: a followed file with a syntax error is a node whose imports are unknown (#621).
 //     An import of a package's own directory (`require("..")`) has an edge to that package's source.
 // 56: `require.resolve` of a workspace package has an edge to that package's source (#625).
-export const GRAPH_CACHE_SCHEMA_VERSION = "56";
+// 57: with both a Maven and a Gradle build, only the one CI runs is analyzed (jvmBuild).
+export const GRAPH_CACHE_SCHEMA_VERSION = "57";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

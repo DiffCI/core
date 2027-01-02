@@ -21,6 +21,8 @@ import { LOCKFILE_NAMES } from "./lockfiles.js";
 import { angularTestProjects } from "./angular-projects.js";
 import { detectNativeTestSelection } from "./native-selection.js";
 import { workflowRunSteps } from "./workflow-test-steps.js";
+import { adapterFiles } from "./adapters/index.js";
+import { jvmBuildRunByCi } from "./adapters/jvm-build.js";
 import { mixedDenoReason, readDenoProject } from "./deno.js";
 
 const IGNORED_DIRS = new Set([
@@ -561,7 +563,11 @@ function readRepositoryProfile(options: AnalyzeRepositoryOptions): RepositoryPro
 
   const angularProjects = angularTestProjects(configFiles, (path) => { try { return readFileSync(join(repoPath, path), "utf8"); } catch { return undefined; } });
 
+  const bothJvmBuilds = existsSync(join(repoPath, "pom.xml")) && ["settings.gradle", "settings.gradle.kts"].some((name) => existsSync(join(repoPath, name)));
+  const jvmBuild = bothJvmBuilds ? jvmBuildRunByCi(adapterFiles(repoPath, excludeDirs), (path) => readFileSync(join(repoPath, path), "utf8")) : undefined;
+
   return {
+    ...(jvmBuild ? { jvmBuild } : {}),
     ...(workspaceTestPackages.length ? { workspaceTestPackages } : {}),
     ...(workspaceTestPackages.length && unscriptedWorkspacePackages.length ? { unscriptedWorkspacePackages } : {}),
     ...(nativeTestSelection ? { nativeTestSelection } : {}),

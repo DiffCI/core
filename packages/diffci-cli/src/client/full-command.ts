@@ -326,6 +326,21 @@ function denoCommand(repoPath: string): FullCommandDecision | undefined {
 }
 
 /**
+ * The full command of a repository that has a `pom.xml` too, when its workflows run the tests with Gradle:
+ * `mvn test` would be the other build. `jvmBuild` is newer than some bundled Cores, which never report it.
+ */
+export function gradleFullCommand(jvmBuild: string | undefined, wrapper: boolean): FullCommandDecision | undefined {
+  if (jvmBuild !== "gradle") return undefined;
+  return wrapper ? { command: "./gradlew test", reason: "Gradle runs the tests in the CI workflows; confirm this matches CI" }
+    : { reason: "Gradle runs the tests in the CI workflows, but there is no Gradle wrapper (gradlew); supply the full test command" };
+}
+
+function gradleCommand(repoPath: string): FullCommandDecision | undefined {
+  if (!existsSync(join(repoPath, "pom.xml")) || !["settings.gradle", "settings.gradle.kts"].some((name) => existsSync(join(repoPath, name)))) return undefined;
+  return gradleFullCommand((analyzeRepository({ repoPath }) as { jvmBuild?: string }).jvmBuild, existsSync(join(repoPath, "gradlew")));
+}
+
+/**
  * `npm test` with Karma told to stop after one run (#591). The Karma builder watches unless told not to, even
  * under `CI=1`, so a full run would only end at the time limit. Only for a script that is one plain `ng test`.
  */
@@ -349,6 +364,8 @@ function conventionalFullCommand(repoPath: string): FullCommandDecision {
   if (bazel) return bazel;
   const deno = denoCommand(repoPath);
   if (deno) return deno;
+  const gradle = gradleCommand(repoPath);
+  if (gradle) return gradle;
   if (existsSync(join(repoPath, "pom.xml"))) {
     const config = readRepositoryConfig(repoPath);
     if (config.configurationError) return { reason: `DiffCI configuration error: ${config.configurationError}` };

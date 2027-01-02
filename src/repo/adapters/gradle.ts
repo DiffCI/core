@@ -385,8 +385,8 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
   result.blockers.push(...settings.blockers);
   const projects = settings.projects;
 
-  // Both build tools at the root: which one CI runs, and so which tests exist, is not knowable statically.
-  if (context.files.includes("pom.xml")) result.blockers.push("Gradle and Maven builds in one repository require full validation");
+  // Both build tools at the root: which tests exist depends on the one CI runs (jvm-build.ts).
+  if (context.files.includes("pom.xml") && context.profile.jvmBuild !== "gradle") result.blockers.push("Gradle and Maven builds in one repository require full validation");
   // Convention plugins can change source sets and dependencies for every project that applies them.
   if (context.files.some(file => /^(?:buildSrc|build-logic)\//.test(file))) {
     result.blockers.push("Gradle buildSrc or build-logic convention plugins require full validation");

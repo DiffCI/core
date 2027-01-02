@@ -891,7 +891,10 @@ export async function buildDependencyGraph(
   markPhase("adapterInventory");
   const context = { repoPath, files, profile, vueAnalysisSession: {} };
   const cachedVue = options.vueAnalysisCache ? (await import("../cache/vue-analysis-cache.js")).analyzeVueCached : undefined;
-  const adapterResults = REPOSITORY_ADAPTERS.filter((adapter) => adapter.detect(context)).map((adapter) => adapter.id === "vue" && cachedVue && options.vueAnalysisCache
+  const adapterResults = REPOSITORY_ADAPTERS
+    // CI runs the tests of only one of the repository's Maven and Gradle builds: the other says nothing about them.
+    .filter((adapter) => !profile.jvmBuild || adapter.id !== (profile.jvmBuild === "maven" ? "gradle" : "maven"))
+    .filter((adapter) => adapter.detect(context)).map((adapter) => adapter.id === "vue" && cachedVue && options.vueAnalysisCache
     ? cachedVue(context, options.vueAnalysisCache.directory, options.vueAnalysisCache.version) : adapter.analyze(context));
   markPhase("adapters");
   // An adapter that only confines blockers to directories models nothing, so it is not an active adapter:

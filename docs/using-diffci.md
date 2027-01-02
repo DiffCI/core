@@ -1094,6 +1094,12 @@ _Modules without checked-in sources: when a module holds only sources its build 
 
 _Properties (#89): `${…}` in a dependency's `groupId` or `artifactId` resolves as Maven interpolates the module's model: `-D` entries of `.mvn/maven.config` first, then `project.groupId`/`artifactId`/`version` and `project.parent.*`, then `<properties>` from the module up its parent chain (the nearest wins). DiffCI reads cached fixed-release parents without invoking Maven. It uses the default local repository when settings are absent or readable without a `localRepository` override, or the repository set by `-Dmaven.repo.local` in `.mvn/maven.config`. The graph records whether each external parent was read or missing. A missing parent requires full validation when its group matches a reactor group or one is a dotted prefix of the other. Unresolved coordinates and unverified source roots also require full validation. Graphs that consult external parents are not cached. `-D` flags passed on CI's own command line can't be seen. Dependency versions do not affect in-repository edges._
 
+#### Maven and Gradle together
+
+A repository can commit a root `pom.xml` beside `settings.gradle(.kts)`. DiffCI then reads the GitHub workflows and analyzes only the build whose tests they run. The other build's files still require full validation when they change.
+
+It needs a plain command from the repository root, such as `./mvnw -B verify` or `./gradlew build`. Everything runs in full when the workflows run both builds' tests or neither's, and when DiffCI can't rule the other build out: a script, Makefile, `package.json` or Dockerfile names it, a task or Maven phase is computed or unknown, a workflow uses an action or an outside reusable workflow DiffCI doesn't know, or another CI system's configuration names it or names neither build. Compiling or publishing with the other build (`./gradlew assemble`, `mvn deploy -DskipTests`) is fine.
+
 ### Gradle
 
 _Experimental ([#68](https://github.com/DiffCI/core/issues/68)): the Gradle adapter maps files to the subprojects `settings.gradle(.kts)` includes and follows project dependencies declared in each build file's own `dependencies { }` block (`implementation project(':core')`, `api(project(":core"))`, `testImplementation(testFixtures(project(":core")))`, `implementation(projects.core)`, any configuration, transitively). It plans `./gradlew :a:test :b:test --continue` through the committed wrapper for the projects whose tests are selected (`:test` for the root project). A changed build file, settings file, `gradle.properties`, version catalog or wrapper requires full validation, whatever else names the file. A deleted or moved Java, Kotlin or resource file selects the tests of the project it was in and of its dependents. A recognized resource such as `application-jpa.yaml` can select tests through its owning project. An unmodeled resource such as `console-appender.xml` requires full validation. Analysis reads build files statically and trusts simple forms._
@@ -1120,7 +1126,7 @@ A [public replay of 18 SPOT Server commit ranges](https://github.com/DiffCI/core
 | Reason | Example change | Narrow |
 | --- | --- | --- |
 | `Gradle analysis found no settings.gradle or settings.gradle.kts` | A single build file with no settings file | Add a `settings.gradle(.kts)` |
-| `Gradle and Maven builds in one repository require full validation` | A `pom.xml` at the root beside `settings.gradle(.kts)` | No |
+| `Gradle and Maven builds in one repository require full validation` | A `pom.xml` at the root beside `settings.gradle(.kts)`, when the GitHub workflows don't plainly run the tests of only one of them | Run one build's tests from a workflow (`./mvnw verify` or `./gradlew check`) and remove the other's. See [both builds](#maven-and-gradle-together) |
 | `Gradle build contains no Java or Kotlin sources` | Settings that include only resource or Groovy projects | No |
 | `Gradle …: included builds require full validation` | `includeBuild("build-logic")` or `includeFlat` | No |
 | `Gradle …: dynamic project layout requires full validation` | Includes built in a loop, condition or directory scan, a custom `projectDir` or `buildFileName` | List every project in plain `include(":a", ":b")` calls in the default layout |

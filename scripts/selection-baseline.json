@@ -720,6 +720,26 @@
      "total": 279
     }
    ]
+  },
+  {
+   "repo": "pengrad/java-telegram-bot-api",
+   "branch": "master",
+   "commits": [
+    {
+     "sha": "707cedc16a2b2290dc070bf01dd853d42ac5d798",
+     "base": "576810c88ce1e666441898e3cf5fcf29f197f544",
+     "mode": "SELECTIVE",
+     "selected": 36,
+     "total": 36
+    },
+    {
+     "sha": "b1b78b3bc3677adc70e493d3893557d61ca1e149",
+     "base": "c734ecc3f5a6a2d63ef4fd343810b6a182fbed64",
+     "mode": "SELECTIVE",
+     "selected": 0,
+     "total": 36
+    }
+   ]
   }
  ]
 }
