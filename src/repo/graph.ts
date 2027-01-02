@@ -1066,6 +1066,14 @@ export async function buildDependencyGraph(
     if (gradleContribution.instrumentedTests) profile.instrumentedTests = gradleContribution.instrumentedTests;
     if (gradleContribution.androidResourceRoots) profile.androidResourceRoots = gradleContribution.androidResourceRoots;
   }
+  const jvmContributions = contributions.filter((item) => item.jvmProjects);
+  if (jvmContributions.length) {
+    profile.jvmProjects = {};
+    // A directory that both tools build keeps an entry only when they agree, else its removals run everything.
+    for (const [dir, file] of jvmContributions.flatMap((item) => Object.entries(item.jvmProjects!))) {
+      profile.jvmProjects[dir] = Object.hasOwn(profile.jvmProjects, dir) && profile.jvmProjects[dir] !== file ? "" : file;
+    }
+  }
   const rustContribution = contributions.find(item => item.id === "rust");
   if (rustContribution) {
     profile.rustTestPackages = { ...rustContribution.testPackages };

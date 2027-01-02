@@ -513,6 +513,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
       if (tasks) (result.gradleTestTasks ??= {})[project.path] = tasks;
     }
   }
+  result.jvmProjects = Object.fromEntries(projects.map(project => [project.dir, anchors.get(project.path) ?? deviceAnchors.get(project) ?? ""]));
   // A project without files (it only bundles dependencies) still passes its own dependencies on, so an edge to it
   // leads to the nearest projects with files behind it.
   const byPath = new Map(projects.map(project => [project.path, project]));
@@ -549,7 +550,7 @@ export function analyzeGradle(context: AdapterContext): AdapterContribution {
 
 /** Registered in REPOSITORY_ADAPTERS (#68 step 4). */
 export const gradleAdapter: RepositoryAdapter = {
-  id: "gradle", version: "7", kind: "language",
+  id: "gradle", version: "8", kind: "language",
   detect: ({ files }) => SETTINGS_FILES.some(file => files.includes(file)) && files.some(file => /\.(?:java|kt)$/.test(file)),
   analyze: analyzeGradle,
 };

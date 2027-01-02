@@ -54,6 +54,8 @@ export interface AdapterContribution {
   gradleTestTasks?: Record<string, string[]>;
   instrumentedTests?: string[];
   androidResourceRoots?: Record<string, string>;
+  /** Gradle and Maven: see the RepositoryProfile field of the same name. */
+  jvmProjects?: Record<string, string>;
   goModuleDependencies?: RepositoryProfile["goModuleDependencies"];
   goTestModules?: RepositoryProfile["goTestModules"];
   goTestTagSets?: RepositoryProfile["goTestTagSets"];

@@ -86,6 +86,9 @@ export interface RepositoryProfile {
   /** Android `res/`, `assets/` and similar directories (ending in `/`) and manifests, to a file of the project that
    * packages them. A path under one, present or deleted, affects what that file affects (#586). */
   androidResourceRoots?: Record<string, string>;
+  /** Gradle project and Maven module directories ("" for the root), to a file of each, or "" when it has none.
+   * A removed source or resource affects what that file affects. */
+  jvmProjects?: Record<string, string>;
   /** Cargo target source to owning package name and target, verified by metadata. */
   rustTestPackages?: Record<string, string>;
   rustTestTargets?: Record<string, { name: string; kind: "lib" | "bin" | "test" | "bench" | "example"; requiredFeatures?: string[] }>;

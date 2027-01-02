@@ -484,6 +484,27 @@ function androidResourceOwner(path: string, profile: RepositoryProfile): string 
   return root === undefined ? undefined : roots[root];
 }
 
+/** For a removed source or resource of a Gradle or Maven build, a file of the project that held it, or "" when the
+ * project is unknown or has no file left. Code in the same package uses a class without importing it. */
+function removedJvmOwner(path: string, graph: DependencyGraph, profile: RepositoryProfile, repositoryFiles: ReadonlySet<string> | undefined): string | undefined {
+  const projects = profile.jvmProjects;
+  if (!projects || !repositoryFiles || repositoryFiles.has(path) || hasNode(graph, path)) return undefined;
+  if (!/\.(?:java|kt|groovy|scala)$/.test(path) && !/(?:^|\/)src\/[^/]+\/resources\//.test(path)) return undefined;
+  // A changed Groovy or Scala file requires full validation, so a removed one does too.
+  if (/\.(?:groovy|scala)$/.test(path)) return "";
+  for (let dir = posix.dirname(path); ; dir = posix.dirname(dir)) {
+    const key = dir === "." ? "" : dir;
+    if (Object.hasOwn(projects, key)) return projects[key]!;
+    if (key === "") return "";
+  }
+}
+
+/** A file Gradle or Maven reads itself. Scripts that name it say nothing about what it does to the build. */
+function isJvmBuildInput(path: string, profile: RepositoryProfile): boolean {
+  return profile.jvmProjects !== undefined && !/(?:^|\/)src\/[^/]+\/resources\//.test(path)
+    && /(?:^|\/)(?:[^/]+\.gradle(?:\.kts)?|gradle\.(?:properties|lockfile)|[^/]+\.versions\.toml|verification-metadata\.xml|(?:gradle|maven)-wrapper\.(?:properties|jar)|pom\.xml|\.mvn\/[^/]+)$/.test(path);
+}
+
 export class ImpactAnalyzer {
   private alwaysRunChecks: AlwaysRunCheck[];
   private isTestFile: IsTestFile = DEFAULT_TEST_FILE_MATCHER;
@@ -1372,7 +1393,7 @@ export class ImpactAnalyzer {
     const blockerPaths = changedPaths.filter((path) => !this.rustOutsideFiles.has(path));
     // A deleted Android resource has no node: its project's file stands for it, so blockers it reaches still apply.
     for (const path of changedPaths) {
-      const owner = hasNode(graph, path) ? undefined : androidResourceOwner(path, profile);
+      const owner = hasNode(graph, path) ? undefined : androidResourceOwner(path, profile) || removedJvmOwner(path, graph, profile, this.repositoryFiles);
       if (owner) blockerPaths.push(owner);
     }
     const reachedScopedBlockers = relevantScopedAdapterBlockers(graphResult, blockerPaths);
@@ -2251,6 +2272,19 @@ export class ImpactAnalyzer {
       const jvmOnly = profile.testFilePaths.every((path) => /\.(?:java|kt|groovy)$/.test(path));
       if (jvmOnly || this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, { allowNoReaders: true })) return;
     }
+    const jvmOwner = removedJvmOwner(changedPath, graph, profile, this.repositoryFiles);
+    if (jvmOwner) {
+      // Files that name the removed one are still resolved below.
+      evidence.push(makeEvidence("DELETED_FILE_LEGACY_DEPENDENTS", changedPath, `${changedPath} was compiled or packaged with ${jvmOwner}`, jvmOwner));
+      this.processSourceChange(jvmOwner, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, undefined, changedPath);
+      if (this.isTestFile(jvmOwner)) this.addAffectedTest(changedPath, jvmOwner, graph, affectedTests, "DELETED_FILE_LEGACY_DEPENDENTS", evidence);
+    } else if (jvmOwner === "" && !this.declaredCovered.has(changedPath)) {
+      const message = `Deleted source/asset ${changedPath} not present in HEAD dependency graph; legacy dependents cannot be determined`;
+      evidence.push(makeEvidence("DELETED_FILE_UNKNOWABLE_GRAPH", changedPath, message));
+      riskSignals.push({ level: "critical", reason: "DELETED_FILE_UNKNOWABLE_GRAPH", message, paths: [changedPath] });
+      if (!fallbackReasons.includes(message)) fallbackReasons.push(message);
+      return;
+    }
     // Go's embed metadata is ownership evidence regardless of suffix or documentation naming.
     // Traverse it before generic unknown/docs classification can discard the dependency.
     if (this.goEmbedPaths.has(changedPath)) {
@@ -2360,7 +2394,7 @@ export class ImpactAnalyzer {
       const subject = toolConfigurationSubject(changedPath);
       if (subject === undefined && this.exclusivelyDeclared(changedPath, profile, graph, evidence)) return;
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence, options)
-        && subject === undefined) return;
+        && subject === undefined && !isJvmBuildInput(changedPath, profile)) return;
       if (covered) return;
       if (posix.basename(changedPath) === ".gitignore" && !this.testsMayReadGitignore(changedPath)) {
         // Git reads it, no test runner does. The one effect on a test is which imports count as
@@ -2389,7 +2423,7 @@ export class ImpactAnalyzer {
       if (subject === undefined && this.exclusivelyDeclared(changedPath, profile, graph, evidence)) return;
       if (this.resolveByReference(changedPath, graph, profile, affectedSources, affectedEntryPoints, affectedTests, affectedScripts, evidence,
         { allowNoReaders: isAppPublicLlmDocument(changedPath) })
-        && subject === undefined) return;
+        && subject === undefined && !isJvmBuildInput(changedPath, profile)) return;
       if (covered || this.setupScopedPaths.has(changedPath)) return;
       if (subject === undefined && this.isNamedWorkerConfig(changedPath)) {
         // Wrangler discovers only `wrangler.toml|json|jsonc`; a differently named config is loaded only
