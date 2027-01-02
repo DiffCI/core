@@ -13,6 +13,7 @@
  * read, and then any changed source file might be a setup file, so the caller falls back to the full suite.
  */
 import { angularTestSetup, karmaConfigFiles } from "./angular-setup.js";
+import { parseImportRefs } from "./import-refs.js";
 import { scriptConfigs } from "./script-configs.js";
 import { isStylesheetPath, readStyleImports, resolveStyleImport } from "./style-imports.js";
 import { matchesGlob } from "./test-discovery.js";
@@ -66,8 +67,17 @@ function allInlineTypes(braced: string): boolean {
   return specifiers.length > 0 && specifiers.every((part) => /^type\s/.test(part));
 }
 
-/** Relative specifiers in `content`, each with whether any statement importing it survives type stripping. */
-function relativeImports(content: string): Map<string, boolean> {
+/** Relative modules `content` loads through a mock call: an automock, a spy, a factory that may take the original,
+ * `importActual`. A mock whose factory replaces the module loads nothing (see `mockReplaced`). */
+function mockLoads(path: string, content: string): string[] {
+  if (!/mock|Actual|\\u/i.test(content)) return [];
+  return parseImportRefs(path, content, { languageVersion: ts.ScriptTarget.Latest }).refs
+    .filter((ref) => ref.mock && !ref.mockReplaced && /^\.{1,2}\//.test(ref.specifier))
+    .map((ref) => ref.specifier);
+}
+
+/** Relative specifiers in the file at `path`, each with whether any statement importing it survives type stripping. */
+function relativeImports(path: string, content: string): Map<string, boolean> {
   const count = (pattern: RegExp) => {
     const counts = new Map<string, number>();
     for (const match of content.matchAll(pattern)) counts.set(match[1]!, (counts.get(match[1]!) ?? 0) + 1);
@@ -77,7 +87,9 @@ function relativeImports(content: string): Map<string, boolean> {
   for (const match of content.matchAll(BRACED_IMPORT)) {
     if (allInlineTypes(match[1]!)) typeOnly.set(match[2]!, (typeOnly.get(match[2]!) ?? 0) + 1);
   }
-  return new Map([...count(RELATIVE_IMPORT)].map(([specifier, total]) => [specifier, total > (typeOnly.get(specifier) ?? 0)]));
+  const imports = new Map([...count(RELATIVE_IMPORT)].map(([specifier, total]) => [specifier, total > (typeOnly.get(specifier) ?? 0)]));
+  for (const specifier of mockLoads(path, content)) imports.set(specifier, true);
+  return imports;
 }
 
 /** Options and commands that make a script run a configuration on tests outside the package's directory. */
@@ -489,7 +501,7 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       }
       continue;
     }
-    for (const [specifier, atRuntime] of relativeImports(content)) {
+    for (const [specifier, atRuntime] of relativeImports(next, content)) {
       const target = posix.normalize(posix.join(posix.dirname(next), specifier));
       const stem = target.replace(/\.[cm]?js$/, "");
       const resolved = fileSet.has(target) ? [target] : byStem.get(stem) ?? [];
@@ -504,7 +516,7 @@ export function runnerSetupFiles(files: readonly string[], read: (path: string) 
       const seen = new Set([config]);
       const pending = [config];
       for (let next = pending.shift(); next !== undefined; next = pending.shift()) {
-        for (const specifier of relativeImports(read(next) ?? "").keys()) {
+        for (const specifier of relativeImports(next, read(next) ?? "").keys()) {
           const target = posix.normalize(posix.join(posix.dirname(next), specifier));
           for (const file of fileSet.has(target) ? [target] : byStem.get(target.replace(/\.[cm]?js$/, "")) ?? []) {
             if (seen.has(file)) continue;

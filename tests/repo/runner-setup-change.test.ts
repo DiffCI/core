@@ -366,23 +366,25 @@ test("a change that reaches a package with the @workflow/vitest plugin selects t
 
 // 2027-01-02 LobeHub replay k111: tests/setup.ts has `vi.mock('@/auth', () => ({ ... }))`. Vitest never loads the real
 // module for that, but the mock counted as an import, so a change to anything the auth module imports ran the whole suite.
-const mockingSetup = (setup: string) => ({
-  "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "es2022" }, include: ["src", "test"] }),
+const mockingSetup = (setup: string, include: string[]) => ({
+  "tsconfig.json": JSON.stringify({ compilerOptions: { module: "esnext", moduleResolution: "bundler", target: "es2022" }, include }),
   "vitest.config.ts": "export default { test: { setupFiles: ['./test/setup.ts'] } };\n",
   "test/setup.ts": `import { vi } from 'vitest';\n${setup}`,
   "src/auth.ts": "import { limit } from './limits';\nexport const auth = { limit };\n",
   "src/limits.ts": "export const limit = 1;\n",
   "src/limits.test.ts": "import { expect, test } from 'vitest';\nimport { auth } from './auth';\ntest('limit', () => expect(auth.limit).toBeGreaterThan(0));\n",
 });
-const planForLimits = (setup: string) => planForChange(project("vitest", mockingSetup(setup)), "src/limits.ts", "export const limit = 2;\n");
+// A setup file outside tsconfig.json's "include" is not in the graph: runner-setup-files.ts follows it, by the same rule.
+const layouts = [["in the graph", ["src", "test"]], ["outside tsconfig.json", ["src"]]] as const;
+const planForLimits = (setup: string, include: readonly string[]) => planForChange(project("vitest", mockingSetup(setup, [...include])), "src/limits.ts", "export const limit = 2;\n");
 
 for (const [name, setup] of [
   ["an arrow factory", "vi.mock('../src/auth', () => ({ auth: {} }));\n"],
   ["an async arrow factory", "vi.mock('../src/auth', async () => ({ auth: {} }));\n"],
   ["a function factory", "vi.doMock('../src/auth', function () { return { auth: {} }; });\n"],
-] as const) {
-  test(`a module the setup only replaces through ${name} selects the tests that import it, not every test`, async () => {
-    const plan = await planForLimits(setup);
+] as const) for (const [layout, include] of layouts) {
+  test(`a module the setup only replaces through ${name} selects the tests that import it, not every test (setup ${layout})`, async () => {
+    const plan = await planForLimits(setup, include);
     assert.equal(plan.mode, "SELECTIVE", plan.fallbackReasons.join("; "));
     assert.deepEqual([...plan.selectedTests], ["src/limits.test.ts"]);
   });
@@ -398,9 +400,9 @@ for (const [name, setup] of [
   ["a factory defined elsewhere", "const factory = async (original: () => Promise<object>) => original();\nvi.mock('../src/auth', factory);\n"],
   ["a replacing mock beside an import", "import { auth } from '../src/auth';\nvi.mock('../src/auth', () => ({ auth: {} }));\n(globalThis as any).auth = auth;\n"],
   ["a replacing mock before an automock", "vi.mock('../src/auth', () => ({ auth: {} }));\nvi.doMock('../src/auth');\n"],
-] as const) {
-  test(`a module the setup loads through ${name} still runs every test`, async () => {
-    const plan = await planForLimits(setup);
+] as const) for (const [layout, include] of layouts) {
+  test(`a module the setup loads through ${name} still runs every test (setup ${layout})`, async () => {
+    const plan = await planForLimits(setup, include);
     assert.equal(plan.mode, "FULL");
     assert.ok(plan.fallbackReasons.some((reason) => reason.includes("Test setup file") && reason.includes("src/limits.ts")), plan.fallbackReasons.join("; "));
   });
