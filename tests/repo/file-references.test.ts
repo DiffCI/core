@@ -697,6 +697,14 @@ describe("end to end on a temporary repository", () => {
         assert.deepEqual((await inRepo({ [path]: "a\n" }, { [path]: "b\n" })).reasons, [`Unknown changed file: ${path}`], path);
       }
     });
+    it("searches a file too large to read for the note instead of giving up (ownCloud's 9 MB sbom.json)", async () => {
+      const sbom = (name: string, size = 1_100_000) => ({ "sbom.json": JSON.stringify({ components: [name, "x".repeat(size)] }) });
+      const blocked = [`Unknown changed file: ${note}`];
+      assert.deepEqual(await inRepo(sbom("pkg:maven/a/b@1"), { [note]: `${text}2\n` }), none);
+      assert.deepEqual((await inRepo(sbom(note), { [note]: `${text}2\n` })).reasons, blocked);
+      assert.deepEqual((await inRepo(sbom("changelog/unreleased"), { [note]: `${text}2\n` })).reasons, blocked);
+      assert.deepEqual((await inRepo(sbom("pkg:maven/a/b@1", 33_600_000), { [note]: `${text}2\n` })).reasons, blocked);
+    });
     it("keeps the full suite for a program stored as a note", async () => {
       assert.deepEqual((await inRepo({ [note]: "#!/bin/sh\nexit 0\n" }, { [note]: "#!/bin/sh\nexit 1\n" })).reasons, [`Unknown changed file: ${note}`]);
     });

@@ -58,16 +58,18 @@ export function widenCharacterClasses(glob: string): string {
 }
 
 const MAX_READ_BYTES = 1_048_576;
+/** The limit for a file only searched for a name (`readLarge`), such as a generated software bill of materials. */
+export const MAX_SEARCH_BYTES = 33_554_432;
 
 /** Reads repo-relative text files from a checkout at HEAD, the same tree the dependency graph reads.
- * Binary content (a NUL byte in the first 8 KiB) and files over 1 MiB are unreadable. */
+ * Binary content (a NUL byte in the first 8 KiB) and files over 1 MiB, or `maxBytes`, are unreadable. */
 const TEXT_EXTENSIONS = /\.(?:[cm]?[jt]sx?|vue|go|java|kt|py|rb|sh|json|jsonc|ya?ml|toml|md|mdx|adoc|asciidoc|html?|css|sql|txt)$/i;
 
-export function repositoryFileReader(repoPath: string): (path: string) => string | undefined {
-  return (path) => {
+export function repositoryFileReader(repoPath: string): (path: string, maxBytes?: number) => string | undefined {
+  return (path, maxBytes = MAX_READ_BYTES) => {
     try {
       const full = join(repoPath, path);
-      if (statSync(full).size > MAX_READ_BYTES) return undefined;
+      if (statSync(full).size > maxBytes) return undefined;
       const bytes = readFileSync(full);
       // Source and text files are text even when they contain a stray NUL (a separator literal): treating
       // one as binary hid it as a reader and made suiteMayRunWorkers fail closed (2026-10-29).
@@ -230,6 +232,8 @@ export interface ReferenceResolutionInput {
   files: readonly string[];
   /** Reads a repo-relative file at HEAD; undefined for unreadable, binary or oversized content. */
   read: (path: string) => string | undefined;
+  /** Reads a file `read` refused for its size, to search it for a name. */
+  readLarge?: (path: string) => string | undefined;
   isTestFile: (path: string) => boolean;
   isDocumentation: (path: string) => boolean;
   /** Whether a code file is part of the dependency graph. */
@@ -1515,7 +1519,8 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
       // something runs or reads it by name; matching its directories as well made `"tests"` and
       // `"fixtures"` match nearly every file and no generic name (package.json) could resolve.
       const ancestors = target.path === filePath && !input.removed;
-      const pattern = referencePattern(referenceTokens(target.path, { ancestors }));
+      const tokens = referenceTokens(target.path, { ancestors });
+      const pattern = referencePattern(tokens);
       for (const candidate of input.files) {
         if (visited.has(candidate) || candidate === target.path || LOCKFILES.has(posix.basename(candidate))) continue;
         const base = posix.basename(candidate);
@@ -1551,7 +1556,11 @@ export function resolveFileReferences(filePath: string, input: ReferenceResoluti
         const content = read(candidate);
         if (content === undefined && input.targetIsModule && !input.isTestFile(candidate)) continue;
         if (content === undefined && input.allowNoReaders && (input.isCodeFile(candidate) || DIRECTING_EXTENSIONS.test(candidate) || isImplicitlyLoadedFile(candidate))) {
-          block(`${candidate} could not be read`, target.path);
+          // A file over the size limit that does not hold the name is no reader, like any other file (#624:
+          // ownCloud's 9 MB sbom.json). One that does is not followed further.
+          const large = input.readLarge?.(candidate);
+          if (large !== undefined && !(tokens.some(({ value }) => large.includes(value)) && pattern.test(large))) continue;
+          block(large === undefined ? `${candidate} could not be read` : `${candidate} names ${target.path} and is too large to follow`, target.path);
           continue;
         }
         if (content === undefined || !namers(target.path, ancestors).has(candidate)) continue;

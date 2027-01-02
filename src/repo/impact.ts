@@ -13,7 +13,7 @@ import { mayReadGitignore } from "./gitignore.js";
 import { repositoryLayout, UNKNOWN_REPOSITORY_LAYOUT, type RepositoryLayout } from "./layout.js";
 import { DEFAULT_TEST_FILE_MATCHER, matchesGlob as matchesTestGlob, testDiscoveryErrors, testFileMatcherForProfile } from "./test-discovery.js";
 import { resolveTestFixtureOwners } from "./test-fixture-ownership.js";
-import { compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, helperDirectoryChanges, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
+import { MAX_SEARCH_BYTES, compilerConfigNames, contentNamesPath, directoryWalkers, DIRECTING_EXTENSIONS, helperDirectoryChanges, infrastructureRole, isAgentConfigurationPath, isDatabaseDefinitionPath, isComposeConfigFile, isEnvironmentSettingsFile, listsDirectories, loadsWithoutNaming, isImplicitlyLoadedFile, isWorkerConfig, readsFiles, repositoryListing, sourceTextReaders, referencePattern, referenceTokens, resolveFileReferences, suiteMayRunWorkers, testReachableWorkspaceScripts, testScriptClosure, testScriptPrograms, type TurboTasks, type WorkspaceScripts } from "./file-references.js";
 import { nestedPackageScripts, workflowFeedsTests, type PackageScripts } from "./workflow-test-steps.js";
 import { modelTestScriptUniverse, type ScriptUniverse } from "./script-universe.js";
 import { compiledProjects, type CompiledProject } from "./compiled-projects.js";
@@ -429,7 +429,7 @@ export interface ImpactAnalyzeOptions {
   /** Reads a repo-relative file at HEAD (undefined when unreadable, binary or too large). Together with
    * `repositoryFiles` it enables resolving the readers of non-code files by reference
    * (src/repo/file-references.ts). Omitting it keeps such files unknown, exactly as before. */
-  readRepositoryFile?: (path: string) => string | undefined;
+  readRepositoryFile?: (path: string, maxBytes?: number) => string | undefined;
   /** Let a file the root test script runs directly be covered by running that phase
    * (ImpactResult.testPhases) instead of falling back. Only for callers that execute the phases. */
   selectTestPhases?: boolean;
@@ -528,6 +528,7 @@ export class ImpactAnalyzer {
   private droppedWithoutBin: ReadonlySet<string> = new Set();
   private exportsRemaps: ReadonlyMap<string, { targets: readonly string[]; dataChanged: boolean }> = new Map();
   private readRepositoryFile: ((path: string) => string | undefined) | undefined;
+  private readLargeFile: ((path: string) => string | undefined) | undefined;
   private sortedRepositoryFiles: string[] = [];
   /** Read only when a workflow step runs a script outside the root package. */
   private packageScripts: () => readonly PackageScripts[] = () => [];
@@ -1134,6 +1135,7 @@ export class ImpactAnalyzer {
     // One read per file per analysis, however many changed files ask who reads them.
     const read = options.readRepositoryFile;
     const contents = new Map<string, string | undefined>();
+    this.readLargeFile = read && ((path: string) => read(path, MAX_SEARCH_BYTES));
     this.readRepositoryFile = read && ((path: string) => {
       if (!contents.has(path)) contents.set(path, read(path));
       return contents.get(path);
@@ -2776,6 +2778,7 @@ export class ImpactAnalyzer {
     const resolution = resolveFileReferences(changedPath, {
       files: this.sortedRepositoryFiles,
       read: this.readRepositoryFile,
+      readLarge: this.readLargeFile,
       isTestFile: this.isTestFile,
       isDocumentation: (path) => layout.isDocumentationPath(path) || isAgentConfigurationPath(path),
       inGraph: (path) => hasNode(graph, path),
