@@ -1320,11 +1320,86 @@ function pluginsMayConfigureTests(value: ts.Expression, ast: ts.SourceFile, allo
   return found;
 }
 
+/** Plugins whose hooks leave Vitest's `test` options alone: path aliases and JSX transforms. */
+const HARMLESS_PLUGIN_MODULES = new Set(["vite-tsconfig-paths", "@vitejs/plugin-react", "@vitejs/plugin-react-swc"]);
+/** Fields of a project's resolved config that say how files run, not which files are tests. */
+const RUN_CONFIG_FIELDS = new Set(["isolate", "watch", "maxWorkers"]);
+
+/**
+ * Whether every entry of a `plugins` array is known to leave test discovery alone (#610, Formbricks): a call of a
+ * plugin above, or a plugin object exported by a `./sibling` whose only hook is a `configureVitest` that does
+ * nothing with what it is given but read run settings and assign `isolate`.
+ */
+function pluginsKeepDiscovery(value: ts.Expression, ast: ts.SourceFile, readModule: ConfigModuleReader | undefined): boolean {
+  const list = unwrapConfigExpression(value);
+  if (!ts.isArrayLiteralExpression(list)) return false;
+  const imported = new Map<string, { module: string; name: string }>();
+  for (const statement of ast.statements) {
+    if (!ts.isImportDeclaration(statement) || !ts.isStringLiteral(statement.moduleSpecifier)) continue;
+    const module = statement.moduleSpecifier.text;
+    if (statement.importClause?.name) imported.set(statement.importClause.name.text, { module, name: "default" });
+    const bindings = statement.importClause?.namedBindings;
+    if (bindings && ts.isNamedImports(bindings)) for (const element of bindings.elements) imported.set(element.name.text, { module, name: (element.propertyName ?? element.name).text });
+  }
+  return list.elements.every((element) => {
+    const plugin = unwrapConfigExpression(element);
+    if (ts.isCallExpression(plugin)) {
+      const source = ts.isIdentifier(plugin.expression) ? imported.get(plugin.expression.text) : undefined;
+      return source?.name === "default" && HARMLESS_PLUGIN_MODULES.has(source.module);
+    }
+    const source = ts.isIdentifier(plugin) ? imported.get(plugin.text) : undefined;
+    const module = source?.module.startsWith("./") ? readModule?.(source.module) : undefined;
+    return module !== undefined && onlySetsIsolation(module.source, source!.name);
+  });
+}
+
+/** Whether `name` in this module is a plugin object that can only change `isolate`; see pluginsKeepDiscovery. */
+function onlySetsIsolation(source: string, name: string): boolean {
+  const ast = ts.createSourceFile("plugin.mts", source, ts.ScriptTarget.Latest, true);
+  const declaration = ast.statements.flatMap((statement) => ts.isVariableStatement(statement) && (statement.declarationList.flags & ts.NodeFlags.Const) !== 0
+    && statement.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) ? [...statement.declarationList.declarations] : [])
+    .find((item) => ts.isIdentifier(item.name) && item.name.text === name);
+  const plugin = declaration?.initializer && unwrapConfigExpression(declaration.initializer);
+  // Another mention in the module could add a hook to the object.
+  if (!plugin || !ts.isObjectLiteralExpression(plugin) || identifierReferences(ast, name) !== 1) return false;
+  return plugin.properties.every((property) => {
+    const key = property.name && ts.isIdentifier(property.name) ? property.name.text : undefined;
+    if (key === "name") return ts.isPropertyAssignment(property) && ts.isStringLiteral(property.initializer);
+    if (key !== "configureVitest") return false;
+    const hook = ts.isMethodDeclaration(property) ? property : ts.isPropertyAssignment(property) ? unwrapConfigExpression(property.initializer) : undefined;
+    if (!hook || !(ts.isMethodDeclaration(hook) || ts.isArrowFunction(hook) || ts.isFunctionExpression(hook)) || !hook.body) return false;
+    const given = hook.parameters[0]?.name;
+    if (hook.parameters.length > 1) return false;
+    if (!given) return !/\b(?:arguments|this)\b/.test(hook.body.getText(ast));
+    if (!ts.isObjectBindingPattern(given) || given.elements.some((element) => element.propertyName || element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name))) return false;
+    const names = new Set(given.elements.map((element) => (element.name as ts.Identifier).text));
+    let safe = true;
+    const visit = (node: ts.Node): void => {
+      if (!safe || ts.isTypeNode(node)) return;
+      if (node.kind === ts.SyntaxKind.ThisKeyword || ts.isIdentifier(node) && node.text === "arguments") { safe = false; return; }
+      if (ts.isIdentifier(node) && names.has(node.text) && !(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) {
+        // Only `project.config.isolate` and the like: anything wider could reach `include`.
+        const config = node.parent;
+        const field = config.parent;
+        safe = ts.isPropertyAccessExpression(config) && config.expression === node && config.name.text === "config"
+          && ts.isPropertyAccessExpression(field) && field.expression === config && RUN_CONFIG_FIELDS.has(field.name.text)
+          && !(ts.isBinaryExpression(field.parent) && field.parent.left === field && field.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+            && field.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment && field.name.text !== "isolate");
+        return;
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(hook.body);
+    return safe;
+  });
+}
+
 interface StaticVitestConfig extends ExtractedTestPatterns {
   /** The documented default include is known for this direct static config. */
   implicitInclude: boolean;
   /** The direct `test` object names projects, whose dedicated parser must prove them separately. */
   hasProjects: boolean;
+  hasPlugins?: boolean;
 }
 
 function uniqueTopLevelConstants(ast: ts.SourceFile): Map<string, ts.Expression> {
@@ -1589,15 +1664,16 @@ function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; 
   const config = rootConfigProperties(root, ast, context, settings.allowPlugins === true, bases);
   if (!config || [...VITEST_CONFIG_TRANSFORM_FIELDS].some(field => config.has(field))) return;
   // A dedicated vitest.config.* names its plugins for the test run; a vite.config.* is an app's build,
-  // whose plugins stay conservative.
-  if (config.has("plugins") && (!settings.allowPlugins || pluginsMayConfigureTests(config.get("plugins")!, ast, settings.allowWorkflow))) return;
+  // whose plugins stay conservative unless each one is known to leave the tests alone.
+  if (config.has("plugins") && !pluginsKeepDiscovery(config.get("plugins")!, ast, settings.readModule)
+    && (!settings.allowPlugins || pluginsMayConfigureTests(config.get("plugins")!, ast, settings.allowWorkflow))) return;
   const test = config.get("test");
   if (!test) {
     // A `test` block inherited from a base config is not evaluated here.
     if ([...bases.values()].some((base) => base.props.has("test"))) return;
     return {
       includes: [VITEST_DEFAULT_INCLUDE], includesComplete: true, excludeGlobs: [], ignoreRegexSources: [], roots: [], rootsComplete: true,
-      declaresTests: true, complete: true, implicitInclude: true, hasProjects: false,
+      declaresTests: true, complete: true, implicitInclude: true, hasProjects: false, hasPlugins: config.has("plugins"),
     };
   }
   const options = testOptionProperties(unwrapConfigExpression(test), bases);
@@ -1633,6 +1709,7 @@ function staticVitestConfig(source: string, settings: { allowPlugins?: boolean; 
     complete,
     implicitInclude,
     hasProjects,
+    hasPlugins: config.has("plugins"),
   };
 }
 
@@ -2131,6 +2208,8 @@ export function discoverTestRunnerConfigs(
   const configs: TestRunnerConfig[] = [];
   const unreadGlobReasons = new Map<TestRunnerConfig, string>();
   const pathProjectFiles = new Map<TestRunnerConfig, string[]>();
+  /** Vite configs read in full despite their plugins. They block nothing, but still only add to the defaults. */
+  const readWithPlugins = new Set<TestRunnerConfig>();
   const jestDefaults = new Map<TestRunnerConfig, JestDefaultSuite & { complete: boolean; conditional?: string[] }>();
   let entries: string[] = [];
   try { entries = existsSync(repoPath) ? readdirSync(repoPath) : []; } catch { entries = []; }
@@ -2240,6 +2319,10 @@ export function discoverTestRunnerConfigs(
     // unrelated packages or suites. Unknown includes, roots, projects and runner roots remain global.
     const errorScopeIncludes = !discoveryError && !unreadGlobs && projects === undefined && !projectErrors.length
       && extracted.includesComplete && extracted.rootsComplete && includes.length > 0 ? includes : undefined;
+    const understood = !discoveryError && !unreadGlobs && !projectErrors.length && projectsComplete
+      // Path projects say nothing about tests outside them, so they never replace the conventional suite.
+      && !named && declaresTests && extracted.complete && includes.length > 0;
+    const vitePlugins = vite && staticVitest?.hasPlugins === true;
     configs.push({
       ...(discoveryError ? { discoveryError } : {}),
       ...(errorScopeIncludes ? { discoveryErrorIncludes: errorScopeIncludes } : {}),
@@ -2260,11 +2343,10 @@ export function discoverTestRunnerConfigs(
       roots: extracted.roots,
       declaresTests,
       isDefault,
-      authoritative: !discoveryError && !unreadGlobs && !projectErrors.length && projectsComplete
-        // Path projects say nothing about tests outside them, so they never replace the conventional suite.
-        && !named && declaresTests && extracted.complete && includes.length > 0,
+      authoritative: understood && !vitePlugins,
     });
     const added = configs[configs.length - 1]!;
+    if (understood && vitePlugins) readWithPlugins.add(added);
     if (unreadGlobs) unreadGlobReasons.set(added, unreadGlobs);
     if (named && pathsRead) pathProjectFiles.set(added, named.files);
     if (runner === "jest" && !discoveryError && !unreadGlobs && !declaresTests) {
@@ -2304,7 +2386,7 @@ export function discoverTestRunnerConfigs(
         if (defaults.conditional) config.discoveryErrorIgnores = defaults.conditional;
         continue;
       }
-      if (!config.authoritative && !config.discoveryError && !config.projectDiscoveryErrors?.length) {
+      if (!config.authoritative && !readWithPlugins.has(config) && !config.discoveryError && !config.projectDiscoveryErrors?.length) {
         config.discoveryError = "Multiple runner configurations require completely understood test includes; full validation required";
       }
     }

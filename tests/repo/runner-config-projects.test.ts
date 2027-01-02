@@ -159,6 +159,79 @@ export default defineConfig({ test: { exclude: ['e2e/**', FIXTURES], projects: $
   ]) it(`keeps the full run for a project with ${label}`, () => withRepository(files(`[${project}]`), (dir) => assert.ok(read(dir).discoveryError)));
 });
 
+describe("a Vite config whose plugins leave the tests alone (#610, Formbricks)", () => {
+  const POOL = `import type { VitestPluginContext } from "vitest/node";
+export const recycledForks = { name: "recycled-forks" };
+export const isolateSingleWorker = {
+  name: "isolate-single-worker",
+  configureVitest: ({ project, vitest }: VitestPluginContext): void => {
+    const byDefault = vitest.config.watch ? 1 : 2;
+    const workers = project.config.maxWorkers || vitest.config.maxWorkers || byDefault;
+    if (workers <= 1) project.config.isolate = true;
+  },
+};\n`;
+  const files = (plugins = "[paths(), react() as PluginOption, isolateSingleWorker]", pool = POOL): Record<string, string> => ({
+    "package.json": JSON.stringify({ name: "root", private: true, scripts: { test: "pnpm -r test" }, devDependencies: { vitest: "4.1.12" } }),
+    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    "pnpm-workspace.yaml": "packages:\n  - apps/*\n  - packages/*\n",
+    "packages/lint/package.json": JSON.stringify({ name: "@acme/lint", exports: { "./fixture-dirs": "./fixture-dirs.mjs" } }),
+    "packages/lint/fixture-dirs.mjs": "export const PREFIX = 'fixtures-';\nexport const FIXTURES = `**/${PREFIX}*/**`;\n",
+    "apps/web/package.json": JSON.stringify({ name: "@acme/web", scripts: { test: "dotenv -e ../../.env -- vitest run", "test:integration": "vitest run --config vitest.integration.config.mts" }, devDependencies: { vitest: "4.1.12", "@acme/lint": "workspace:*" } }),
+    "apps/web/vite.config.mts": `import react from "@vitejs/plugin-react";
+import { PluginOption, loadEnv } from "vite";
+import paths from "vite-tsconfig-paths";
+import { configDefaults, defineConfig } from "vitest/config";
+import { storybookTest } from "@storybook/addon-vitest/vitest-plugin";
+import { FIXTURES } from "@acme/lint/fixture-dirs";
+import { isolateSingleWorker, recycledForks } from "./vitestPool.ts";
+const OWN = ["modules/saml/**/*.test.ts"];
+export default defineConfig({
+  test: {
+    exclude: ["playwright/**", "**/*.integration.test.ts", FIXTURES],
+    env: loadEnv("", process.cwd(), ""), isolate: false, pool: recycledForks,
+    projects: [
+      { extends: true, test: { name: "unit", environment: "node", exclude: ["**/*.test.tsx", ...OWN] } },
+      { extends: true, test: { name: "own-worker", environment: "node", include: OWN, isolate: true } },
+      { plugins: [paths()], test: { name: "rsc", include: ["**/*.rsc.test.ts"], exclude: [...configDefaults.exclude, FIXTURES], env: loadEnv("", process.cwd(), "") } },
+    ],
+  },
+  plugins: ${plugins},
+});\n`,
+    "apps/web/vitest.integration.config.mts": "export default { test: { include: ['**/*.integration.test.ts'] } };\n",
+    "apps/web/vitestPool.ts": pool,
+  });
+  const read = (dir: string) => discoverTestRunnerConfigs(join(dir, "apps/web"), {}, { moduleReader: workspaceModuleReader }).configs.find(({ file }) => file === "vite.config.mts")!;
+
+  it("reads its projects", () => withRepository(files(), (dir) => {
+    const config = read(dir);
+    assert.equal(config.discoveryError, undefined);
+    assert.deepEqual(config.projects?.map(({ name, includes }) => [name, includes.length]), [["unit", 1], ["own-worker", 1], ["rsc", 1]]);
+    assert.deepEqual(config.projects?.[0]?.excludes, ["playwright/**", "**/*.integration.test.ts", "**/fixtures-*/**", "**/*.test.tsx", "modules/saml/**/*.test.ts"]);
+    // Plugins in a vite.config never let it replace the default test patterns.
+    assert.equal(config.authoritative, false);
+    // Files still share workers, so the planner keeps this suite whole.
+    assert.equal(config.runtimeSelectionUnsafe, true);
+  }));
+
+  const hook = (body: string) => `export const isolateSingleWorker = { name: "x", configureVitest({ project, vitest }) { ${body} } };\n`;
+  for (const [label, plugins, pool] of [
+    ["a plugin DiffCI does not know", "[paths(), custom()]", POOL],
+    ["Storybook's plugin", "[storybookTest()]", POOL],
+    ["plugins that are not a list", "plugins()", POOL],
+    ["a local plugin with a config hook", undefined, "export const isolateSingleWorker = { name: 'x', config: () => ({ test: { include: ['x/**'] } }) };\n"],
+    ["a local plugin that assigns include", undefined, hook("project.config.include = ['x/**'];")],
+    ["a local plugin that changes include in place", undefined, hook("project.config.include.push('x/**');")],
+    ["a local plugin that passes the project on", undefined, hook("change(project);")],
+    ["a local plugin that renames the config", undefined, hook("const config = project.config; config.include = [];")],
+    ["a local plugin that adds projects", undefined, hook("vitest.injectTestProjects([{ test: { include: ['x/**'] } }]);")],
+    ["a local plugin that reads its arguments whole", undefined, hook("change(arguments[0]);")],
+    ["a local plugin changed after it is built", undefined, hook("project.config.isolate = true;") + "isolateSingleWorker.config = () => ({ test: { include: [] } });\n"],
+    ["a local plugin spread from another object", undefined, "const base = {};\nexport const isolateSingleWorker = { ...base, name: 'x' };\n"],
+  ] as [string, string | undefined, string][]) {
+    it(`keeps the full run for ${label}`, () => withRepository(files(plugins, pool), (dir) => assert.match(read(dir).discoveryError ?? "", MULTIPLE)));
+  }
+});
+
 describe("a plain Jest config beside others (#610)", () => {
   const files = (config: string, extra: Record<string, string> = {}): Record<string, string> => ({
     "package.json": JSON.stringify({ name: "root", scripts: { test: "jest" }, devDependencies: { jest: "30.0.0" } }),
