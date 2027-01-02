@@ -1556,13 +1556,17 @@ export class ImpactAnalyzer {
       new Map(riskSignals.map((s) => [s.reason, s])).values(),
     ).sort((a, b) => a.reason.localeCompare(b.reason));
 
+    const suiteTests = fullSuite?.complete || instrumented.size
+      ? (fullSuite?.complete ? fullSuite.tests : profile.testFilePaths).filter((path) => !instrumented.has(path))
+      : undefined;
     return {
       changedFiles: changedImpacts,
       affectedSourceFiles: Array.from(affectedSources.keys()).sort(),
       affectedAssets: Array.from(affectedAssets.keys()).sort(),
       affectedTests: Array.from(affectedTests.values()).sort((a, b) => a.path.localeCompare(b.path)),
-      ...(fullSuite?.complete || instrumented.size ? {
-        fullSuiteTestCount: (fullSuite?.complete ? fullSuite.tests : profile.testFilePaths).filter((path) => !instrumented.has(path)).length,
+      ...(suiteTests ? {
+        fullSuiteTestCount: suiteTests.length,
+        fullSuiteTests: suiteTests,
         testsOutsideFullSuite: testsOutsideFullSuite.sort((a, b) => a.path.localeCompare(b.path)),
       } : {}),
       ...(this.testPhases.size ? { testPhases: [...this.testPhases].sort() } : {}),

@@ -196,7 +196,8 @@ export interface ObservationBaseline {
    * it, and a count cannot be executed.
    *
    * These are the identities the comparator itself produced (`runPathBaseline().selectedTests`), carried
-   * through unchanged and given exactly the same sorting and redaction as DiffCI's own `selectedTests`.
+   * through without the tests the full test command never runs (2027-01-02), and given exactly the same
+   * sorting and redaction as DiffCI's own `selectedTests`.
    * They are deliberately NOT reconstructed from `matchedRules`: reconstruction would insert an
    * interpretation layer between the comparator and the harness measuring it, which is the entire thing
    * this field exists to eliminate.

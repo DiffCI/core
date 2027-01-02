@@ -154,6 +154,9 @@ export interface ImpactResult {
   /** Number of test files the repository's test script runs, when src/repo/script-universe.ts could
    * model it completely; absent otherwise (2026-10-21). */
   fullSuiteTestCount?: number;
+  /** Those test files. Present only with `fullSuiteTestCount`, so a comparator can be held to the same
+   * suite as the selection. */
+  fullSuiteTests?: string[];
   /** Affected tests that the test script does not run. Not part of the selection, which stays a
    * subset of the full suite, but still worth running. Present only with `fullSuiteTestCount`. */
   testsOutsideFullSuite?: TestImpact[];

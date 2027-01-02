@@ -91,6 +91,13 @@ describe("a program the test script runs directly", () => {
     assert.deepEqual(impact.testPhases, undefined);
   });
 
+  it("names the tests the script runs, without those it never runs", async () => {
+    const impact = await analyze({ ...repository("node --test test/*.test.js"), "scripts/b.test.js": TEST }, { "src/a.js": "export const a = () => 1; // edit\n" });
+    assert.deepEqual(impact.fullSuiteTests, ["test/a.test.js"]);
+    assert.equal(impact.fullSuiteTestCount, 1);
+    assert.deepEqual(impact.testsOutsideFullSuite?.map((test) => test.path), ["scripts/b.test.js"]);
+  });
+
   it("still selects the tests of a source change", async () => {
     const impact = await analyze(repository("node scripts/check.mjs && node --test"), { "src/a.js": "export const a = () => 1; // edit\n" });
     assert.deepEqual(impact.fallbackReasons, []);

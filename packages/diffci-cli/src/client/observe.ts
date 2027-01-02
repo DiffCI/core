@@ -528,10 +528,13 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
     const planOutside = new Set(firstPlan?.outsideSuitePaths ?? []);
     const selectedTests = nativeSelection ? [] : affected.filter((path) => !planOutside.has(path));
     const commandPlan = planOutside.size ? planSelectiveTestCommands(profile, selectedTests) : firstPlan;
-    // The comparator's own identities, sorted and redacted identically so the two arms of an economics
-    // experiment are executed the same way rather than merely counted the same way.
-    const comparatorSelectedTests = [...baseline.selectedTests].sort().map(hashPath);
     const outsideSuite = [...(impact.testsOutsideFullSuite ?? []).map((test) => test.path), ...planOutside].sort();
+    // The comparator's own identities, sorted and redacted identically so the two arms of an economics
+    // experiment are executed the same way rather than merely counted the same way. `fullSuiteTests` is
+    // newer than some bundled engines; without it only the affected tests outside the suite are known.
+    const comparatorSelectedTests = comparatorTestsInSuite(
+      baseline.selectedTests, outsideSuite, (impact as typeof impact & { fullSuiteTests?: string[] }).fullSuiteTests,
+    ).map(hashPath);
     const outsidePlan = outsideSuite.length ? planSelectiveTestCommands(profile, outsideSuite) : undefined;
 
     markPhase("impactAndCommands");
@@ -602,6 +605,15 @@ export async function observe(options: ObserveOptions): Promise<ObservationRepor
       reason: `${(error as Error).name}: ${(error as Error).message.split("\n")[0]}`,
     });
   }
+}
+
+/** The path rule's tests that the full test command runs, sorted. A path-rule CI runs that same command, so
+ * a test it never runs is not one DiffCI skipped; counting those overstated the saving (2027-01-02: 529
+ * path-rule tests against a suite of 443). */
+export function comparatorTestsInSuite(selected: readonly string[], outsideSuite: readonly string[], fullSuite?: readonly string[]): string[] {
+  const outside = new Set(outsideSuite);
+  const suite = fullSuite ? new Set(fullSuite) : undefined;
+  return selected.filter((path) => !outside.has(path) && (!suite || suite.has(path))).sort();
 }
 
 /**

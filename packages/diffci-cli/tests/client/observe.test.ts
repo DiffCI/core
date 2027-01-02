@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, it } from "node:test";
 
-import { analysisHeapLimitMb, isInsideRepository, observe, rustHandoffCounts, separateProjectReason } from "../../src/client/observe.js";
+import { analysisHeapLimitMb, comparatorTestsInSuite, isInsideRepository, observe, rustHandoffCounts, separateProjectReason } from "../../src/client/observe.js";
 import { validateObservationReport, worktreeChangeSuspected } from "../../src/client/report.js";
 import { formatJobSummary } from "../../src/client/job-summary.js";
 
@@ -120,6 +120,40 @@ describe("client-side observation", () => {
       assert.equal(report.nonInterference.headShaBefore, report.nonInterference.headShaAfter);
       assert.equal(report.nonInterference.reportWrittenOutsideRepository, true);
       assert.equal(git(repoPath, "status --porcelain").trim(), "");
+    } finally {
+      rmSync(repoPath, { recursive: true, force: true });
+    }
+  });
+
+  it("holds the path-rule comparator to the tests the full test command runs (2027-01-02)", async () => {
+    const all = ["test/b.test.js", "demo/x.test.js", "test/a.test.js", "tools/y.test.js"];
+    assert.deepEqual(comparatorTestsInSuite(all, [], ["test/a.test.js", "test/b.test.js"]), ["test/a.test.js", "test/b.test.js"]);
+    assert.deepEqual(comparatorTestsInSuite(all, ["tools/y.test.js"]), ["demo/x.test.js", "test/a.test.js", "test/b.test.js"]);
+
+    const repoPath = createFixtureRepo();
+    try {
+      // `npm test` runs only src/, so tools/x.test.js is beside the changed helper but outside the suite. No
+      // top-level test/ folder: the path rule would map the change there instead of to tools/.
+      const header = "import test from 'node:test';\n";
+      write(repoPath, "package.json", JSON.stringify({ name: "fixture", type: "module", scripts: { test: "node --test src/*.test.js" } }));
+      write(repoPath, "tsconfig.json", JSON.stringify({ compilerOptions: { module: "NodeNext", moduleResolution: "NodeNext", allowJs: true }, include: ["src", "tools"] }));
+      rmSync(join(repoPath, "test"), { recursive: true });
+      write(repoPath, "src/alpha.test.js", `${header}import { alpha } from './alpha.js';\ntest('alpha', () => alpha());\n`);
+      write(repoPath, "tools/helper.js", "export const helper = () => 1;\n");
+      write(repoPath, "tools/x.test.js", `${header}import { helper } from './helper.js';\ntest('x', () => helper());\n`);
+      git(repoPath, "add -A");
+      git(repoPath, 'commit --quiet -m "a test outside the suite"');
+      const base = git(repoPath, "rev-parse HEAD").trim();
+      write(repoPath, "tools/helper.js", "export const helper = () => 2;\n");
+      git(repoPath, "add -A");
+      git(repoPath, 'commit --quiet -m "change helper"');
+      const report = await observe({ repoPath, env: {}, version: "test", baseOverride: base, headOverride: git(repoPath, "rev-parse HEAD").trim() });
+      assert.equal(report.status, "OBSERVED", report.reason);
+      assert.deepEqual(report.result?.testsOutsideFullSuite, ["tools/x.test.js"]);
+      assert.equal(report.result?.totalTestCount, 1);
+      assert.deepEqual(report.result?.pathBaseline.matchedRules, ["directory scoping -> tests under tools"]);
+      assert.deepEqual(report.result?.pathBaseline.selectedTests, []);
+      assert.equal(report.result?.pathBaseline.selectedTestCount, 0);
     } finally {
       rmSync(repoPath, { recursive: true, force: true });
     }
