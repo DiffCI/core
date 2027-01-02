@@ -446,6 +446,7 @@
     "tests/repo/layout.test.ts",
     "tests/repo/lockfile-free-dependencies.test.ts",
     "tests/repo/lockfiles.test.ts",
+    "tests/repo/manual-mocks.test.ts",
     "tests/repo/python-addopts-plugins.test.ts",
     "tests/repo/python-nested-project.test.ts",
     "tests/repo/python-pytest-toml.test.ts",

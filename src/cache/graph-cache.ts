@@ -47,7 +47,8 @@ import type { DependencyGraphResult } from "../repo/types.js";
 // 46: a bounded computed load follows matching source outside every tsconfig, and TypeScript a `.js` name resolves to (#617).
 // 47: mocks whose factory replaces the module mark their edge `replacedMock`.
 // 48: Android source sets, resources, instrumented tests and variant tasks in Gradle builds (#586).
-export const GRAPH_CACHE_SCHEMA_VERSION = "48";
+// 49: a module Jest or Vitest replaces has an edge to its file in a `__mocks__` folder (#617).
+export const GRAPH_CACHE_SCHEMA_VERSION = "49";
 
 export interface GraphCacheKeyInputs {
   commitSha: string;

@@ -480,6 +480,8 @@ Some cases stay at file level or broaden the selection:
   that may call it while loading counts for every test that loads that module, and when DiffCI can't follow the
   name, every test whose imports reach the function's module is selected. A computed load that runs when its own
   module loads (at the top level, or in a function invoked at once) selects every test that loads the module.
+- A file in a `__mocks__` folder is a dependency of the code that names the module it replaces: a package,
+  or the module beside the folder.
 - Type tests are never dropped: `*.test-d.ts`, `*.tst.ts`, and the files tstyche's `testFileMatch` names. Where
   every test may be type-checked as it runs (Jest, ts-jest, `--typecheck`), a type import counts as the whole
   module.

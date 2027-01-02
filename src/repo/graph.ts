@@ -1757,6 +1757,28 @@ export async function buildDependencyGraph(
     return added;
   }
 
+  /** Files of `__mocks__` folders by the name Jest and Vitest replace: a package under any root, or the module
+   * beside the folder. */
+  let manualMocks: { packages: Map<string, string[]>; modules: Map<string, string[]> } | undefined;
+  function mocksOf(importerRel: string, ref: ImportRef): readonly string[] {
+    if (!manualMocks) {
+      manualMocks = { packages: new Map(), modules: new Map() };
+      const add = (to: Map<string, string[]>, name: string, file: string) => { const known = to.get(name); if (known) known.push(file); else to.set(name, [file]); };
+      for (const file of files) {
+        const at = `/${file}`.lastIndexOf("/__mocks__/");
+        if (at < 0 || !isSourceFileName(file) || /\.d\.[cm]?ts$/.test(file)) continue;
+        const name = file.slice(at + "__mocks__/".length).replace(/\.[^./]+$/, "");
+        add(manualMocks.packages, name, file);
+        add(manualMocks.modules, `${file.slice(0, at)}${name}`, file);
+      }
+    }
+    if (!manualMocks.packages.size) return [];
+    const specifier = stripImportQuery(ref.specifier);
+    if (!/^\.\.?(?:\/|$)/.test(specifier)) return isNodeBuiltin(specifier) && !ref.mock ? [] : manualMocks.packages.get(specifier) ?? [];
+    const path = posix.join(posix.dirname(importerRel), specifier).replace(/\/$/, "");
+    return [path, path.replace(/\.[cm]?[jt]sx?$/, ""), `${path}/index`].flatMap((candidate) => manualMocks!.modules.get(candidate) ?? []);
+  }
+
   /** Parses an implementation file an import reaches outside the initial walk, rather than silently dropping
    * the edge or loading every TypeScript declaration library again; false, with a blocker, past the budget. */
   function followImplementation(absolute: string, rel: string, optional = false): boolean {
@@ -1893,6 +1915,14 @@ export async function buildDependencyGraph(
       if (deno) {
         followDenoImport(importerRel, ref);
         continue;
+      }
+
+      // Jest and Vitest load `__mocks__/axios.js` for `axios`, and `src/__mocks__/api.ts` for a mocked `./api`.
+      // No names: the code gets the mock in place of the module it names.
+      if (ref.kind !== "type-import") {
+        for (const mock of new Set(mocksOf(importerRel, ref))) {
+          if (mock !== importerRel && followImplementation(join(repoPath, mock), mock, true)) addEdge(importerRel, mock, ref.kind);
+        }
       }
 
       if (isNodeBuiltin(ref.specifier)) {
